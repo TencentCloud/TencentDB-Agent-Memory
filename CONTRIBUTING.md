@@ -56,6 +56,42 @@ cp .env.example .env && $EDITOR .env
 Then work in the module source. Each module's `README.md` explains how to run
 it standalone (usually `cd <module> && npm install && npm run dev`).
 
+### Installing from the repo root (optional)
+
+The repo root is also a pnpm workspace (`package.json` +
+`pnpm-workspace.yaml`), so one command installs every Node package:
+`MemoryCore` and its two plugins, `MemoryKnowledge`, `MemoryPanel`,
+`MemoryPanel/web`, `MemoryProxy` and the TypeScript SDK.
+
+```bash
+pnpm install        # at the repo root
+```
+
+How this relates to the per-module installs:
+
+- **It is a local-development convenience, not a replacement.** Docker images,
+  CI and releases keep installing each module on its own with npm. Nothing in
+  those paths changes.
+- **It does not use the per-module lockfiles.** A root install resolves
+  versions again and writes a root `pnpm-lock.yaml`, which is git-ignored. When
+  you need the versions pinned in a module's lockfile, install that module on
+  its own (`cd <module> && npm install`).
+- **Install-script approvals come from the root `pnpm-workspace.yaml` only.**
+  During a root install pnpm ignores the `allowBuilds` in a module's own
+  `pnpm-workspace.yaml`. If you add a dependency that has an install script,
+  add it to the root list too; otherwise newer pnpm (seen on pnpm 12) stops with
+  `ERR_PNPM_IGNORED_BUILDS`.
+- **Modules still install standalone.** Inside `MemoryCore`, `MemoryPanel`,
+  `MemoryProxy` and the TypeScript SDK, pnpm uses that module's own
+  `pnpm-workspace.yaml`. Those files hold settings only, which pnpm 9 rejects
+  with `packages field missing or empty`, so use pnpm 10 or newer there.
+  `MemoryKnowledge` has no such file: run `pnpm install --ignore-workspace`
+  there, because a plain `pnpm install` would install the whole workspace.
+- **Local packages are not linked to each other.** `MemoryCore` still takes the
+  TypeScript SDK from the npm registry, the same as with npm.
+- **Python is not included.** `sdk/memory-core/python` and `agents/` are
+  installed with pip as before.
+
 ## Submitting changes
 
 1. Fork the repo
