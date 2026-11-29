@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { normalizeWikiPath, parseFileBlocks } from "../src/engines/wiki/ingest-v2/file-protocol.js";
+import { normalizeWikiPath, parseFileBlocks } from "../engines/wiki/ingest-v2/file-protocol.js";
 
 const block = (path: string, content: string) =>
   `<<<FILE path="${path}">>>\n${content}\n<<<END>>>`;
