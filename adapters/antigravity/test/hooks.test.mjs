@@ -8,7 +8,14 @@ import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { loadConfig } from "../src/config.mjs";
-import { handlePreInvocation, handleSessionStart, handleStop, sanitizeInjectedText } from "../src/hook.mjs";
+import { MemoryCoreClient } from "../src/core-client.mjs";
+import {
+  extractNonEmptySkillListing,
+  handlePreInvocation,
+  handleSessionStart,
+  handleStop,
+  sanitizeInjectedText,
+} from "../src/hook.mjs";
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const HOOK_SCRIPT = path.resolve(TEST_DIR, "..", "src", "hook.mjs");
@@ -27,27 +34,29 @@ function createMockCoreServer() {
 
     switch (req.url) {
       case "/v3/meta/auth/verify":
-        return ok({ user_id: "usr-alice" });
+        if (body.user_key === "sk-mem-expired") {
+          return ok({ valid: false, user: null });
+        }
+        return ok({ valid: true, user: { user_id: "usr-alice" } });
       case "/v3/meta/user-session-default/get":
         return ok({ user_id: "usr-alice", team_id: "team-alpha", agent_id: "agt-dev", task_id: "default" });
       case "/v3/meta/agent-fixed-asset/list-with-detail":
+        // Mirrors real MemoryCore listAgentFixedAssetsWithDetail response shape (flat items with `description`)
         return ok({
           items: [
             {
-              asset: {
-                asset_id: "wiki-arch",
-                asset_type: "llm_wiki",
-                name: "Architecture Wiki",
-                summary: "System design docs",
-              },
+              asset_id: "wiki-arch",
+              asset_type: "llm_wiki",
+              name: "Architecture Wiki",
+              description: "System design docs",
+              status: "active",
             },
             {
-              asset: {
-                asset_id: "cg-backend",
-                asset_type: "code_graph",
-                name: "backend-repo",
-                summary: "Core TypeScript services",
-              },
+              asset_id: "cg-backend",
+              asset_type: "code_graph",
+              name: "backend-repo",
+              description: "Core TypeScript services",
+              status: "active",
             },
           ],
           total: 2,
@@ -124,8 +133,53 @@ describe("lifecycle hooks (SessionStart / PreInvocation / Stop)", () => {
     assert.match(msg, /&lt;\/tencentdb_agent_memory&gt;/);
     assert.match(msg, /deploy\/release\.md/);
     assert.match(msg, /deploy-check/);
+    assert.match(msg, /equivalent to `skill_view`/);
     assert.match(msg, /wiki-arch/);
+    assert.match(msg, /System design docs/);
     assert.match(msg, /cg-backend/);
+    assert.match(msg, /Core TypeScript services/);
+
+    // Verify list-with-detail passes asset_types & apply_visibility_filter to avoid pagination truncation
+    const fixedReq = mock.requests.find((r) => r.url === "/v3/meta/agent-fixed-asset/list-with-detail");
+    assert.ok(fixedReq);
+    assert.deepEqual(fixedReq.body.asset_types, ["llm_wiki", "code_graph"]);
+    assert.equal(fixedReq.body.apply_visibility_filter, true);
+  });
+
+  it("skips empty MemoryCore (none) skill listings and rejects invalid user_key explicitly", async () => {
+    assert.equal(
+      extractNonEmptySkillListing({
+        mode: "full",
+        listing: "<available_skills>\n(none)\n</available_skills>",
+        hits: [],
+        candidates: [],
+      }),
+      "",
+    );
+    assert.equal(
+      extractNonEmptySkillListing("<available_skills>\n(none)\n</available_skills>"),
+      "",
+    );
+    assert.match(
+      extractNonEmptySkillListing({
+        mode: "full",
+        listing: "<available_skills>\n- skl-1: release-check\n</available_skills>",
+        candidates: [{ skill_id: "skl-1" }],
+      }),
+      /skl-1/,
+    );
+
+    const badConfig = loadConfig({
+      env: {
+        TDAI_MEMORY_CORE_URL: coreUrl,
+        TDAI_USER_KEY: "sk-mem-expired",
+        TDAI_STATE_DIR: path.join(tmpDir, "state-bad-key"),
+      },
+      pluginRoot: tmpDir,
+      homeDir: tmpDir,
+    });
+    const client = new MemoryCoreClient(badConfig);
+    await assert.rejects(() => client.resolveIdentity({ bypassCache: true }), /Invalid or expired MemoryCore user_key/);
   });
 
   it("PreInvocation recalls L1 memories once per user turn and deduplicates repeated tool-loop invocations", async () => {

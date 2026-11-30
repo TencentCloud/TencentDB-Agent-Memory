@@ -201,12 +201,20 @@ function formatToolResult(data) {
   };
 }
 
+function requireNonEmptyString(value, fieldName) {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new Error(`Invalid argument: '${fieldName}' must be a non-empty string`);
+  }
+  return value.trim();
+}
+
 export function createMcpDispatcher({ config, coreClient, knowledgeClient } = {}) {
   const cfg = config ?? loadConfig();
   const core = coreClient ?? new MemoryCoreClient(cfg, { timeoutMs: cfg.mcpTimeoutMs });
   const knowledge = knowledgeClient ?? new MemoryKnowledgeClient(cfg, { timeoutMs: cfg.mcpTimeoutMs });
 
   async function executeTool(name, args = {}) {
+    const safeArgs = args && typeof args === "object" && !Array.isArray(args) ? args : {};
     switch (name) {
       case "memory_status": {
         const [coreHealth, knowledgeHealth, identityRes] = await Promise.allSettled([
@@ -238,75 +246,106 @@ export function createMcpDispatcher({ config, coreClient, knowledgeClient } = {}
       case "memory_search":
         return formatToolResult(
           await core.searchAtomic({
-            query: args.query,
-            limit: args.limit ?? cfg.recallLimit,
-            type: args.type,
+            query: requireNonEmptyString(safeArgs.query, "query"),
+            limit: safeArgs.limit ?? cfg.recallLimit,
+            type: safeArgs.type,
           }),
         );
 
       case "memory_conversations_search":
         return formatToolResult(
           await core.searchConversations({
-            query: args.query,
-            limit: args.limit ?? 5,
-            sessionId: args.session_id,
+            query: requireNonEmptyString(safeArgs.query, "query"),
+            limit: safeArgs.limit ?? 5,
+            sessionId: safeArgs.session_id,
           }),
         );
 
       case "memory_add_conversation": {
-        const normalized = (args.messages || []).map((m) => ({
-          role: m.role,
-          content: String(m.content || "").slice(0, 8000),
-          timestamp: m.timestamp || new Date().toISOString(),
-        }));
+        const sessionId = requireNonEmptyString(safeArgs.session_id, "session_id");
+        if (!Array.isArray(safeArgs.messages) || safeArgs.messages.length === 0) {
+          throw new Error("Invalid argument: 'messages' must be a non-empty array");
+        }
+        const normalized = safeArgs.messages.slice(0, 100).map((m, idx) => {
+          if (!m || typeof m !== "object") {
+            throw new Error(`Invalid argument: messages[${idx}] must be an object`);
+          }
+          if (m.role !== "user" && m.role !== "assistant") {
+            throw new Error(`Invalid argument: messages[${idx}].role must be 'user' or 'assistant'`);
+          }
+          const content = requireNonEmptyString(m.content, `messages[${idx}].content`);
+          return {
+            role: m.role,
+            content: content.slice(0, 8000),
+            timestamp: m.timestamp || new Date().toISOString(),
+          };
+        });
         return formatToolResult(
           await core.addConversation({
-            sessionId: args.session_id,
+            sessionId,
             messages: normalized,
           }),
         );
       }
 
       case "memory_scenarios_list":
-        return formatToolResult(await core.listScenarios({ pathPrefix: args.path_prefix }));
+        return formatToolResult(await core.listScenarios({ pathPrefix: safeArgs.path_prefix }));
 
       case "memory_scenario_read":
-        return formatToolResult(await core.readScenario({ path: args.path, version: args.version }));
+        return formatToolResult(
+          await core.readScenario({
+            path: requireNonEmptyString(safeArgs.path, "path"),
+            version: safeArgs.version,
+          }),
+        );
 
       case "memory_core_read": {
-        const data = await core.readCore({ version: args.version });
-        return formatToolResult(data ?? { content: "", message: "No L3 core memory found yet." });
+        const data = await core.readCore({ version: safeArgs.version });
+        if (!data || !data.content) {
+          return formatToolResult({ content: "", message: "No L3 core memory found yet." });
+        }
+        return formatToolResult(data);
       }
 
       case "skill_search":
         return formatToolResult(
           await core.searchSkills({
-            query: args.query,
-            topK: args.top_k ?? 10,
-            scope: args.scope,
+            query: requireNonEmptyString(safeArgs.query, "query"),
+            topK: safeArgs.top_k ?? 10,
+            scope: safeArgs.scope,
           }),
         );
 
-      case "skill_get":
+      case "skill_get": {
+        if (!safeArgs.skill_id && !safeArgs.skill_name) {
+          throw new Error("Invalid argument: either 'skill_id' or 'skill_name' is required");
+        }
         return formatToolResult(
           await core.getSkill({
-            skillId: args.skill_id,
-            skillName: args.skill_name,
-            version: args.version,
+            skillId: safeArgs.skill_id,
+            skillName: safeArgs.skill_name,
+            version: safeArgs.version,
             includeContent: true,
           }),
         );
+      }
 
       case "knowledge_list":
         return formatToolResult({
-          items: await core.discoverKnowledgeResources({ type: args.type }),
+          items: await core.discoverKnowledgeResources({ type: safeArgs.type }),
         });
 
       case "knowledge_tools_list":
-        return formatToolResult(await knowledge.listTools(args.knowledge_id));
+        return formatToolResult(await knowledge.listTools(requireNonEmptyString(safeArgs.knowledge_id, "knowledge_id")));
 
       case "knowledge_tool_call":
-        return formatToolResult(await knowledge.callTool(args.knowledge_id, args.tool_name, args.params ?? {}));
+        return formatToolResult(
+          await knowledge.callTool(
+            requireNonEmptyString(safeArgs.knowledge_id, "knowledge_id"),
+            requireNonEmptyString(safeArgs.tool_name, "tool_name"),
+            safeArgs.params ?? {},
+          ),
+        );
 
       default:
         return {

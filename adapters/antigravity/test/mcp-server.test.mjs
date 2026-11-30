@@ -33,6 +33,9 @@ function startMockServers() {
       case "/v3/scenario/read":
         return ok({ path: body.path, version: "v1", content: "# Runbook\nRestart pods safely." });
       case "/v3/core/read":
+        if (body.version === "empty") {
+          return ok({ version: null, content: null });
+        }
         return ok({ version: "v3", content: "Core persona profile." });
       case "/v3/skill/search":
         return ok({ items: [{ skill_id: "skl-1", name: "db-migration", description: "Safe SQL migration" }] });
@@ -188,6 +191,35 @@ describe("MCP server (JSON-RPC 2.0 + MemoryCore & MemoryKnowledge bridge)", () =
     const parsedStatus = JSON.parse(status.result.content[0].text);
     assert.equal(parsedStatus.memoryCoreHealth.ok, true);
     assert.equal(parsedStatus.memoryKnowledgeHealth.ok, true);
+
+    // Null L3 core profile returns friendly fallback message
+    const emptyCore = await handleMessage({
+      jsonrpc: "2.0",
+      id: 9,
+      method: "tools/call",
+      params: { name: "memory_core_read", arguments: { version: "empty" } },
+    });
+    assert.equal(emptyCore.result.isError, false);
+    assert.match(emptyCore.result.content[0].text, /No L3 core memory found yet/);
+
+    // Invalid / missing required arguments return clean isError responses instead of TypeError
+    const badSearch = await handleMessage({
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: { name: "memory_search", arguments: {} },
+    });
+    assert.equal(badSearch.result.isError, true);
+    assert.match(badSearch.result.content[0].text, /'query' must be a non-empty string/);
+
+    const badSkill = await handleMessage({
+      jsonrpc: "2.0",
+      id: 11,
+      method: "tools/call",
+      params: { name: "skill_get", arguments: {} },
+    });
+    assert.equal(badSkill.result.isError, true);
+    assert.match(badSkill.result.content[0].text, /either 'skill_id' or 'skill_name' is required/);
   });
 
   it("communicates end-to-end over stdio NDJSON as a real spawned Node subprocess", async () => {

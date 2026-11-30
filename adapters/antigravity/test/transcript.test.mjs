@@ -121,10 +121,77 @@ describe("transcript parser and checkpoint store", () => {
 
     const h = hashMessage({ role: "user", content: "hello" });
     store.update("conv-1", { lastStepIndex: 7, recentHashes: [h], lastRecallHash: "abc" });
-    const loaded = store.get("conv-1");
-    assert.equal(loaded.lastStepIndex, 7);
-    assert.deepEqual(loaded.recentHashes, [h]);
-    assert.equal(loaded.lastRecallHash, "abc");
+    store.update("conv-2", { lastStepIndex: 12, recentHashes: [], lastRecallHash: "xyz" });
+
+    const loaded1 = store.get("conv-1");
+    const loaded2 = store.get("conv-2");
+    assert.equal(loaded1.lastStepIndex, 7);
+    assert.deepEqual(loaded1.recentHashes, [h]);
+    assert.equal(loaded1.lastRecallHash, "abc");
+    assert.equal(loaded2.lastStepIndex, 12);
+    assert.equal(loaded2.lastRecallHash, "xyz");
+
+    // Verify per-conversation isolated files exist under stateDir/checkpoints/
+    const cpFiles = fs.readdirSync(path.join(tmp, "checkpoints")).filter((f) => f.endsWith(".json"));
+    assert.equal(cpFiles.length, 2);
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("recovers full content from sibling transcript_full.jsonl when compact transcript truncates content", () => {
+    const tmp = makeTempDir("tdai-agy-fulltx-");
+    const compactPath = path.join(tmp, "transcript.jsonl");
+    const fullPath = path.join(tmp, "transcript_full.jsonl");
+
+    const fullReply = `Detailed architectural summary: ${"X".repeat(500)} END_MARKER`;
+    fs.writeFileSync(
+      compactPath,
+      [
+        JSON.stringify({
+          step_index: 0,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          created_at: "2026-11-30T10:00:00Z",
+          content: "<USER_REQUEST>\nSummarize the architecture\n</USER_REQUEST>",
+        }),
+        JSON.stringify({
+          step_index: 1,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-11-30T10:00:05Z",
+          content: "Detailed architectural summary: <truncated 500 bytes>",
+          truncated_fields: ["content"],
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    fs.writeFileSync(
+      fullPath,
+      [
+        JSON.stringify({
+          step_index: 0,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          created_at: "2026-11-30T10:00:00Z",
+          content: "<USER_REQUEST>\nSummarize the architecture\n</USER_REQUEST>",
+        }),
+        JSON.stringify({
+          step_index: 1,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-11-30T10:00:05Z",
+          content: fullReply,
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const parsed = parseTranscriptIncremental(compactPath, -1);
+    assert.equal(parsed.messages.length, 2);
+    assert.equal(parsed.messages[1].role, "assistant");
+    assert.equal(parsed.messages[1].content, fullReply);
+    assert.match(parsed.messages[1].content, /END_MARKER$/);
 
     fs.rmSync(tmp, { recursive: true, force: true });
   });

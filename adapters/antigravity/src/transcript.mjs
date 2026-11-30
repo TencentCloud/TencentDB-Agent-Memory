@@ -69,10 +69,71 @@ export function chunkMessageContent(text, maxChars = MAX_MESSAGE_CHARS) {
 }
 
 /**
+ * Lazily load sibling `transcript_full.jsonl` when a compact `transcript.jsonl` entry
+ * reports `truncated_fields: ["content"]`.
+ */
+function createFullTranscriptLookup(transcriptPath) {
+  let loaded = false;
+  let fullLines = null;
+  let byStepIndex = null;
+
+  function ensureLoaded() {
+    if (loaded) return;
+    loaded = true;
+    const dir = path.dirname(transcriptPath);
+    const base = path.basename(transcriptPath);
+    const fullName = base === "transcript.jsonl" ? "transcript_full.jsonl" : base.replace(/\.jsonl$/i, "_full.jsonl");
+    const fullPath = path.join(dir, fullName);
+    if (fullPath === transcriptPath || !fs.existsSync(fullPath)) return;
+    try {
+      fullLines = fs.readFileSync(fullPath, "utf8").split(/\r?\n/);
+    } catch {
+      fullLines = null;
+    }
+  }
+
+  return function resolveFullEntry(lineIdx, stepIndex) {
+    ensureLoaded();
+    if (!fullLines) return null;
+
+    // Fast path: Antigravity writes compact and full transcripts with matching line indices
+    const directLine = fullLines[lineIdx]?.trim();
+    if (directLine) {
+      try {
+        const parsed = JSON.parse(directLine);
+        if (parsed && typeof parsed === "object" && (parsed.step_index === stepIndex || typeof parsed.step_index !== "number")) {
+          return parsed;
+        }
+      } catch {
+        // Fall through to indexed lookup
+      }
+    }
+
+    if (!byStepIndex) {
+      byStepIndex = new Map();
+      for (const rawLine of fullLines) {
+        const trimmed = rawLine.trim();
+        if (!trimmed) continue;
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (parsed && typeof parsed === "object" && typeof parsed.step_index === "number") {
+            byStepIndex.set(parsed.step_index, parsed);
+          }
+        } catch {
+          // Ignore malformed lines
+        }
+      }
+    }
+    return byStepIndex.get(stepIndex) ?? null;
+  };
+}
+
+/**
  * Parse an Antigravity `transcript.jsonl` file incrementally after `afterStepIndex`.
  *
  * Supports both:
  *   1. Native Antigravity JSONL (`type: "USER_INPUT"` / `type: "PLANNER_RESPONSE"`, `step_index`, `created_at`)
+ *      including transparent recovery of truncated `content` from sibling `transcript_full.jsonl`.
  *   2. Standard role-based JSONL (`role: "user" | "assistant"`, `content`, `timestamp`)
  */
 export function parseTranscriptIncremental(transcriptPath, afterStepIndex = -1) {
@@ -82,6 +143,7 @@ export function parseTranscriptIncremental(transcriptPath, afterStepIndex = -1) 
 
   const raw = fs.readFileSync(transcriptPath, "utf8");
   const lines = raw.split(/\r?\n/);
+  const lookupFullEntry = createFullTranscriptLookup(transcriptPath);
 
   const messages = [];
   let maxStepIndex = afterStepIndex;
@@ -101,6 +163,14 @@ export function parseTranscriptIncremental(transcriptPath, afterStepIndex = -1) 
     const stepIndex = typeof entry.step_index === "number" ? entry.step_index : idx;
     if (stepIndex <= afterStepIndex) continue;
     if (stepIndex > maxStepIndex) maxStepIndex = stepIndex;
+
+    // Recover full content when Antigravity compact transcript truncated it
+    if (Array.isArray(entry.truncated_fields) && entry.truncated_fields.includes("content")) {
+      const fullEntry = lookupFullEntry(idx, stepIndex);
+      if (fullEntry && fullEntry.content !== undefined) {
+        entry = { ...entry, content: fullEntry.content };
+      }
+    }
 
     // 1. Native Antigravity transcript entries
     if (entry.type === "USER_INPUT") {
@@ -153,41 +223,22 @@ export function hashText(text) {
 }
 
 /**
- * Atomic per-conversation checkpoint & dedup store persisted in `stateDir/checkpoints.json`.
+ * Atomic per-conversation checkpoint & dedup store persisted as isolated files under
+ * `stateDir/checkpoints/<sha256(conversationId)>.json` to avoid cross-window write races.
  */
 export class CheckpointStore {
   constructor(stateDir) {
     this.stateDir = stateDir;
-    this.filePath = path.join(stateDir, "checkpoints.json");
+    this.checkpointsDir = path.join(stateDir, "checkpoints");
+    this.legacyFilePath = path.join(stateDir, "checkpoints.json");
   }
 
-  _loadAll() {
-    try {
-      if (!fs.existsSync(this.filePath)) return {};
-      const parsed = JSON.parse(fs.readFileSync(this.filePath, "utf8"));
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-    } catch {
-      return {};
-    }
+  _fileFor(conversationId) {
+    const key = crypto.createHash("sha256").update(String(conversationId || "default")).digest("hex").slice(0, 32);
+    return path.join(this.checkpointsDir, `${key}.json`);
   }
 
-  _saveAll(data) {
-    fs.mkdirSync(this.stateDir, { recursive: true });
-    // Prune oldest entries if exceeding cap
-    const entries = Object.entries(data);
-    if (entries.length > MAX_CHECKPOINT_CONVERSATIONS) {
-      entries.sort((a, b) => Number(a[1]?.updatedAt ?? 0) - Number(b[1]?.updatedAt ?? 0));
-      const trimmed = Object.fromEntries(entries.slice(entries.length - MAX_CHECKPOINT_CONVERSATIONS));
-      data = trimmed;
-    }
-    const tmp = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8");
-    fs.renameSync(tmp, this.filePath);
-  }
-
-  get(conversationId) {
-    const all = this._loadAll();
-    const record = all[conversationId];
+  _normalizeRecord(record) {
     if (!record || typeof record !== "object") {
       return { lastStepIndex: -1, recentHashes: [], lastRecallHash: "", updatedAt: 0 };
     }
@@ -199,19 +250,77 @@ export class CheckpointStore {
     };
   }
 
+  _pruneIfNeeded() {
+    try {
+      const files = fs.readdirSync(this.checkpointsDir).filter((f) => f.endsWith(".json"));
+      if (files.length <= MAX_CHECKPOINT_CONVERSATIONS) return;
+      const entries = files.map((name) => {
+        const full = path.join(this.checkpointsDir, name);
+        let mtimeMs = 0;
+        try {
+          mtimeMs = fs.statSync(full).mtimeMs;
+        } catch {
+          mtimeMs = 0;
+        }
+        return { full, mtimeMs };
+      });
+      entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
+      const toRemove = entries.slice(0, entries.length - MAX_CHECKPOINT_CONVERSATIONS);
+      for (const item of toRemove) {
+        try {
+          fs.unlinkSync(item.full);
+        } catch {
+          // Non-fatal
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  get(conversationId) {
+    const file = this._fileFor(conversationId);
+    try {
+      if (fs.existsSync(file)) {
+        return this._normalizeRecord(JSON.parse(fs.readFileSync(file, "utf8")));
+      }
+    } catch {
+      return this._normalizeRecord(null);
+    }
+
+    // Transparent fallback for legacy single-file checkpoints.json
+    try {
+      if (fs.existsSync(this.legacyFilePath)) {
+        const legacy = JSON.parse(fs.readFileSync(this.legacyFilePath, "utf8"));
+        if (legacy && typeof legacy === "object" && legacy[conversationId]) {
+          return this._normalizeRecord(legacy[conversationId]);
+        }
+      }
+    } catch {
+      // Ignore corrupt legacy file
+    }
+
+    return this._normalizeRecord(null);
+  }
+
   update(conversationId, patch) {
-    const all = this._loadAll();
     const current = this.get(conversationId);
     const nextHashes = Array.isArray(patch.recentHashes)
       ? patch.recentHashes.slice(-MAX_RECENT_HASHES)
       : current.recentHashes;
-    all[conversationId] = {
+    const next = {
       ...current,
       ...patch,
       recentHashes: nextHashes,
       updatedAt: Date.now(),
     };
-    this._saveAll(all);
-    return all[conversationId];
+
+    fs.mkdirSync(this.checkpointsDir, { recursive: true });
+    const file = this._fileFor(conversationId);
+    const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), "utf8");
+    fs.renameSync(tmp, file);
+    this._pruneIfNeeded();
+    return next;
   }
 }

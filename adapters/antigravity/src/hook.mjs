@@ -39,6 +39,37 @@ function buildSystemMessageStep(text) {
 }
 
 /**
+ * Extract non-empty skill listing text from `/v3/skill/listing` response.
+ * MemoryCore returns `<available_skills>\n(none)\n</available_skills>` (with empty
+ * `candidates`/`hits`) when an agent has no bound or matching skills; skip injecting
+ * empty placeholder blocks to save prompt tokens.
+ */
+export function extractNonEmptySkillListing(value) {
+  if (!value) return "";
+  if (typeof value === "object") {
+    const hasCandidates = Array.isArray(value.candidates) ? value.candidates.length > 0 : null;
+    const hasHits = Array.isArray(value.hits) ? value.hits.length > 0 : null;
+    if (hasCandidates === false && (hasHits === false || hasHits === null)) {
+      return "";
+    }
+    if (hasHits === false && hasCandidates === null) {
+      return "";
+    }
+  }
+  const raw = typeof value === "string" ? value : (value?.listing ?? value?.text ?? "");
+  const clean = sanitizeInjectedText(raw);
+  if (!clean) return "";
+  const stripped = clean
+    .replace(/^<available_skills[^>]*>/i, "")
+    .replace(/<\/available_skills>$/i, "")
+    .trim();
+  if (!stripped || stripped.toLowerCase() === "(none)") {
+    return "";
+  }
+  return clean;
+}
+
+/**
  * SessionStart hook:
  * Injects L3 persona, L2 scenario index, available skill listing, and bound
  * Wiki / CodeGraph catalog once at session start.
@@ -87,13 +118,11 @@ export async function handleSessionStart(payload, { config, coreClient } = {}) {
   }
 
   if (skillListingRes.status === "fulfilled") {
-    const listing =
-      typeof skillListingRes.value === "string"
-        ? skillListingRes.value
-        : (skillListingRes.value?.listing ?? skillListingRes.value?.text ?? "");
-    const cleanListing = sanitizeInjectedText(listing);
+    const cleanListing = extractNonEmptySkillListing(skillListingRes.value);
     if (cleanListing) {
-      sections.push(`## Available Team Skills\nUse \`skill_get\` to load full instructions:\n${cleanListing}`);
+      sections.push(
+        `## Available Team Skills\nUse \`skill_get\` (pass the \`id\` field such as \`skl-...\`, equivalent to \`skill_view\`) to load full instructions:\n${cleanListing}`,
+      );
     }
   }
 
@@ -177,13 +206,11 @@ export async function handlePreInvocation(payload, { config, coreClient, checkpo
   }
 
   if (skillRes.status === "fulfilled") {
-    const listing =
-      typeof skillRes.value === "string"
-        ? skillRes.value
-        : (skillRes.value?.listing ?? skillRes.value?.text ?? "");
-    const cleanListing = sanitizeInjectedText(listing);
+    const cleanListing = extractNonEmptySkillListing(skillRes.value);
     if (cleanListing) {
-      sections.push(`### Matched Skills\n${cleanListing}`);
+      sections.push(
+        `### Matched Skills\nUse \`skill_get\` (pass the \`id\` field such as \`skl-...\`, equivalent to \`skill_view\`) to load full instructions:\n${cleanListing}`,
+      );
     }
   }
 

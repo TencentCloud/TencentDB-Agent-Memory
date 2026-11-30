@@ -136,12 +136,17 @@ export class MemoryCoreClient {
     }
   }
 
-  async listAgentFixedAssets(agentId) {
+  async listAgentFixedAssets(agentId, { assetTypes = ["llm_wiki", "code_graph"], applyVisibilityFilter = true } = {}) {
     if (!agentId) return [];
-    const data = await this._request("POST", "/v3/meta/agent-fixed-asset/list-with-detail", {
+    const body = {
       agent_id: agentId,
+      apply_visibility_filter: applyVisibilityFilter,
       pagination: { limit: 100, offset: 0 },
-    });
+    };
+    if (Array.isArray(assetTypes) && assetTypes.length > 0) {
+      body.asset_types = assetTypes;
+    }
+    const data = await this._request("POST", "/v3/meta/agent-fixed-asset/list-with-detail", body);
     return Array.isArray(data?.items) ? data.items : [];
   }
 
@@ -192,6 +197,9 @@ export class MemoryCoreClient {
     let resolvedUserId = explicit.userId;
     if (!resolvedUserId) {
       const authData = await this.verifyUserKey(this.config.userKey);
+      if (authData && authData.valid === false) {
+        throw new Error("Invalid or expired MemoryCore user_key (/v3/meta/auth/verify returned valid=false)");
+      }
       resolvedUserId =
         authData?.user_id ||
         authData?.user?.user_id ||
@@ -415,7 +423,7 @@ export class MemoryCoreClient {
             knowledge_id: knowledgeId,
             type: mappedType,
             name: asset?.name || knowledgeId,
-            summary: asset?.summary || "",
+            summary: asset?.summary || asset?.description || item?.description || "",
             bound_to_agent: true,
           });
         }
