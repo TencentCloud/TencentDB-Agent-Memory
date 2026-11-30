@@ -9,7 +9,7 @@ import { extractUserQueryText } from "../user-query-extractor.js";
  * 它们必须被判为"非用户输入"，否则 extractLatestUserMessage 会从后往前扫到
  * 它，把 harness 元数据当成用户提问写进 L0。
  *
- * 文案取自 dsh 源码与线上 L0 实际落库内容（逐字一致）：
+ * 结构与措辞取自 dsh 源码与线上 L0；示例路径已替换，不指向特定机器。
  *   packages/context/time-context/src/index.ts::renderText
  *   packages/context/time-context/src/request-zone.ts::renderBrowserTimeZoneContext
  *   packages/session/working-directory/src/index.ts::commit
@@ -21,7 +21,7 @@ const TIME_CONTEXT_READING = [
 ].join("\n");
 
 const CWD_CHANGED =
-  'The working directory changed from "D:\\AI Project\\code" to "D:\\AI Project\\deepseek-harness\\Code".';
+  'The working directory changed from "D:\\workspace\\demo" to "D:\\workspace\\demo-v2".';
 
 const CWD_UNAVAILABLE =
   'The working directory "D:\\gone" is unavailable. The working directory is now "D:\\new".';
@@ -165,10 +165,10 @@ describe("DSH job completion notices", () => {
  *   … finished [status: …]. Output:\n<作业输出>       ← 内联输出，没有终止句
  *
  * 后者只能靠 DSH_INJECTION_BLOCK_PATTERNS 按「整条以首行开头 ⇒ 吃到末尾」处理。
- * 文案取自线上 L0 逐字内容（2026-11-26 那条重复 28 次的记录）。
+ * 结构取自线上 L0（2026-11-26 那条重复 28 次的记录），路径与项目名已替换为示例值。
  */
 const JOB_NOTICE_INLINE_OUTPUT = [
-  "background job pwsh-52e9f593a21b4c22 (pwsh: cd 'D:\\AI Project\\code\\dsh-acp-broker'; node tools/regression/run.mjs 2>&1 | Select-Object -Last 12) finished [status: completed, exit code: 0]. Output:",
+  "background job job-4f2a9c (shell: cd 'D:\\workspace\\demo-app'; npm run regression 2>&1 | tail -n 12) finished [status: completed, exit code: 0]. Output:",
   'PASS  GET /config reports unknown statuses before any probe  ({"probedAt":null,"installed":[null,null]})',
   "",
   "PASS  115/115 checks passed, 0 failed, 1 skipped, 16.3s",
