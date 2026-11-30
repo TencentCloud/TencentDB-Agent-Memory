@@ -1,0 +1,25 @@
+{
+  "tencentdb-agent-memory": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./src/hook.mjs session-start",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./src/hook.mjs pre-invocation",
+        "timeout": 8
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./src/hook.mjs stop",
+        "timeout": 15
+      }
+    ]
+  }
+}

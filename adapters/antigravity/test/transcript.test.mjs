@@ -1,0 +1,131 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+
+import {
+  CheckpointStore,
+  chunkMessageContent,
+  cleanUserContent,
+  hashMessage,
+  parseTranscriptIncremental,
+} from "../src/transcript.mjs";
+
+function makeTempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+describe("transcript parser and checkpoint store", () => {
+  it("extracts clean user request text from Antigravity XML wrappers and strips injected blocks", () => {
+    const raw = [
+      "<USER_REQUEST>",
+      "Please deploy the memory service to staging",
+      "</USER_REQUEST>",
+      "<ADDITIONAL_METADATA>",
+      "The current local time is: 2026-11-30T17:00:00+08:00.",
+      "</ADDITIONAL_METADATA>",
+      "<USER_SETTINGS_CHANGE>Model changed</USER_SETTINGS_CHANGE>",
+    ].join("\n");
+
+    assert.equal(cleanUserContent(raw), "Please deploy the memory service to staging");
+
+    const withInjected =
+      "<tencentdb_agent_memory>injected</tencentdb_agent_memory>\nActual question";
+    assert.equal(cleanUserContent(withInjected), "Actual question");
+  });
+
+  it("parses native Antigravity transcript.jsonl incrementally and ignores tool-only/system steps", () => {
+    const tmp = makeTempDir("tdai-agy-tx-");
+    const txPath = path.join(tmp, "transcript.jsonl");
+
+    const lines = [
+      JSON.stringify({
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        created_at: "2026-11-30T08:00:00Z",
+        content: "<USER_REQUEST>\nFirst question\n</USER_REQUEST>\n<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>",
+      }),
+      JSON.stringify({
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-30T08:00:01Z",
+        thinking: "internal reasoning only",
+        tool_calls: [{ name: "run_command", args: {} }],
+      }),
+      JSON.stringify({
+        step_index: 2,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        created_at: "2026-11-30T08:00:02Z",
+        content: "<SYSTEM_MESSAGE>background task finished</SYSTEM_MESSAGE>",
+      }),
+      JSON.stringify({
+        step_index: 3,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-30T08:00:03Z",
+        content: "First answer from assistant.",
+      }),
+    ];
+
+    fs.writeFileSync(txPath, `${lines.join("\n")}\n`, "utf8");
+
+    const firstPass = parseTranscriptIncremental(txPath, -1);
+    assert.equal(firstPass.maxStepIndex, 3);
+    assert.equal(firstPass.messages.length, 2);
+    assert.equal(firstPass.messages[0].role, "user");
+    assert.equal(firstPass.messages[0].content, "First question");
+    assert.equal(firstPass.messages[1].role, "assistant");
+    assert.equal(firstPass.messages[1].content, "First answer from assistant.");
+
+    // Append second turn
+    fs.appendFileSync(
+      txPath,
+      `${JSON.stringify({
+        step_index: 4,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        created_at: "2026-11-30T08:05:00Z",
+        content: "<USER_REQUEST>\nSecond question\n</USER_REQUEST>",
+      })}\n${JSON.stringify({
+        step_index: 5,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-30T08:05:05Z",
+        content: "Second answer.",
+      })}\n`,
+      "utf8",
+    );
+
+    const secondPass = parseTranscriptIncremental(txPath, firstPass.maxStepIndex);
+    assert.equal(secondPass.maxStepIndex, 5);
+    assert.equal(secondPass.messages.length, 2);
+    assert.equal(secondPass.messages[0].content, "Second question");
+    assert.equal(secondPass.messages[1].content, "Second answer.");
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("chunks oversized messages and persists atomic checkpoints cleanly", () => {
+    const chunks = chunkMessageContent("a".repeat(16000), 7800);
+    assert.equal(chunks.length, 3);
+    assert.equal(chunks[0].length, 7800);
+    assert.equal(chunks[2].length, 400);
+
+    const tmp = makeTempDir("tdai-agy-cp-");
+    const store = new CheckpointStore(tmp);
+    assert.equal(store.get("conv-1").lastStepIndex, -1);
+
+    const h = hashMessage({ role: "user", content: "hello" });
+    store.update("conv-1", { lastStepIndex: 7, recentHashes: [h], lastRecallHash: "abc" });
+    const loaded = store.get("conv-1");
+    assert.equal(loaded.lastStepIndex, 7);
+    assert.deepEqual(loaded.recentHashes, [h]);
+    assert.equal(loaded.lastRecallHash, "abc");
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+});
