@@ -1,13 +1,13 @@
 {
-  "generatedAt": "2026-11-29T14:07:49.993Z",
+  "generatedAt": "2026-11-30T02:12:34.852Z",
   "repository": "TencentCloud/TencentDB-Agent-Memory",
   "latestRelease": "v2.0.4",
   "latestReleasePublishedAt": "2026-11-19T12:16:09Z",
   "latestTag": "v2.0.4",
   "releasesCount": 14,
   "releasesTotal": 23,
-  "stars": 31261,
+  "stars": 31265,
   "starsLabel": "31.3k",
-  "forks": 3067,
+  "forks": 3065,
   "forksLabel": "3.1k"
 }
