@@ -165,7 +165,21 @@ fi
 # is_valid_http_url <url>
 #   校验 Panel 展示用 base URL。允许 http/https、主机和可选路径，拒绝空主机。
 is_valid_http_url() {
-  [[ "$1" =~ ^https?://[^/[:space:]]+(/[^[:space:]]*)?$ ]]
+  local url="$1" authority port=""
+
+  [[ "$url" =~ ^https?://([^/[:space:]]*)(/[^[:space:]]*)?$ ]] || return 1
+  authority="${BASH_REMATCH[1]}"
+  [[ -n "$authority" ]] || return 1
+
+  if [[ "$authority" =~ ^\[([0-9A-Fa-f:.]+)\](:([0-9]{1,5}))?$ ]]; then
+    port="${BASH_REMATCH[3]:-}"
+  elif [[ "$authority" =~ ^([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?)(:([0-9]{1,5}))?$ ]]; then
+    port="${BASH_REMATCH[4]:-}"
+  else
+    return 1
+  fi
+
+  [[ -z "$port" ]] || (( 10#$port >= 1 && 10#$port <= 65535 ))
 }
 
 # check_llm_openai <label> <base_url> <api_key> <model>

@@ -32,6 +32,14 @@ Windows 原生 PowerShell 暂不是这些部署脚本的支持目标，请在
 
 ```bash
 cd /d/<仓库路径>/deploy/global-images
+
+# 首次运行：start-all.sh 会创建 .env，并交互式配置 LLM
+./start-all.sh
+```
+
+首次配置完成后 `.env` 已存在；如需只重启单个组件，可执行：
+
+```bash
 ./verify.sh --skip-llm
 ./start-memory-core.sh
 ./start-memory-hub.sh

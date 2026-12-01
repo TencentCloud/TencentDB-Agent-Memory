@@ -54,15 +54,23 @@ declare -F prompt_secret_with_default >/dev/null || fail "prompt_secret_with_def
 pass "required portability helpers are available"
 
 is_valid_http_url "http://localhost:8096" || fail "localhost URL should be valid"
+is_valid_http_url "http://127.0.0.1:8096" || fail "IPv4 URL should be valid"
+is_valid_http_url "http://[::1]:8096" || fail "bracketed IPv6 URL should be valid"
 is_valid_http_url "https://memory.example.com/proxy" || fail "HTTPS base URL should be valid"
 if is_valid_http_url "http://"; then
   fail "URL without a host should be rejected"
+fi
+if is_valid_http_url "http://:8096"; then
+  fail "URL with an empty hostname and port should be rejected"
 fi
 if is_valid_http_url "ftp://memory.example.com"; then
   fail "non-HTTP URL should be rejected"
 fi
 if is_valid_http_url "http://local host:8096"; then
   fail "URL containing whitespace should be rejected"
+fi
+if is_valid_http_url "http://localhost:99999"; then
+  fail "URL with an out-of-range port should be rejected"
 fi
 pass "HTTP base URL validation handles valid and invalid inputs"
 
