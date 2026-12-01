@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 const MAX_CHECKPOINT_CONVERSATIONS = 200;
-const MAX_RECENT_HASHES = 64;
+const MAX_RECENT_HASHES = 256;
 const MAX_MESSAGE_CHARS = 7800; // Stay safely under MemoryCore's 8192-char conversationItemSchema limit
 
 /**
@@ -129,14 +129,31 @@ function createFullTranscriptLookup(transcriptPath) {
 }
 
 /**
- * Parse an Antigravity `transcript.jsonl` file incrementally after `afterStepIndex`.
+ * Parse an Antigravity `transcript.jsonl` file incrementally after `afterCursor`.
+ *
+ * `afterCursor` may be:
+ *   - a number (`afterStepIndex`): skip all entries with `stepIndex <= afterStepIndex`
+ *   - an object `{ stepIndex, fragmentIndex }`:
+ *       - skip entries with `stepIndex < cursor.stepIndex`
+ *       - if `cursor.fragmentIndex == null`, skip all of `stepIndex === cursor.stepIndex`
+ *       - if `cursor.fragmentIndex` is a number >= 0, skip fragments `<= cursor.fragmentIndex`
+ *         within `stepIndex === cursor.stepIndex` and include later fragments.
  *
  * Supports both:
  *   1. Native Antigravity JSONL (`type: "USER_INPUT"` / `type: "PLANNER_RESPONSE"`, `step_index`, `created_at`)
  *      including transparent recovery of truncated `content` from sibling `transcript_full.jsonl`.
  *   2. Standard role-based JSONL (`role: "user" | "assistant"`, `content`, `timestamp`)
  */
-export function parseTranscriptIncremental(transcriptPath, afterStepIndex = -1) {
+export function parseTranscriptIncremental(transcriptPath, afterCursor = -1) {
+  const afterStepIndex =
+    typeof afterCursor === "object" && afterCursor !== null
+      ? (typeof afterCursor.stepIndex === "number" ? afterCursor.stepIndex : -1)
+      : (typeof afterCursor === "number" ? afterCursor : -1);
+  const afterFragmentIndex =
+    typeof afterCursor === "object" && afterCursor !== null && typeof afterCursor.fragmentIndex === "number"
+      ? afterCursor.fragmentIndex
+      : null;
+
   if (!transcriptPath || !fs.existsSync(transcriptPath)) {
     return { messages: [], maxStepIndex: afterStepIndex };
   }
@@ -147,6 +164,20 @@ export function parseTranscriptIncremental(transcriptPath, afterStepIndex = -1) 
 
   const messages = [];
   let maxStepIndex = afterStepIndex;
+  const stepFragmentCounts = new Map();
+
+  function emitChunks(role, text, timestamp, stepIndex) {
+    const chunks = chunkMessageContent(text);
+    const baseFragment = stepFragmentCounts.get(stepIndex) ?? 0;
+    stepFragmentCounts.set(stepIndex, baseFragment + chunks.length);
+    for (let i = 0; i < chunks.length; i++) {
+      const fragmentIndex = baseFragment + i;
+      if (stepIndex === afterStepIndex && afterFragmentIndex !== null && fragmentIndex <= afterFragmentIndex) {
+        continue;
+      }
+      messages.push({ role, content: chunks[i], timestamp, stepIndex, fragmentIndex });
+    }
+  }
 
   for (let idx = 0; idx < lines.length; idx++) {
     const line = lines[idx].trim();
@@ -161,7 +192,8 @@ export function parseTranscriptIncremental(transcriptPath, afterStepIndex = -1) 
     if (!entry || typeof entry !== "object") continue;
 
     const stepIndex = typeof entry.step_index === "number" ? entry.step_index : idx;
-    if (stepIndex <= afterStepIndex) continue;
+    if (stepIndex < afterStepIndex) continue;
+    if (stepIndex === afterStepIndex && afterFragmentIndex === null) continue;
     if (stepIndex > maxStepIndex) maxStepIndex = stepIndex;
 
     // Recover full content when Antigravity compact transcript truncated it
@@ -178,9 +210,7 @@ export function parseTranscriptIncremental(transcriptPath, afterStepIndex = -1) 
       const cleaned = cleanUserContent(extractTextFromContent(entry.content));
       if (!cleaned) continue;
       const timestamp = normalizeIsoTimestamp(entry.created_at ?? entry.timestamp);
-      for (const chunk of chunkMessageContent(cleaned)) {
-        messages.push({ role: "user", content: chunk, timestamp, stepIndex });
-      }
+      emitChunks("user", cleaned, timestamp, stepIndex);
       continue;
     }
 
@@ -189,9 +219,7 @@ export function parseTranscriptIncremental(transcriptPath, afterStepIndex = -1) 
       const text = extractTextFromContent(entry.content).trim();
       if (!text) continue;
       const timestamp = normalizeIsoTimestamp(entry.created_at ?? entry.timestamp);
-      for (const chunk of chunkMessageContent(text)) {
-        messages.push({ role: "assistant", content: chunk, timestamp, stepIndex });
-      }
+      emitChunks("assistant", text, timestamp, stepIndex);
       continue;
     }
 
@@ -201,19 +229,27 @@ export function parseTranscriptIncremental(transcriptPath, afterStepIndex = -1) 
       const cleaned = entry.role === "user" ? cleanUserContent(rawText) : rawText.trim();
       if (!cleaned) continue;
       const timestamp = normalizeIsoTimestamp(entry.timestamp ?? entry.created_at);
-      for (const chunk of chunkMessageContent(cleaned)) {
-        messages.push({ role: entry.role, content: chunk, timestamp, stepIndex });
-      }
+      emitChunks(entry.role, cleaned, timestamp, stepIndex);
     }
   }
 
   return { messages, maxStepIndex };
 }
 
+/**
+ * Compute a position-aware deduplication hash for a parsed transcript message.
+ * Incorporating `(stepIndex, fragmentIndex)` ensures replay of the exact same
+ * transcript position is idempotent while legitimate repeated messages at distinct
+ * steps (or identical chunks within one step) are retained.
+ */
 export function hashMessage(msg) {
+  const hasPosition = typeof msg?.stepIndex === "number";
+  const payload = hasPosition
+    ? `${msg.stepIndex}:${typeof msg.fragmentIndex === "number" ? msg.fragmentIndex : 0}\0${msg.role}\0${msg.content}`
+    : `${msg.role}\0${msg.content}`;
   return crypto
     .createHash("sha256")
-    .update(`${msg.role}\0${msg.content}`)
+    .update(payload)
     .digest("hex")
     .slice(0, 24);
 }
@@ -240,12 +276,24 @@ export class CheckpointStore {
 
   _normalizeRecord(record) {
     if (!record || typeof record !== "object") {
-      return { lastStepIndex: -1, recentHashes: [], lastRecallHash: "", updatedAt: 0 };
+      return {
+        lastStepIndex: -1,
+        lastFragmentIndex: null,
+        persistedCount: null,
+        recentHashes: [],
+        lastRecallHash: "",
+        uncertainBatch: null,
+        updatedAt: 0,
+      };
     }
     return {
       lastStepIndex: typeof record.lastStepIndex === "number" ? record.lastStepIndex : -1,
+      lastFragmentIndex: typeof record.lastFragmentIndex === "number" ? record.lastFragmentIndex : null,
+      persistedCount: typeof record.persistedCount === "number" ? record.persistedCount : null,
       recentHashes: Array.isArray(record.recentHashes) ? record.recentHashes : [],
       lastRecallHash: typeof record.lastRecallHash === "string" ? record.lastRecallHash : "",
+      uncertainBatch:
+        record.uncertainBatch && typeof record.uncertainBatch === "object" ? record.uncertainBatch : null,
       updatedAt: typeof record.updatedAt === "number" ? record.updatedAt : 0,
     };
   }
@@ -318,8 +366,15 @@ export class CheckpointStore {
     fs.mkdirSync(this.checkpointsDir, { recursive: true });
     const file = this._fileFor(conversationId);
     const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), "utf8");
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), { encoding: "utf8", mode: 0o600 });
     fs.renameSync(tmp, file);
+    if (process.platform !== "win32") {
+      try {
+        fs.chmodSync(file, 0o600);
+      } catch {
+        // Ignore on filesystems without POSIX chmod
+      }
+    }
     this._pruneIfNeeded();
     return next;
   }

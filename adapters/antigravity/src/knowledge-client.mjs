@@ -5,29 +5,35 @@ export class MemoryKnowledgeClient {
     this.timeoutMs = timeoutMs ?? config.mcpTimeoutMs ?? 15000;
   }
 
-  _buildHeaders() {
+  _buildHeaders({ includeAuth = true } = {}) {
     const headers = {
       "Content-Type": "application/json",
       "x-tdai-service-id": this.config.serviceId || "default",
     };
-    const token = this.config.knowledgeToken || this.config.bearerToken;
-    if (token) {
-      headers["Authorization"] = `Bearer ${token}`;
+    if (includeAuth && this.config.knowledgeToken) {
+      headers["Authorization"] = `Bearer ${this.config.knowledgeToken}`;
     }
     return headers;
   }
 
-  async _request(method, endpoint, body = undefined, { timeoutMs } = {}) {
+  async _request(method, endpoint, body = undefined, { includeAuth = true, timeoutMs } = {}) {
     const url = `${this.config.knowledgeUrl}${endpoint}`;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs ?? this.timeoutMs);
     try {
       const resp = await this.fetch(url, {
         method,
-        headers: this._buildHeaders(),
+        headers: this._buildHeaders({ includeAuth }),
         body: body !== undefined ? JSON.stringify(body) : undefined,
+        redirect: "manual",
         signal: controller.signal,
       });
+
+      if (resp.status >= 300 && resp.status < 400) {
+        const err = new Error(`MemoryKnowledge ${endpoint} refused HTTP redirect (${resp.status})`);
+        err.status = resp.status;
+        throw err;
+      }
 
       const text = await resp.text();
       let json = null;
@@ -35,7 +41,9 @@ export class MemoryKnowledgeClient {
         try {
           json = JSON.parse(text);
         } catch {
-          throw new Error(`MemoryKnowledge ${endpoint} returned non-JSON (HTTP ${resp.status})`);
+          const err = new Error(`MemoryKnowledge ${endpoint} returned non-JSON (HTTP ${resp.status})`);
+          err.status = resp.status;
+          throw err;
         }
       }
 
@@ -63,7 +71,7 @@ export class MemoryKnowledgeClient {
   }
 
   async health() {
-    return this._request("GET", "/health");
+    return this._request("GET", "/health", undefined, { includeAuth: false });
   }
 
   /**

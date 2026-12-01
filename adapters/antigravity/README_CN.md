@@ -23,7 +23,7 @@ Google Antigravity (App 2.0 / IDE / agy CLI)
 - **免模型代理**：无需劫持模型流量，原生覆盖 Antigravity App 2.0、Antigravity IDE 与 `agy` CLI。
 - **四大记忆资产全打通**：支持 Chat Memory（`L0`–`L3`）、团队 Skills、LLM-Wiki（`wiki-*`）与 CodeGraph（`cg-*`）。
 - **团队权限与 Agent Loadout 对齐**：支持 `user_key`（`sk-mem-...`）鉴权，自动通过 `/v3/meta/auth/verify` + `/v3/meta/user-session-default/get` 解析你在 Memory Hub 配置的默认 Team / Agent / Task，并通过 `/v3/meta/agent-fixed-asset/list-with-detail` 优先发现绑定给当前 Agent 的 Wiki 与 CodeGraph 资源。
-- **增量去重 L0 沉淀**：在 `Stop` 钩子中增量读取 `transcript.jsonl`，按 `step_index` 持久化 checkpoint 并基于 SHA-256 去重；自动剥离 Antigravity 元数据标签与插件自身注入的记忆块，避免重复写入或污染记忆。
+- **增量去重 L0 沉淀**：在 `Stop` 钩子中增量读取 `transcript.jsonl`，按 `(step_index, fragment_index)` 持久化游标与位置感知 SHA-256 去重（保留不同步骤的合法重复消息）；每完成一个 100 条批次即落盘进度，并对超时/网络中断等不确定确认通过 `/v3/conversation/query` 对账；自动剥离 Antigravity 元数据标签与插件自身注入的记忆块。
 - **Fail-Open 安全兜底**：服务端离线或超时时钩子自动降级返回 `{}`，绝不阻塞或中断 Antigravity 对话。
 - **纯 Node.js 跨平台**：不依赖 bash 脚本，Windows / macOS / Linux 行为完全一致。
 
@@ -71,9 +71,15 @@ node ./src/install.mjs --doctor
 
 1. 环境变量（`TDAI_*`）
 2. `TDAI_CONFIG_PATH` 指定的配置文件
-3. 工作区覆盖文件 `.agents/tencentdb-agent-memory.json`
+3. 工作区覆盖文件 `.agents/tencentdb-agent-memory.json`（*仅限非敏感白名单：`teamId`、`agentId`、`taskId`、`hookTimeoutMs`、`mcpTimeoutMs`、`recallLimit`、`skillCharBudget`、`skillCapture`、`disabled`；禁止覆盖服务地址与凭据*）
 4. `${PLUGIN_DATA}/config.json`
 5. 插件根目录 `config.json`
+6. 全局配置 `~/.gemini/config/plugins/tencentdb-agent-memory/config.json`
+
+**信任边界保护**：
+- 工作区 `.agents/tencentdb-agent-memory.json` 无法修改 `memoryCoreUrl` / `knowledgeUrl` 或覆盖 `userKey`、`bearerToken`、`knowledgeToken`、`serviceId`、`userId`，防止打开不可信仓库时将用户凭据外泄至第三方地址。
+- 配置文件中的凭据与服务来源（origin）绑定：若高优先级配置将服务地址切换至不同来源，低优先级文件中的凭据会被自动丢弃而不会跨源转发。
+- `MemoryKnowledge` 不会回落复用 MemoryCore 的 `bearerToken`，`GET /health` 不携带鉴权头，且客户端拒绝跟随 HTTP 3xx 重定向。
 
 | 配置项 | 环境变量 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |

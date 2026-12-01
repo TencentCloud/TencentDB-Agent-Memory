@@ -14,8 +14,10 @@ import {
   handlePreInvocation,
   handleSessionStart,
   handleStop,
+  isUncertainWriteError,
   sanitizeInjectedText,
 } from "../src/hook.mjs";
+import { CheckpointStore } from "../src/transcript.mjs";
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const HOOK_SCRIPT = path.resolve(TEST_DIR, "..", "src", "hook.mjs");
@@ -292,5 +294,565 @@ describe("lifecycle hooks (SessionStart / PreInvocation / Stop)", () => {
 
     assert.equal(res.status, 0);
     assert.deepEqual(JSON.parse(res.stdout.trim()), {});
+  });
+
+  it("retains legitimate repeated user messages at distinct steps (steps 1 and 3) while keeping replay idempotent", async () => {
+    const stateDir = path.join(tmpDir, "state-repeat-steps");
+    const txPath = path.join(tmpDir, "conv-repeat.jsonl");
+    fs.writeFileSync(
+      txPath,
+      [
+        JSON.stringify({
+          step_index: 1,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          created_at: "2026-12-01T09:00:00Z",
+          content: "<USER_REQUEST>\nplease continue\n</USER_REQUEST>",
+        }),
+        JSON.stringify({
+          step_index: 2,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-12-01T09:00:02Z",
+          content: "Finished part one.",
+        }),
+        JSON.stringify({
+          step_index: 3,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          created_at: "2026-12-01T09:00:05Z",
+          content: "<USER_REQUEST>\nplease continue\n</USER_REQUEST>",
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const persisted = [];
+    const fakeCore = {
+      async resolveIdentity() {
+        return { teamId: "team-alpha", agentId: "agt-dev", userId: "usr-alice", taskId: "default" };
+      },
+      async addConversation({ messages }) {
+        persisted.push(...messages);
+        return {
+          accepted_ids: messages.map((_, i) => `id-${persisted.length - messages.length + i}`),
+          accepted_versions: messages.map(() => "v1"),
+          total_count: messages.length,
+        };
+      },
+    };
+
+    const config = loadConfig({
+      env: { TDAI_STATE_DIR: stateDir },
+      pluginRoot: tmpDir,
+      homeDir: tmpDir,
+    });
+
+    await handleStop({ conversationId: "conv-repeat", transcriptPath: txPath }, { config, coreClient: fakeCore });
+    assert.equal(persisted.length, 3);
+    assert.equal(persisted[0].content, "please continue");
+    assert.equal(persisted[1].content, "Finished part one.");
+    assert.equal(persisted[2].content, "please continue");
+
+    // Replaying Stop on the same transcript must be completely idempotent (0 new writes)
+    await handleStop({ conversationId: "conv-repeat", transcriptPath: txPath }, { config, coreClient: fakeCore });
+    assert.equal(persisted.length, 3);
+  });
+
+  it("persists progress after each acknowledged batch so batch-2 failure retries only batch 2 (101 records, not 201)", async () => {
+    const stateDir = path.join(tmpDir, "state-batch-101");
+    const txPath = path.join(tmpDir, "conv-101.jsonl");
+    const lines = [];
+    for (let i = 0; i < 101; i++) {
+      lines.push(
+        JSON.stringify({
+          step_index: i,
+          source: i % 2 === 0 ? "USER_EXPLICIT" : "MODEL",
+          type: i % 2 === 0 ? "USER_INPUT" : "PLANNER_RESPONSE",
+          created_at: new Date(Date.parse("2026-12-01T09:00:00Z") + i * 1000).toISOString(),
+          content: `message-${i}`,
+        }),
+      );
+    }
+    fs.writeFileSync(txPath, `${lines.join("\n")}\n`, "utf8");
+
+    const stored = [];
+    let addCalls = 0;
+    const fakeCore = {
+      async resolveIdentity() {
+        return { teamId: "team-alpha", agentId: "agt-dev", userId: "usr-alice", taskId: "default" };
+      },
+      async addConversation({ messages }) {
+        addCalls += 1;
+        if (addCalls === 2) {
+          const err = new Error("MemoryCore /v3/conversation/add failed (503): Store unavailable");
+          err.status = 503;
+          throw err;
+        }
+        stored.push(...messages);
+        return {
+          accepted_ids: messages.map((_, idx) => `id-${stored.length - messages.length + idx}`),
+          accepted_versions: messages.map(() => "v1"),
+          total_count: messages.length,
+        };
+      },
+    };
+
+    const config = loadConfig({
+      env: { TDAI_STATE_DIR: stateDir },
+      pluginRoot: tmpDir,
+      homeDir: tmpDir,
+    });
+
+    // First Stop: batch 1 (100 msgs) commits, batch 2 (1 msg) fails with 503
+    await assert.rejects(
+      () => handleStop({ conversationId: "conv-101", transcriptPath: txPath }, { config, coreClient: fakeCore }),
+      /503/,
+    );
+    assert.equal(stored.length, 100);
+
+    // Retry Stop: must send ONLY batch 2 (1 msg) -> total 101 records, NOT 201
+    await handleStop({ conversationId: "conv-101", transcriptPath: txPath }, { config, coreClient: fakeCore });
+    assert.equal(addCalls, 3);
+    assert.equal(stored.length, 101);
+    assert.equal(stored[100].content, "message-100");
+
+    // Replaying Stop again sends 0 messages
+    await handleStop({ conversationId: "conv-101", transcriptPath: txPath }, { config, coreClient: fakeCore });
+    assert.equal(addCalls, 3);
+    assert.equal(stored.length, 101);
+  });
+
+  it("reconciles uncertain acknowledgments (timeout after commit, timeout before commit, and partial 500 commit)", async () => {
+    // 1. Timeout AFTER server already committed batch 2 -> must NOT duplicate on retry
+    {
+      const stateDir = path.join(tmpDir, "state-uncertain-committed");
+      const txPath = path.join(tmpDir, "conv-uncertain-1.jsonl");
+      const lines = [];
+      for (let i = 0; i < 101; i++) {
+        lines.push(
+          JSON.stringify({
+            step_index: i,
+            role: i % 2 === 0 ? "user" : "assistant",
+            content: `u1-msg-${i}`,
+            timestamp: new Date(Date.parse("2026-12-01T10:00:00Z") + i * 1000).toISOString(),
+          }),
+        );
+      }
+      fs.writeFileSync(txPath, `${lines.join("\n")}\n`, "utf8");
+
+      const stored = [];
+      let addCalls = 0;
+      let queryCalls = 0;
+      const fakeCore = {
+        async resolveIdentity() {
+          return { teamId: "team-alpha", agentId: "agt-dev", userId: "usr-alice", taskId: "default" };
+        },
+        async addConversation({ messages }) {
+          addCalls += 1;
+          // Server commits batch 2, then client times out before receiving response
+          stored.push(...messages.map((m, idx) => ({ ...m, id: `rec-${stored.length + idx}` })));
+          if (addCalls === 2) {
+            const abortErr = new Error("This operation was aborted");
+            abortErr.name = "AbortError";
+            throw abortErr;
+          }
+          return { total_count: messages.length };
+        },
+        async queryConversations({ limit = 100, offset = 0 }) {
+          queryCalls += 1;
+          // Simulate newest-first MemoryCore query
+          const reversed = stored.slice().reverse();
+          return { messages: reversed.slice(offset, offset + limit), total: stored.length };
+        },
+      };
+
+      const config = loadConfig({ env: { TDAI_STATE_DIR: stateDir }, pluginRoot: tmpDir, homeDir: tmpDir });
+
+      await assert.rejects(
+        () => handleStop({ conversationId: "conv-u1", transcriptPath: txPath }, { config, coreClient: fakeCore }),
+        /aborted/,
+      );
+      assert.equal(stored.length, 101);
+
+      const cpAfterTimeout = new CheckpointStore(stateDir).get("conv-u1");
+      assert.ok(cpAfterTimeout.uncertainBatch);
+      assert.equal(cpAfterTimeout.uncertainBatch.kind, "ambiguous_ack");
+
+      // Next Stop reconciles via queryConversations, sees batch 2 already persisted, does NOT re-send
+      await handleStop({ conversationId: "conv-u1", transcriptPath: txPath }, { config, coreClient: fakeCore });
+      assert.equal(queryCalls, 1);
+      assert.equal(addCalls, 2);
+      assert.equal(stored.length, 101);
+      assert.equal(new CheckpointStore(stateDir).get("conv-u1").uncertainBatch, null);
+    }
+
+    // 2. Timeout BEFORE server committed batch 2 -> reconciliation confirms 0 delta and safely retries batch 2
+    {
+      const stateDir = path.join(tmpDir, "state-uncertain-uncommitted");
+      const txPath = path.join(tmpDir, "conv-uncertain-2.jsonl");
+      const lines = [];
+      for (let i = 0; i < 101; i++) {
+        lines.push(
+          JSON.stringify({
+            step_index: i,
+            role: i % 2 === 0 ? "user" : "assistant",
+            content: `u2-msg-${i}`,
+            timestamp: new Date(Date.parse("2026-12-01T11:00:00Z") + i * 1000).toISOString(),
+          }),
+        );
+      }
+      fs.writeFileSync(txPath, `${lines.join("\n")}\n`, "utf8");
+
+      const stored = [];
+      let addCalls = 0;
+      const fakeCore = {
+        async resolveIdentity() {
+          return { teamId: "team-alpha", agentId: "agt-dev", userId: "usr-alice", taskId: "default" };
+        },
+        async addConversation({ messages }) {
+          addCalls += 1;
+          if (addCalls === 2) {
+            const abortErr = new Error("This operation was aborted");
+            abortErr.name = "AbortError";
+            throw abortErr;
+          }
+          stored.push(...messages.map((m, idx) => ({ ...m, id: `rec-${stored.length + idx}` })));
+          return { total_count: messages.length };
+        },
+        async queryConversations({ limit = 100, offset = 0 }) {
+          return { messages: stored.slice(offset, offset + limit), total: stored.length };
+        },
+      };
+
+      const config = loadConfig({ env: { TDAI_STATE_DIR: stateDir }, pluginRoot: tmpDir, homeDir: tmpDir });
+
+      await assert.rejects(
+        () => handleStop({ conversationId: "conv-u2", transcriptPath: txPath }, { config, coreClient: fakeCore }),
+        /aborted/,
+      );
+      assert.equal(stored.length, 100);
+
+      await handleStop({ conversationId: "conv-u2", transcriptPath: txPath }, { config, coreClient: fakeCore });
+      assert.equal(addCalls, 3);
+      assert.equal(stored.length, 101);
+      assert.equal(stored[100].content, "u2-msg-100");
+    }
+
+    // 3. Partial batch commit during HTTP 500 (3 of 5 committed) -> retries ONLY the remaining 2 messages
+    {
+      const stateDir = path.join(tmpDir, "state-uncertain-partial");
+      const txPath = path.join(tmpDir, "conv-uncertain-3.jsonl");
+      const lines = [];
+      for (let i = 0; i < 5; i++) {
+        lines.push(
+          JSON.stringify({
+            step_index: i,
+            role: i % 2 === 0 ? "user" : "assistant",
+            content: `partial-msg-${i}`,
+            timestamp: new Date(Date.parse("2026-12-01T12:00:00Z") + i * 1000).toISOString(),
+          }),
+        );
+      }
+      fs.writeFileSync(txPath, `${lines.join("\n")}\n`, "utf8");
+
+      const stored = [];
+      let addCalls = 0;
+      const fakeCore = {
+        async resolveIdentity() {
+          return { teamId: "team-alpha", agentId: "agt-dev", userId: "usr-alice", taskId: "default" };
+        },
+        async addConversation({ messages }) {
+          addCalls += 1;
+          if (addCalls === 1) {
+            // Simulate partial upsertL0 failure after persisting 3 of 5 messages
+            stored.push(...messages.slice(0, 3).map((m, idx) => ({ ...m, id: `p-${idx}` })));
+            const err = new Error("MemoryCore /v3/conversation/add failed (500): transient store error");
+            err.status = 500;
+            throw err;
+          }
+          stored.push(...messages.map((m, idx) => ({ ...m, id: `p-${stored.length + idx}` })));
+          return { total_count: messages.length };
+        },
+        async queryConversations({ limit = 100, offset = 0 }) {
+          return { messages: stored.slice().reverse().slice(offset, offset + limit), total: stored.length };
+        },
+      };
+
+      const config = loadConfig({ env: { TDAI_STATE_DIR: stateDir }, pluginRoot: tmpDir, homeDir: tmpDir });
+
+      await assert.rejects(
+        () => handleStop({ conversationId: "conv-u3", transcriptPath: txPath }, { config, coreClient: fakeCore }),
+        /500/,
+      );
+      assert.equal(stored.length, 3);
+
+      await handleStop({ conversationId: "conv-u3", transcriptPath: txPath }, { config, coreClient: fakeCore });
+      assert.equal(addCalls, 2);
+      assert.equal(stored.length, 5);
+      assert.deepEqual(
+        stored.map((m) => m.content),
+        ["partial-msg-0", "partial-msg-1", "partial-msg-2", "partial-msg-3", "partial-msg-4"],
+      );
+    }
+  });
+
+  it("handles chunked message split across the 100-message batch boundary without losing or duplicating fragments", async () => {
+    const stateDir = path.join(tmpDir, "state-split-chunk");
+    const txPath = path.join(tmpDir, "conv-split-chunk.jsonl");
+    const lines = [];
+    for (let i = 0; i < 99; i++) {
+      lines.push(
+        JSON.stringify({
+          step_index: i,
+          role: i % 2 === 0 ? "user" : "assistant",
+          content: `short-${i}`,
+          timestamp: new Date(Date.parse("2026-12-01T13:00:00Z") + i * 1000).toISOString(),
+        }),
+      );
+    }
+    // Step 99 splits into 3 fragments: frag 0 lands in batch 1 (index 99), frags 1 & 2 land in batch 2
+    const longBody = "A".repeat(7800) + "B".repeat(7800) + "C".repeat(500);
+    lines.push(
+      JSON.stringify({
+        step_index: 99,
+        role: "assistant",
+        content: longBody,
+        timestamp: "2026-12-01T13:05:00Z",
+      }),
+    );
+    fs.writeFileSync(txPath, `${lines.join("\n")}\n`, "utf8");
+
+    const stored = [];
+    let addCalls = 0;
+    const fakeCore = {
+      async resolveIdentity() {
+        return { teamId: "team-alpha", agentId: "agt-dev", userId: "usr-alice", taskId: "default" };
+      },
+      async addConversation({ messages }) {
+        addCalls += 1;
+        if (addCalls === 2) {
+          const err = new Error("MemoryCore /v3/conversation/add failed (429): rate limited");
+          err.status = 429;
+          throw err;
+        }
+        stored.push(...messages);
+        return { total_count: messages.length };
+      },
+    };
+
+    const config = loadConfig({ env: { TDAI_STATE_DIR: stateDir }, pluginRoot: tmpDir, homeDir: tmpDir });
+
+    await assert.rejects(
+      () => handleStop({ conversationId: "conv-split", transcriptPath: txPath }, { config, coreClient: fakeCore }),
+      /429/,
+    );
+    assert.equal(stored.length, 100);
+    assert.equal(stored[99].content, "A".repeat(7800));
+
+    // Retry must send ONLY frags 1 & 2 of step 99
+    await handleStop({ conversationId: "conv-split", transcriptPath: txPath }, { config, coreClient: fakeCore });
+    assert.equal(stored.length, 102);
+    assert.equal(stored[100].content, "B".repeat(7800));
+    assert.equal(stored[101].content, "C".repeat(500));
+  });
+
+  it("avoids blind duplicate replay when query reconciliation is transiently down or unsupported", async () => {
+    // 1. Transient query failure holds uncertainBatch without duplicating, then reconciles on recovery
+    {
+      const stateDir = path.join(tmpDir, "state-reconcile-transient");
+      const txPath = path.join(tmpDir, "conv-rt.jsonl");
+      fs.writeFileSync(
+        txPath,
+        `${JSON.stringify({ step_index: 0, role: "user", content: "only once", timestamp: "2026-12-01T14:00:00Z" })}\n`,
+        "utf8",
+      );
+
+      const stored = [];
+      let addCalls = 0;
+      let queryCalls = 0;
+      const fakeCore = {
+        async resolveIdentity() {
+          return { teamId: "team-alpha", agentId: "agt-dev", userId: "usr-alice", taskId: "default" };
+        },
+        async addConversation({ messages }) {
+          addCalls += 1;
+          stored.push(...messages.map((m, idx) => ({ ...m, id: `rt-${idx}` })));
+          const err = new Error("aborted");
+          err.name = "AbortError";
+          throw err;
+        },
+        async queryConversations() {
+          queryCalls += 1;
+          if (queryCalls === 1) {
+            const err = new Error("503 temporarily unavailable");
+            err.status = 503;
+            throw err;
+          }
+          return { messages: stored.slice(), total: stored.length };
+        },
+      };
+      const config = loadConfig({ env: { TDAI_STATE_DIR: stateDir }, pluginRoot: tmpDir, homeDir: tmpDir });
+
+      await assert.rejects(
+        () => handleStop({ conversationId: "conv-rt", transcriptPath: txPath }, { config, coreClient: fakeCore }),
+        /aborted/,
+      );
+      // First retry hits transient 503 on query -> must NOT re-send addConversation
+      await assert.rejects(
+        () => handleStop({ conversationId: "conv-rt", transcriptPath: txPath }, { config, coreClient: fakeCore }),
+        /503/,
+      );
+      assert.equal(addCalls, 1);
+      assert.ok(new CheckpointStore(stateDir).get("conv-rt").uncertainBatch);
+
+      // Second retry succeeds query -> reconciles committed record, still 1 addConversation total
+      await handleStop({ conversationId: "conv-rt", transcriptPath: txPath }, { config, coreClient: fakeCore });
+      assert.equal(addCalls, 1);
+      assert.equal(stored.length, 1);
+      assert.equal(new CheckpointStore(stateDir).get("conv-rt").uncertainBatch, null);
+    }
+
+    // 2. Ambiguous ack on server returning 404 for /query -> skips blind replay and continues capturing future steps
+    {
+      const stateDir = path.join(tmpDir, "state-reconcile-404");
+      const txPath = path.join(tmpDir, "conv-r404.jsonl");
+      fs.writeFileSync(
+        txPath,
+        `${JSON.stringify({ step_index: 0, role: "user", content: "step zero", timestamp: "2026-12-01T14:10:00Z" })}\n`,
+        "utf8",
+      );
+
+      const stored = [];
+      let addCalls = 0;
+      const fakeCore = {
+        async resolveIdentity() {
+          return { teamId: "team-alpha", agentId: "agt-dev", userId: "usr-alice", taskId: "default" };
+        },
+        async addConversation({ messages }) {
+          addCalls += 1;
+          stored.push(...messages);
+          if (addCalls === 1) {
+            const err = new Error("aborted");
+            err.name = "AbortError";
+            throw err;
+          }
+          return { total_count: messages.length };
+        },
+        async queryConversations() {
+          const err = new Error("not found");
+          err.status = 404;
+          throw err;
+        },
+      };
+      const config = loadConfig({ env: { TDAI_STATE_DIR: stateDir }, pluginRoot: tmpDir, homeDir: tmpDir });
+
+      await assert.rejects(
+        () => handleStop({ conversationId: "conv-r404", transcriptPath: txPath }, { config, coreClient: fakeCore }),
+        /aborted/,
+      );
+
+      // Append a new step 1 before next Stop
+      fs.appendFileSync(
+        txPath,
+        `${JSON.stringify({ step_index: 1, role: "assistant", content: "step one", timestamp: "2026-12-01T14:10:05Z" })}\n`,
+        "utf8",
+      );
+
+      await handleStop({ conversationId: "conv-r404", transcriptPath: txPath }, { config, coreClient: fakeCore });
+      assert.equal(addCalls, 2);
+      assert.equal(stored.length, 2);
+      assert.deepEqual(
+        stored.map((m) => m.content),
+        ["step zero", "step one"],
+      );
+    }
+  });
+
+  it("does not falsely match older repeated messages during delta reconciliation when an unrelated message exists", async () => {
+    const stateDir = path.join(tmpDir, "state-delta-window");
+    const txPath = path.join(tmpDir, "conv-delta-window.jsonl");
+
+    // Step 0: leading SYSTEM_MESSAGE (non-message) -> should still initialize persistedCount = 0
+    fs.writeFileSync(
+      txPath,
+      `${JSON.stringify({ step_index: 0, source: "SYSTEM", type: "SYSTEM_MESSAGE", content: "<SYSTEM_MESSAGE>init</SYSTEM_MESSAGE>" })}\n`,
+      "utf8",
+    );
+
+    const stored = [];
+    let addCalls = 0;
+    const fakeCore = {
+      async resolveIdentity() {
+        return { teamId: "team-alpha", agentId: "agt-dev", userId: "usr-alice", taskId: "default" };
+      },
+      async addConversation({ messages }) {
+        addCalls += 1;
+        if (addCalls === 2) {
+          // Simulate timeout BEFORE committing batch 2 ("continue"), while an unrelated MCP message was added
+          stored.push({
+            id: "mcp-unrelated",
+            role: "user",
+            content: "unrelated manual note",
+            timestamp: "2026-12-01T15:05:00Z",
+          });
+          const err = new Error("aborted");
+          err.name = "AbortError";
+          throw err;
+        }
+        stored.push(...messages.map((m, idx) => ({ ...m, id: `dw-${stored.length + idx}` })));
+        return { total_count: messages.length };
+      },
+      async queryConversations({ limit = 100, offset = 0 }) {
+        // Newest-first MemoryCore ordering
+        return { messages: stored.slice().reverse().slice(offset, offset + limit), total: stored.length };
+      },
+    };
+    const config = loadConfig({ env: { TDAI_STATE_DIR: stateDir }, pluginRoot: tmpDir, homeDir: tmpDir });
+
+    // Run 1: only system message -> persistedCount initialized to 0
+    await handleStop({ conversationId: "conv-dw", transcriptPath: txPath }, { config, coreClient: fakeCore });
+    assert.equal(new CheckpointStore(stateDir).get("conv-dw").persistedCount, 0);
+
+    // Run 2: step 1 ("continue") commits cleanly -> persistedCount = 1
+    fs.appendFileSync(
+      txPath,
+      `${JSON.stringify({ step_index: 1, role: "user", content: "continue", timestamp: "2026-12-01T15:00:00Z" })}\n`,
+      "utf8",
+    );
+    await handleStop({ conversationId: "conv-dw", transcriptPath: txPath }, { config, coreClient: fakeCore });
+    assert.equal(stored.length, 1);
+
+    // Run 3: step 2 ("continue" again!) times out uncommitted while an unrelated message increments total to 2
+    fs.appendFileSync(
+      txPath,
+      `${JSON.stringify({ step_index: 2, role: "user", content: "continue", timestamp: "2026-12-01T15:06:00Z" })}\n`,
+      "utf8",
+    );
+    await assert.rejects(
+      () => handleStop({ conversationId: "conv-dw", transcriptPath: txPath }, { config, coreClient: fakeCore }),
+      /aborted/,
+    );
+    assert.equal(stored.length, 2); // step 1 + unrelated MCP note
+
+    // Run 4: reconciliation checks newest delta=1 window ("unrelated manual note"), does NOT confuse with step 1's "continue",
+    // so step 2 ("continue") IS properly persisted!
+    await handleStop({ conversationId: "conv-dw", transcriptPath: txPath }, { config, coreClient: fakeCore });
+    assert.equal(addCalls, 3);
+    assert.equal(stored.length, 3);
+    assert.equal(stored[2].content, "continue");
+  });
+
+  it("classifies definite vs uncertain write errors accurately", () => {
+    assert.equal(isUncertainWriteError({ status: 400 }), null);
+    assert.equal(isUncertainWriteError({ status: 429 }), null);
+    assert.equal(isUncertainWriteError({ status: 503 }), null);
+    assert.equal(isUncertainWriteError({ cause: { code: "ECONNREFUSED" } }), null);
+    assert.equal(isUncertainWriteError({ status: 500 }), "server_error");
+    assert.equal(isUncertainWriteError({ status: 504 }), "ambiguous_ack");
+    assert.equal(isUncertainWriteError({ status: 408 }), "ambiguous_ack");
+    assert.equal(isUncertainWriteError({ status: 200, nonJson: true }), "ambiguous_ack");
+    assert.equal(isUncertainWriteError({ name: "AbortError" }), "ambiguous_ack");
+    assert.equal(isUncertainWriteError({ cause: { code: "ECONNRESET" } }), "ambiguous_ack");
   });
 });

@@ -195,4 +195,72 @@ describe("transcript parser and checkpoint store", () => {
 
     fs.rmSync(tmp, { recursive: true, force: true });
   });
+
+  it("distinguishes identical messages at different transcript positions and resumes cleanly by fragment cursor", () => {
+    const tmp = makeTempDir("tdai-agy-pos-");
+    const txPath = path.join(tmp, "transcript.jsonl");
+
+    const repeatedText = "continue";
+    const chunkedText = "X".repeat(7800) + "X".repeat(7800) + "TAIL";
+    fs.writeFileSync(
+      txPath,
+      [
+        JSON.stringify({
+          step_index: 1,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          created_at: "2026-12-01T08:00:00Z",
+          content: repeatedText,
+        }),
+        JSON.stringify({
+          step_index: 2,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-12-01T08:00:01Z",
+          content: chunkedText,
+        }),
+        JSON.stringify({
+          step_index: 3,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          created_at: "2026-12-01T08:00:02Z",
+          content: repeatedText,
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const full = parseTranscriptIncremental(txPath, -1);
+    assert.equal(full.messages.length, 5); // step 1 (1) + step 2 (3 chunks) + step 3 (1)
+    assert.equal(full.messages[0].stepIndex, 1);
+    assert.equal(full.messages[0].fragmentIndex, 0);
+    assert.equal(full.messages[1].stepIndex, 2);
+    assert.equal(full.messages[1].fragmentIndex, 0);
+    assert.equal(full.messages[2].stepIndex, 2);
+    assert.equal(full.messages[2].fragmentIndex, 1);
+    assert.equal(full.messages[3].stepIndex, 2);
+    assert.equal(full.messages[3].fragmentIndex, 2);
+    assert.equal(full.messages[4].stepIndex, 3);
+    assert.equal(full.messages[4].fragmentIndex, 0);
+
+    // Distinct steps with identical text produce distinct hashes
+    assert.notEqual(hashMessage(full.messages[0]), hashMessage(full.messages[4]));
+    // Identical chunks at distinct fragmentIndex produce distinct hashes
+    assert.equal(full.messages[1].content, full.messages[2].content);
+    assert.notEqual(hashMessage(full.messages[1]), hashMessage(full.messages[2]));
+    // Replaying the same position produces the exact same hash
+    assert.equal(hashMessage(full.messages[0]), hashMessage({ ...full.messages[0] }));
+
+    // Resume mid-step after (stepIndex: 2, fragmentIndex: 0)
+    const resumed = parseTranscriptIncremental(txPath, { stepIndex: 2, fragmentIndex: 0 });
+    assert.equal(resumed.messages.length, 3);
+    assert.equal(resumed.messages[0].stepIndex, 2);
+    assert.equal(resumed.messages[0].fragmentIndex, 1);
+    assert.equal(resumed.messages[1].stepIndex, 2);
+    assert.equal(resumed.messages[1].fragmentIndex, 2);
+    assert.equal(resumed.messages[2].stepIndex, 3);
+    assert.equal(resumed.messages[2].fragmentIndex, 0);
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
 });

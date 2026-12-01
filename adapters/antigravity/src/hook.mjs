@@ -13,6 +13,200 @@ import {
 const MAX_INJECT_L3_CHARS = 3000;
 const MAX_INJECT_SCENARIOS = 30;
 const MAX_INJECT_RECALL_ITEM_CHARS = 500;
+const L0_BATCH_SIZE = 100;
+
+const DEFINITE_PRE_CONNECT_ERROR_CODES = new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+]);
+
+/**
+ * Classify a write error from `POST /v3/conversation/add`:
+ *   - `null`: definite non-commit (safe to retry directly)
+ *   - `"server_error"`: HTTP 500 (reconcile via `/v3/conversation/query` if supported; retry if `/query` is unimplemented)
+ *   - `"ambiguous_ack"`: timeout, mid-flight socket drop, 408/502/504, or malformed/incomplete 2xx response
+ *     where MemoryCore may have already persisted the batch (must reconcile before retrying).
+ */
+export function isUncertainWriteError(err) {
+  if (!err || typeof err !== "object") return "ambiguous_ack";
+
+  if (typeof err.status === "number") {
+    if (err.status >= 200 && err.status < 300) return "ambiguous_ack";
+    if (err.status === 408 || err.status === 502 || err.status === 504) return "ambiguous_ack";
+    if (err.status === 500) return "server_error";
+    return null;
+  }
+
+  const code = err.code || err.cause?.code;
+  if (typeof code === "string" && DEFINITE_PRE_CONNECT_ERROR_CODES.has(code)) {
+    return null;
+  }
+
+  return "ambiguous_ack";
+}
+
+function contentSignature(role, content) {
+  return hashText(`${role}\0${content}`);
+}
+
+function prefixMatchesMessages(prefixItems, serverMessages) {
+  if (prefixItems.length === 0) return true;
+  const counts = new Map();
+  for (const msg of serverMessages) {
+    if (!msg || typeof msg !== "object") continue;
+    const sig = contentSignature(msg.role, msg.content);
+    counts.set(sig, (counts.get(sig) ?? 0) + 1);
+  }
+  for (const item of prefixItems) {
+    const remaining = counts.get(item.contentSig) ?? 0;
+    if (remaining <= 0) return false;
+    counts.set(item.contentSig, remaining - 1);
+  }
+  return true;
+}
+
+function selectNewestDeltaWindows(serverMessages, delta) {
+  if (serverMessages.length <= delta) {
+    return [serverMessages];
+  }
+  const head = serverMessages.slice(0, delta);
+  const tail = serverMessages.slice(-delta);
+  const firstTs = serverMessages[0]?.timestamp ? Date.parse(serverMessages[0].timestamp) : Number.NaN;
+  const lastTs = serverMessages[serverMessages.length - 1]?.timestamp
+    ? Date.parse(serverMessages[serverMessages.length - 1].timestamp)
+    : Number.NaN;
+  if (Number.isFinite(firstTs) && Number.isFinite(lastTs)) {
+    if (firstTs > lastTs) return [head]; // newest-first (standard MemoryCore)
+    if (firstTs < lastTs) return [tail]; // oldest-first
+  }
+  return [head, tail];
+}
+
+function countCommittedPrefixFromQuery(uncertainBatch, serverMessages, serverTotal) {
+  const items = Array.isArray(uncertainBatch?.items) ? uncertainBatch.items : [];
+  if (items.length === 0) return 0;
+
+  if (typeof uncertainBatch.priorPersistedCount === "number" && typeof serverTotal === "number") {
+    const delta = serverTotal - uncertainBatch.priorPersistedCount;
+    if (delta <= 0) return 0;
+    const windows = selectNewestDeltaWindows(serverMessages, delta);
+    const maxCommitted = Math.min(delta, items.length);
+    for (let k = maxCommitted; k >= 1; k--) {
+      const prefix = items.slice(0, k);
+      if (windows.some((win) => prefixMatchesMessages(prefix, win))) {
+        return k;
+      }
+    }
+    return 0;
+  }
+
+  // Fallback when total / priorPersistedCount is unavailable
+  const startedMs = uncertainBatch.startedAtIso ? Date.parse(uncertainBatch.startedAtIso) : Number.NaN;
+  const recentMessages = Number.isFinite(startedMs)
+    ? serverMessages.filter((m) => {
+        const ts = m?.timestamp ? Date.parse(m.timestamp) : Number.NaN;
+        return !Number.isFinite(ts) || ts >= startedMs - 120_000;
+      })
+    : serverMessages;
+
+  return prefixMatchesMessages(items, recentMessages) ? items.length : 0;
+}
+
+async function reconcileUncertainBatch({ core, store, conversationId, cp, identity }) {
+  const ub = cp.uncertainBatch;
+  if (!ub || !Array.isArray(ub.items) || ub.items.length === 0) {
+    return cp;
+  }
+
+  let res;
+  try {
+    res = await core.queryConversations({
+      sessionId: conversationId,
+      limit: L0_BATCH_SIZE,
+      offset: 0,
+      identity,
+    });
+  } catch (err) {
+    if (err?.status === 404 || err?.status === 405 || err?.status === 501) {
+      if (ub.kind === "server_error") {
+        return store.update(conversationId, { uncertainBatch: null });
+      }
+      // Ambiguous transport/timeout ack and server cannot be queried for verification:
+      // conservatively advance past the uncertain batch to prevent duplicate amplification
+      // on non-idempotent /v3/conversation/add.
+      process.stderr.write(
+        `[tencentdb-agent-memory] cannot verify uncertain L0 batch (${ub.count} msgs); skipping blind replay to avoid duplicates\n`,
+      );
+      return store.update(conversationId, {
+        lastStepIndex: ub.lastStepIndex,
+        lastFragmentIndex: ub.lastFragmentIndex,
+        persistedCount: null,
+        recentHashes: [...cp.recentHashes, ...ub.items.map((i) => i.hash)],
+        uncertainBatch: null,
+      });
+    }
+    // Transient failure while reconciling: preserve uncertainBatch and abort without re-sending
+    throw err;
+  }
+
+  const firstPage = Array.isArray(res?.messages) ? res.messages : [];
+  const serverTotal = typeof res?.total === "number" ? res.total : undefined;
+  let mergedMessages = firstPage;
+  let committedCount = countCommittedPrefixFromQuery(ub, mergedMessages, serverTotal);
+
+  const expectedMaxDelta =
+    typeof ub.priorPersistedCount === "number" && typeof serverTotal === "number"
+      ? Math.min(Math.max(0, serverTotal - ub.priorPersistedCount), ub.items.length)
+      : ub.items.length;
+
+  // Fetch tail page only when total exceeds page 0 AND page 0 didn't already confirm
+  // the full expected delta (covers oldest-first backends without extra roundtrips on newest-first).
+  if (committedCount < expectedMaxDelta && typeof serverTotal === "number" && serverTotal > firstPage.length) {
+    const tailOffset = Math.max(0, serverTotal - L0_BATCH_SIZE);
+    if (tailOffset > 0) {
+      try {
+        const tailRes = await core.queryConversations({
+          sessionId: conversationId,
+          limit: L0_BATCH_SIZE,
+          offset: tailOffset,
+          identity,
+        });
+        const tailPage = Array.isArray(tailRes?.messages) ? tailRes.messages : [];
+        const seenIds = new Set(firstPage.map((m) => m?.id).filter(Boolean));
+        mergedMessages = [...firstPage];
+        for (const m of tailPage) {
+          if (m?.id && seenIds.has(m.id)) continue;
+          if (m?.id) seenIds.add(m.id);
+          mergedMessages.push(m);
+        }
+        committedCount = countCommittedPrefixFromQuery(ub, mergedMessages, serverTotal);
+      } catch {
+        // Proceed with first page if tail fetch fails
+      }
+    }
+  }
+  if (committedCount > 0) {
+    const lastCommitted = ub.items[committedCount - 1];
+    const committedHashes = ub.items.slice(0, committedCount).map((i) => i.hash);
+    const nextPersistedCount =
+      typeof serverTotal === "number" ? serverTotal : (cp.persistedCount ?? 0) + committedCount;
+    return store.update(conversationId, {
+      lastStepIndex: lastCommitted.stepIndex,
+      lastFragmentIndex: lastCommitted.fragmentIndex,
+      persistedCount: nextPersistedCount,
+      recentHashes: [...cp.recentHashes, ...committedHashes],
+      uncertainBatch: null,
+    });
+  }
+
+  return store.update(conversationId, {
+    persistedCount: typeof serverTotal === "number" ? serverTotal : cp.persistedCount,
+    uncertainBatch: null,
+  });
+}
 
 /**
  * Neutralize closing tags matching our injected wrapper elements to guard against
@@ -230,8 +424,10 @@ export async function handlePreInvocation(payload, { config, coreClient, checkpo
 /**
  * Stop hook:
  * Incrementally parses `transcriptPath` (`transcript.jsonl`) from the last
- * checkpointed `step_index`, deduplicates by message hash, and persists new
- * user/assistant messages to L0 (`POST /v3/conversation/add`).
+ * checkpointed `(step_index, fragment_index)`, deduplicates by position-aware
+ * message hash, persists new user/assistant messages to L0 (`POST /v3/conversation/add`)
+ * in batches of 100 with per-batch checkpoint advancement, and reconciles uncertain
+ * acknowledgments before retrying.
  *
  * Always returns `{}` so Antigravity stops normally.
  */
@@ -252,75 +448,163 @@ export async function handleStop(payload, { config, coreClient, checkpointStore 
   if (!conversationId || !transcriptPath) return {};
 
   const store = checkpointStore ?? new CheckpointStore(cfg.stateDir);
-  const cp = store.get(conversationId);
+  let cp = store.get(conversationId);
+  let core = null;
+  let identity = null;
 
-  const { messages: parsed, maxStepIndex } = parseTranscriptIncremental(transcriptPath, cp.lastStepIndex);
+  const ensureCoreAndIdentity = async () => {
+    if (identity) return identity;
+    core = coreClient ?? new MemoryCoreClient(cfg, { timeoutMs: Math.max(cfg.hookTimeoutMs, 8000) });
+    identity = await core.resolveIdentity();
+    return identity;
+  };
+
+  // Reconcile any previously uncertain batch BEFORE parsing/sending new turns
+  if (cp.uncertainBatch) {
+    const id = await ensureCoreAndIdentity();
+    if (!id.teamId || !id.agentId || !id.userId) {
+      return {};
+    }
+    cp = await reconcileUncertainBatch({ core, store, conversationId, cp, identity: id });
+  }
+
+  const { messages: parsed, maxStepIndex } = parseTranscriptIncremental(transcriptPath, {
+    stepIndex: cp.lastStepIndex,
+    fragmentIndex: cp.lastFragmentIndex,
+  });
   if (parsed.length === 0) {
-    if (maxStepIndex > cp.lastStepIndex) {
-      store.update(conversationId, { lastStepIndex: maxStepIndex });
+    if (maxStepIndex > cp.lastStepIndex || (maxStepIndex === cp.lastStepIndex && cp.lastFragmentIndex !== null)) {
+      store.update(conversationId, {
+        lastStepIndex: maxStepIndex,
+        lastFragmentIndex: null,
+        ...(cp.lastStepIndex === -1 && cp.persistedCount === null ? { persistedCount: 0 } : {}),
+      });
     }
     return {};
   }
 
   const seenSet = new Set(cp.recentHashes);
   const toSend = [];
-  const newHashes = [];
 
   for (const msg of parsed) {
     const h = hashMessage(msg);
     if (seenSet.has(h)) continue;
     seenSet.add(h);
-    newHashes.push(h);
     toSend.push({
       role: msg.role,
       content: msg.content,
       timestamp: msg.timestamp,
+      stepIndex: msg.stepIndex,
+      fragmentIndex: msg.fragmentIndex,
+      hash: h,
     });
   }
 
   if (toSend.length === 0) {
-    store.update(conversationId, { lastStepIndex: maxStepIndex });
-    return {};
-  }
-
-  const core = coreClient ?? new MemoryCoreClient(cfg, { timeoutMs: Math.max(cfg.hookTimeoutMs, 8000) });
-  const identity = await core.resolveIdentity();
-  if (!identity.teamId || !identity.agentId || !identity.userId) {
-    return {};
-  }
-
-  // MemoryCore /v3/conversation/add accepts max 100 messages per batch
-  const BATCH_SIZE = 100;
-  for (let i = 0; i < toSend.length; i += BATCH_SIZE) {
-    const batch = toSend.slice(i, i + BATCH_SIZE);
-    await core.addConversation({
-      sessionId: conversationId,
-      messages: batch,
-      identity,
+    store.update(conversationId, {
+      lastStepIndex: maxStepIndex,
+      lastFragmentIndex: null,
+      ...(cp.lastStepIndex === -1 && cp.persistedCount === null ? { persistedCount: 0 } : {}),
     });
+    return {};
   }
 
-  // Optional skill conversation capture
-  if (cfg.skillCapture) {
+  const id = await ensureCoreAndIdentity();
+  if (!id.teamId || !id.agentId || !id.userId) {
+    return {};
+  }
+
+  // MemoryCore /v3/conversation/add accepts max 100 messages per batch.
+  // Persist checkpoint immediately after each acknowledged batch so partial multi-batch
+  // failures never re-send already committed batches.
+  for (let i = 0; i < toSend.length; i += L0_BATCH_SIZE) {
+    const batch = toSend.slice(i, i + L0_BATCH_SIZE);
+    const batchPayload = batch.map((m) => ({
+      role: m.role,
+      content: m.content,
+      timestamp: m.timestamp,
+    }));
+    const batchStartedAtIso = new Date().toISOString();
+
     try {
-      const skillMsgs = toSend.map((m) => ({
-        role: m.role,
-        content: m.content,
-      }));
-      await core.addSkillConversation({
+      const addRes = await core.addConversation({
         sessionId: conversationId,
-        messages: skillMsgs.slice(0, 500),
-        identity,
+        messages: batchPayload,
+        identity: id,
       });
+
+      if (typeof addRes?.total_count === "number" && addRes.total_count < batch.length) {
+        const partialErr = new Error(
+          `MemoryCore /v3/conversation/add acknowledged ${addRes.total_count} of ${batch.length} messages`,
+        );
+        partialErr.status = 200;
+        throw partialErr;
+      }
     } catch (err) {
-      process.stderr.write(`[tencentdb-agent-memory] skill capture skipped: ${err?.message || err}\n`);
+      const uncertainKind = isUncertainWriteError(err);
+      if (uncertainKind) {
+        const first = batch[0];
+        const last = batch[batch.length - 1];
+        const priorPersistedCount =
+          typeof cp.persistedCount === "number"
+            ? cp.persistedCount
+            : (cp.lastStepIndex === -1 ? 0 : null);
+        store.update(conversationId, {
+          uncertainBatch: {
+            kind: uncertainKind,
+            firstStepIndex: first.stepIndex,
+            firstFragmentIndex: first.fragmentIndex,
+            lastStepIndex: last.stepIndex,
+            lastFragmentIndex: last.fragmentIndex,
+            count: batch.length,
+            priorPersistedCount,
+            startedAtIso: batchStartedAtIso,
+            items: batch.map((m) => ({
+              stepIndex: m.stepIndex,
+              fragmentIndex: m.fragmentIndex,
+              hash: m.hash,
+              contentSig: contentSignature(m.role, m.content),
+            })),
+          },
+        });
+      }
+      throw err;
+    }
+
+    const lastAck = batch[batch.length - 1];
+    const nextPersistedCount =
+      typeof cp.persistedCount === "number"
+        ? cp.persistedCount + batch.length
+        : (cp.lastStepIndex === -1 ? batch.length : null);
+    cp = store.update(conversationId, {
+      lastStepIndex: lastAck.stepIndex,
+      lastFragmentIndex: lastAck.fragmentIndex,
+      persistedCount: nextPersistedCount,
+      recentHashes: [...cp.recentHashes, ...batch.map((m) => m.hash)],
+      uncertainBatch: null,
+    });
+
+    // Optional skill conversation capture (per acknowledged batch, best-effort)
+    if (cfg.skillCapture) {
+      try {
+        await core.addSkillConversation({
+          sessionId: conversationId,
+          messages: batch.map((m) => ({ role: m.role, content: m.content })),
+          identity: id,
+        });
+      } catch (err) {
+        process.stderr.write(`[tencentdb-agent-memory] skill capture skipped: ${err?.message || err}\n`);
+      }
     }
   }
 
-  store.update(conversationId, {
-    lastStepIndex: maxStepIndex,
-    recentHashes: [...cp.recentHashes, ...newHashes],
-  });
+  // Finalize cursor past any trailing non-message steps (e.g. tool-only / system steps)
+  if (maxStepIndex > cp.lastStepIndex || (maxStepIndex === cp.lastStepIndex && cp.lastFragmentIndex !== null)) {
+    store.update(conversationId, {
+      lastStepIndex: maxStepIndex,
+      lastFragmentIndex: null,
+    });
+  }
 
   return {};
 }

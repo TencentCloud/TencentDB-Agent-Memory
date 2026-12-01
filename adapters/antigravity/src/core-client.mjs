@@ -39,8 +39,15 @@ function writeIdentityCache(stateDir, cacheKey, identity) {
     }
     current[cacheKey] = { cachedAt: Date.now(), identity };
     const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(current, null, 2), "utf8");
+    fs.writeFileSync(tmp, JSON.stringify(current, null, 2), { encoding: "utf8", mode: 0o600 });
     fs.renameSync(tmp, file);
+    if (process.platform !== "win32") {
+      try {
+        fs.chmodSync(file, 0o600);
+      } catch {
+        // Ignore on filesystems without POSIX chmod
+      }
+    }
   } catch {
     // Non-fatal: cache write failure must not break hooks or MCP
   }
@@ -54,16 +61,18 @@ export class MemoryCoreClient {
     this._resolvedIdentity = null;
   }
 
-  _buildHeaders(identity = null, { includeIsolation = false } = {}) {
+  _buildHeaders(identity = null, { includeIsolation = false, includeAuth = true } = {}) {
     const headers = {
       "Content-Type": "application/json",
       "x-tdai-service-id": this.config.serviceId || "default",
     };
-    if (this.config.bearerToken) {
-      headers["Authorization"] = `Bearer ${this.config.bearerToken}`;
-    }
-    if (this.config.userKey) {
-      headers["x-tdai-user-key"] = this.config.userKey;
+    if (includeAuth) {
+      if (this.config.bearerToken) {
+        headers["Authorization"] = `Bearer ${this.config.bearerToken}`;
+      }
+      if (this.config.userKey) {
+        headers["x-tdai-user-key"] = this.config.userKey;
+      }
     }
     if (includeIsolation && identity) {
       if (identity.teamId) headers["x-tdai-team-id"] = identity.teamId;
@@ -74,17 +83,29 @@ export class MemoryCoreClient {
     return headers;
   }
 
-  async _request(method, endpoint, body = undefined, { identity = null, includeIsolation = false, timeoutMs } = {}) {
+  async _request(
+    method,
+    endpoint,
+    body = undefined,
+    { identity = null, includeIsolation = false, includeAuth = true, timeoutMs } = {},
+  ) {
     const url = `${this.config.memoryCoreUrl}${endpoint}`;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs ?? this.timeoutMs);
     try {
       const resp = await this.fetch(url, {
         method,
-        headers: this._buildHeaders(identity, { includeIsolation }),
+        headers: this._buildHeaders(identity, { includeIsolation, includeAuth }),
         body: body !== undefined ? JSON.stringify(body) : undefined,
+        redirect: "manual",
         signal: controller.signal,
       });
+
+      if (resp.status >= 300 && resp.status < 400) {
+        const err = new Error(`MemoryCore ${endpoint} refused HTTP redirect (${resp.status})`);
+        err.status = resp.status;
+        throw err;
+      }
 
       const text = await resp.text();
       let json = null;
@@ -92,7 +113,10 @@ export class MemoryCoreClient {
         try {
           json = JSON.parse(text);
         } catch {
-          throw new Error(`MemoryCore ${endpoint} returned non-JSON (HTTP ${resp.status})`);
+          const err = new Error(`MemoryCore ${endpoint} returned non-JSON (HTTP ${resp.status})`);
+          err.status = resp.status;
+          err.nonJson = true;
+          throw err;
         }
       }
 
@@ -118,7 +142,7 @@ export class MemoryCoreClient {
   }
 
   async health() {
-    return this._request("GET", "/health");
+    return this._request("GET", "/health", undefined, { includeAuth: false });
   }
 
   async verifyUserKey(userKey = this.config.userKey) {
@@ -266,6 +290,16 @@ export class MemoryCoreClient {
       this._isoBody(id, { session_id: sessionId, messages }),
       { identity: id, includeIsolation: true },
     );
+  }
+
+  async queryConversations({ sessionId, limit = 100, offset = 0, timeStart, timeEnd, identity } = {}) {
+    const id = identity ?? (await this.resolveIdentity());
+    this._requireIdentity(id);
+    const body = this._isoBody(id, { limit, offset });
+    if (sessionId) body.session_id = sessionId;
+    if (timeStart) body.time_start = timeStart;
+    if (timeEnd) body.time_end = timeEnd;
+    return this._request("POST", "/v3/conversation/query", body, { identity: id, includeIsolation: true });
   }
 
   async searchConversations({ query, limit = 5, sessionId, identity }) {

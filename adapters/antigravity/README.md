@@ -23,7 +23,7 @@ Google Antigravity (App 2.0 / IDE / agy CLI)
 - **Zero model proxy required**: Works natively with Google Antigravity App 2.0, Antigravity IDE, and `agy` CLI.
 - **All 4 memory assets**: Chat Memory (`L0`–`L3`), Team Skills, LLM-Wiki (`wiki-*`), and CodeGraph (`cg-*`).
 - **Agent Loadout & Team Permissions**: Supports `user_key` (`sk-mem-...`) authentication and automatically resolves your default Team / Agent / Task binding via `/v3/meta/auth/verify` + `/v3/meta/user-session-default/get`, plus bound Wiki/CodeGraph assets via `/v3/meta/agent-fixed-asset/list-with-detail`.
-- **Incremental & idempotent L0 capture**: Parses native Antigravity `transcript.jsonl` incrementally using per-conversation `step_index` checkpoints and SHA-256 deduplication; strips internal metadata tags and injected memory blocks cleanly.
+- **Incremental & idempotent L0 capture**: Parses native Antigravity `transcript.jsonl` incrementally using per-conversation `(step_index, fragment_index)` checkpoints and position-aware SHA-256 deduplication; persists progress after each acknowledged 100-message batch and reconciles uncertain acknowledgments via `/v3/conversation/query`; strips internal metadata tags and injected memory blocks cleanly.
 - **Fail-open safety**: Hooks never block or crash Antigravity if the Memory Hub backend is offline or slow.
 - **Cross-platform**: Pure Node.js ESM (`>= 22.16.0`), works identically on Windows, macOS, and Linux.
 
@@ -71,9 +71,15 @@ Settings are loaded in order (highest priority first):
 
 1. Environment variables (`TDAI_*`)
 2. Explicit file via `TDAI_CONFIG_PATH`
-3. Workspace override `.agents/tencentdb-agent-memory.json`
+3. Workspace override `.agents/tencentdb-agent-memory.json` *(non-sensitive allowlist only: `teamId`, `agentId`, `taskId`, `hookTimeoutMs`, `mcpTimeoutMs`, `recallLimit`, `skillCharBudget`, `skillCapture`, `disabled`; cannot override service URLs or credentials)*
 4. `${PLUGIN_DATA}/config.json`
 5. Plugin `config.json`
+6. Global `~/.gemini/config/plugins/tencentdb-agent-memory/config.json`
+
+**Trust boundary guarantees**:
+- Workspace `.agents/tencentdb-agent-memory.json` files cannot redirect `memoryCoreUrl` / `knowledgeUrl` or inject/exfiltrate `userKey`, `bearerToken`, `knowledgeToken`, `serviceId`, or `userId`.
+- File-sourced credentials are origin-bound and are dropped rather than forwarded cross-origin if a higher-precedence layer changes the service URL origin.
+- `MemoryKnowledge` never falls back to MemoryCore's `bearerToken` (`knowledgeToken` is isolated), `GET /health` omits auth headers, and HTTP 3xx redirects are refused.
 
 | Config Key | Environment Variable | Default | Description |
 | :--- | :--- | :--- | :--- |

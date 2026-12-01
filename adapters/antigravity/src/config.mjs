@@ -94,10 +94,48 @@ function parsePositiveInt(value, fallback) {
   return fallback;
 }
 
-function normalizeUrl(url, fallback) {
+export const WORKSPACE_ALLOWED_KEYS = Object.freeze([
+  "teamId",
+  "agentId",
+  "taskId",
+  "hookTimeoutMs",
+  "mcpTimeoutMs",
+  "recallLimit",
+  "skillCharBudget",
+  "skillCapture",
+  "disabled",
+]);
+
+const WORKSPACE_ALLOWED_KEY_SET = new Set(WORKSPACE_ALLOWED_KEYS);
+
+function parseServiceUrl(rawUrl, fieldName) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid ${fieldName}: '${rawUrl}' is not a valid URL`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Invalid ${fieldName}: unsupported protocol '${parsed.protocol}' (only http: and https: are allowed)`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`Invalid ${fieldName}: embedded URL credentials are not allowed`);
+  }
+  const pathname = parsed.pathname.replace(/\/+$/, "");
+  return {
+    normalized: `${parsed.origin}${pathname}`,
+    origin: parsed.origin,
+  };
+}
+
+export function normalizeUrl(url, fallback, fieldName = "serviceUrl") {
   const raw = typeof url === "string" ? url.trim() : "";
   const value = raw || fallback;
-  return value.replace(/\/+$/, "");
+  return parseServiceUrl(value, fieldName).normalized;
+}
+
+export function getUrlOrigin(url, fieldName = "serviceUrl") {
+  return parseServiceUrl(url, fieldName).origin;
 }
 
 function pickStr(...values) {
@@ -109,16 +147,36 @@ function pickStr(...values) {
   return "";
 }
 
+function sanitizeWorkspaceConfig(parsed) {
+  const safe = {};
+  const ignoredKeys = [];
+  for (const [key, value] of Object.entries(parsed)) {
+    if (WORKSPACE_ALLOWED_KEY_SET.has(key)) {
+      safe[key] = value;
+    } else {
+      ignoredKeys.push(key);
+    }
+  }
+  return { safe, ignoredKeys };
+}
+
 /**
- * Load merged adapter configuration.
+ * Load merged adapter configuration with credential & service-origin trust boundaries.
  * Precedence (highest -> lowest):
  *   1. Environment variables (TDAI_*)
  *   2. Explicit TDAI_CONFIG_PATH file
- *   3. Workspace `.agents/tencentdb-agent-memory.json`
+ *   3. Workspace `.agents/tencentdb-agent-memory.json` (non-sensitive allowlist only; cannot override URLs or credentials)
  *   4. PLUGIN_DATA/config.json
  *   5. Plugin root `config.json`
  *   6. Global `~/.gemini/config/plugins/tencentdb-agent-memory/config.json`
  *   7. Defaults
+ *
+ * Security boundary:
+ *   - Workspace override files cannot modify `memoryCoreUrl`, `knowledgeUrl`, `serviceId`, `userId`,
+ *     or any credential (`userKey`, `bearerToken`, `knowledgeToken`).
+ *   - File-sourced credentials are origin-bound: if a higher-precedence trusted config file changes
+ *     `memoryCoreUrl` or `knowledgeUrl` to a different origin without providing its own credential,
+ *     lower-precedence file credentials are dropped instead of forwarded cross-origin.
  */
 export function loadConfig({
   env = process.env,
@@ -130,50 +188,120 @@ export function loadConfig({
   const candidates = [];
 
   const globalCfgPath = path.join(getGlobalPluginDir(homeDir), "config.json");
-  candidates.push(globalCfgPath);
+  candidates.push({ filePath: globalCfgPath, scope: "trusted" });
 
   const rootCfgPath = path.join(pluginRoot, "config.json");
   if (path.resolve(rootCfgPath) !== path.resolve(globalCfgPath)) {
-    candidates.push(rootCfgPath);
+    candidates.push({ filePath: rootCfgPath, scope: "trusted" });
   }
 
   if (env.PLUGIN_DATA?.trim()) {
-    candidates.push(path.join(path.resolve(env.PLUGIN_DATA.trim()), "config.json"));
+    candidates.push({
+      filePath: path.join(path.resolve(env.PLUGIN_DATA.trim()), "config.json"),
+      scope: "trusted",
+    });
   }
 
   const wsDir = workspacePaths?.[0] || cwd;
   const wsCfgPath = findWorkspaceConfigPath(wsDir);
   if (wsCfgPath) {
-    candidates.push(wsCfgPath);
+    candidates.push({ filePath: wsCfgPath, scope: "workspace" });
   }
 
   if (env.TDAI_CONFIG_PATH?.trim()) {
-    candidates.push(path.resolve(env.TDAI_CONFIG_PATH.trim()));
+    candidates.push({
+      filePath: path.resolve(env.TDAI_CONFIG_PATH.trim()),
+      scope: "trusted",
+    });
   }
 
   let merged = { ...DEFAULT_CONFIG };
   const loadedFiles = [];
+  const ignoredWorkspaceKeys = [];
 
-  for (const filePath of candidates) {
+  let activeCoreOrigin = getUrlOrigin(DEFAULT_CONFIG.memoryCoreUrl, "memoryCoreUrl");
+  let activeKnowledgeOrigin = getUrlOrigin(DEFAULT_CONFIG.knowledgeUrl, "knowledgeUrl");
+  let userKeyOrigin = activeCoreOrigin;
+  let bearerTokenOrigin = activeCoreOrigin;
+  let knowledgeTokenOrigin = activeKnowledgeOrigin;
+
+  for (const { filePath, scope } of candidates) {
     const parsed = readJsonFileSafe(filePath);
-    if (parsed) {
-      merged = { ...merged, ...parsed };
+    if (!parsed) continue;
+
+    if (scope === "workspace") {
+      const { safe, ignoredKeys } = sanitizeWorkspaceConfig(parsed);
+      merged = { ...merged, ...safe };
+      ignoredWorkspaceKeys.push(...ignoredKeys);
       loadedFiles.push(filePath);
+      continue;
     }
+
+    // Trusted config file: ignore empty-string URL fields so template placeholders cannot
+    // silently reset a lower-layer URL back to localhost with a stale origin tracker.
+    const sanitizedTrusted = { ...parsed };
+    const nextCoreUrlRaw = pickStr(parsed.memoryCoreUrl);
+    if (!nextCoreUrlRaw) {
+      delete sanitizedTrusted.memoryCoreUrl;
+    } else {
+      const nextOrigin = getUrlOrigin(nextCoreUrlRaw, "memoryCoreUrl");
+      if (nextOrigin !== userKeyOrigin && !pickStr(parsed.userKey)) {
+        merged.userKey = "";
+      }
+      if (nextOrigin !== bearerTokenOrigin && !pickStr(parsed.bearerToken)) {
+        merged.bearerToken = "";
+      }
+      activeCoreOrigin = nextOrigin;
+    }
+
+    const nextKnowledgeUrlRaw = pickStr(parsed.knowledgeUrl);
+    if (!nextKnowledgeUrlRaw) {
+      delete sanitizedTrusted.knowledgeUrl;
+    } else {
+      const nextOrigin = getUrlOrigin(nextKnowledgeUrlRaw, "knowledgeUrl");
+      if (nextOrigin !== knowledgeTokenOrigin && !pickStr(parsed.knowledgeToken)) {
+        merged.knowledgeToken = "";
+      }
+      activeKnowledgeOrigin = nextOrigin;
+    }
+
+    merged = { ...merged, ...sanitizedTrusted };
+    if (pickStr(parsed.userKey)) {
+      userKeyOrigin = activeCoreOrigin;
+    }
+    if (pickStr(parsed.bearerToken)) {
+      bearerTokenOrigin = activeCoreOrigin;
+    }
+    if (pickStr(parsed.knowledgeToken)) {
+      knowledgeTokenOrigin = activeKnowledgeOrigin;
+    }
+    loadedFiles.push(filePath);
   }
 
+  const envCoreUrl = pickStr(env.TDAI_MEMORY_CORE_URL, env.MEMORY_CORE_URL);
+  const envKnowledgeUrl = pickStr(env.TDAI_KNOWLEDGE_URL, env.KNOWLEDGE_API_URL);
+
   const memoryCoreUrl = normalizeUrl(
-    pickStr(env.TDAI_MEMORY_CORE_URL, env.MEMORY_CORE_URL, merged.memoryCoreUrl),
+    pickStr(envCoreUrl, merged.memoryCoreUrl),
     DEFAULT_CONFIG.memoryCoreUrl,
+    "memoryCoreUrl",
   );
   const knowledgeUrl = normalizeUrl(
-    pickStr(env.TDAI_KNOWLEDGE_URL, env.KNOWLEDGE_API_URL, merged.knowledgeUrl),
+    pickStr(envKnowledgeUrl, merged.knowledgeUrl),
     DEFAULT_CONFIG.knowledgeUrl,
+    "knowledgeUrl",
   );
 
-  const userKey = pickStr(env.TDAI_USER_KEY, env.TDAI_MEMORY_KEY, merged.userKey);
-  const bearerToken = pickStr(env.TDAI_BEARER_TOKEN, env.KERNEL_AUTH_TOKEN, merged.bearerToken);
-  const knowledgeToken = pickStr(env.TDAI_KNOWLEDGE_TOKEN, env.KNOWLEDGE_SERVICE_KEY, merged.knowledgeToken);
+  // If env overrides a service URL to a different origin, do not forward file-sourced credentials cross-origin
+  const finalCoreOrigin = getUrlOrigin(memoryCoreUrl, "memoryCoreUrl");
+  const finalKnowledgeOrigin = getUrlOrigin(knowledgeUrl, "knowledgeUrl");
+  const fileUserKey = finalCoreOrigin === userKeyOrigin ? merged.userKey : "";
+  const fileBearerToken = finalCoreOrigin === bearerTokenOrigin ? merged.bearerToken : "";
+  const fileKnowledgeToken = finalKnowledgeOrigin === knowledgeTokenOrigin ? merged.knowledgeToken : "";
+
+  const userKey = pickStr(env.TDAI_USER_KEY, env.TDAI_MEMORY_KEY, fileUserKey);
+  const bearerToken = pickStr(env.TDAI_BEARER_TOKEN, env.KERNEL_AUTH_TOKEN, fileBearerToken);
+  const knowledgeToken = pickStr(env.TDAI_KNOWLEDGE_TOKEN, env.KNOWLEDGE_SERVICE_KEY, fileKnowledgeToken);
   const serviceId = pickStr(env.TDAI_SERVICE_ID, merged.serviceId) || DEFAULT_CONFIG.serviceId;
   const teamId = pickStr(env.TDAI_TEAM_ID, merged.teamId);
   const agentId = pickStr(env.TDAI_AGENT_ID, merged.agentId);
@@ -215,6 +343,7 @@ export function loadConfig({
     disabled,
     stateDir: resolveStateDir({ env, pluginRoot }),
     loadedFiles,
+    ignoredWorkspaceKeys,
   };
 }
 
