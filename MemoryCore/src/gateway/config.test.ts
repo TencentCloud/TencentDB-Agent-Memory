@@ -33,6 +33,32 @@ describe("loadGatewayConfig", () => {
     );
   });
 
+  it("fails fast when an explicitly configured path cannot be read", () => {
+    const configPath = path.join(tempDir, "tdai-gateway.yaml");
+    process.env.TDAI_GATEWAY_CONFIG = configPath;
+    vi.spyOn(fs, "readFileSync").mockImplementation(() => {
+      throw Object.assign(new Error("ELOOP: too many symbolic links encountered"), { code: "ELOOP" });
+    });
+
+    expect(() => loadGatewayConfig()).toThrow(
+      `[tdai-gateway] failed to load config ${configPath} (ELOOP)`,
+    );
+  });
+
+  it("falls back when an explicitly configured path is missing", () => {
+    process.chdir(tempDir);
+    fs.writeFileSync(path.join(tempDir, "tdai-gateway.yaml"), "server:\n  port: 9123\n");
+    process.env.TDAI_GATEWAY_CONFIG = path.join(tempDir, "missing.yaml");
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+
+    const config = loadGatewayConfig();
+
+    expect(config.server.port).toBe(9123);
+    expect(stderr).toHaveBeenCalledWith(
+      expect.stringContaining("does not exist; falling back"),
+    );
+  });
+
   it("warns and falls back when an auto-discovered file is malformed", () => {
     process.chdir(tempDir);
     fs.writeFileSync(path.join(tempDir, "tdai-gateway.yaml"), "server: [");
