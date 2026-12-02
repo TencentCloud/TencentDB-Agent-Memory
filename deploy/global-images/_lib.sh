@@ -162,6 +162,66 @@ if [[ ! -x "$CURL" ]]; then
   fi
 fi
 
+# is_valid_ipv4_literal <value>
+is_valid_ipv4_literal() {
+  local value="$1" octet
+  local -a octets=()
+
+  [[ "$value" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+  IFS=. read -r -a octets <<< "$value"
+  for octet in "${octets[@]}"; do
+    (( 10#$octet <= 255 )) || return 1
+  done
+}
+
+# is_valid_ipv6_literal <value>
+#   Accepts a bare IPv6 literal without brackets. Supports one "::"
+#   compression and an optional trailing embedded IPv4 address.
+is_valid_ipv6_literal() {
+  local ip="$1" left="" right="" part
+  local compressed=0 groups=0 i
+  local -a left_parts=() right_parts=() parts=()
+
+  [[ -n "$ip" && "$ip" != *"%"* ]] || return 1
+
+  if [[ "$ip" == *"::"* ]]; then
+    [[ "${ip#*::}" != *"::"* ]] || return 1
+    compressed=1
+    left="${ip%%::*}"
+    right="${ip#*::}"
+
+    if [[ -n "$left" ]]; then
+      [[ "$left" != :* && "$left" != *: ]] || return 1
+      IFS=: read -r -a left_parts <<< "$left"
+    fi
+    if [[ -n "$right" ]]; then
+      [[ "$right" != :* && "$right" != *: ]] || return 1
+      IFS=: read -r -a right_parts <<< "$right"
+    fi
+    if (( ${#left_parts[@]} > 0 )); then parts+=("${left_parts[@]}"); fi
+    if (( ${#right_parts[@]} > 0 )); then parts+=("${right_parts[@]}"); fi
+  else
+    IFS=: read -r -a parts <<< "$ip"
+  fi
+
+  for ((i = 0; i < ${#parts[@]}; i++)); do
+    part="${parts[$i]}"
+    if [[ "$part" =~ ^[0-9A-Fa-f]{1,4}$ ]]; then
+      ((groups += 1))
+    elif (( i == ${#parts[@]} - 1 )) && is_valid_ipv4_literal "$part"; then
+      ((groups += 2))
+    else
+      return 1
+    fi
+  done
+
+  if (( compressed )); then
+    (( groups < 8 ))
+  else
+    (( groups == 8 ))
+  fi
+}
+
 # is_valid_http_url <url>
 #   校验 Panel 展示用 base URL。允许 http/https、主机和可选路径，拒绝空主机。
 is_valid_http_url() {
@@ -171,7 +231,8 @@ is_valid_http_url() {
   authority="${BASH_REMATCH[1]}"
   [[ -n "$authority" ]] || return 1
 
-  if [[ "$authority" =~ ^\[([0-9A-Fa-f:.]+)\](:([0-9]{1,5}))?$ ]]; then
+  if [[ "$authority" =~ ^\[([^]]+)\](:([0-9]{1,5}))?$ ]]; then
+    is_valid_ipv6_literal "${BASH_REMATCH[1]}" || return 1
     port="${BASH_REMATCH[3]:-}"
   elif [[ "$authority" =~ ^([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?)(:([0-9]{1,5}))?$ ]]; then
     port="${BASH_REMATCH[4]:-}"

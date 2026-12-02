@@ -55,13 +55,31 @@ pass "required portability helpers are available"
 
 is_valid_http_url "http://localhost:8096" || fail "localhost URL should be valid"
 is_valid_http_url "http://127.0.0.1:8096" || fail "IPv4 URL should be valid"
+is_valid_http_url "http://[::]:8096" || fail "unspecified IPv6 URL should be valid"
 is_valid_http_url "http://[::1]:8096" || fail "bracketed IPv6 URL should be valid"
+is_valid_http_url "http://[1:2:3:4:5:6:7:8]:8096" || fail "full IPv6 URL should be valid"
+is_valid_http_url "http://[::ffff:192.0.2.1]:8096" || fail "IPv6 with embedded IPv4 should be valid"
 is_valid_http_url "https://memory.example.com/proxy" || fail "HTTPS base URL should be valid"
 if is_valid_http_url "http://"; then
   fail "URL without a host should be rejected"
 fi
 if is_valid_http_url "http://:8096"; then
   fail "URL with an empty hostname and port should be rejected"
+fi
+if is_valid_http_url "http://[:::]:8096"; then
+  fail "malformed IPv6 URL should be rejected"
+fi
+if is_valid_http_url "http://[1:2:3:4:5:6:7:8:9]:8096"; then
+  fail "IPv6 URL with too many groups should be rejected"
+fi
+if is_valid_http_url "http://[1::2::3]:8096"; then
+  fail "IPv6 URL with multiple compression markers should be rejected"
+fi
+if is_valid_http_url "http://[1:2:3:4:5:6:7]:8096"; then
+  fail "uncompressed IPv6 URL with fewer than 8 groups should be rejected"
+fi
+if is_valid_http_url "http://[:1:2:3:4:5:6:7:8]:8096"; then
+  fail "IPv6 URL with an empty leading group should be rejected"
 fi
 if is_valid_http_url "ftp://memory.example.com"; then
   fail "non-HTTP URL should be rejected"
