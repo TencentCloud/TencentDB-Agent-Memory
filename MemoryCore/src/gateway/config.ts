@@ -589,25 +589,26 @@ export function loadGatewayConfig(overrides?: GatewayConfigOverrides): GatewayCo
   let fileConfig: Record<string, unknown> = {};
 
   // Try to load config file
-  const configPath = resolveConfigPath();
-  if (configPath) {
+  const resolvedConfigPath = resolveConfigPath();
+  if (resolvedConfigPath) {
+    const { path: configPath, explicit } = resolvedConfigPath;
     try {
       const raw = fs.readFileSync(configPath, "utf-8");
-      if (configPath.endsWith(".json")) {
-        fileConfig = JSON.parse(raw);
-      } else {
-      // Full YAML support (arbitrary nesting, anchors, lists, multi-line).
-        // We still postprocess ${VAR} env-var interpolation on string leaves
-        // below so existing configs that relied on the previous simple parser
-        // keep working.
-        const parsed = YAML.parse(raw);
-        fileConfig = (parsed && typeof parsed === "object" && !Array.isArray(parsed))
-          ? parsed as Record<string, unknown>
-          : {};
+      const parsed = configPath.endsWith(".json") ? JSON.parse(raw) : YAML.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("config root must be a YAML/JSON object");
       }
-      fileConfig = expandEnvVars(fileConfig) as Record<string, unknown>;
-    } catch {
-      // Config file is optional — malformed files fall back to env-only config.
+      // Full YAML support (arbitrary nesting, anchors, lists, multi-line).
+      // We still postprocess ${VAR} env-var interpolation on string leaves
+      // below so existing configs that relied on the previous simple parser
+      // keep working.
+      fileConfig = expandEnvVars(parsed) as Record<string, unknown>;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      const message = `[tdai-gateway] failed to load config ${configPath}: ${detail}`;
+      if (explicit) throw new Error(message, { cause: err });
+      process.stderr.write(`${message}; falling back to environment variables.\n`);
+      fileConfig = {};
     }
   }
 
@@ -1056,22 +1057,33 @@ export function loadGatewayConfig(overrides?: GatewayConfigOverrides): GatewayCo
 // Helpers
 // ============================
 
-function resolveConfigPath(): string | null {
+interface ResolvedConfigPath {
+  path: string;
+  explicit: boolean;
+}
+
+function resolveConfigPath(): ResolvedConfigPath | null {
   // 1. Explicit env var
   const explicit = getEnv("TDAI_GATEWAY_CONFIG")?.trim();
-  if (explicit && fs.existsSync(explicit)) return explicit;
+  if (explicit) {
+    if (fs.existsSync(explicit)) return { path: explicit, explicit: true };
+    process.stderr.write(
+      `[tdai-gateway] WARNING: TDAI_GATEWAY_CONFIG=${explicit} does not exist; ` +
+      "falling back to automatic discovery and environment variables.\n",
+    );
+  }
 
   // 2. CWD
   for (const name of ["tdai-gateway.yaml", "tdai-gateway.json"]) {
     const p = path.join(process.cwd(), name);
-    if (fs.existsSync(p)) return p;
+    if (fs.existsSync(p)) return { path: p, explicit: false };
   }
 
   // 3. Default data dir
   const dataDir = resolveDefaultDataDir();
   for (const name of ["tdai-gateway.yaml", "tdai-gateway.json"]) {
     const p = path.join(dataDir, name);
-    if (fs.existsSync(p)) return p;
+    if (fs.existsSync(p)) return { path: p, explicit: false };
   }
 
   return null;
