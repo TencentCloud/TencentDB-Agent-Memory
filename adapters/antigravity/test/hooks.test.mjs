@@ -926,6 +926,111 @@ describe("lifecycle hooks (SessionStart / PreInvocation / Stop)", () => {
     assert.equal(cpAfterRecovery.persistedCount, 101);
   });
 
+  it("does not falsely match record #99 on oldest-first page 0 when record #101 is unrelated and batch 2 repeated #99", async () => {
+    const stateDir = path.join(tmpDir, "state-oldest-page0-false-match");
+    const txPath = path.join(tmpDir, "conv-of-repeat.jsonl");
+    const lines = [];
+    for (let i = 0; i < 101; i++) {
+      // Both step 99 (last item of batch 1) and step 100 (batch 2) have the exact same text "ok"
+      const content = i === 99 || i === 100 ? "ok" : `of-msg-${i}`;
+      lines.push(
+        JSON.stringify({
+          step_index: i,
+          role: "user",
+          content,
+          timestamp: new Date(Date.parse("2026-12-02T08:00:00Z") + i * 1000).toISOString(),
+        }),
+      );
+    }
+    fs.writeFileSync(txPath, `${lines.join("\n")}\n`, "utf8");
+
+    const stored = [];
+    let addCalls = 0;
+    const queryOffsets = [];
+    const fakeCore = {
+      async resolveIdentity() {
+        return { teamId: "team-alpha", agentId: "agt-dev", userId: "usr-alice", taskId: "default" };
+      },
+      async addConversation({ messages }) {
+        addCalls += 1;
+        if (addCalls === 2) {
+          // Batch 2 ("ok") fails BEFORE commit, while an unrelated manual MCP note increments server total to 101
+          stored.push({
+            id: "mcp-101",
+            role: "user",
+            content: "unrelated manual note",
+            timestamp: "2026-12-02T08:10:00Z",
+          });
+          const err = new Error("aborted");
+          err.name = "AbortError";
+          throw err;
+        }
+        stored.push(...messages.map((m, idx) => ({ ...m, id: `rec-${stored.length + idx}` })));
+        return { total_count: messages.length };
+      },
+      async queryConversations({ limit = 100, offset = 0 }) {
+        queryOffsets.push(offset);
+        return { messages: stored.slice(offset, offset + limit), total: stored.length };
+      },
+    };
+
+    const config = loadConfig({ env: { TDAI_STATE_DIR: stateDir }, pluginRoot: tmpDir, homeDir: tmpDir });
+
+    // Run 1: batch 1 (0..99, with #99="ok") commits; batch 2 (#100="ok") times out uncommitted while MCP adds #101
+    await assert.rejects(
+      () => handleStop({ conversationId: "conv-of-repeat", transcriptPath: txPath }, { config, coreClient: fakeCore }),
+      /aborted/,
+    );
+    assert.equal(stored.length, 101);
+
+    // Run 2: MUST read tail page (offset=1) to see "unrelated manual note" instead of falsely matching #99="ok" on page 0,
+    // and therefore MUST retry and persist step 100 ("ok")!
+    await handleStop({ conversationId: "conv-of-repeat", transcriptPath: txPath }, { config, coreClient: fakeCore });
+    assert.deepEqual(queryOffsets, [0, 1]);
+    assert.equal(addCalls, 3);
+    assert.equal(stored.length, 102);
+    assert.equal(stored[101].content, "ok");
+  });
+
+  it("preserves uncertainBatch when query returns an empty page despite positive server total", async () => {
+    const stateDir = path.join(tmpDir, "state-empty-positive-total");
+    const txPath = path.join(tmpDir, "conv-empty-total.jsonl");
+    fs.writeFileSync(
+      txPath,
+      `${JSON.stringify({ step_index: 0, role: "user", content: "hello", timestamp: "2026-12-02T09:00:00Z" })}\n`,
+      "utf8",
+    );
+
+    let addCalls = 0;
+    const fakeCore = {
+      async resolveIdentity() {
+        return { teamId: "team-alpha", agentId: "agt-dev", userId: "usr-alice", taskId: "default" };
+      },
+      async addConversation() {
+        addCalls += 1;
+        const err = new Error("aborted");
+        err.name = "AbortError";
+        throw err;
+      },
+      async queryConversations() {
+        return { messages: [], total: 1 };
+      },
+    };
+
+    const config = loadConfig({ env: { TDAI_STATE_DIR: stateDir }, pluginRoot: tmpDir, homeDir: tmpDir });
+
+    await assert.rejects(
+      () => handleStop({ conversationId: "conv-et", transcriptPath: txPath }, { config, coreClient: fakeCore }),
+      /aborted/,
+    );
+    await assert.rejects(
+      () => handleStop({ conversationId: "conv-et", transcriptPath: txPath }, { config, coreClient: fakeCore }),
+      /empty page despite positive total/,
+    );
+    assert.equal(addCalls, 1);
+    assert.ok(new CheckpointStore(stateDir).get("conv-et").uncertainBatch);
+  });
+
   it("classifies definite vs uncertain write errors accurately", () => {
     assert.equal(isUncertainWriteError({ status: 400 }), null);
     assert.equal(isUncertainWriteError({ status: 429 }), null);

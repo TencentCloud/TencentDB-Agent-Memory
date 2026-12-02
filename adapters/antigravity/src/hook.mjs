@@ -68,20 +68,28 @@ function prefixMatchesMessages(prefixItems, serverMessages) {
   return true;
 }
 
+function detectPageOrder(messages) {
+  if (!Array.isArray(messages) || messages.length < 2) return "unknown";
+  const firstTs = messages[0]?.timestamp ? Date.parse(messages[0].timestamp) : Number.NaN;
+  const lastTs = messages[messages.length - 1]?.timestamp
+    ? Date.parse(messages[messages.length - 1].timestamp)
+    : Number.NaN;
+  if (Number.isFinite(firstTs) && Number.isFinite(lastTs)) {
+    if (firstTs > lastTs) return "newest-first";
+    if (firstTs < lastTs) return "oldest-first";
+  }
+  return "unknown";
+}
+
 function selectNewestDeltaWindows(serverMessages, delta) {
   if (serverMessages.length <= delta) {
     return [serverMessages];
   }
   const head = serverMessages.slice(0, delta);
   const tail = serverMessages.slice(-delta);
-  const firstTs = serverMessages[0]?.timestamp ? Date.parse(serverMessages[0].timestamp) : Number.NaN;
-  const lastTs = serverMessages[serverMessages.length - 1]?.timestamp
-    ? Date.parse(serverMessages[serverMessages.length - 1].timestamp)
-    : Number.NaN;
-  if (Number.isFinite(firstTs) && Number.isFinite(lastTs)) {
-    if (firstTs > lastTs) return [head]; // newest-first (standard MemoryCore)
-    if (firstTs < lastTs) return [tail]; // oldest-first
-  }
+  const order = detectPageOrder(serverMessages);
+  if (order === "newest-first") return [head];
+  if (order === "oldest-first") return [tail];
   return [head, tail];
 }
 
@@ -154,39 +162,95 @@ async function reconcileUncertainBatch({ core, store, conversationId, cp, identi
 
   const firstPage = Array.isArray(res?.messages) ? res.messages : [];
   const serverTotal = typeof res?.total === "number" ? res.total : undefined;
-  let mergedMessages = firstPage;
-  let committedCount = countCommittedPrefixFromQuery(ub, mergedMessages, serverTotal);
+
+  if (typeof serverTotal === "number" && serverTotal > 0 && firstPage.length === 0) {
+    throw new Error("MemoryCore /v3/conversation/query returned empty page despite positive total");
+  }
 
   const expectedMaxDelta =
     typeof ub.priorPersistedCount === "number" && typeof serverTotal === "number"
       ? Math.min(Math.max(0, serverTotal - ub.priorPersistedCount), ub.items.length)
       : ub.items.length;
 
-  // Fetch tail page only when total exceeds page 0 AND page 0 didn't already confirm
-  // the full expected delta (covers oldest-first backends without extra roundtrips on newest-first).
-  // Propagate any failure on this required tail read so `uncertainBatch` stays intact and
-  // replay is deferred until reconciliation succeeds.
-  if (committedCount < expectedMaxDelta && typeof serverTotal === "number" && serverTotal > firstPage.length) {
-    const pageSize = firstPage.length > 0 ? Math.min(L0_BATCH_SIZE, firstPage.length) : L0_BATCH_SIZE;
-    const tailOffset = Math.max(0, serverTotal - pageSize);
-    if (tailOffset > 0) {
-      const tailRes = await core.queryConversations({
-        sessionId: conversationId,
-        limit: pageSize,
-        offset: tailOffset,
-        identity,
-      });
-      const tailPage = Array.isArray(tailRes?.messages) ? tailRes.messages : [];
-      const seenIds = new Set(firstPage.map((m) => m?.id).filter(Boolean));
-      mergedMessages = [...firstPage];
-      for (const m of tailPage) {
-        if (m?.id && seenIds.has(m.id)) continue;
-        if (m?.id) seenIds.add(m.id);
-        mergedMessages.push(m);
+  let candidateMessages = firstPage;
+
+  // When serverTotal exceeds page 0 and expectedMaxDelta > 0, ensure candidateMessages
+  // actually covers the newest `expectedMaxDelta` records before evaluating commit status.
+  // Propagate any error on required follow-up reads so `uncertainBatch` stays intact.
+  if (expectedMaxDelta > 0 && typeof serverTotal === "number" && serverTotal > firstPage.length) {
+    const pageOrder = detectPageOrder(firstPage);
+    const pageSize = Math.min(L0_BATCH_SIZE, firstPage.length);
+
+    if (pageOrder === "newest-first") {
+      // Page 0 already holds the newest records; only paginate forward if the server capped limit < expectedMaxDelta
+      if (firstPage.length < expectedMaxDelta) {
+        const collected = [...firstPage];
+        const seenIds = new Set(firstPage.map((m) => m?.id).filter(Boolean));
+        let offset = firstPage.length;
+        while (collected.length < expectedMaxDelta && offset < serverTotal) {
+          const nextRes = await core.queryConversations({
+            sessionId: conversationId,
+            limit: pageSize,
+            offset,
+            identity,
+          });
+          const nextPage = Array.isArray(nextRes?.messages) ? nextRes.messages : [];
+          if (nextPage.length === 0) {
+            throw new Error("MemoryCore /v3/conversation/query returned empty reconciliation page");
+          }
+          for (const m of nextPage) {
+            if (m?.id && seenIds.has(m.id)) continue;
+            if (m?.id) seenIds.add(m.id);
+            collected.push(m);
+          }
+          offset += nextPage.length;
+        }
+        candidateMessages = collected;
       }
-      committedCount = countCommittedPrefixFromQuery(ub, mergedMessages, serverTotal);
+    } else {
+      // Oldest-first or unknown order: page 0 does NOT guarantee coverage of the newest records.
+      // Fetch the tail window up to serverTotal (never evaluate stale page 0 alone for oldest-first).
+      const tailSpan = Math.max(pageSize, expectedMaxDelta);
+      let offset = Math.max(0, serverTotal - tailSpan);
+      const tailCollected = [];
+      const seenTailIds = new Set();
+      while (offset < serverTotal) {
+        const tailRes = await core.queryConversations({
+          sessionId: conversationId,
+          limit: pageSize,
+          offset,
+          identity,
+        });
+        const tailPage = Array.isArray(tailRes?.messages) ? tailRes.messages : [];
+        if (tailPage.length === 0) {
+          throw new Error("MemoryCore /v3/conversation/query returned empty tail reconciliation page");
+        }
+        for (const m of tailPage) {
+          if (m?.id && seenTailIds.has(m.id)) continue;
+          if (m?.id) seenTailIds.add(m.id);
+          tailCollected.push(m);
+        }
+        offset += tailPage.length;
+      }
+
+      if (pageOrder === "oldest-first") {
+        candidateMessages = tailCollected;
+      } else {
+        // Order unknown (equal/missing timestamps): keep both page 0 head and tail window
+        const seenIds = new Set(firstPage.map((m) => m?.id).filter(Boolean));
+        const merged = [...firstPage];
+        for (const m of tailCollected) {
+          if (m?.id && seenIds.has(m.id)) continue;
+          if (m?.id) seenIds.add(m.id);
+          merged.push(m);
+        }
+        candidateMessages = merged;
+      }
     }
   }
+
+  const committedCount =
+    expectedMaxDelta === 0 ? 0 : countCommittedPrefixFromQuery(ub, candidateMessages, serverTotal);
   if (committedCount > 0) {
     const lastCommitted = ub.items[committedCount - 1];
     const committedHashes = ub.items.slice(0, committedCount).map((i) => i.hash);
