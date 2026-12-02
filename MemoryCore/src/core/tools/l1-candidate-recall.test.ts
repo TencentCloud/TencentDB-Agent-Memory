@@ -161,29 +161,24 @@ describe("recallL1Candidates pre-RRF minScore filtering", () => {
     expect(zero.hits.map((h) => h.record_id)).toEqual(["fts-low", "vec-low"]);
   });
 
-  it("filters nativeBm25Search hits and honors skipFtsMinScore", async () => {
+  it("filters nativeBm25Search hits using BM25 score or lexical similarity fallback", async () => {
     const store = makeMockStore({
       capabilities: { nativeBm25Search: true, vectorSearch: false },
-      ftsHits: [makeHit("bm25-good", 0.65), makeHit("bm25-noise", 0.1)],
+      ftsHits: [
+        makeHit("bm25-good", 0.65, "unrelated wording with high bm25"),
+        makeHit("bm25-exact-clamped", 0.000002, "Project Status"),
+        makeHit("bm25-noise", 0.1, "weekend hiking trip"),
+      ],
     });
 
     const filtered = await recallL1Candidates({
-      query: "bm25 query",
+      query: "project status",
       topK: 5,
       vectorStore: store,
       minScore: 0.3,
     });
     expect(filtered.strategy).toBe("fts");
-    expect(filtered.hits.map((h) => h.record_id)).toEqual(["bm25-good"]);
-
-    const skipped = await recallL1Candidates({
-      query: "bm25 query",
-      topK: 5,
-      vectorStore: store,
-      minScore: 0.3,
-      skipFtsMinScore: true,
-    });
-    expect(skipped.hits.map((h) => h.record_id)).toEqual(["bm25-good", "bm25-noise"]);
+    expect(filtered.hits.map((h) => h.record_id)).toEqual(["bm25-good", "bm25-exact-clamped"]);
   });
 
   it("does NOT filter nativeHybridSearch server-side RRF scores", async () => {
@@ -203,34 +198,126 @@ describe("recallL1Candidates pre-RRF minScore filtering", () => {
     expect(result.hits.map((h) => h.record_id)).toEqual(["tcvdb-1", "tcvdb-2"]);
   });
 
-  it("handles exact threshold boundary, NaN scores, and skipFtsMinScore on dual-path", async () => {
+  it("handles exact threshold boundary, NaN scores, and literal exact match at minScore=1.0", async () => {
     const store = makeMockStore({
       vecHits: [makeHit("vec-exact", 0.3), makeHit("vec-nan", Number.NaN)],
-      ftsHits: [makeHit("fts-small-corpus", 0.000004), makeHit("fts-nan", Number.NaN)],
+      ftsHits: [
+        makeHit("fts-literal", 0.000002, "  Boundary   Query "),
+        makeHit("fts-noise", 0.000004, "totally unrelated sentence"),
+        makeHit("fts-nan", Number.NaN, "another unrelated text"),
+      ],
     });
 
-    const normal = await recallL1Candidates({
-      query: "boundary",
+    const at03 = await recallL1Candidates({
+      query: "boundary query",
       topK: 5,
       vectorStore: store,
       embeddingService: makeMockEmbeddingService(),
       minScore: 0.3,
     });
-    expect(normal.hits.map((h) => h.record_id)).toEqual(["vec-exact"]);
-
-    const skipFts = await recallL1Candidates({
-      query: "boundary",
-      topK: 5,
-      vectorStore: store,
-      embeddingService: makeMockEmbeddingService(),
-      minScore: 0.3,
-      skipFtsMinScore: true,
-    });
-    // skipFtsMinScore keeps all FTS hits (including low BM25 score) while still filtering NaN on vector leg
-    expect(skipFts.hits.map((h) => h.record_id)).toEqual(
-      expect.arrayContaining(["vec-exact", "fts-small-corpus", "fts-nan"]),
+    expect(at03.hits.map((h) => h.record_id)).toEqual(
+      expect.arrayContaining(["vec-exact", "fts-literal"]),
     );
-    expect(skipFts.hits.map((h) => h.record_id)).not.toContain("vec-nan");
+    expect(at03.hits.map((h) => h.record_id)).not.toContain("vec-nan");
+    expect(at03.hits.map((h) => h.record_id)).not.toContain("fts-noise");
+    expect(at03.hits.map((h) => h.record_id)).not.toContain("fts-nan");
+
+    const at10 = await recallL1Candidates({
+      query: "boundary query",
+      topK: 5,
+      vectorStore: store,
+      embeddingService: makeMockEmbeddingService(),
+      minScore: 1.0,
+    });
+    expect(at10.hits.map((h) => h.record_id)).toEqual(["fts-literal"]);
+  });
+
+  it("retains literal and high-overlap FTS5 matches when IDF clamps on majority-document terms (3-row & 20-row SQLite FTS5)", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "tdb-recall-idf-"));
+    const store = new VectorStore(path.join(tmpDir, "vectors.db"), 0);
+    await store.init();
+
+    try {
+      const baseRecord = {
+        type: "work_fact" as const,
+        priority: 80,
+        scene_name: "general",
+        source_message_ids: [],
+        metadata: {},
+        timestamps: ["2026-12-01T00:00:00Z"],
+        createdAt: "2026-12-01T00:00:00Z",
+        updatedAt: "2026-12-01T00:00:00Z",
+        sessionKey: "sess-key",
+        sessionId: "sess-1",
+        teamId: "team-1",
+        userId: "user-1",
+        agentId: "agent-1",
+      };
+
+      // Case 1: 3-record reproducer from PR #2084 review ("project status", "project status summary", "weekend hiking")
+      store.upsertL1({ ...baseRecord, id: "r1", content: "project status" }, undefined);
+      store.upsertL1({ ...baseRecord, id: "r2", content: "project status summary" }, undefined);
+      store.upsertL1({ ...baseRecord, id: "r3", content: "weekend hiking" }, undefined);
+
+      const threeDocExact = await recallL1Candidates({
+        query: "project status",
+        topK: 5,
+        vectorStore: store,
+        minScore: 0.3,
+      });
+      expect(threeDocExact.strategy).toBe("fts");
+      expect(threeDocExact.hits.map((h) => h.record_id)).toEqual(["r1", "r2"]);
+
+      const threeDocStrict = await recallL1Candidates({
+        query: "project status",
+        topK: 5,
+        vectorStore: store,
+        minScore: 0.5,
+      });
+      expect(threeDocStrict.hits.map((h) => h.record_id)).toEqual(["r1", "r2"]);
+
+      // Case 2: Larger corpus (N=20) where majority of documents (15/20) contain "project" and "status"
+      for (let i = 0; i < 13; i++) {
+        store.upsertL1(
+          {
+            ...baseRecord,
+            id: `noise-majority-${i}`,
+            content: `weekly project status report covers unrelated deployment metrics infrastructure alert number ${i}`,
+          },
+          undefined,
+        );
+      }
+      for (let i = 0; i < 4; i++) {
+        store.upsertL1(
+          {
+            ...baseRecord,
+            id: `other-${i}`,
+            content: `team lunch menu preference item ${i}`,
+          },
+          undefined,
+        );
+      }
+
+      const majorityRes = await recallL1Candidates({
+        query: "project status",
+        topK: 10,
+        vectorStore: store,
+        minScore: 0.3,
+      });
+      expect(majorityRes.hits.map((h) => h.record_id)).toEqual(["r1", "r2"]);
+
+      // Unrelated query still produces 0 hits
+      const unrelated = await recallL1Candidates({
+        query: "espresso machine calibration",
+        topK: 5,
+        vectorStore: store,
+        minScore: 0.3,
+      });
+      expect(unrelated.hits).toEqual([]);
+    } finally {
+      store.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it("filters shared-token noise (score=0) while keeping genuine matches in real SQLite FTS5 (N=20)", async () => {
@@ -283,6 +370,23 @@ describe("recallL1Candidates pre-RRF minScore filtering", () => {
         minScore: 0.3,
       });
       expect(unrelated.hits).toEqual([]);
+
+      // Even short 3-token shared-common-word noise (Jaccard = 1/5 = 0.20 < 0.3) is filtered out
+      store.upsertL1(
+        {
+          ...baseRecord,
+          id: "rec-short-noise",
+          content: "用户 喜欢 咖啡",
+        },
+        undefined,
+      );
+      const shortUnrelated = await recallL1Candidates({
+        query: "用户 住在 北京",
+        topK: 5,
+        vectorStore: store,
+        minScore: 0.3,
+      });
+      expect(shortUnrelated.hits).toEqual([]);
 
       // Query matching actual content survives minScore=0.3
       const relevant = await recallL1Candidates({

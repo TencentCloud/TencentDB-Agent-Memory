@@ -101,8 +101,7 @@ export async function batchDedup(params: {
     }));
 
   // Determine what recall capabilities are available
-  const l1Count = vectorStore ? await vectorStore.countL1() : 0;
-  const hasVectorData = l1Count > 0;
+  const hasVectorData = !!(vectorStore && (await vectorStore.countL1()) > 0);
   const hasFts = vectorStore?.isFtsAvailable() ?? false;
   const nativeHybrid = !!(
     vectorStore &&
@@ -138,7 +137,6 @@ export async function batchDedup(params: {
     vectorCapable ? embeddingService : undefined,
     topK,
     minScore,
-    l1Count,
     logger,
     params.embeddingTimeoutMs,
     filter,
@@ -283,7 +281,6 @@ async function findCandidates(
   embeddingService: EmbeddingService | undefined,
   topK: number,
   minScore: number,
-  l1Count: number,
   logger: Logger | undefined,
   embeddingTimeoutMs: number | undefined,
   filter: IsolationFilter | undefined,
@@ -316,11 +313,6 @@ async function findCandidates(
     }
   }
 
-  // SQLite FTS5 IDF clamps exact-match BM25 scores to ~0 when N <= 2.
-  // In FTS-only mode (no client embedding), bypass the FTS threshold for 1-2 record DBs
-  // so initial duplicates are not missed; hybrid mode still catches them via vector cosine.
-  const skipFtsMinScore = !hasClientEmbedding(vectorSvc) && l1Count > 0 && l1Count <= 2;
-
   const recallTopK = topK + memories.length;
   const matches: CandidateMatch[] = [];
 
@@ -337,7 +329,6 @@ async function findCandidates(
       embeddingTimeoutMs,
       logTag: TAG,
       minScore,
-      skipFtsMinScore,
     });
 
     const candidates: MemoryRecord[] = recalled.hits

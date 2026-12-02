@@ -9,6 +9,7 @@ import {
 } from "../../config.js";
 import { loadGatewayConfig } from "../../gateway/config.js";
 import type { EmbeddingService } from "../store/embedding.js";
+import { VectorStore } from "../store/sqlite/memory-store.js";
 import type { IMemoryStore, L1FtsResult, L1SearchResult, StoreCapabilities } from "../store/types.js";
 import type { LLMRunner } from "../types.js";
 import { batchDedup } from "./l1-dedup.js";
@@ -244,46 +245,109 @@ describe("batchDedup similarity threshold (#2068)", () => {
     expect(llmRun).toHaveBeenCalledTimes(1);
   });
 
-  it("exempts FTS-only small corpus (N <= 2) from FTS threshold while filtering N >= 3", async () => {
-    const smallStore = makeStore({
-      l1Count: 2,
-      capabilities: { vectorSearch: false },
-      searchFts: () => [makeHit("old-small", 0.000004)],
-    });
-    const llmRunSmall = vi.fn(async () =>
-      JSON.stringify([{ record_id: "new-1", action: "skip", target_ids: [] }]),
-    );
+  it("deduplicates literal & high-overlap FTS-only matches when majority of docs share query terms (3-row & 20-row SQLite FTS5)", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "tdb-dedup-fts-idf-"));
+    tempDirs.push(tmpDir);
+    const store = new VectorStore(path.join(tmpDir, "vectors.db"), 0);
+    await store.init();
 
-    const smallRes = await batchDedup({
-      memories: [makeMemory("new-1", "Duplicate in 2-row DB")],
-      config: {},
-      vectorStore: smallStore,
-      llmRunner: { run: llmRunSmall },
-    });
-    expect(llmRunSmall).toHaveBeenCalledTimes(1);
-    expect(smallRes[0].action).toBe("skip");
+    try {
+      const baseRecord = {
+        type: "work_fact" as const,
+        priority: 80,
+        scene_name: "general",
+        source_message_ids: [],
+        metadata: {},
+        timestamps: ["2026-12-01T00:00:00Z"],
+        createdAt: "2026-12-01T00:00:00Z",
+        updatedAt: "2026-12-01T00:00:00Z",
+        sessionKey: "sess-key",
+        sessionId: "sess-1",
+        teamId: "team-1",
+        userId: "user-1",
+        agentId: "agent-1",
+      };
 
-    const largeStore = makeStore({
-      l1Count: 10,
-      capabilities: { vectorSearch: false },
-      searchFts: () => [makeHit("old-zero", 0)],
-    });
-    const llmRunLarge = vi.fn(async () => "[]");
+      // 3-record reproducer from PR #2084 review ("project status", "project status summary", "weekend hiking")
+      store.upsertL1({ ...baseRecord, id: "r1", content: "project status" }, undefined);
+      store.upsertL1({ ...baseRecord, id: "r2", content: "project status summary" }, undefined);
+      store.upsertL1({ ...baseRecord, id: "r3", content: "weekend hiking" }, undefined);
 
-    const largeRes = await batchDedup({
-      memories: [makeMemory("new-2", "Unrelated in 10-row DB")],
-      config: {},
-      vectorStore: largeStore,
-      llmRunner: { run: llmRunLarge },
-    });
-    expect(llmRunLarge).not.toHaveBeenCalled();
-    expect(largeRes[0].action).toBe("store");
+      let capturedPrompt = "";
+      const llmRun = vi.fn(async (params: { prompt: string }) => {
+        capturedPrompt = params.prompt;
+        return JSON.stringify([{ record_id: "new-dup", action: "skip", target_ids: [] }]);
+      });
+
+      const threeDocRes = await batchDedup({
+        memories: [makeMemory("new-dup", "project status")],
+        config: {},
+        vectorStore: store,
+        llmRunner: { run: llmRun },
+      });
+      expect(llmRun).toHaveBeenCalledTimes(1);
+      expect(capturedPrompt).toContain("r1");
+      expect(capturedPrompt).toContain("r2");
+      expect(threeDocRes[0].action).toBe("skip");
+
+      // Unrelated memory on the same FTS-only store skips LLM
+      llmRun.mockClear();
+      const unrelatedRes = await batchDedup({
+        memories: [makeMemory("new-unrelated", "espresso machine calibration")],
+        config: {},
+        vectorStore: store,
+        llmRunner: { run: llmRun },
+      });
+      expect(llmRun).not.toHaveBeenCalled();
+      expect(unrelatedRes[0].action).toBe("store");
+
+      // Expand to 20 records where 15/20 share "project" & "status" (IDF remains clamped near 0)
+      for (let i = 0; i < 13; i++) {
+        store.upsertL1(
+          {
+            ...baseRecord,
+            id: `noise-majority-${i}`,
+            content: `weekly project status report covers unrelated deployment metrics infrastructure alert number ${i}`,
+          },
+          undefined,
+        );
+      }
+      for (let i = 0; i < 4; i++) {
+        store.upsertL1(
+          {
+            ...baseRecord,
+            id: `other-${i}`,
+            content: `team lunch menu preference item ${i}`,
+          },
+          undefined,
+        );
+      }
+
+      llmRun.mockClear();
+      capturedPrompt = "";
+      const majorityRes = await batchDedup({
+        memories: [makeMemory("new-dup-20", "project status")],
+        config: {},
+        vectorStore: store,
+        llmRunner: { run: llmRun },
+      });
+      expect(llmRun).toHaveBeenCalledTimes(1);
+      expect(capturedPrompt).toContain("r1");
+      expect(capturedPrompt).toContain("r2");
+      expect(capturedPrompt).not.toContain("noise-majority-0");
+      expect(majorityRes[0].action).toBe("skip");
+    } finally {
+      store.close();
+    }
   });
 
-  it("activates skipFtsMinScore when embedBatch fails on a small corpus (N = 2)", async () => {
+  it("preserves exact-duplicate FTS hits and drops unrelated hits when embedBatch fails", async () => {
     const store = makeStore({
-      l1Count: 2,
-      searchFts: () => [makeHit("old-small", 0.000004)],
+      l1Count: 10,
+      searchFts: (q) =>
+        q.includes("project")
+          ? [makeHit("old-exact", 0.000002, "project status")]
+          : [makeHit("old-noise", 0, "unrelated coffee purchase")],
       searchVec: () => [],
     });
     const failingEmbedder = makeEmbeddingService({
@@ -295,16 +359,26 @@ describe("batchDedup similarity threshold (#2068)", () => {
       JSON.stringify([{ record_id: "new-1", action: "skip", target_ids: [] }]),
     );
 
-    const res = await batchDedup({
-      memories: [makeMemory("new-1", "Duplicate when embedding fails")],
+    const exactRes = await batchDedup({
+      memories: [makeMemory("new-1", "project status")],
       config: {},
       vectorStore: store,
       embeddingService: failingEmbedder,
       llmRunner: { run: llmRun },
     });
-
     expect(llmRun).toHaveBeenCalledTimes(1);
-    expect(res[0].action).toBe("skip");
+    expect(exactRes[0].action).toBe("skip");
+
+    llmRun.mockClear();
+    const noiseRes = await batchDedup({
+      memories: [makeMemory("new-2", "weekend mountain cycling")],
+      config: {},
+      vectorStore: store,
+      embeddingService: failingEmbedder,
+      llmRunner: { run: llmRun },
+    });
+    expect(llmRun).not.toHaveBeenCalled();
+    expect(noiseRes[0].action).toBe("store");
   });
 
   it("parses and validates conflictRecallMinScore across MemoryConfig, GatewayConfig, and TDAI_DEDUP_MIN_SCORE", () => {
