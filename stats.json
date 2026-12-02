@@ -1,17 +1,17 @@
 {
-  "generatedAt": "2026-12-02T09:54:31.522Z",
+  "generatedAt": "2026-12-02T12:19:11.394Z",
   "repository": "TencentCloud/TencentDB-Agent-Memory",
   "latestRelease": "v2.0.4",
   "latestReleasePublishedAt": "2026-11-19T12:16:09Z",
   "latestTag": "v2.0.4",
   "releasesCount": 14,
   "releasesTotal": 23,
-  "stars": 31312,
+  "stars": 31313,
   "starsLabel": "31.3k",
-  "forks": 3077,
+  "forks": 3078,
   "forksLabel": "3.1k",
   "community": {
-    "generatedAt": "2026-12-02T09:54:31.522Z",
+    "generatedAt": "2026-12-02T12:19:11.391Z",
     "repository": "TencentCloud/TencentDB-Agent-Memory",
     "contributors": 34,
     "commits": 69,
@@ -19,8 +19,6 @@
     "agents": 9,
     "openIssues": 330,
     "openPulls": 544,
-    "releasesCount": 14,
-    "releasesTotal": 23,
     "agentDirs": [
       "claude-code",
       "codebuddy",
@@ -33,6 +31,9 @@
     ],
     "extraAgents": [
       "pi"
-    ]
+    ],
+    "agentNote": "pi 由独立扩展提供，不在 agents/ 目录，单独计入接入数。",
+    "releasesCount": 14,
+    "releasesTotal": 23
   }
 }
