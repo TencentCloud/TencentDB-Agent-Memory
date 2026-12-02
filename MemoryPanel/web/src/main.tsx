@@ -11,6 +11,11 @@ import 'tea-component/dist/themes/default-dark.css';
 import 'tea-component/dist/tea-themeable.css';
 import './index.css';
 import './tea-override.css';
+import { applyTheme } from './lib/theme';
+
+// 启动即按内存主题偏好（初值来自持久化/系统）应用一次，与 index.html 首屏初始化保持一致，
+// 避免首屏脚本与模块状态不一致；幂等。
+applyTheme();
 
 // WOA SSO 认证后会把授权码挂在站点地址上（?code=...&state=...）跳回。
 // 会话已由后端 Cookie 建立，前端无需该参数，登录完成后清理地址栏，避免 code 残留/被复制分享。

@@ -22,7 +22,12 @@
           root.classList.toggle('dark', mode === 'dark');
           root.style.colorScheme = mode;
         } catch (e) {
-          /* localStorage 不可用时保持默认浅色 */
+          /* localStorage 不可用：仍按系统偏好应用，避免首屏闪烁/与内存态不一致 */
+          var d = !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+          var r = document.documentElement;
+          r.setAttribute('theme-mode', d ? 'dark' : 'light');
+          r.classList.toggle('dark', d);
+          r.style.colorScheme = d ? 'dark' : 'light';
         }
       })();
     </script>

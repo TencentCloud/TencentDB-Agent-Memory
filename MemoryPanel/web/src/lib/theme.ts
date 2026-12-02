@@ -30,8 +30,13 @@ function readStoredMode(): ThemeMode {
   return 'system';
 }
 
+// 本页当前主题偏好（内存单一真源）。初值取持久化值；之后由 setThemeMode 维护，
+// 不再每次从 localStorage 重读——这样持久化失败（隐私/沙箱/iframe 受限）时手动选择仍保留在内存，
+// 系统主题监听器与组件重挂载都以此为准，不会被系统变化覆盖（修复评审 P3）。
+let currentMode: ThemeMode = readStoredMode();
+
 export function getThemeMode(): ThemeMode {
-  return readStoredMode();
+  return currentMode;
 }
 
 function systemPrefersDark(): boolean {
@@ -39,13 +44,13 @@ function systemPrefersDark(): boolean {
   return window.matchMedia(DARK_QUERY).matches;
 }
 
-export function resolveTheme(mode: ThemeMode = readStoredMode()): ResolvedTheme {
+export function resolveTheme(mode: ThemeMode = currentMode): ResolvedTheme {
   if (mode === 'system') return systemPrefersDark() ? 'dark' : 'light';
   return mode;
 }
 
 /** 把主题标记写到根节点，返回实际生效的明/暗值。 */
-export function applyTheme(mode: ThemeMode = readStoredMode()): ResolvedTheme {
+export function applyTheme(mode: ThemeMode = currentMode): ResolvedTheme {
   const resolved = resolveTheme(mode);
   const root = document.documentElement;
   root.setAttribute('theme-mode', resolved);
@@ -56,10 +61,12 @@ export function applyTheme(mode: ThemeMode = readStoredMode()): ResolvedTheme {
 
 /** 持久化并立即应用，返回实际生效的明/暗值。 */
 export function setThemeMode(mode: ThemeMode): ResolvedTheme {
+  // 先更新内存偏好（无论持久化成功与否）——保证本页选择始终以内存为准。
+  currentMode = mode;
   try {
     globalThis.localStorage?.setItem(STORAGE_KEY, mode);
   } catch {
-    // 持久化失败不影响本次切换。
+    // 持久化失败（隐私模式/沙箱/配额）不影响本次及本页后续切换。
   }
   return applyTheme(mode);
 }
@@ -84,7 +91,9 @@ export function onSystemThemeChange(handler: (resolved: ResolvedTheme) => void):
   }
   const mql = window.matchMedia(DARK_QUERY);
   const listener = () => {
-    if (getThemeMode() === 'system') handler(applyTheme('system'));
+    // 以内存偏好判断（而非重读 localStorage）：持久化失败时手动选择仍生效，
+    // 系统主题变化不会覆盖用户手动选择的 light/dark（修复评审 P3）。
+    if (currentMode === 'system') handler(applyTheme('system'));
   };
   mql.addEventListener('change', listener);
   return () => mql.removeEventListener('change', listener);
