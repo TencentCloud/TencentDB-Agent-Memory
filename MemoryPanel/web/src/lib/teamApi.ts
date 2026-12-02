@@ -28,6 +28,7 @@ export { metaInstancesApi, type MetadataInstance } from './api/meta-instances';
 export {
   authVerifyApi,
   authMethodsApi,
+  localAdminApi,
   userKeyLoginApi,
   environmentBindingsApi,
   type AuthMethod,

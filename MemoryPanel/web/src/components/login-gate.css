@@ -265,6 +265,17 @@
   color: #64748b;
 }
 
+/* 深色下补齐尚未覆盖的深色文字（表单字段名 / 待确认标题 / 切换方式标签） */
+.dark ._tdai-login-field-label,
+.dark ._tdai-login-pending-title,
+.dark ._tdai-login-switch-label {
+  color: rgba(255, 255, 255, 0.9);
+}
+
+.dark ._tdai-login-warn {
+  color: #ff8b84;
+}
+
 ._tdai-login-switch-row {
   display: flex;
   align-items: center;

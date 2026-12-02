@@ -23,6 +23,7 @@ import { copyToClipboard } from '@/pages/ChatMemoryPage/utils/memory-utils';
 import {
   authMethodsApi,
   authVerifyApi,
+  localAdminApi,
   metaInstancesApi,
   type AuthMethod,
   type MetadataInstance,
@@ -138,6 +139,32 @@ export async function resumeSession(): Promise<AuthState | null> {
       user: idp.user,
     });
     const auth = toAuthState(idp.user, idp.instance_id, '');
+    writeAuthCache(auth);
+    return auth;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 本地自用免登录兜底：无 IdP 的单机部署下，后端 /meta/local-admin 会用默认实例的
+ * admin 凭据反查真实管理员用户并下发，这里直接写入会话 → 前端"打开即进"。
+ *
+ * 远程/IdP 部署该端点不放行（404）→ request 抛错 → 返回 null，调用方照常回登录页，
+ * 原 user_key / WOA 登录链路完全不受影响。
+ */
+export async function autoLoginLocalAdmin(): Promise<AuthState | null> {
+  try {
+    const res = await localAdminApi.get();
+    if (!res.authenticated || !res.instance_id || !res.user || !res.user_key) return null;
+    setPanelSession({
+      authMethod: 'user_key',
+      instanceId: res.instance_id,
+      instanceName: res.instance_name,
+      userKey: res.user_key,
+      user: res.user,
+    });
+    const auth = toAuthState(res.user, res.instance_id, res.instance_name ?? '');
     writeAuthCache(auth);
     return auth;
   } catch {
