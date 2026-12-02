@@ -5,6 +5,27 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Memory Hub</title>
     <link rel="icon" type="image/png" href="/logo.png" />
+    <script>
+      // 首屏主题初始化（在样式/脚本加载前执行，避免深浅色闪烁）。
+      // 与 src/lib/theme.ts 保持同一存储键与判定逻辑。
+      (function () {
+        try {
+          var stored = localStorage.getItem('tdai-memory.theme');
+          var mode =
+            stored === 'light' || stored === 'dark'
+              ? stored
+              : window.matchMedia('(prefers-color-scheme: dark)').matches
+                ? 'dark'
+                : 'light';
+          var root = document.documentElement;
+          root.setAttribute('theme-mode', mode);
+          root.classList.toggle('dark', mode === 'dark');
+          root.style.colorScheme = mode;
+        } catch (e) {
+          /* localStorage 不可用时保持默认浅色 */
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

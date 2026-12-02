@@ -15,7 +15,7 @@
  *   - AuthState 已登录 → 渲染主界面
  */
 import { create } from 'zustand';
-import { readAuth, clearAuth, resumeSession, type AuthState } from '@/components/LoginGate';
+import { readAuth, clearAuth, resumeSession, autoLoginLocalAdmin, type AuthState } from '@/components/LoginGate';
 import { onUnauthorized } from '@/lib/teamApi';
 import { clearBackendCache, writeActiveTeamId } from '@/services';
 
@@ -57,7 +57,10 @@ export const useAuthStore = create<AuthStore>((set) => ({
       set({ auth: cached });
       return;
     }
-    const auth = await resumeSession();
+    let auth = await resumeSession();
+    // 本地自用免登录兜底：无 IdP 单机部署下自动以默认管理员进入；
+    // 远程/IdP 部署后端不放行，autoLoginLocalAdmin 返回 null，照常回登录页。
+    if (!auth) auth = await autoLoginLocalAdmin();
     set({ auth: auth ?? undefined });
   },
 }));

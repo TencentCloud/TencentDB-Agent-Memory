@@ -22,7 +22,9 @@
  *   两套机制，不会因此获得页面 DOM 权限。
  * - blob URL 在组件卸载时 `revokeObjectURL`，避免内存泄漏。
  */
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+
+import { applyDarkToFrame, useDarkFrame } from './dark-frame';
 
 /** base64 → Blob（按扩展名给 MIME，浏览器据此选择渲染器） */
 function toBlob(base64: string, mime: string): Blob {
@@ -44,6 +46,9 @@ const MIME_BY_EXT: Record<string, string> = {
 
 export function AssetNativeFile({ base64, filename }: { base64: string; filename: string }) {
   const [failed, setFailed] = useState(false);
+  const frameRef = useRef<HTMLIFrameElement>(null);
+  // txt/html 等在 iframe 内渲染，深色下注入深色纸张（PDF 由浏览器查看器渲染，不受控）
+  useDarkFrame(frameRef);
   const ext = filename.slice(filename.lastIndexOf('.') + 1).toLowerCase();
 
   const url = useMemo(() => {
@@ -88,11 +93,13 @@ export function AssetNativeFile({ base64, filename }: { base64: string; filename
 
   return (
     <iframe
+      ref={frameRef}
       className="_asset-document-frame"
       title={`${filename} preview`}
       src={url}
       {...(sandboxExempt ? {} : { sandbox: "allow-same-origin" })}
       referrerPolicy="no-referrer"
+      onLoad={() => applyDarkToFrame(frameRef.current)}
       onError={() => setFailed(true)}
     />
   );

@@ -21,6 +21,21 @@ export const authVerifyApi = {
     ),
 };
 
+/**
+ * 本地自用免登录：无 IdP 的单机部署下，后端用默认实例 admin 凭据返回管理员会话。
+ * 远程/IdP 部署该端点为 404 → 抛错，调用方回退到原登录页。
+ */
+export const localAdminApi = {
+  get: () =>
+    request<{
+      authenticated: boolean;
+      instance_id?: string;
+      instance_name?: string;
+      user?: PublicUser;
+      user_key?: string;
+    }>('GET', '/api/v1/meta/local-admin'),
+};
+
 export interface AuthMethod {
   id: string;
   type: 'user_key' | 'woa';
