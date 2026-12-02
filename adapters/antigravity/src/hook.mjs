@@ -164,28 +164,27 @@ async function reconcileUncertainBatch({ core, store, conversationId, cp, identi
 
   // Fetch tail page only when total exceeds page 0 AND page 0 didn't already confirm
   // the full expected delta (covers oldest-first backends without extra roundtrips on newest-first).
+  // Propagate any failure on this required tail read so `uncertainBatch` stays intact and
+  // replay is deferred until reconciliation succeeds.
   if (committedCount < expectedMaxDelta && typeof serverTotal === "number" && serverTotal > firstPage.length) {
-    const tailOffset = Math.max(0, serverTotal - L0_BATCH_SIZE);
+    const pageSize = firstPage.length > 0 ? Math.min(L0_BATCH_SIZE, firstPage.length) : L0_BATCH_SIZE;
+    const tailOffset = Math.max(0, serverTotal - pageSize);
     if (tailOffset > 0) {
-      try {
-        const tailRes = await core.queryConversations({
-          sessionId: conversationId,
-          limit: L0_BATCH_SIZE,
-          offset: tailOffset,
-          identity,
-        });
-        const tailPage = Array.isArray(tailRes?.messages) ? tailRes.messages : [];
-        const seenIds = new Set(firstPage.map((m) => m?.id).filter(Boolean));
-        mergedMessages = [...firstPage];
-        for (const m of tailPage) {
-          if (m?.id && seenIds.has(m.id)) continue;
-          if (m?.id) seenIds.add(m.id);
-          mergedMessages.push(m);
-        }
-        committedCount = countCommittedPrefixFromQuery(ub, mergedMessages, serverTotal);
-      } catch {
-        // Proceed with first page if tail fetch fails
+      const tailRes = await core.queryConversations({
+        sessionId: conversationId,
+        limit: pageSize,
+        offset: tailOffset,
+        identity,
+      });
+      const tailPage = Array.isArray(tailRes?.messages) ? tailRes.messages : [];
+      const seenIds = new Set(firstPage.map((m) => m?.id).filter(Boolean));
+      mergedMessages = [...firstPage];
+      for (const m of tailPage) {
+        if (m?.id && seenIds.has(m.id)) continue;
+        if (m?.id) seenIds.add(m.id);
+        mergedMessages.push(m);
       }
+      committedCount = countCommittedPrefixFromQuery(ub, mergedMessages, serverTotal);
     }
   }
   if (committedCount > 0) {

@@ -843,6 +843,89 @@ describe("lifecycle hooks (SessionStart / PreInvocation / Stop)", () => {
     assert.equal(stored[2].content, "continue");
   });
 
+  it("preserves uncertainBatch and defers replay when required tail-page reconciliation query fails", async () => {
+    const stateDir = path.join(tmpDir, "state-tail-query-fail");
+    const txPath = path.join(tmpDir, "conv-tail-fail.jsonl");
+    const lines = [];
+    for (let i = 0; i < 101; i++) {
+      lines.push(
+        JSON.stringify({
+          step_index: i,
+          role: i % 2 === 0 ? "user" : "assistant",
+          content: `oldest-first-msg-${i}`,
+          timestamp: new Date(Date.parse("2026-12-02T07:00:00Z") + i * 1000).toISOString(),
+        }),
+      );
+    }
+    fs.writeFileSync(txPath, `${lines.join("\n")}\n`, "utf8");
+
+    const stored = [];
+    let addCalls = 0;
+    let tailFailOnce = true;
+    const queryOffsets = [];
+
+    const fakeCore = {
+      async resolveIdentity() {
+        return { teamId: "team-alpha", agentId: "agt-dev", userId: "usr-alice", taskId: "default" };
+      },
+      async addConversation({ messages }) {
+        addCalls += 1;
+        // Server commits all 101 messages, then the final write times out before ack reaches client
+        stored.push(...messages.map((m, idx) => ({ ...m, id: `of-${stored.length + idx}` })));
+        if (addCalls === 2) {
+          const err = new Error("This operation was aborted");
+          err.name = "AbortError";
+          throw err;
+        }
+        return { total_count: messages.length };
+      },
+      async queryConversations({ limit = 100, offset = 0 }) {
+        queryOffsets.push(offset);
+        if (offset > 0 && tailFailOnce) {
+          tailFailOnce = false;
+          const err = new Error("MemoryCore /v3/conversation/query failed (503): Store temporarily unavailable");
+          err.status = 503;
+          throw err;
+        }
+        // Oldest-first backend: page 0 returns records 0..99, offset=1 returns records 1..100
+        return { messages: stored.slice(offset, offset + limit), total: stored.length };
+      },
+    };
+
+    const config = loadConfig({ env: { TDAI_STATE_DIR: stateDir }, pluginRoot: tmpDir, homeDir: tmpDir });
+
+    // Run 1: batch 1 (100) commits, batch 2 (1) commits on server then times out
+    await assert.rejects(
+      () => handleStop({ conversationId: "conv-tail-fail", transcriptPath: txPath }, { config, coreClient: fakeCore }),
+      /aborted/,
+    );
+    assert.equal(stored.length, 101);
+    assert.equal(addCalls, 2);
+
+    // Run 2: page 0 succeeds (records 0..99), required tail page (offset=1) returns 503
+    // -> MUST preserve uncertainBatch and NOT replay batch 2 (must stay 101, not 102)
+    await assert.rejects(
+      () => handleStop({ conversationId: "conv-tail-fail", transcriptPath: txPath }, { config, coreClient: fakeCore }),
+      /503/,
+    );
+    assert.deepEqual(queryOffsets, [0, 1]);
+    assert.equal(addCalls, 2);
+    assert.equal(stored.length, 101);
+    const cpAfterTailFail = new CheckpointStore(stateDir).get("conv-tail-fail");
+    assert.ok(cpAfterTailFail.uncertainBatch);
+    assert.equal(cpAfterTailFail.lastStepIndex, 99);
+
+    // Run 3: tail query recovers -> reconciles record #101 cleanly without re-sending addConversation
+    await handleStop({ conversationId: "conv-tail-fail", transcriptPath: txPath }, { config, coreClient: fakeCore });
+    assert.deepEqual(queryOffsets, [0, 1, 0, 1]);
+    assert.equal(addCalls, 2);
+    assert.equal(stored.length, 101);
+    const cpAfterRecovery = new CheckpointStore(stateDir).get("conv-tail-fail");
+    assert.equal(cpAfterRecovery.uncertainBatch, null);
+    assert.equal(cpAfterRecovery.lastStepIndex, 100);
+    assert.equal(cpAfterRecovery.persistedCount, 101);
+  });
+
   it("classifies definite vs uncertain write errors accurately", () => {
     assert.equal(isUncertainWriteError({ status: 400 }), null);
     assert.equal(isUncertainWriteError({ status: 429 }), null);
