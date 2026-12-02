@@ -33,6 +33,18 @@ export interface RecallL1CandidatesParams {
   embeddingTimeoutMs?: number;
   /** Log prefix so search/dedup keep their existing tag in logs. */
   logTag?: string;
+  /**
+   * Minimum pre-fusion similarity score in [0, 1] applied to calibrated source
+   * legs (client vector cosine similarity and normalized BM25) BEFORE RRF fusion.
+   * Omit or set <= 0 to disable filtering. Skipped on `nativeHybridSearch` whose
+   * server-side scores are rank-only RRF.
+   */
+  minScore?: number;
+  /**
+   * Skip `minScore` on FTS/BM25 legs (e.g. FTS-only mode with 1-2 stored records
+   * where SQLite FTS5 IDF clamps even exact-match BM25 scores to ~0).
+   */
+  skipFtsMinScore?: boolean;
 }
 
 export interface RecallL1CandidatesResult {
@@ -59,15 +71,35 @@ export async function recallL1Candidates(
     return { hits: [], strategy: "none" };
   }
 
+  const effectiveMinScore =
+    typeof params.minScore === "number" && Number.isFinite(params.minScore) && params.minScore > 0
+      ? params.minScore
+      : 0;
+  const filterFts = effectiveMinScore > 0 && !params.skipFtsMinScore;
+
   if (vectorStore.getCapabilities?.().nativeBm25Search) {
     const results = filter
       ? await vectorStore.searchL1Fts(query, topK, filter)
       : await vectorStore.searchL1Fts(query, topK);
-    return { hits: results.map(toL1Hit), strategy: "fts" };
+    const rawHits = results.map(toL1Hit);
+    const hits = filterFts
+      ? rawHits.filter((h) => Number.isFinite(h.score) && h.score >= effectiveMinScore)
+      : rawHits;
+    if (filterFts && hits.length !== rawHits.length) {
+      logger?.debug?.(
+        `${tag} [pre-rrf-filter] minScore=${effectiveMinScore}: nativeBm25=${rawHits.length}→${hits.length}`,
+      );
+    }
+    return { hits, strategy: "fts" };
   }
 
   if (hasNativeL1Hybrid(vectorStore)) {
     logger?.debug?.(`${tag} [native-hybrid] Single-call hybrid search...`);
+    if (effectiveMinScore > 0) {
+      logger?.debug?.(
+        `${tag} [native-hybrid] Skipping minScore=${effectiveMinScore}: server-side RRF scores are rank-based, not comparable to [0, 1] similarity`,
+      );
+    }
     const results = await vectorStore.searchL1Hybrid!(
       filter ? { query, topK, filter } : { query, topK },
     );
@@ -81,7 +113,7 @@ export async function recallL1Candidates(
     return { hits: [], strategy: "none" };
   }
 
-  const [ftsHits, vecHits] = await Promise.all([
+  const [rawFtsHits, rawVecHits] = await Promise.all([
     recallFts(query, topK, vectorStore, hasFts, filter, logger, tag),
     recallVector(
       query,
@@ -95,6 +127,24 @@ export async function recallL1Candidates(
       tag,
     ),
   ]);
+
+  const ftsHits = filterFts
+    ? rawFtsHits.filter((h) => Number.isFinite(h.score) && h.score >= effectiveMinScore)
+    : rawFtsHits;
+  const vecHits =
+    effectiveMinScore > 0
+      ? rawVecHits.filter((h) => Number.isFinite(h.score) && h.score >= effectiveMinScore)
+      : rawVecHits;
+
+  if (
+    effectiveMinScore > 0 &&
+    (ftsHits.length !== rawFtsHits.length || vecHits.length !== rawVecHits.length)
+  ) {
+    logger?.debug?.(
+      `${tag} [pre-rrf-filter] minScore=${effectiveMinScore}: ` +
+      `fts=${rawFtsHits.length}→${ftsHits.length}, vec=${rawVecHits.length}→${vecHits.length}`,
+    );
+  }
 
   const ftsOk = ftsHits.length > 0;
   const vecOk = vecHits.length > 0;

@@ -14,7 +14,11 @@
  * 2. Batch LLM judgment on all new memories + their candidate pools (single call)
  */
 
-import type { MemoryPromptMode } from "../../config.js";
+import {
+  DEFAULT_CONFLICT_RECALL_MIN_SCORE,
+  normalizeConflictRecallMinScore,
+  type MemoryPromptMode,
+} from "../../config.js";
 import type { ExtractedMemory, MemoryRecord, DedupDecision, MemoryType } from "./l1-writer.js";
 import { formatBatchConflictPrompt, getConflictDetectionSystemPrompt } from "../prompts/l1-dedup.js";
 import type { CandidateMatch } from "../prompts/l1-dedup.js";
@@ -51,6 +55,7 @@ const TAG = "[memory-tdai][l1-dedup]";
  * @param vectorStore - Optional vector store for candidate recall
  * @param embeddingService - Optional embedding service for computing query vectors
  * @param conflictRecallTopK - Top-K candidates to recall per new memory (default: 5)
+ * @param conflictRecallMinScore - Minimum pre-fusion similarity score in [0, 1] for candidates (default: 0.3; 0 disables)
  * @returns Array of dedup decisions, one per new memory
  */
 export async function batchDedup(params: {
@@ -66,6 +71,8 @@ export async function batchDedup(params: {
   embeddingService?: EmbeddingService;
   /** Top-K candidates per new memory (default: 5) */
   conflictRecallTopK?: number;
+  /** Minimum pre-fusion similarity score [0, 1] for candidate filtering (default: 0.3; 0 disables) */
+  conflictRecallMinScore?: number;
   /** Override embedding timeout for capture-path calls (milliseconds) */
   embeddingTimeoutMs?: number;
   /** Host-neutral LLM runner — when provided, used instead of CleanContextRunner. */
@@ -77,6 +84,10 @@ export async function batchDedup(params: {
 }): Promise<DedupDecision[]> {
   const { memories, config, logger, model, promptMode = "chat", vectorStore, embeddingService, llmRunner, filter, traceContext } = params;
   const topK = params.conflictRecallTopK ?? 5;
+  const minScore = normalizeConflictRecallMinScore(
+    params.conflictRecallMinScore,
+    DEFAULT_CONFLICT_RECALL_MIN_SCORE,
+  );
 
   if (memories.length === 0) {
     return [];
@@ -90,7 +101,8 @@ export async function batchDedup(params: {
     }));
 
   // Determine what recall capabilities are available
-  const hasVectorData = vectorStore && (await vectorStore.countL1()) > 0;
+  const l1Count = vectorStore ? await vectorStore.countL1() : 0;
+  const hasVectorData = l1Count > 0;
   const hasFts = vectorStore?.isFtsAvailable() ?? false;
   const nativeHybrid = !!(
     vectorStore &&
@@ -119,19 +131,57 @@ export async function batchDedup(params: {
   // FTS ∥ client-vector RRF via recallL1Candidates). A keyword-only store
   // (vectorCapable=false) or a Noop embedding service degrades to the FTS leg
   // inside the shared helper; vector failures are non-fatal there.
-  logger?.debug?.(`${TAG} Using hybrid candidate recall (topK=${topK})`);
-  const matches = await findCandidates(memories, vectorStore!, vectorCapable ? embeddingService : undefined, topK, logger, params.embeddingTimeoutMs, filter, hasVectorData);
+  logger?.debug?.(`${TAG} Using hybrid candidate recall (topK=${topK}, minScore=${minScore})`);
+  const matches = await findCandidates(
+    memories,
+    vectorStore!,
+    vectorCapable ? embeddingService : undefined,
+    topK,
+    minScore,
+    l1Count,
+    logger,
+    params.embeddingTimeoutMs,
+    filter,
+    hasVectorData,
+  );
 
   // Check if any memory has candidates
-  const hasAnyCandidates = matches.some((m) => m.candidates.length > 0);
+  const matchesWithCandidates = matches.filter((m) => m.candidates.length > 0);
 
-  if (!hasAnyCandidates) {
-    logger?.debug?.(`${TAG} No similar records found for any memory, all will be stored`);
+  if (matchesWithCandidates.length === 0) {
+    logger?.debug?.(`${TAG} No similar records found above minScore=${minScore} for any memory, all will be stored`);
     return storeAll();
   }
 
-  // Phase 2: Batch LLM judgment
-  return runLlmJudgment(matches, memories, config, logger, model, promptMode, llmRunner, traceContext);
+  // Phase 2: Batch LLM judgment (short-circuit 0-candidate items directly to store)
+  if (matchesWithCandidates.length === matches.length) {
+    return runLlmJudgment(matches, memories, config, logger, model, promptMode, llmRunner, traceContext);
+  }
+
+  logger?.debug?.(
+    `${TAG} Short-circuiting ${matches.length - matchesWithCandidates.length}/${matches.length} ` +
+    `memories with 0 candidates to store; sending ${matchesWithCandidates.length} to LLM`,
+  );
+  const llmMemories = matchesWithCandidates.map((m) => m.newMemory);
+  const llmDecisions = await runLlmJudgment(
+    matchesWithCandidates,
+    llmMemories,
+    config,
+    logger,
+    model,
+    promptMode,
+    llmRunner,
+    traceContext,
+  );
+  const decisionMap = new Map(llmDecisions.map((d) => [d.record_id, d]));
+  return memories.map(
+    (m) =>
+      decisionMap.get(m.record_id) ?? {
+        record_id: m.record_id,
+        action: "store" as const,
+        target_ids: [],
+      },
+  );
 }
 
 /**
@@ -232,6 +282,8 @@ async function findCandidates(
   vectorStore: IMemoryStore,
   embeddingService: EmbeddingService | undefined,
   topK: number,
+  minScore: number,
+  l1Count: number,
   logger: Logger | undefined,
   embeddingTimeoutMs: number | undefined,
   filter: IsolationFilter | undefined,
@@ -264,6 +316,11 @@ async function findCandidates(
     }
   }
 
+  // SQLite FTS5 IDF clamps exact-match BM25 scores to ~0 when N <= 2.
+  // In FTS-only mode (no client embedding), bypass the FTS threshold for 1-2 record DBs
+  // so initial duplicates are not missed; hybrid mode still catches them via vector cosine.
+  const skipFtsMinScore = !hasClientEmbedding(vectorSvc) && l1Count > 0 && l1Count <= 2;
+
   const recallTopK = topK + memories.length;
   const matches: CandidateMatch[] = [];
 
@@ -279,6 +336,8 @@ async function findCandidates(
       queryEmbedding: queryEmbeddings?.[i],
       embeddingTimeoutMs,
       logTag: TAG,
+      minScore,
+      skipFtsMinScore,
     });
 
     const candidates: MemoryRecord[] = recalled.hits
