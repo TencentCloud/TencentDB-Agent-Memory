@@ -161,6 +161,22 @@ export interface RecallConfig {
   timeoutMs: number;
 }
 
+export const DEFAULT_CONFLICT_RECALL_MIN_SCORE = 0.3;
+
+/**
+ * Validate and normalize `embedding.conflictRecallMinScore` into [0, 1].
+ * Invalid or non-finite values fall back to `fallback` (default 0.3).
+ */
+export function normalizeConflictRecallMinScore(
+  value: number | undefined,
+  fallback: number = DEFAULT_CONFLICT_RECALL_MIN_SCORE,
+): number {
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1) {
+    return value;
+  }
+  return fallback;
+}
+
 /** Embedding service configuration for vector search. */
 export interface EmbeddingConfig {
   /** User-facing default is true in schema, but provider="none" still disables embedding effectively. */
@@ -184,6 +200,13 @@ export interface EmbeddingConfig {
   sendDimensions: boolean;
   /** Top-K candidates to recall during conflict detection (default: 5) */
   conflictRecallTopK: number;
+  /**
+   * Minimum pre-fusion similarity score [0, 1] required for L1 conflict-detection
+   * candidates (applied to calibrated vector cosine / normalized BM25 scores before
+   * RRF fusion; skipped for server-side RRF native-hybrid stores).
+   * Default 0.3 (aligned with recall.scoreThreshold). Set to 0 to disable filtering.
+   */
+  conflictRecallMinScore: number;
   /** Proxy URL for qclaw provider — when provider="qclaw", requests are forwarded through this local proxy */
   proxyUrl?: string;
   /** Max input text length in characters before truncation (default: 5000). Texts exceeding this limit are truncated with a warning. */
@@ -744,6 +767,10 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
       dimensions: num(embeddingGroup, "dimensions") ?? defaultDimensions,
       sendDimensions: bool(embeddingGroup, "sendDimensions") ?? true,
       conflictRecallTopK: num(embeddingGroup, "conflictRecallTopK") ?? 5,
+      conflictRecallMinScore: normalizeConflictRecallMinScore(
+        num(embeddingGroup, "conflictRecallMinScore"),
+        DEFAULT_CONFLICT_RECALL_MIN_SCORE,
+      ),
       proxyUrl: embeddingProxyUrl,
       maxInputChars: num(embeddingGroup, "maxInputChars") ?? 5000,
       timeoutMs: num(embeddingGroup, "timeoutMs") ?? 10_000,

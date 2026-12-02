@@ -12,7 +12,7 @@ import fs from "node:fs";
 import path from "node:path";
 import YAML from "yaml";
 import { getEnv } from "../utils/env.js";
-import { parseConfig as parseMemoryConfig } from "../config.js";
+import { normalizeConflictRecallMinScore, parseConfig as parseMemoryConfig } from "../config.js";
 import type { MemoryTdaiConfig } from "../config.js";
 import type { StandaloneLLMConfig } from "../adapters/standalone/llm-runner.js";
 // v2.6 方案 E fallback:yaml 未配 supportedAgents 时用此常量
@@ -711,11 +711,26 @@ export function loadGatewayConfig(overrides?: GatewayConfigOverrides): GatewayCo
       dimensions: num(topLevelEmbedding, "dimensions") ?? memory.embedding.dimensions,
       sendDimensions: bool(topLevelEmbedding, "sendDimensions") ?? memory.embedding.sendDimensions,
       conflictRecallTopK: num(topLevelEmbedding, "conflictRecallTopK") ?? memory.embedding.conflictRecallTopK,
+      conflictRecallMinScore: normalizeConflictRecallMinScore(
+        num(topLevelEmbedding, "conflictRecallMinScore"),
+        memory.embedding.conflictRecallMinScore,
+      ),
       maxInputChars: num(topLevelEmbedding, "maxInputChars") ?? memory.embedding.maxInputChars,
       timeoutMs: num(topLevelEmbedding, "timeoutMs") ?? memory.embedding.timeoutMs,
       recallTimeoutMs: num(topLevelEmbedding, "recallTimeoutMs") ?? memory.embedding.recallTimeoutMs,
       captureTimeoutMs: num(topLevelEmbedding, "captureTimeoutMs") ?? memory.embedding.captureTimeoutMs,
       proxyUrl: str(topLevelEmbedding, "proxyUrl") ?? memory.embedding.proxyUrl,
+    };
+  }
+
+  const envDedupMinScore = envFloat("TDAI_DEDUP_MIN_SCORE");
+  if (envDedupMinScore !== undefined) {
+    memory.embedding = {
+      ...memory.embedding,
+      conflictRecallMinScore: normalizeConflictRecallMinScore(
+        envDedupMinScore,
+        memory.embedding.conflictRecallMinScore,
+      ),
     };
   }
 
@@ -1124,6 +1139,13 @@ function envInt(key: string): number | undefined {
   const v = env(key);
   if (!v) return undefined;
   const n = parseInt(v, 10);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+function envFloat(key: string): number | undefined {
+  const v = env(key);
+  if (!v) return undefined;
+  const n = Number(v);
   return Number.isFinite(n) ? n : undefined;
 }
 

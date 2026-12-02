@@ -10,7 +10,7 @@
  */
 
 import type { IMemoryStore, IsolationFilter, L1FtsResult, L1SearchResult } from "../store/types.js";
-import { buildFtsQuery } from "../store/tokenize.js";
+import { buildFtsQuery, extractQueryTokens } from "../store/tokenize.js";
 import { hasClientEmbedding, type EmbeddingService } from "../store/embedding.js";
 import type { Logger } from "../types.js";
 
@@ -33,6 +33,16 @@ export interface RecallL1CandidatesParams {
   embeddingTimeoutMs?: number;
   /** Log prefix so search/dedup keep their existing tag in logs. */
   logTag?: string;
+  /**
+   * Minimum pre-fusion similarity score in [0, 1] applied to calibrated source
+   * legs BEFORE RRF fusion. On FTS/BM25 legs, candidates pass if either their
+   * normalized BM25 score or corpus-independent lexical similarity (exact match = 1,
+   * else token Jaccard) meets `minScore`, preventing SQLite FTS5 IDF clamping on
+   * majority-document terms from dropping exact/high-overlap duplicates.
+   * Omit or set <= 0 to disable filtering. Skipped on `nativeHybridSearch` whose
+   * server-side scores are rank-only RRF.
+   */
+  minScore?: number;
 }
 
 export interface RecallL1CandidatesResult {
@@ -59,15 +69,32 @@ export async function recallL1Candidates(
     return { hits: [], strategy: "none" };
   }
 
+  const effectiveMinScore =
+    typeof params.minScore === "number" && Number.isFinite(params.minScore) && params.minScore > 0
+      ? params.minScore
+      : 0;
+
   if (vectorStore.getCapabilities?.().nativeBm25Search) {
     const results = filter
       ? await vectorStore.searchL1Fts(query, topK, filter)
       : await vectorStore.searchL1Fts(query, topK);
-    return { hits: results.map(toL1Hit), strategy: "fts" };
+    const rawHits = results.map(toL1Hit);
+    const hits = filterFtsHits(rawHits, query, effectiveMinScore);
+    if (effectiveMinScore > 0 && hits.length !== rawHits.length) {
+      logger?.debug?.(
+        `${tag} [pre-rrf-filter] minScore=${effectiveMinScore}: nativeBm25=${rawHits.length}→${hits.length}`,
+      );
+    }
+    return { hits, strategy: "fts" };
   }
 
   if (hasNativeL1Hybrid(vectorStore)) {
     logger?.debug?.(`${tag} [native-hybrid] Single-call hybrid search...`);
+    if (effectiveMinScore > 0) {
+      logger?.debug?.(
+        `${tag} [native-hybrid] Skipping minScore=${effectiveMinScore}: server-side RRF scores are rank-based, not comparable to [0, 1] similarity`,
+      );
+    }
     const results = await vectorStore.searchL1Hybrid!(
       filter ? { query, topK, filter } : { query, topK },
     );
@@ -81,7 +108,7 @@ export async function recallL1Candidates(
     return { hits: [], strategy: "none" };
   }
 
-  const [ftsHits, vecHits] = await Promise.all([
+  const [rawFtsHits, rawVecHits] = await Promise.all([
     recallFts(query, topK, vectorStore, hasFts, filter, logger, tag),
     recallVector(
       query,
@@ -95,6 +122,22 @@ export async function recallL1Candidates(
       tag,
     ),
   ]);
+
+  const ftsHits = filterFtsHits(rawFtsHits, query, effectiveMinScore);
+  const vecHits =
+    effectiveMinScore > 0
+      ? rawVecHits.filter((h) => Number.isFinite(h.score) && h.score >= effectiveMinScore)
+      : rawVecHits;
+
+  if (
+    effectiveMinScore > 0 &&
+    (ftsHits.length !== rawFtsHits.length || vecHits.length !== rawVecHits.length)
+  ) {
+    logger?.debug?.(
+      `${tag} [pre-rrf-filter] minScore=${effectiveMinScore}: ` +
+      `fts=${rawFtsHits.length}→${ftsHits.length}, vec=${rawVecHits.length}→${vecHits.length}`,
+    );
+  }
 
   const ftsOk = ftsHits.length > 0;
   const vecOk = vecHits.length > 0;
@@ -127,6 +170,65 @@ function hasNativeL1Hybrid(store: IMemoryStore): boolean {
     !!store.getCapabilities().nativeHybridSearch &&
     typeof store.searchL1Hybrid === "function"
   );
+}
+
+function normalizeExactText(text: string): string {
+  return text.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+/**
+ * Corpus-independent lexical similarity in [0, 1].
+ * Returns 1 for normalized literal matches; otherwise computes token Jaccard
+ * using the same tokenizer (`extractQueryTokens`) as FTS indexing/querying.
+ */
+function lexicalSimilarity(
+  normalizedQuery: string,
+  queryTokens: ReadonlySet<string>,
+  candidateContent: string,
+): number {
+  const normalizedCandidate = normalizeExactText(candidateContent);
+  if (normalizedQuery.length > 0 && normalizedQuery === normalizedCandidate) {
+    return 1;
+  }
+  if (queryTokens.size === 0) return 0;
+  const candidateTokens = new Set(
+    extractQueryTokens(candidateContent).map((t) => t.toLowerCase()),
+  );
+  if (candidateTokens.size === 0) return 0;
+  let intersection = 0;
+  for (const token of queryTokens) {
+    if (candidateTokens.has(token)) {
+      intersection++;
+    }
+  }
+  const union = queryTokens.size + candidateTokens.size - intersection;
+  return union > 0 ? intersection / union : 0;
+}
+
+/**
+ * Filter FTS/BM25 candidates by `max(bm25Score, lexicalSimilarity) >= minScore`.
+ * Avoids dropping literal or high-overlap duplicates when SQLite FTS5 clamps
+ * IDF near zero because query terms appear in a majority of documents.
+ */
+function filterFtsHits(
+  hits: L1SearchResult[],
+  query: string,
+  minScore: number,
+): L1SearchResult[] {
+  if (minScore <= 0 || hits.length === 0) return hits;
+  const normalizedQuery = normalizeExactText(query);
+  let queryTokens: Set<string> | undefined;
+  return hits.filter((h) => {
+    if (Number.isFinite(h.score) && h.score >= minScore) {
+      return true;
+    }
+    if (!queryTokens) {
+      queryTokens = new Set(
+        extractQueryTokens(query).map((t) => t.toLowerCase()),
+      );
+    }
+    return lexicalSimilarity(normalizedQuery, queryTokens, h.content) >= minScore;
+  });
 }
 
 function toL1Hit(r: L1SearchResult | L1FtsResult): L1SearchResult {
