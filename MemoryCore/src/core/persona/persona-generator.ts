@@ -20,6 +20,7 @@ import { StoragePaths } from "../storage/types.js";
 import type { ResolvedMemoryPrompt } from "../memory-prompt/types.js";
 import { composeMemorySystemPrompt, resolveTemplateContext } from "../memory-prompt/composer.js";
 import { checkTemplateOutput, l3TemplateMaxChars } from "../memory-prompt/template.js";
+import { resolveLlmTimeoutMs } from "../llm-timeout.js";
 
 const TAG = "[memory-tdai] [persona]";
 
@@ -213,7 +214,7 @@ export class PersonaGenerator {
         systemPrompt,
         prompt: userPrompt,
         taskId: "persona-generation",
-        timeoutMs: 180_000,
+        timeoutMs: resolveLlmTimeoutMs(),
         // 显式覆盖模型 catalog 值，与 prompt 的 1200/2000 字约束对齐，防止输出失控被截断（finishReason=length）
         maxTokens: 4000,
         workspaceDir: this.dataDir,
