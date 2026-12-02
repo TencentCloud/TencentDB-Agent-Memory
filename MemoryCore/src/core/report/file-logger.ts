@@ -14,8 +14,20 @@
 import fs from "node:fs";
 import path from "node:path";
 
+/**
+ * Resolve the local log directory. Explicit LOG_PATH wins; otherwise logs live
+ * beside the persistent data so container recreation does not discard them.
+ */
+export function resolveLogDir(env: NodeJS.ProcessEnv = process.env): string {
+  const explicitPath = env.LOG_PATH?.trim();
+  if (explicitPath) return explicitPath;
+
+  const dataDir = env.TDAI_DATA_DIR?.trim() || "/data/tdai-memory";
+  return path.join(dataDir, "logs");
+}
+
 export interface FileLoggerConfig {
-  /** 日志文件目录，如 /data/log/。为空时禁用文件写入。 */
+  /** 日志文件目录，如 /data/tdai-memory/logs。为空时禁用文件写入。 */
   path: string;
   /** 日志文件名，如 core.log */
   filename: string;
