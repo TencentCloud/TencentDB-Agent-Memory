@@ -41,6 +41,15 @@ export function ConsoleLayout() {
   const userRole: TeamRole | null = useCurrentRole();
   const PAGE_META = usePageMeta();
 
+  /**
+   * 跨 tab 账号切换时，RouterProvider 不会卸载，KeepAlivePages 的 cacheRef
+   * 却会一直留着上一个用户的页面实例（连同他们的选中项 / 列表数据）。
+   * 用 user_id + instance_id 作为 key 强制重挂：身份一变就丢弃整份缓存，
+   * 新身份下重新按需挂载页面。同一用户切 team 不触发（team 数据由各页面
+   * 自己的请求键处理，不需要丢掉页面状态）。
+   */
+  const keepAliveIdentity = `${auth?.user_id ?? 'anonymous'}:${auth?.instance_id ?? ''}`;
+
   const activePage: PageId = useMemo(
     () => resolveActivePage(location.pathname),
     [location.pathname],
@@ -213,6 +222,7 @@ export function ConsoleLayout() {
                   原实现是 key={pathname} 强制重挂载，切页签会丢失滚动位置 / 选中项 /
                   Agent 选项等页面内状态（见 KeepAlivePages 注释）。 */}
               <KeepAlivePages
+                key={keepAliveIdentity}
                 pages={openPages}
                 activePath={location.pathname}
                 isGuide={isGuide}

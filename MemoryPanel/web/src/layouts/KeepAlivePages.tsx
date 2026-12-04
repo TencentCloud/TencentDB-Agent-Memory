@@ -42,8 +42,12 @@ export interface KeepAlivePagesProps {
  * 单帧：memo 包裹，只有自己的 active 变化才重渲染。
  * 帧内是重量级页面（图谱 / 大表格），切页签时不该被父级连带重渲染。
  *
- * 隐藏只用 `visibility: hidden`（CSS class），**不加 aria-hidden**：
+ * 隐藏用 CSS 的 `visibility: hidden` + `clip-path: inset(100%)` +
+ * `pointer-events: none`（见 tea-override.css），**不加 aria-hidden**：
  *   - visibility:hidden 已把整棵子树移出无障碍树，无需再补 aria-hidden；
+ *   - 但仅 visibility:hidden 挡不住显式 visibility:visible 的 tooltip 和
+ *     position:fixed 的弹层；clip-path 负责把整帧（含 fixed 后代）裁掉，
+ *     pointer-events 负责禁止隐藏帧拦截点击；
  *   - 实测（Chrome）：给仍持有焦点的子树直接加 aria-hidden 会报
  *     "Blocked aria-hidden on an element because its descendant retained focus"。
  *     React 的 effect 在 DOM 变更之后才跑，事后补 blur 已经来不及 —— 所以
@@ -81,9 +85,15 @@ export function KeepAlivePages({ pages, activePath, isGuide = false }: KeepAlive
 
   // 关闭的页签丢帧（"关标签 = 重置"）。按 PageId 比对：/skills 与 /skills/
   // 是同一个页面，不能因为 pathname 字面不同就当成两帧。
+  //
+  // 必须保留 activePage：ConsoleLayout 是「先用 effect 把新页 append 进
+  // openPages」，新页首个 render 时 pages 还没有它，刚写进缓存的帧会被这里
+  // 立刻删掉，renderOrder 的补位拿到的就是 undefined，内容区闪一帧空白。
+  // /guide 不算页签帧，不参与保留（它自己的 outlet 单独渲染）。
   const livePages = new Set(pages);
+  const retainedActivePage = isGuide ? null : activePage;
   for (const key of [...cacheRef.current.keys()]) {
-    if (!livePages.has(key)) cacheRef.current.delete(key);
+    if (!livePages.has(key) && key !== retainedActivePage) cacheRef.current.delete(key);
   }
 
   // ConsoleLayout 是「先用 effect 把新页 append 进 openPages」，所以新页的首帧

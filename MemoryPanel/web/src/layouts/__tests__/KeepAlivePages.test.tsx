@@ -70,6 +70,12 @@ function TestShell() {
   );
 }
 
+/** 模拟「新页签首帧」：pages 还不包含 activePath（ConsoleLayout 的 effect 尚未跑）。 */
+function FirstFrameShell() {
+  const location = useLocation();
+  return <KeepAlivePages pages={['wiki']} activePath={location.pathname} />;
+}
+
 function renderShell(initialPath = '/wiki') {
   const router = createMemoryRouter(
     [
@@ -106,6 +112,25 @@ async function typeInto(label: string, text: string) {
 }
 
 describe('KeepAlivePages', () => {
+  it('新页签首帧不会因 pages 尚未追加而闪白', () => {
+    const router = createMemoryRouter(
+      [
+        {
+          path: '/',
+          element: <FirstFrameShell />,
+          children: [{ path: 'code', element: <ProbePage label="code" /> }],
+        },
+      ],
+      { initialEntries: ['/code'] },
+    );
+    render(<RouterProvider router={router} />);
+
+    // activePath=code、pages=['wiki']：若驱逐时不保留 activePage，
+    // 刚缓存的 code 帧会被删掉，这里就查不到内容。
+    expect(screen.getByText('code page')).toBeInTheDocument();
+    expect(frameOf('code').getAttribute('data-frame-active')).toBe('true');
+  });
+
   it('切走再切回时保留页面内状态', async () => {
     renderShell('/wiki');
     await typeInto('wiki-input', 'draft-text');
@@ -185,5 +210,19 @@ describe('KeepAlivePages', () => {
 
     expect(screen.getByTestId('wiki-active').textContent).toBe('hidden');
     expect(screen.getByTestId('code-active').textContent).toBe('active');
+  });
+});
+
+describe('resolveActivePage', () => {
+  it('按路径段边界匹配，子路由归属同一页签', () => {
+    expect(resolveActivePage('/wiki')).toBe('wiki');
+    expect(resolveActivePage('/wiki/detail/1')).toBe('wiki');
+    expect(resolveActivePage('/skills/')).toBe('skills');
+    expect(resolveActivePage('/team/members/abc')).toBe('team_members');
+  });
+
+  it('不会把 /wikis 误判成 /wiki', () => {
+    expect(resolveActivePage('/wikis')).toBe('workbench_board');
+    expect(resolveActivePage('/team')).toBe('workbench_board');
   });
 });

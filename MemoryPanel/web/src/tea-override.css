@@ -131,7 +131,8 @@ body,
 }
 
 /* ===== 多标签页保活容器 =====
- * 所有已打开的页面帧绝对定位叠在同一块区域上，非激活帧用 visibility: hidden。
+ * 所有已打开的页面帧绝对定位叠在同一块区域上，非激活帧用
+ * `visibility: hidden + clip-path: inset(100%) + pointer-events: none` 隐藏。
  *
  * 为什么不用 display: none（实测 Chrome 其实也能保住 scrollTop，但仍有三个问题）：
  *   1. 隐藏帧不参与布局 → 高度塌成 0，任何在挂载/切回瞬间读取尺寸的组件
@@ -140,7 +141,12 @@ body,
  *      跟着抖一下，正是原来"页面闪一下"的观感；
  *   3. 隐藏期间拿不到真实尺寸，无法做"切回来时保持滚动锚点"这类补偿。
  * visibility: hidden 保留布局盒与所有内层滚动偏移，且自动把整帧移出 tab 焦点
- * 顺序、不接收鼠标事件，是与 keep-alive 最匹配的隐藏方式。 */
+ * 顺序；但组件库的 tooltip 常显式写 visibility: visible，position: fixed 的
+ * Modal/Drawer 也会相对视口定位，这两种后代都能逃出 visibility: hidden。
+ * clip-path 把整帧（含 fixed 后代）裁到不可见，pointer-events 再禁止隐藏帧
+ * 拦截点击 —— 实测 clip-path 不影响 scrollTop 与布局盒尺寸。
+ * 不用 content-visibility: hidden：它会跳过内容渲染并丢失 scrollTop（实测
+ * 400 → 0），正好破坏 keep-alive 的核心目标。 */
 ._memory-frames {
   position: relative;
   flex: 1;
@@ -157,10 +163,18 @@ body,
   overflow-y: auto;
   scrollbar-gutter: stable;
   visibility: hidden;
+  /* 裁掉整帧（含显式 visibility:visible 的 tooltip / fixed 弹层）。
+     inset(100%) 完全不可见，但布局盒与 scrollTop 都保留。 */
+  clip-path: inset(100%);
+  /* visibility:hidden 对显式 visibility:visible 的后代无效，未裁干净时
+     还可能命中测试到隐藏帧；显式封掉指针事件，避免拦截激活帧的点击。 */
+  pointer-events: none;
 }
 
 ._memory-page-frame--active {
   visibility: visible;
+  clip-path: none;
+  pointer-events: auto;
   /* 路由切换连续性：快速淡入 + 轻微上移，仅 transform/opacity，不做加载编排。
      只给激活帧加动画 —— 隐藏帧不会播，切回来时重播才有"页面进入"的观感。 */
   animation: _page-enter 0.3s cubic-bezier(0.16, 1, 0.3, 1);
