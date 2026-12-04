@@ -29,56 +29,47 @@ function populateDocuments(db: DatabaseSync, upsert: StatementSync): number {
   return count;
 }
 
+// The caller holds the write transaction for the entire FTS schema upgrade.
 export function initializeL0Fts(db: DatabaseSync): StatementSync {
-  // Acquire the writer lock before inspecting the schema so two processes can upgrade together.
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    const installed = db.prepare(`
-      SELECT COUNT(*) AS n FROM sqlite_schema WHERE type = 'table'
-      AND name IN ('l0_fts', 'l0_fts_documents')
-    `).get();
-    if (installed?.n === 2) {
-      const upsert = db.prepare(upsertDocument);
-      db.exec("COMMIT");
-      return upsert;
-    }
+  const installed = db.prepare(`
+    SELECT COUNT(*) AS n FROM sqlite_schema
+    WHERE (type = 'table' AND name IN ('l0_fts', 'l0_fts_documents'))
+       OR (type = 'trigger' AND tbl_name = 'l0_fts_documents'
+           AND name IN ('l0_search_insert', 'l0_search_update', 'l0_search_delete'))
+  `).get();
+  if (installed?.n === 5) return db.prepare(upsertDocument);
 
-    // Metadata is authoritative. Re-tokenizing it also removes orphan/duplicate legacy hits.
-    // DDL, content and index are published together; an interrupted upgrade can retry.
-    db.exec(`
-      DROP TABLE IF EXISTS l0_fts;
-      DROP TABLE IF EXISTS l0_fts_documents;
-      CREATE TABLE l0_fts_documents (
-        docid INTEGER PRIMARY KEY, message_text TEXT, message_text_original TEXT,
-        record_id TEXT NOT NULL UNIQUE, session_key TEXT, session_id TEXT, team_id TEXT,
-        task_id TEXT, user_id TEXT, agent_id TEXT, role TEXT, recorded_at TEXT, timestamp INTEGER
-      );
-      CREATE VIRTUAL TABLE l0_fts USING fts5(
-        message_text, message_text_original UNINDEXED, record_id UNINDEXED, session_key UNINDEXED,
-        session_id UNINDEXED, team_id UNINDEXED, task_id UNINDEXED, user_id UNINDEXED,
-        agent_id UNINDEXED, role UNINDEXED, recorded_at UNINDEXED, timestamp UNINDEXED,
-        content='l0_fts_documents', content_rowid='docid'
-      );
-      CREATE TRIGGER l0_search_insert AFTER INSERT ON l0_fts_documents BEGIN
-        INSERT INTO l0_fts(rowid, message_text) VALUES (new.docid, new.message_text);
-      END;
-      CREATE TRIGGER l0_search_delete AFTER DELETE ON l0_fts_documents BEGIN
-        INSERT INTO l0_fts(l0_fts, rowid, message_text) VALUES ('delete', old.docid, old.message_text);
-      END;
-      CREATE TRIGGER l0_search_update AFTER UPDATE OF message_text ON l0_fts_documents
-      WHEN old.message_text IS NOT new.message_text BEGIN
-        INSERT INTO l0_fts(l0_fts, rowid, message_text) VALUES ('delete', old.docid, old.message_text);
-        INSERT INTO l0_fts(rowid, message_text) VALUES (new.docid, new.message_text);
-      END;
-    `);
-    const upsert = db.prepare(upsertDocument);
-    populateDocuments(db, upsert);
-    db.exec("COMMIT");
-    return upsert;
-  } catch (error) {
-    db.exec("ROLLBACK");
-    throw error;
-  }
+  // Writes while a trigger was missing may already have left stale or missing hits.
+  // Rebuild from canonical messages for both incomplete schemas and legacy indexes.
+  db.exec(`
+    DROP TABLE IF EXISTS l0_fts;
+    DROP TABLE IF EXISTS l0_fts_documents;
+    CREATE TABLE l0_fts_documents (
+      docid INTEGER PRIMARY KEY, message_text TEXT, message_text_original TEXT,
+      record_id TEXT NOT NULL UNIQUE, session_key TEXT, session_id TEXT, team_id TEXT,
+      task_id TEXT, user_id TEXT, agent_id TEXT, role TEXT, recorded_at TEXT, timestamp INTEGER
+    );
+    CREATE VIRTUAL TABLE l0_fts USING fts5(
+      message_text, message_text_original UNINDEXED, record_id UNINDEXED, session_key UNINDEXED,
+      session_id UNINDEXED, team_id UNINDEXED, task_id UNINDEXED, user_id UNINDEXED,
+      agent_id UNINDEXED, role UNINDEXED, recorded_at UNINDEXED, timestamp UNINDEXED,
+      content='l0_fts_documents', content_rowid='docid'
+    );
+    CREATE TRIGGER l0_search_insert AFTER INSERT ON l0_fts_documents BEGIN
+      INSERT INTO l0_fts(rowid, message_text) VALUES (new.docid, new.message_text);
+    END;
+    CREATE TRIGGER l0_search_delete AFTER DELETE ON l0_fts_documents BEGIN
+      INSERT INTO l0_fts(l0_fts, rowid, message_text) VALUES ('delete', old.docid, old.message_text);
+    END;
+    CREATE TRIGGER l0_search_update AFTER UPDATE OF message_text ON l0_fts_documents
+    WHEN old.message_text IS NOT new.message_text BEGIN
+      INSERT INTO l0_fts(l0_fts, rowid, message_text) VALUES ('delete', old.docid, old.message_text);
+      INSERT INTO l0_fts(rowid, message_text) VALUES (new.docid, new.message_text);
+    END;
+  `);
+  const upsert = db.prepare(upsertDocument);
+  populateDocuments(db, upsert);
+  return upsert;
 }
 
 export function rebuildL0Fts(db: DatabaseSync, upsert: StatementSync): number {

@@ -933,82 +933,10 @@ export class VectorStore implements IMemoryStore {
     `);
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_memory_audit_time      ON memory_audit(updated_at_ms)");
 
-    // ── FTS5 tables (best-effort — gracefully degrade if fts5 is not compiled in) ──
-    // Schema v2: `content` column stores jieba-segmented text (for indexing),
-    // `content_original` (UNINDEXED) stores the raw text (for display).
-    // If old v1 tables exist (no content_original column), drop + recreate.
     try {
-      const needsL1FtsRebuild = this.migrateL1FtsIfNeeded();
-
-      // L1 FTS5 virtual table (v2 schema + isolation columns).
-      // user_id / agent_id added as UNINDEXED so they're carried alongside
-      // every FTS hit without affecting BM25 ranking.
-      this.db.exec(`
-        CREATE VIRTUAL TABLE IF NOT EXISTS l1_fts USING fts5(
-          content,
-          content_original UNINDEXED,
-          record_id UNINDEXED,
-          type UNINDEXED,
-          priority UNINDEXED,
-          scene_name UNINDEXED,
-          session_key UNINDEXED,
-          session_id UNINDEXED,
-          team_id UNINDEXED,
-          task_id UNINDEXED,
-          user_id UNINDEXED,
-          agent_id UNINDEXED,
-          version UNINDEXED,
-          timestamp_str UNINDEXED,
-          timestamp_start UNINDEXED,
-          timestamp_end UNINDEXED,
-          metadata_json UNINDEXED
-        )
-      `);
-
-      this.stmtL0FtsUpsert = initializeL0Fts(this.db);
-
-      // L1 FTS prepared statements
-      this.stmtL1FtsInsert = this.db.prepare(`
-        INSERT INTO l1_fts (content, content_original, record_id, type, priority, scene_name,
-          session_key, session_id, team_id, task_id, user_id, agent_id, version,
-          timestamp_str, timestamp_start, timestamp_end, metadata_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `);
-
-      this.stmtL1FtsDelete = this.db.prepare("DELETE FROM l1_fts WHERE record_id = ?");
-
-      this.stmtL1FtsSearch = this.db.prepare(`
-        SELECT record_id, content_original AS content, type, priority, scene_name,
-               session_key, session_id, team_id, task_id, user_id, agent_id, version,
-               timestamp_str, timestamp_start, timestamp_end,
-               metadata_json,
-               bm25(l1_fts) AS rank
-        FROM l1_fts
-        WHERE l1_fts MATCH ?
-        ORDER BY rank ASC
-        LIMIT ?
-      `);
-
-      // L0 FTS prepared statements
-      this.stmtL0FtsDelete = this.db.prepare("DELETE FROM l0_fts_documents WHERE record_id = ?");
-
-      this.stmtL0FtsSearch = this.db.prepare(`
-        SELECT record_id, message_text_original AS message_text,
-               session_key, session_id, team_id, task_id, user_id, agent_id, role, recorded_at, timestamp,
-               bm25(l0_fts) AS rank
-        FROM l0_fts
-        WHERE l0_fts MATCH ?
-        ORDER BY rank ASC
-        LIMIT ?
-      `);
-
+      this.initializeFts();
       this.ftsAvailable = true;
       this.logger?.debug?.(`${TAG} FTS5 tables initialized (l1_fts, l0_fts) [schema v2 — jieba segmented]`);
-
-      // Rebuild FTS index if migrated from v1 or tables were freshly created
-      if (needsL1FtsRebuild) {
-        this.rebuildL1FtsIndex();
-      }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.ftsAvailable = false;
@@ -1954,7 +1882,7 @@ export class VectorStore implements IMemoryStore {
         const deleted = (result as any)?.changes > 0;
         if (this.vecTablesReady) this.stmtL0DeleteVec!.run(recordId);
         if (this.ftsAvailable) {
-          try { this.stmtL0FtsDelete.run(recordId); } catch { /* non-fatal */ }
+          this.stmtL0FtsDelete.run(recordId);
         }
         this.db.exec("COMMIT");
         return deleted;
@@ -2557,7 +2485,7 @@ export class VectorStore implements IMemoryStore {
             try { this.db.prepare("DELETE FROM l0_vec WHERE record_id = ?").run(row.record_id); } catch { /* vec may not exist */ }
           }
           if (this.ftsAvailable) {
-            try { this.stmtL0FtsDelete.run(row.record_id); } catch { /* fts may not exist */ }
+            this.stmtL0FtsDelete.run(row.record_id);
           }
         }
         this.db.exec("COMMIT");
@@ -2614,7 +2542,7 @@ export class VectorStore implements IMemoryStore {
             try { this.db.prepare("DELETE FROM l0_vec WHERE record_id = ?").run(id); } catch { /* vec may not exist */ }
           }
           if (this.ftsAvailable) {
-            try { this.stmtL0FtsDelete.run(id); } catch { /* fts may not exist */ }
+            this.stmtL0FtsDelete.run(id);
           }
         }
 
@@ -2627,7 +2555,7 @@ export class VectorStore implements IMemoryStore {
             try { this.db.prepare("DELETE FROM l1_vec WHERE record_id = ?").run(id); } catch { /* vec may not exist */ }
           }
           if (this.ftsAvailable) {
-            try { this.db.prepare("DELETE FROM l1_fts WHERE record_id = ?").run(id); } catch { /* fts may not exist */ }
+            this.stmtL1FtsDelete.run(id);
           }
         }
 
@@ -3098,60 +3026,136 @@ export class VectorStore implements IMemoryStore {
 
   // ── FTS5 migration & rebuild ──────────────────────────────────────────────
 
+  private initializeFts(): void {
+    // Lock before checking either schema. Both migrations and their backfills must
+    // commit together so another opener sees the old indexes or the complete upgrade.
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const needsL1FtsRebuild = this.migrateL1FtsIfNeeded();
+
+      // L1 FTS5 virtual table (v2 schema + isolation columns).
+      // user_id / agent_id added as UNINDEXED so they're carried alongside
+      // every FTS hit without affecting BM25 ranking.
+      this.db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS l1_fts USING fts5(
+          content,
+          content_original UNINDEXED,
+          record_id UNINDEXED,
+          type UNINDEXED,
+          priority UNINDEXED,
+          scene_name UNINDEXED,
+          session_key UNINDEXED,
+          session_id UNINDEXED,
+          team_id UNINDEXED,
+          task_id UNINDEXED,
+          user_id UNINDEXED,
+          agent_id UNINDEXED,
+          version UNINDEXED,
+          timestamp_str UNINDEXED,
+          timestamp_start UNINDEXED,
+          timestamp_end UNINDEXED,
+          metadata_json UNINDEXED
+        )
+      `);
+
+      this.stmtL0FtsUpsert = initializeL0Fts(this.db);
+
+      // L1 FTS prepared statements
+      this.stmtL1FtsInsert = this.db.prepare(`
+        INSERT INTO l1_fts (content, content_original, record_id, type, priority, scene_name,
+          session_key, session_id, team_id, task_id, user_id, agent_id, version,
+          timestamp_str, timestamp_start, timestamp_end, metadata_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+
+      this.stmtL1FtsDelete = this.db.prepare("DELETE FROM l1_fts WHERE record_id = ?");
+
+      this.stmtL1FtsSearch = this.db.prepare(`
+        SELECT record_id, content_original AS content, type, priority, scene_name,
+               session_key, session_id, team_id, task_id, user_id, agent_id, version,
+               timestamp_str, timestamp_start, timestamp_end,
+               metadata_json,
+               bm25(l1_fts) AS rank
+        FROM l1_fts
+        WHERE l1_fts MATCH ?
+        ORDER BY rank ASC
+        LIMIT ?
+      `);
+
+      // L0 FTS prepared statements
+      this.stmtL0FtsDelete = this.db.prepare("DELETE FROM l0_fts_documents WHERE record_id = ?");
+
+      this.stmtL0FtsSearch = this.db.prepare(`
+        SELECT record_id, message_text_original AS message_text,
+               session_key, session_id, team_id, task_id, user_id, agent_id, role, recorded_at, timestamp,
+               bm25(l0_fts) AS rank
+        FROM l0_fts
+        WHERE l0_fts MATCH ?
+        ORDER BY rank ASC
+        LIMIT ?
+      `);
+
+      if (needsL1FtsRebuild) this.rebuildL1FtsIndex();
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try { this.db.exec("ROLLBACK"); } catch { /* SQLite may have already rolled back. */ }
+      throw err;
+    }
+  }
+
   /** Drop an obsolete L1 index so it can be recreated from l1_records. */
   private migrateL1FtsIfNeeded(): boolean {
-    try {
-      // Check if l1_fts exists at all
-      const l1Exists = this.db
-        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='l1_fts'")
-        .get();
-      if (!l1Exists) {
-        // Fresh install — tables will be created with v2 schema.
-        // Still need rebuild if there's existing data in l1_records.
-        const hasData = this.db.prepare("SELECT 1 FROM l1_records LIMIT 1").get();
-        return !!hasData;
-      }
-
-      // Check if the v2 column `content_original` exists.
-      // FTS5 tables appear in pragma_table_info with their column names.
-      const cols = this.db
-        .prepare("SELECT name FROM pragma_table_info('l1_fts')")
-        .all() as Array<{ name: string }>;
-      const hasV2Col = cols.some((c) => c.name === "content_original");
-      // v3 marker: isolation columns added (user_id / agent_id).
-      const hasV3Col = cols.some((c) => c.name === "user_id")
-        && cols.some((c) => c.name === "agent_id");
-      const hasV4Col = cols.some((c) => c.name === "version");
-      const hasV5Col = cols.some((c) => c.name === "task_id");
-
-      if (hasV2Col && hasV3Col && hasV4Col && hasV5Col) {
-        return false; // Already current — no migration needed
-      }
-
-      if (!hasV2Col) {
-        this.logger?.info(`${TAG} Migrating FTS5 tables v1 → v3 (jieba + tenancy isolation)`);
-      } else if (!hasV3Col) {
-        this.logger?.info(`${TAG} Migrating FTS5 tables v2 → v3 (add user_id / agent_id columns)`);
-      } else if (!hasV4Col) {
-        this.logger?.info(`${TAG} Migrating FTS5 tables v3 → v4 (add version column)`);
-      } else if (!hasV5Col) {
-        this.logger?.info(`${TAG} Migrating FTS5 tables v4 → v5 (add task_id column)`);
-      }
-      this.db.exec("DROP TABLE IF EXISTS l1_fts");
-      return true;
-    } catch (err) {
-      this.logger?.warn(
-        `${TAG} FTS migration check failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`,
-      );
-      return false;
+    // Check if l1_fts exists at all
+    const l1Exists = this.db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='l1_fts'")
+      .get();
+    if (!l1Exists) {
+      // Fresh install — tables will be created with v2 schema.
+      // Still need rebuild if there's existing data in l1_records.
+      const hasData = this.db.prepare("SELECT 1 FROM l1_records LIMIT 1").get();
+      return !!hasData;
     }
+
+    // Check if the v2 column `content_original` exists.
+    // FTS5 tables appear in pragma_table_info with their column names.
+    const cols = this.db
+      .prepare("SELECT name FROM pragma_table_info('l1_fts')")
+      .all() as Array<{ name: string }>;
+    const hasV2Col = cols.some((c) => c.name === "content_original");
+    // v3 marker: isolation columns added (user_id / agent_id).
+    const hasV3Col = cols.some((c) => c.name === "user_id")
+      && cols.some((c) => c.name === "agent_id");
+    const hasV4Col = cols.some((c) => c.name === "version");
+    const hasV5Col = cols.some((c) => c.name === "task_id");
+
+    if (hasV2Col && hasV3Col && hasV4Col && hasV5Col) {
+      // Older builds could publish an empty L1 index before its backfill completed.
+      return !this.db.prepare("SELECT 1 FROM l1_fts LIMIT 1").get()
+        && !!this.db.prepare("SELECT 1 FROM l1_records LIMIT 1").get();
+    }
+
+    if (!hasV2Col) {
+      this.logger?.info(`${TAG} Migrating FTS5 tables v1 → v3 (jieba + tenancy isolation)`);
+    } else if (!hasV3Col) {
+      this.logger?.info(`${TAG} Migrating FTS5 tables v2 → v3 (add user_id / agent_id columns)`);
+    } else if (!hasV4Col) {
+      this.logger?.info(`${TAG} Migrating FTS5 tables v3 → v4 (add version column)`);
+    } else if (!hasV5Col) {
+      this.logger?.info(`${TAG} Migrating FTS5 tables v4 → v5 (add task_id column)`);
+    }
+    this.db.exec("DROP TABLE IF EXISTS l1_fts");
+    return true;
   }
 
   /** Rebuild both full-text indexes from the canonical metadata. */
   rebuildFtsIndex(): void {
     if (!this.ftsAvailable) return;
 
-    this.rebuildL1FtsIndex();
+    try {
+      this.rebuildL1FtsIndex();
+    } catch (err) {
+      this.logger?.warn(`${TAG} L1 FTS rebuild failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
     try {
       const count = rebuildL0Fts(this.db, this.stmtL0FtsUpsert);
       this.logger?.info(`${TAG} Rebuilt ${count} L0 search documents`);
@@ -3161,11 +3165,11 @@ export class VectorStore implements IMemoryStore {
   }
 
   private rebuildL1FtsIndex(): void {
+    let l1Count = 0;
+    this.db.exec("SAVEPOINT rebuild_l1_fts");
     try {
       this.logger?.info(`${TAG} Rebuilding FTS5 index with jieba segmentation…`);
 
-      // ── Rebuild L1 FTS ──
-      // Clear existing FTS data
       this.db.exec("DELETE FROM l1_fts");
 
       // Read all L1 records from metadata table.
@@ -3177,7 +3181,7 @@ export class VectorStore implements IMemoryStore {
                  timestamp_str, timestamp_start, timestamp_end, metadata_json
           FROM l1_records
         `)
-        .all() as Array<{
+        .iterate() as Iterable<{
           record_id: string;
           content: string;
           type: string;
@@ -3196,42 +3200,38 @@ export class VectorStore implements IMemoryStore {
           metadata_json: string;
         }>;
 
-      let l1Count = 0;
       for (const r of l1Rows) {
-        try {
-          this.stmtL1FtsInsert.run(
-            tokenizeForFts(r.content),  // content — segmented
-            r.content,                   // content_original — raw
-            r.record_id,
-            r.type,
-            r.priority,
-            r.scene_name,
-            r.session_key,
-            r.session_id || DEFAULT_ISOLATION_ID,
-            r.team_id || "",
-            r.task_id || "",
-            r.user_id || DEFAULT_ISOLATION_ID,
-            r.agent_id || DEFAULT_ISOLATION_ID,
-            r.version ?? 0,
-            r.timestamp_str,
-            r.timestamp_start,
-            r.timestamp_end,
-            r.metadata_json,
-          );
-          l1Count++;
-        } catch (err) {
-          this.logger?.warn?.(
-            `${TAG} FTS rebuild skip L1 ${r.record_id}: ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
+        this.stmtL1FtsInsert.run(
+          tokenizeForFts(r.content),  // content — segmented
+          r.content,                   // content_original — raw
+          r.record_id,
+          r.type,
+          r.priority,
+          r.scene_name,
+          r.session_key,
+          r.session_id || DEFAULT_ISOLATION_ID,
+          r.team_id || "",
+          r.task_id || "",
+          r.user_id || DEFAULT_ISOLATION_ID,
+          r.agent_id || DEFAULT_ISOLATION_ID,
+          r.version ?? 0,
+          r.timestamp_str,
+          r.timestamp_start,
+          r.timestamp_end,
+          r.metadata_json,
+        );
+        l1Count++;
       }
 
-      this.logger?.info(`${TAG} FTS5 rebuild complete: L1=${l1Count}/${l1Rows.length}`);
+      this.db.exec("RELEASE rebuild_l1_fts");
     } catch (err) {
-      this.logger?.warn(
-        `${TAG} FTS5 rebuild failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`,
-      );
+      try {
+        this.db.exec("ROLLBACK TO rebuild_l1_fts");
+        this.db.exec("RELEASE rebuild_l1_fts");
+      } catch { /* SQLite may have already rolled back. */ }
+      throw err;
     }
+    this.logger?.info(`${TAG} Rebuilt ${l1Count} L1 search documents`);
   }
 
   // ============================

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { VectorStore } from "./memory-store.js";
+import { _resetJiebaForTest, _setJiebaForTest } from "../tokenize.js";
 import type { L0Record } from "../types.js";
 
 let dir: string;
@@ -102,6 +103,68 @@ it("removes only the matching documents during expiry, session deletion and scop
   expect(matches("maple")).toEqual(["keep"]);
 });
 
+it.each([
+  {
+    name: "deleteL0",
+    ids: ["one"],
+    expectFailure: () => expect(store.deleteL0("one")).toBe(false),
+    expectRetry: () => expect(store.deleteL0("one")).toBe(true),
+  },
+  {
+    name: "deleteL0BySession",
+    ids: ["one", "two"],
+    expectFailure: () => expect(store.deleteL0BySession("s")).toBe(0),
+    expectRetry: () => expect(store.deleteL0BySession("s")).toBe(2),
+  },
+  {
+    name: "clearMemoryContent",
+    ids: ["one", "two"],
+    expectFailure: () => expect(() => store.clearMemoryContent({ teamId: "t", agentId: "a" }))
+      .toThrow("injected search delete failure"),
+    expectRetry: () => expect(store.clearMemoryContent({ teamId: "t", agentId: "a" }).l0Deleted).toBe(2),
+  },
+])("$name rolls back when search deletion fails and can be retried", ({ ids, expectFailure, expectRetry }) => {
+  for (const id of ids) write(id, "willow");
+  const db = store.getRawDb();
+  const metadata = db.prepare("SELECT record_id FROM l0_conversations ORDER BY record_id");
+  // Fail on the last document so each batch has already deleted an earlier row.
+  db.exec(`
+    CREATE TEMP TRIGGER reject_last_delete BEFORE DELETE ON l0_fts_documents
+    WHEN (SELECT count(*) FROM l0_fts_documents) = 1 BEGIN
+      SELECT RAISE(ABORT, 'injected search delete failure');
+    END;
+  `);
+
+  expectFailure();
+  expect(metadata.all().map(row => row.record_id)).toEqual(ids);
+  expect(matches("willow")).toEqual(ids);
+
+  db.exec("DROP TRIGGER reject_last_delete");
+  expectRetry();
+  expect(metadata.all()).toEqual([]);
+  expect(matches("willow")).toEqual([]);
+  db.exec("INSERT INTO l0_fts(l0_fts, rank) VALUES ('integrity-check', 1)");
+});
+
+it("rolls back both layers if scoped clear reaches an unavailable L1 index", () => {
+  const db = store.getRawDb();
+  const scope = { teamId: "t", agentId: "a" };
+  write("l0", "maple");
+  db.exec("INSERT INTO l1_records (record_id, content, team_id, agent_id) VALUES ('l1', 'cedar', 't', 'a')");
+  store.rebuildFtsIndex();
+  db.exec("ALTER TABLE l1_fts RENAME TO offline_l1_fts");
+  expect(() => store.clearMemoryContent(scope)).toThrow();
+  db.exec("ALTER TABLE offline_l1_fts RENAME TO l1_fts");
+
+  expect(db.prepare("SELECT record_id FROM l0_conversations").get()?.record_id).toBe("l0");
+  expect(db.prepare("SELECT record_id FROM l1_records").get()?.record_id).toBe("l1");
+  expect(matches("maple")).toEqual(["l0"]);
+  expect(store.searchL1Fts("cedar", 10, scope).map(hit => hit.record_id)).toEqual(["l1"]);
+  expect(store.clearMemoryContent(scope)).toMatchObject({ l0Deleted: 1, l1Deleted: 1 });
+  expect(matches("maple")).toEqual([]);
+  expect(store.searchL1Fts("cedar", 10, scope)).toEqual([]);
+});
+
 it("upgrades a standalone FTS index using the canonical messages and survives reopening", () => {
   write("one", "orchard harvest");
   const db = store.getRawDb();
@@ -127,10 +190,71 @@ it("upgrades a standalone FTS index using the canonical messages and survives re
   expect(matches("orchard")).toEqual([]);
 });
 
-it("restores the previous index if upgrade fails, then retries on the next open", () => {
+it.each(["insert", "update", "delete"])("repairs a missing L0 %s trigger and reconciles existing search results", event => {
+  write("remove", "redwood");
+  write("edit", "juniper");
+  store.getRawDb().exec(`DROP TRIGGER l0_search_${event}`);
+  write("added", "marigold");
+  write("edit", "magnolia");
+  expect(store.deleteL0("remove")).toBe(true);
+
+  store.close();
+  store = open();
+  expect(matches("redwood")).toEqual([]);
+  expect(matches("juniper")).toEqual([]);
+  expect(matches("marigold")).toEqual(["added"]);
+  expect(matches("magnolia")).toEqual(["edit"]);
+  write("next", "clover");
+  expect(matches("clover")).toEqual(["next"]);
+  write("next", "cypress");
+  expect(matches("clover")).toEqual([]);
+  expect(matches("cypress")).toEqual(["next"]);
+  expect(store.deleteL0("next")).toBe(true);
+  expect(matches("cypress")).toEqual([]);
+  store.getRawDb().exec("INSERT INTO l0_fts(l0_fts, rank) VALUES ('integrity-check', 1)");
+});
+
+it("recovers an already-upgraded but empty L1 index when canonical records exist", () => {
+  store.getRawDb().exec("INSERT INTO l1_records (record_id, content) VALUES ('lost', 'cobalt')");
+  store.close();
+  store = open();
+  expect(store.searchL1Fts("cobalt").map(hit => hit.record_id)).toEqual(["lost"]);
+});
+
+it("preserves the previous L1 index if backfilling a later record fails", () => {
+  const db = store.getRawDb();
+  db.exec("INSERT INTO l1_records (record_id, content) VALUES ('one', 'copper'), ('two', 'silver')");
+  store.rebuildFtsIndex();
+  db.exec("UPDATE l1_records SET content = 'platinum' WHERE record_id = 'two'");
+
+  let indexed = 0;
+  _setJiebaForTest({
+    cutForSearch(text) {
+      if (++indexed === 2) throw new Error("injected tokenizer failure");
+      return [text];
+    },
+  });
+  try {
+    store.rebuildFtsIndex();
+  } finally {
+    _resetJiebaForTest();
+  }
+  expect(indexed).toBe(2);
+  expect(store.searchL1Fts("silver").map(hit => hit.record_id)).toEqual(["two"]);
+  expect(store.searchL1Fts("platinum")).toEqual([]);
+  store.rebuildFtsIndex();
+  expect(store.searchL1Fts("silver")).toEqual([]);
+  expect(store.searchL1Fts("platinum").map(hit => hit.record_id)).toEqual(["two"]);
+});
+
+it("restores both legacy indexes if upgrade fails, then retries on the next open", () => {
   write("m", "cedar");
   const db = store.getRawDb();
   db.exec(`
+    INSERT INTO l1_records (record_id, content) VALUES ('legacy', 'silver');
+    DROP TABLE l1_fts;
+    CREATE VIRTUAL TABLE l1_fts USING fts5(content, record_id UNINDEXED);
+    INSERT INTO l1_fts VALUES ('silver', 'legacy');
     DROP TABLE l0_fts_documents;
     DROP TABLE l0_fts;
     CREATE VIRTUAL TABLE l0_fts USING fts5(message_text, record_id UNINDEXED);
@@ -142,10 +266,12 @@ it("restores the previous index if upgrade fails, then retries on the next open"
   store.init();
   expect(store.isFtsAvailable()).toBe(false);
   const rolledBack = store.getRawDb();
+  expect(rolledBack.prepare("SELECT record_id FROM l1_fts WHERE l1_fts MATCH 'silver'").get()?.record_id).toBe("legacy");
   expect(rolledBack.prepare("SELECT record_id FROM l0_fts WHERE l0_fts MATCH 'cedar'").get()?.record_id).toBe("m");
   expect(rolledBack.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'l0_fts_documents'").get()).toBeUndefined();
   rolledBack.exec("DROP TRIGGER l0_search_update");
   store.close();
   store = open();
   expect(matches("cedar")).toEqual(["m"]);
+  expect(store.searchL1Fts("silver").map(hit => hit.record_id)).toEqual(["legacy"]);
 });
