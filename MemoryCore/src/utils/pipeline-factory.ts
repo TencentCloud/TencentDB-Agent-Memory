@@ -15,6 +15,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { MemoryTdaiConfig } from "../config.js";
+import { classifyL1Backlog } from "./l1-backlog.js";
 import { sliceL2Batch } from "./l2-batch.js";
 import { MemoryPipelineManager } from "./pipeline-manager.js";
 import type { L2Runner } from "./pipeline-manager.js";
@@ -588,9 +589,13 @@ export function createL1Runner(opts: {
       // `now` per round). If hit, see TODO below for cursor-tiebreaker fix.
       // TODO(known-issue): switch to (recorded_at, record_id) composite cursor
       //   to defend against ≥2N rows sharing one recorded_at_ms.
-      const hasUnprocessedInBatch = queriedCount > sliceEnd;
-      const hasFullBacklog = queriedCount === L1_BATCH_QUERY && hasUnprocessedInBatch;
-      const hasMore = hasUnprocessedInBatch && !hasFullBacklog;
+      const { hasFullBacklog, hasMore } = classifyL1Backlog({
+        queriedCount,
+        batchQuery: L1_BATCH_QUERY,
+        sliceEnd,
+        cursorBefore: runnerState.last_l1_cursor || 0,
+        cursorAfter: maxRecordedAtMs,
+      });
 
       const totalMessages = processed.length;
       logger.info(
