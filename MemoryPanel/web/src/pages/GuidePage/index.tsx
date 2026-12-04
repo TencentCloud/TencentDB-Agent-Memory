@@ -339,6 +339,7 @@ export function GuidePage() {
   };
 
   const manualIde = MANUAL_IDES.find((item) => item.id === manualIdeId) ?? MANUAL_IDES[0];
+  const piSelected = manualIde.id === 'pi';
   const proxyFallback = t('guide.proxyFallback');
   const modelFallback = t('guide.modelFallback');
   const manualConfig = useMemo(
@@ -456,6 +457,7 @@ export function GuidePage() {
                     <button
                       type="button"
                       className={proxyMode === 'analyse' ? 'active' : ''}
+                      disabled={piSelected}
                       onClick={() => {
                         setProxyMode('analyse');
                         // Analyse 需要手动配置接入地址（脚本/Skill 只会写 Default 地址），
@@ -554,7 +556,14 @@ export function GuidePage() {
                         type="button"
                         key={item.id}
                         className={manualIdeId === item.id ? 'active' : ''}
-                        onClick={() => setManualIdeId(item.id)}
+                        onClick={() => {
+                          setManualIdeId(item.id);
+                          if (item.id === 'pi') {
+                            setProxyMode('default');
+                          } else {
+                            setModelId((value) => value.toLowerCase());
+                          }
+                        }}
                       >
                         <span>
                           <b>{item.name}</b>
@@ -589,7 +598,7 @@ export function GuidePage() {
                           {t(manualIde.id === 'pi' ? 'guide.manual.pi.extension' : 'guide.manual.fileHint')}{' '}
                           {manualIde.id === 'pi' ? (
                             <a
-                              href="https://github.com/TencentCloud/TencentDB-Agent-Memory/tree/feat/server_team/MemoryCore/pi-plugin"
+                              href="https://github.com/TencentCloud/TencentDB-Agent-Memory/tree/main/MemoryCore/pi-plugin"
                               target="_blank"
                               rel="noreferrer"
                             >
