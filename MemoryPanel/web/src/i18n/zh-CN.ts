@@ -771,6 +771,10 @@ export const zhCN = {
     '归属 Agent：{{agent}}；版本 v{{from}} → v{{to}}；资源文件 {{oldCount}} → {{newCount}} 个。skill_id 与授权/绑定关系保持不变，旧版本仍可在版本历史中查看。内容与资源都没有变化时不会升版。',
   'importSkill.replace.okText': '替换',
   'importSkill.replace.cancelText': '取消',
+  'importSkill.replace.raceConfirm': '同名 Skill 刚刚被更新，继续将覆盖最新版本',
+  'importSkill.replace.raceDesc':
+    '「{{name}}」当前已是 v{{version}}，继续会写成 v{{to}}；资源文件 {{oldCount}} → {{newCount}} 个。若不想覆盖最新版本，请取消后重新导入查看差异。',
+  'importSkill.replace.cancelled': '已取消替换（同名 Skill 已被更新）',
   'importSkill.replace.zipConfirm': '本次导入有 {{count}} 个同名 Skill 将被替换：{{names}}',
   'importSkill.replace.zipResourceDelta': '资源 {{oldCount}} → {{newCount}} 个',
   'importSkill.result.replaced':

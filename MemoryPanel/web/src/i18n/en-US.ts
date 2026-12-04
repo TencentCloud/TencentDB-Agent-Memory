@@ -789,6 +789,11 @@ export const enUS = {
     'Owning Agent: {{agent}}; version v{{from}} → v{{to}}; resource files {{oldCount}} → {{newCount}}. The skill_id and its permissions/bindings stay unchanged, and the previous version is still available in version history. No new version is created when both content and resources are unchanged.',
   'importSkill.replace.okText': 'Replace',
   'importSkill.replace.cancelText': 'Cancel',
+  'importSkill.replace.raceConfirm':
+    'The same-name skill was just updated; continuing will overwrite the latest version',
+  'importSkill.replace.raceDesc':
+    '"{{name}}" is now at v{{version}}. Continuing will write v{{to}} (resources {{oldCount}} → {{newCount}}). Cancel and re-import to inspect the differences if you do not want to overwrite the latest version.',
+  'importSkill.replace.cancelled': 'Replace cancelled (the same-name skill had been updated)',
   'importSkill.replace.zipConfirm':
     'This import will replace {{count}} same-name skill(s): {{names}}',
   'importSkill.replace.zipResourceDelta': 'resources {{oldCount}} → {{newCount}}',

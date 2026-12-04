@@ -242,6 +242,22 @@ interface ReplaceTarget {
   resourceCount: number;
 }
 
+/**
+ * 替换确认的原因：
+ *   - initial：提交前探测到同名，正常替换确认；
+ *   - race：写入途中撞 42201 / 40901，重新探测到同名或更新后的版本，
+ *     必须再次确认，不能沿着兜底路径静默覆盖。
+ */
+type ReplaceConfirmReason = 'initial' | 'race';
+
+type ConfirmReplace = (
+  name: string,
+  agentId: string,
+  target: ReplaceTarget,
+  newCount: number,
+  reason?: ReplaceConfirmReason,
+) => Promise<boolean>;
+
 type ImportStatus = 'ok' | 'replaced' | 'replaced-unchanged';
 
 interface ImportOutcome {
@@ -341,7 +357,8 @@ async function applyPayload(
   payload: PlanPayload,
   ctx: ImportCtx,
   existing: ReplaceTarget | null,
-): Promise<ImportOutcome> {
+  confirmReplace: ConfirmReplace,
+): Promise<ImportOutcome | null> {
   const identity = { user_id: ctx.userId, team_id: ctx.teamId, agent_id: ctx.agentId };
 
   if (!existing) {
@@ -362,13 +379,25 @@ async function applyPayload(
     } catch (e) {
       if (e instanceof SkillApiError && e.code === 42201) {
         const raced = await findSameName(payload.name, ctx);
-        if (raced) return replacePayload(payload, ctx, raced);
+        if (raced) {
+          // 探测之后、create 之前出现了同名（并发导入 / 探测被 limit 截断）。
+          // 这里必须重新走用户确认：否则等于绕过「确认后替换」，静默覆盖别人的 skill。
+          const ok = await confirmReplace(
+            payload.name,
+            ctx.agentId,
+            raced,
+            payload.resources.length,
+            'race',
+          );
+          if (!ok) return null;
+          return replacePayload(payload, ctx, raced, confirmReplace);
+        }
       }
       throw e;
     }
   }
 
-  return replacePayload(payload, ctx, existing);
+  return replacePayload(payload, ctx, existing, confirmReplace);
 }
 
 /**
@@ -389,7 +418,8 @@ async function replacePayload(
   payload: PlanPayload,
   ctx: ImportCtx,
   target: ReplaceTarget,
-): Promise<ImportOutcome> {
+  confirmReplace: ConfirmReplace,
+): Promise<ImportOutcome | null> {
   const identity = { user_id: ctx.userId, team_id: ctx.teamId, agent_id: ctx.agentId };
   let current = target;
   let attempt = 0;
@@ -419,6 +449,17 @@ async function replacePayload(
         attempt += 1;
         const reProbed = await findSameName(payload.name, ctx);
         if (reProbed) {
+          // 40901 = 期间版本被推进，42201 = 同名作用域变了。两者都意味着
+          // 用户刚确认的 vN→vN+1 已经不是最新状态，直接重试会覆盖别人的改动。
+          // 重新探测后再次确认；用户取消则中止写入。
+          const ok = await confirmReplace(
+            payload.name,
+            ctx.agentId,
+            reProbed,
+            payload.resources.length,
+            'race',
+          );
+          if (!ok) return null;
           current = reProbed;
           continue;
         }
@@ -674,22 +715,49 @@ export default function ImportSkillDialog(props: {
     return { replacedSkillIds: [...replacedIdsRef.current] };
   }
 
+  /**
+   * 关闭弹窗的唯一出口。
+   *
+   * zip 批量一旦 batchDone，服务端已经写完（含替换），此时点 Cancel 或右上角 X
+   * 也必须走 onImported：父组件要清详情缓存 + 版本列表 + 重拉数据，否则列表
+   * 和详情会停留在替换前的缓存版本，直到用户手动刷新。
+   */
+  function closeDialog(): void {
+    if (mode === 'zip' && batchDone) {
+      props.onImported(importedInfo());
+      return;
+    }
+    props.onClose();
+  }
+
   /** 单条同名替换的确认弹窗。返回 false = 用户取消，调用方必须中止写入。 */
   async function confirmReplace(
     name: string,
     agentId: string,
     target: ReplaceTarget,
     newCount: number,
+    reason: ReplaceConfirmReason = 'initial',
   ): Promise<boolean> {
+    const isRace = reason === 'race';
     return tea.confirm({
-      message: t('importSkill.replace.confirm', { name }),
-      description: t('importSkill.replace.desc', {
-        agent: agentLabel(agentId),
-        from: target.version,
-        to: target.version + 1,
-        oldCount: target.resourceCount,
-        newCount,
-      }),
+      message: isRace
+        ? t('importSkill.replace.raceConfirm', { name })
+        : t('importSkill.replace.confirm', { name }),
+      description: isRace
+        ? t('importSkill.replace.raceDesc', {
+            name,
+            version: target.version,
+            to: target.version + 1,
+            oldCount: target.resourceCount,
+            newCount,
+          })
+        : t('importSkill.replace.desc', {
+            agent: agentLabel(agentId),
+            from: target.version,
+            to: target.version + 1,
+            oldCount: target.resourceCount,
+            newCount,
+          }),
       okText: t('importSkill.replace.okText'),
       cancelText: t('importSkill.replace.cancelText'),
     });
@@ -915,7 +983,22 @@ export default function ImportSkillDialog(props: {
           const { item } = p;
           if (p.payload) {
             try {
-              const outcome = await applyPayload(p.payload, ctx, p.existing ?? null);
+              const outcome = await applyPayload(
+                p.payload,
+                ctx,
+                p.existing ?? null,
+                confirmReplace,
+              );
+              if (!outcome) {
+                // 兜底路径需要用户再次确认，用户取消 → 该包不写入，计入跳过。
+                resultByKey.set(item.key, {
+                  key: item.key,
+                  label: item.file.name,
+                  status: 'skipped',
+                  reason: t('importSkill.replace.cancelled'),
+                });
+                continue;
+              }
               rememberReplaced(outcome);
               resultByKey.set(item.key, {
                 key: item.key,
@@ -976,7 +1059,9 @@ export default function ImportSkillDialog(props: {
         const ok = await confirmReplace(payload.name, dirCtx.agentId, existing, payload.resources.length);
         if (!ok) return;
       }
-      const outcome = await applyPayload(payload, dirCtx, existing);
+      const outcome = await applyPayload(payload, dirCtx, existing, confirmReplace);
+      // 兜底路径再次确认时用户取消：中止写入，保持弹窗现状。
+      if (!outcome) return;
       rememberReplaced(outcome);
 
       if (outcome.status === 'ok') {
@@ -1021,7 +1106,7 @@ export default function ImportSkillDialog(props: {
     || (props.target === 'fixed' && !selectedAgentId);
 
   return (
-    <Modal visible caption={t('importSkill.caption')} size="l" onClose={props.onClose} disableEscape={submitting}>
+    <Modal visible caption={t('importSkill.caption')} size="l" onClose={closeDialog} disableEscape={submitting}>
       <Modal.Body>
         <Alert type="info">{t('importSkill.hint')}</Alert>
       {/* 归属 Agent —— 必选项。始终展示在导入方式上方，
@@ -1315,7 +1400,7 @@ export default function ImportSkillDialog(props: {
             <Button type="primary" onClick={() => props.onImported(importedInfo())}>
               {t('importSkill.zip.done')}
             </Button>
-            <Button onClick={props.onClose}>{t('importSkill.cancel')}</Button>
+            <Button onClick={closeDialog}>{t('importSkill.cancel')}</Button>
           </>
         ) : (
           <>

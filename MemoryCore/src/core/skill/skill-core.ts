@@ -24,7 +24,11 @@
  */
 
 import { parseSkillFile, validateSkillFile } from "./skill-format.js";
-import { SkillResourceStore, type SkillResourcePayload } from "./skill-resource-store.js";
+import {
+  SkillResourceError,
+  SkillResourceStore,
+  type SkillResourcePayload,
+} from "./skill-resource-store.js";
 import type { ISkillStore, SkillSearchResult } from "./skill-store.interface.js";
 import { SkillVersioning } from "./skill-versioning.js";
 import { randomBase62 } from "../../utils/short-id.js";
@@ -363,8 +367,10 @@ export class SkillCore {
       if (input.replace_resources === true) {
         const incoming = dedupeByPath(input.resources ?? []);
         const incomingPaths = new Set(incoming.map((r) => r.path));
+        // 历史 manifest 可能存过 `./a.sh` 之类的未归一化 path；比较时统一归一，
+        // 但删除时仍用原始 path（存储 key 是按原始 path 写的）。
         resourcesToRemove = head.manifest
-          .filter((m) => !incomingPaths.has(m.path))
+          .filter((m) => !incomingPaths.has(normalizeResourcePath(m.path)))
           .map((m) => m.path);
         resourcesToWrite = await this.filterChangedResources(head, incoming);
       }
@@ -738,19 +744,27 @@ export class SkillCore {
     head: Skill,
     incoming: SkillResourcePayload[],
   ): Promise<SkillResourcePayload[]> {
-    const byPath = new Map(head.manifest.map((m) => [m.path, m]));
+    // manifest 侧也归一化：早期版本可能写入过 `./a.sh`。这里只用于比对，
+    // 实际读写仍使用 payload 里已归一化后的 path。
+    const byPath = new Map(
+      head.manifest.map((m) => [normalizeResourcePath(m.path), m]),
+    );
     const changed: SkillResourcePayload[] = [];
     for (const payload of incoming) {
       const existing = byPath.get(payload.path);
-      const bytes = decodePayload(payload);
+      // 先做便宜的 size / 可执行位判断，再决定是否解码。原实现无条件
+      // decodePayload，等于对每个（可能超大/非法 path 的）payload 先花一次
+      // 解码成本，才轮到 path / size 校验。
+      const size = payloadByteLength(payload);
       if (
         !existing ||
-        existing.size_bytes !== bytes.length ||
+        existing.size_bytes !== size ||
         existing.is_executable !== (payload.is_executable ?? false)
       ) {
         changed.push(payload);
         continue;
       }
+      const bytes = decodePayload(payload);
       const current = await this.resources.readResource(
         head.skill_id, head.version, payload.path, "base64",
       );
@@ -835,11 +849,49 @@ function splitJoin(s: string, find: string, replace: string): string {
   return s.split(find).join(replace);
 }
 
-/** 资源集合按 path 去重（同 path 后者覆盖），避免同一版本里重复写同一文件。 */
+/**
+ * 资源 path 归一化：统一分隔符、去掉 `./` 与空段，拒绝绝对路径 / 越界 / NUL。
+ *
+ * 为什么必须在 dedupe / diff 之前做：`./a.sh` 与 `a.sh` 指向同一个文件，
+ * 但按原始字符串比较会被当成两条不同资源 —— dedupe 失效，`resourcesToRemove`
+ * 也会把旧的 `a.sh` 删掉后再写一条 `./a.sh`。归一化后两者是同一个 key。
+ * `..` 不做折叠（折叠会把 traversal 洗成合法路径），直接拒绝。
+ */
+function normalizeResourcePath(raw: string): string {
+  if (!raw || raw.includes("\0")) {
+    throw new SkillResourceError("INVALID_PATH", "empty path or NUL not allowed");
+  }
+  if (raw.startsWith("/") || raw.startsWith("\\")) {
+    throw new SkillResourceError("INVALID_PATH", `absolute path not allowed: ${raw}`);
+  }
+
+  const segments = raw.replace(/\\/g, "/").split("/");
+  if (segments.some((s) => s === "..")) {
+    throw new SkillResourceError("INVALID_PATH", `traversal not allowed: ${raw}`);
+  }
+
+  const normalized = segments.filter((s) => s !== "" && s !== ".").join("/");
+  if (!normalized) {
+    throw new SkillResourceError("INVALID_PATH", `empty path: ${raw}`);
+  }
+  return normalized;
+}
+
+/** 资源集合按归一化 path 去重（同 path 后者覆盖），避免同一版本里重复写同一文件。 */
 function dedupeByPath(list: SkillResourcePayload[]): SkillResourcePayload[] {
   const byPath = new Map<string, SkillResourcePayload>();
-  for (const p of list) byPath.set(p.path, p);
+  for (const p of list) {
+    const path = normalizeResourcePath(p.path);
+    byPath.set(path, path === p.path ? p : { ...p, path });
+  }
   return [...byPath.values()];
+}
+
+/** payload 解码前的字节长度（base64 不用先解码，避免为比较 size 付解码成本）。 */
+function payloadByteLength(p: SkillResourcePayload): number {
+  return p.encoding === "base64"
+    ? Buffer.byteLength(p.content, "base64")
+    : Buffer.byteLength(p.content, "utf-8");
 }
 
 /** payload 解码后的原始字节，用于与库中已有资源做字节比对。 */

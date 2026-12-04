@@ -221,6 +221,71 @@ describe("SkillCore.update — replace_resources", () => {
     expect(v1.content).toBe("AB");
   });
 
+  it("path 归一化：./docs/a.md 与 docs/a.md 是同一个资源，重复导入不升版", async () => {
+    const created = await core.create(createInput());
+
+    const same = await core.update({
+      user_id: USER,
+      team_id: TEAM,
+      agent_id: AGENT,
+      skill_id: created.skill_id,
+      expected_version: 1,
+      content: skillMd(),
+      replace_resources: true,
+      resources: [
+        file("./docs/a.md", "A"),
+        file("docs/a.md", "A"),
+        file("docs/b.md", "B"),
+      ],
+    });
+
+    // 归一化后三个 path 去重成两个，且内容与 v1 完全一致 → 不升版
+    expect(same.version).toBe(1);
+    expect(same.manifest.map((m) => m.path).sort()).toEqual(["docs/a.md", "docs/b.md"]);
+  });
+
+  it("path 归一化后 resourcesToRemove 能正确识别旧资源", async () => {
+    const created = await core.create(createInput());
+
+    const updated = await core.update({
+      user_id: USER,
+      team_id: TEAM,
+      agent_id: AGENT,
+      skill_id: created.skill_id,
+      expected_version: 1,
+      content: skillMd(NAME, "# Code Review\n\n只保留 a"),
+      replace_resources: true,
+      // 带 ./ 前缀：归一化前会被误判为新增 docs/a.md，同时把旧的 docs/a.md 删掉，
+      // 导致 manifest 出现 ./docs/a.md 而不是 docs/a.md。
+      resources: [file("./docs/a.md", "A2")],
+    });
+
+    expect(updated.version).toBe(2);
+    expect(updated.manifest.map((m) => m.path)).toEqual(["docs/a.md"]);
+    const a = await core.readFile({ skill_id: created.skill_id, team_id: TEAM, path: "docs/a.md" });
+    expect(a.content).toBe("A2");
+    await expect(
+      core.readFile({ skill_id: created.skill_id, team_id: TEAM, path: "docs/b.md" }),
+    ).rejects.toMatchObject({ code: "SKILL_NOT_FOUND" });
+  });
+
+  it("越界 path 在写入前被拒绝（INVALID_PATH）", async () => {
+    const created = await core.create(createInput());
+
+    await expect(
+      core.update({
+        user_id: USER,
+        team_id: TEAM,
+        agent_id: AGENT,
+        skill_id: created.skill_id,
+        expected_version: 1,
+        content: skillMd(),
+        replace_resources: true,
+        resources: [file("../evil.sh", "x")],
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_PATH" });
+  });
+
   it("expected_version 落后 → SKILL_VERSION_STALE", async () => {
     const created = await core.create(createInput());
 
