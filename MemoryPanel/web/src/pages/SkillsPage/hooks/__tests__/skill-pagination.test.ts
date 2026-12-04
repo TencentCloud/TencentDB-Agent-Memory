@@ -112,6 +112,26 @@ describe('listAllSkills', () => {
     expect(result.truncated).toBe(true);
   });
 
+  it('maxItems 不是 pageSize 整数倍时，最后一页越过上限也必须截断', async () => {
+    // pageSize=2 / maxItems=5 / total=6：第 3 页会把 items 推到 6，
+    // 旧实现先判 reachedTotal 直接 break，返回 6 条且 truncated=false。
+    const fetchPage = pagedSource(range(6));
+    const result = await listAllSkills(fetchPage, { pageSize: 2, maxItems: 5 });
+
+    expect(result.items).toHaveLength(5);
+    expect(result.total).toBe(6);
+    expect(result.truncated).toBe(true);
+  });
+
+  it('total 恰好等于 maxItems 且已取全时不算截断', async () => {
+    const fetchPage = pagedSource(range(5));
+    const result = await listAllSkills(fetchPage, { pageSize: 2, maxItems: 5 });
+
+    expect(result.items).toHaveLength(5);
+    expect(result.total).toBe(5);
+    expect(result.truncated).toBe(false);
+  });
+
   it('默认上限 2000 条：超大数据集只翻 10 页并标记 truncated', async () => {
     const fetchPage = pagedSource(range(5000));
     const result = await listAllSkills(fetchPage);

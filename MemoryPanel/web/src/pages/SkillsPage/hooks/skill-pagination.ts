@@ -97,11 +97,21 @@ export async function listAllSkills(
     //   - 不知道总数（缺失 / 0）：用「短页 = 最后一页」兜底，
     //     不能直接按 total=0 退出，否则会退化成"只取首页"这个原始 bug。
     const reachedTotal = total > 0 ? items.length >= total : pageItems.length < pageSize;
-    if (reachedTotal) break;
 
+    // 先判 maxItems：最后一页可能同时越过 total 与 maxItems。若先按
+    // reachedTotal 退出，就会把超过上限的 items 原样返回且 truncated=false。
+    // total 恰好等于 maxItems 时属于「取全」，不算截断；只有 total 更大，
+    // 或总数未知且还没走到短页，才标记 truncated。
     if (items.length >= maxItems) {
-      return { items: items.slice(0, maxItems), total, truncated: true, stale: false };
+      return {
+        items: items.slice(0, maxItems),
+        total,
+        truncated: total > maxItems || !reachedTotal,
+        stale: false,
+      };
     }
+
+    if (reachedTotal) break;
   }
 
   return { items, total, truncated: false, stale: false };

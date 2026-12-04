@@ -25,6 +25,31 @@ const enKeys = Object.keys(en);
 const hasOwn = (target: Record<string, string>, key: string) =>
   Object.prototype.hasOwnProperty.call(target, key);
 
+/**
+ * 收集两语言里所有「存在但值为空」的 key。
+ *
+ * 必须分别检查 zh / en：原实现 `hasOwn(zh, key) ? zh[key] : en[key]` 对
+ * 任何 zh 中存在的 key 都只读 zh，en 的空串永远不会被检查到（key 集合
+ * 一致性由另一条断言保证，但值是否为空是独立问题）。
+ */
+function blankKeys(zhDict: Record<string, string>, enDict: Record<string, string>): string[] {
+  const keys = new Set([...Object.keys(zhDict), ...Object.keys(enDict)]);
+  const blanks: string[] = [];
+
+  for (const key of keys) {
+    for (const [lang, dict] of [
+      ['zh-CN', zhDict],
+      ['en-US', enDict],
+    ] as const) {
+      if (!hasOwn(dict, key)) continue;
+      const value = dict[key];
+      if (typeof value !== 'string' || value.trim() === '') blanks.push(`${lang}:${key}`);
+    }
+  }
+
+  return blanks.sort();
+}
+
 /** 提取 {{var}} 变量名并排序拼接；用于比较两语言插值是否一致。 */
 function placeholders(text: string): string {
   return [...text.matchAll(/\{\{\s*([\w.]+)\s*\}\}/g)]
@@ -41,13 +66,13 @@ describe('i18n 资源对齐', () => {
     expect({ missingInEn, missingInZh }).toEqual({ missingInEn: [], missingInZh: [] });
   });
 
-  it('所有文案非空白', () => {
-    const empties = [...zhKeys, ...enKeys].filter((key) => {
-      const value = hasOwn(zh, key) ? zh[key] : en[key];
-      return typeof value !== 'string' || value.trim() === '';
-    });
+  it('所有文案非空白（zh / en 分别检查）', () => {
+    expect(blankKeys(zh, en)).toEqual([]);
+  });
 
-    expect(empties).toEqual([]);
+  it('空值检查能同时发现 en-US 的空串', () => {
+    expect(blankKeys({ a: '正常' }, { a: '   ' })).toEqual(['en-US:a']);
+    expect(blankKeys({ a: '' }, { a: 'ok' })).toEqual(['zh-CN:a']);
   });
 
   it('同一 key 的插值变量集合一致', () => {
