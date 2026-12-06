@@ -26,7 +26,6 @@ export interface SkillConfigInput {
     mode?: "bm25" | "embedding" | "hybrid";
     hybridAlpha?: number;
     searchTopK?: number;
-    charBudgetPercent?: number;
     fastPathMinNameLength?: number;
   };
 
@@ -114,7 +113,6 @@ export interface ResolvedSkillConfig {
     mode: "bm25" | "embedding" | "hybrid";
     hybridAlpha: number;
     searchTopK: number;
-    charBudgetPercent: number;
     fastPathMinNameLength: number;
   };
 
