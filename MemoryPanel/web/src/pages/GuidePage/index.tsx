@@ -598,7 +598,7 @@ export function GuidePage() {
                           {t(manualIde.id === 'pi' ? 'guide.manual.pi.extension' : 'guide.manual.fileHint')}{' '}
                           {manualIde.id === 'pi' ? (
                             <a
-                              href="https://github.com/TencentCloud/TencentDB-Agent-Memory/tree/main/MemoryCore/pi-plugin"
+                              href="https://github.com/TencentCloud/TencentDB-Agent-Memory/blob/HEAD/MemoryCore/pi-plugin/README.md"
                               target="_blank"
                               rel="noreferrer"
                             >
