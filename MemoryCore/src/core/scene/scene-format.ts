@@ -83,7 +83,7 @@ export function formatMeta(meta: SceneBlockMeta): string {
 }
 
 function extractMetaField(metaBlock: string, field: string): string {
-  const re = new RegExp(`^${field}:\\s*(.*)$`, "m");
+  const re = new RegExp(`^${field}:[ \\t]*(.*)$`, "m");
   const m = metaBlock.match(re);
   return m ? m[1]!.trim() : "";
 }

@@ -3,6 +3,7 @@
  */
 
 import { parseSceneBlock } from "./scene-format.js";
+import { capSceneSummary } from "../profile/profile-length.js";
 import type { StorageAdapter } from "../storage/adapter.js";
 import { StoragePaths } from "../storage/types.js";
 
@@ -44,12 +45,87 @@ async function fsWriteFile(absPath: string, content: string): Promise<void> {
   await fs.default.writeFile(absPath, content, "utf-8");
 }
 
-async function fsReaddir(absDir: string, suffix: string): Promise<string[]> {
+async function fsListRelativeFiles(
+  rootDir: string,
+  suffix: string,
+  throwOnError: boolean,
+): Promise<string[]> {
   const fs = await import("node:fs/promises");
-  try {
-    const entries = await fs.default.readdir(absDir);
-    return entries.filter((f) => f.endsWith(suffix));
-  } catch { return []; }
+  const path = await import("node:path");
+  const out: string[] = [];
+
+  async function walk(absDir: string, relPrefix: string): Promise<void> {
+    let entries: import("node:fs").Dirent[];
+    try {
+      entries = await fs.default.readdir(absDir, { withFileTypes: true });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT" && relPrefix === "") {
+        return;
+      }
+      if (throwOnError) throw err;
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const nextRel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        await walk(path.default.join(absDir, entry.name), nextRel);
+      } else if (entry.isFile() && entry.name.endsWith(suffix)) {
+        out.push(nextRel);
+      }
+    }
+  }
+
+  await walk(rootDir, "");
+  return out;
+}
+
+/**
+ * Recursively enumerate relative `.md` scene paths (e.g. `q1.md`, `work/q1.md`)
+ * under `scene_blocks/` across both `StorageAdapter` and local filesystem modes.
+ */
+export async function listSceneFiles(
+  dataDir: string,
+  storage?: StorageAdapter,
+  opts?: { throwOnError?: boolean; pageSize?: number },
+): Promise<string[]> {
+  const throwOnError = opts?.throwOnError ?? false;
+  const pageSize = opts?.pageSize ?? 1_000;
+  if (storage) {
+    try {
+      const backend = storage.getBackend();
+      const out: string[] = [];
+      const seen = new Set<string>();
+      let marker: string | undefined;
+      while (true) {
+        const res = await backend.listObjects(StoragePaths.sceneBlocksDir, {
+          recursive: true,
+          maxKeys: pageSize,
+          ...(marker ? { marker } : {}),
+        });
+        for (const e of res.entries) {
+          if (e.isDirectory || !e.key.endsWith(".md")) continue;
+          const rel = e.key.startsWith(StoragePaths.sceneBlocksDir)
+            ? e.key.slice(StoragePaths.sceneBlocksDir.length)
+            : e.key;
+          if (rel && !seen.has(rel)) {
+            seen.add(rel);
+            out.push(rel);
+          }
+        }
+        if (!res.nextMarker || res.nextMarker === marker || res.entries.length === 0) {
+          break;
+        }
+        marker = res.nextMarker;
+      }
+      return out;
+    } catch (err) {
+      if (throwOnError) throw err;
+      return [];
+    }
+  }
+  const path = await import("node:path");
+  return fsListRelativeFiles(path.default.join(dataDir, "scene_blocks"), ".md", throwOnError);
 }
 
 /**
@@ -84,7 +160,7 @@ export async function readSceneIndex(dataDir: string, storage?: StorageAdapter):
 
       entries.push({
         filename,
-        summary: typeof item.summary === "string" ? item.summary : "",
+        summary: typeof item.summary === "string" ? capSceneSummary(item.summary) : "",
         heat: typeof item.heat === "number" ? item.heat : 0,
         created: typeof item.created === "string" ? item.created : "",
         updated: typeof item.updated === "string" ? item.updated : "",
@@ -120,13 +196,7 @@ export async function syncSceneIndex(dataDir: string, storage?: StorageAdapter):
   // P2-D2: rowfs 模式索引实时派生，不落盘（scene_index.json 退役）。
   const derivable = asSceneIndexDerivable(storage);
   if (derivable) return derivable.deriveSceneIndex();
-  let files: string[];
-  if (storage) {
-    files = await storage.readdirNames(StoragePaths.sceneBlocksDir, ".md");
-  } else {
-    const path = await import("node:path");
-    files = await fsReaddir(path.default.join(dataDir, "scene_blocks"), ".md");
-  }
+  const files = await listSceneFiles(dataDir, storage);
 
   const entries: SceneIndexEntry[] = [];
   for (const file of files) {
@@ -142,7 +212,7 @@ export async function syncSceneIndex(dataDir: string, storage?: StorageAdapter):
       const block = parseSceneBlock(raw, file);
       entries.push({
         filename: file,
-        summary: block.meta.summary,
+        summary: capSceneSummary(block.meta.summary),
         heat: block.meta.heat,
         created: block.meta.created,
         updated: block.meta.updated,

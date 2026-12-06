@@ -197,7 +197,7 @@ export class LocalStorageBackend implements IStorageBackend {
 
     const allEntries: ListEntry[] = [];
     if (recursive) {
-      await this.collectFiles(dirPath, dirKey, prefix, allEntries, 10_000);
+      await this.collectFiles(dirPath, dirKey, prefix, allEntries, Number.MAX_SAFE_INTEGER);
     } else {
       await this.collectFolded(dirPath, dirKey, namePrefix, allEntries);
     }

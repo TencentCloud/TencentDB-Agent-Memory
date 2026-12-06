@@ -19,7 +19,7 @@
 import { CleanContextRunner } from "../../utils/clean-context-runner.js";
 import { CheckpointManager } from "../../utils/checkpoint.js";
 import { BackupManager } from "../../utils/backup.js";
-import { readSceneIndex, syncSceneIndex } from "../scene/scene-index.js";
+import { listSceneFiles, readSceneIndex, syncSceneIndex } from "../scene/scene-index.js";
 import type { SceneIndexEntry } from "../scene/scene-index.js";
 import { parseSceneBlock, formatSceneBlock } from "../scene/scene-format.js";
 import { generateSceneNavigation, stripSceneNavigation } from "../scene/scene-navigation.js";
@@ -35,6 +35,12 @@ import { StoragePaths } from "../storage/types.js";
 import type { ResolvedMemoryPrompt } from "../memory-prompt/types.js";
 import { composeMemorySystemPrompt, resolveTemplateContext } from "../memory-prompt/composer.js";
 import { checkTemplateOutput, L2_TEMPLATE_MAX_CHARS } from "../memory-prompt/template.js";
+import {
+  SCENE_SUMMARY_MAX_CODE_POINTS,
+  codePointLength,
+  normalizeSceneSummaryMeta,
+  upsertSceneEventTimeMeta,
+} from "../profile/profile-length.js";
 import { createHash } from "node:crypto";
 
 const TAG = "[memory-tdai] [extractor]";
@@ -422,13 +428,7 @@ export class SceneExtractor {
     const changedByThisRun = (file: string, raw: string): boolean =>
       preExtractSnapshots.get(file)?.sha256 !== createHash("sha256").update(raw).digest("hex");
     try {
-      let allFiles: string[];
-      if (this.storage) {
-        allFiles = await this.storage.readdirNames(StoragePaths.sceneBlocksDir, ".md");
-      } else {
-        const fs = await import("node:fs/promises");
-        allFiles = (await fs.default.readdir(sceneBlocksDir)).filter((f: string) => f.endsWith(".md"));
-      }
+      const allFiles = await listSceneFiles(this.dataDir, this.storage, { throwOnError: true });
       for (const file of allFiles) {
         let raw: string | null;
         if (this.storage) {
@@ -483,8 +483,28 @@ export class SceneExtractor {
     // every downstream reader (PersonaGenerator, recall, profile-sync) only
     // ever sees canonical filenames. Idempotent and safe to run repeatedly.
     const normStartMs = Date.now();
+    let postRenameSnapshots: ReadonlyMap<string, SceneFileSnapshot> = preExtractSnapshots;
+    let postRenameEventTimes: ReadonlyMap<string, string> = preExtractEventTimes;
     try {
       const normResult = await normalizeSceneFilenames(sceneBlocksDir, this.logger);
+      if (normResult.renames.length > 0) {
+        const remappedSnaps = new Map(preExtractSnapshots);
+        const remappedTimes = new Map(preExtractEventTimes);
+        for (const { from, to } of normResult.renames) {
+          const snap = remappedSnaps.get(from);
+          if (snap) {
+            remappedSnaps.delete(from);
+            remappedSnaps.set(to, { ...snap, filename: to });
+          }
+          const prevEvt = remappedTimes.get(from);
+          if (prevEvt !== undefined) {
+            remappedTimes.delete(from);
+            remappedTimes.set(to, prevEvt);
+          }
+        }
+        postRenameSnapshots = remappedSnaps;
+        postRenameEventTimes = remappedTimes;
+      }
       if (normResult.renamed > 0) {
         this.logger?.info(
           `${this.tag} extract() filename normalization: renamed ${normResult.renamed}, skipped ${normResult.skipped} (${Date.now() - normStartMs}ms)`,
@@ -505,7 +525,7 @@ export class SceneExtractor {
     //     乱序补录的旧信息；若该场景内容被改写，只记录告警 + 计数，不回滚。
     //   - 推进 last_event_time：内容发生变化的场景，更新为 max(原值, 本批最大)。
     const eventTimeResult = await this.applySceneEventTimes(
-      preExtractSnapshots, preExtractEventTimes, batchMaxEventTime,
+      postRenameSnapshots, postRenameEventTimes, batchMaxEventTime,
     );
     if (eventTimeResult.lateRewrites.length > 0) {
       this.logger?.warn(
@@ -514,6 +534,19 @@ export class SceneExtractor {
         eventTimeResult.lateRewrites.map((r) => `${r.filename}(covered_to=${r.lastEventTime})`).join(", ") +
         " (recorded only, not reverted)",
       );
+    }
+
+    // Phase 5d: Enforce META.summary code-point cap on remaining scene files.
+    // Runs independently of event-time bookkeeping and without skipping unchanged
+    // pre-extract hashes so any unclamped summary left behind by a failed earlier
+    // write-back is still clamped on retry; already-compliant files are a no-op.
+    const summaryCapResult = await this.enforceSceneSummaryLimits();
+    if (summaryCapResult.errors.length > 0) {
+      return {
+        memoriesProcessed: 0,
+        success: false,
+        error: `scene summary cap enforcement failed: ${summaryCapResult.errors.join("; ")}`,
+      };
     }
 
     // Phase 6: Sync scene index (rebuilds from remaining non-empty files)
@@ -749,16 +782,7 @@ export class SceneExtractor {
 
     let files: string[] = [];
     try {
-      if (this.storage) {
-        files = (await this.storage.readdir(StoragePaths.sceneBlocksDir, ".md"))
-          .map((e) => e.key.replace(/^.*\//, ""))
-          .filter((f) => f.endsWith(".md"));
-      } else {
-        const fs = await import("node:fs/promises");
-        const path = await import("node:path");
-        files = (await fs.default.readdir(path.default.join(this.dataDir, "scene_blocks")))
-          .filter((f) => f.endsWith(".md"));
-      }
+      files = await listSceneFiles(this.dataDir, this.storage, { throwOnError: true });
     } catch (err) {
       this.logger?.warn?.(`【P1】${this.tag} extract() event-time bookkeeping skipped (list failed): ${err instanceof Error ? err.message : String(err)}`);
       return { lateRewrites, stamped };
@@ -780,7 +804,8 @@ export class SceneExtractor {
         const next = !prevTime || batchMax > prevTime ? batchMax : prevTime;
         if (block.meta.last_event_time === next) continue;
 
-        const updated = formatSceneBlock({ ...block.meta, last_event_time: next }, block.content);
+        const updated = upsertSceneEventTimeMeta(raw, next);
+        if (updated === raw) continue;
         if (this.storage) {
           await this.storage.writeFile(`${StoragePaths.sceneBlocksDir}${filename}`, updated);
         } else {
@@ -796,6 +821,68 @@ export class SceneExtractor {
       }
     }
     return { lateRewrites, stamped };
+  }
+
+  /**
+   * Clamp oversized or multi-line `META.summary` entries in scene files without
+   * altering body text, unknown META keys, or CRLF. Compliant files are a no-op.
+   */
+  private async enforceSceneSummaryLimits(): Promise<{ clamped: string[]; errors: string[] }> {
+    const clamped: string[] = [];
+    const errors: string[] = [];
+    let files: string[] = [];
+    try {
+      files = await listSceneFiles(this.dataDir, this.storage, { throwOnError: true });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      errors.push(`list failed: ${msg}`);
+      this.logger?.warn?.(`【P1】${this.tag} extract() summary cap check failed (${errors[0]})`);
+      return { clamped, errors };
+    }
+
+    for (const filename of files) {
+      try {
+        let raw: string | null;
+        if (this.storage) {
+          raw = await this.storage.readFile(`${StoragePaths.sceneBlocksDir}${filename}`);
+        } else {
+          const fs = await import("node:fs/promises");
+          const path = await import("node:path");
+          raw = await fs.default.readFile(path.default.join(this.dataDir, "scene_blocks", filename), "utf-8");
+        }
+        if (!raw || raw.trim() === "[DELETED]") continue;
+
+        const normalized = normalizeSceneSummaryMeta(raw);
+        if (normalized === raw) continue;
+
+        const beforeSummary = parseSceneBlock(raw, filename).meta.summary;
+        if (this.storage) {
+          await this.storage.writeFile(`${StoragePaths.sceneBlocksDir}${filename}`, normalized);
+        } else {
+          const fs = await import("node:fs/promises");
+          const path = await import("node:path");
+          await fs.default.writeFile(
+            path.default.join(this.dataDir, "scene_blocks", filename),
+            normalized,
+            "utf-8",
+          );
+        }
+
+        const afterSummary = parseSceneBlock(normalized, filename).meta.summary;
+        clamped.push(filename);
+        this.logger?.warn(
+          `${this.tag} extract() clamped oversized META.summary in "${filename}" ` +
+          `(${codePointLength(beforeSummary)} → ${codePointLength(afterSummary)} code points, max=${SCENE_SUMMARY_MAX_CODE_POINTS})`,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        errors.push(`${filename}: ${msg}`);
+        this.logger?.warn?.(
+          `【P1】${this.tag} extract() summary cap write-back failed for "${filename}": ${msg}`,
+        );
+      }
+    }
+    return { clamped, errors };
   }
 
   /** Template mode: log + report format violations for a scene written by this run. Never mutates content. */

@@ -158,7 +158,7 @@ export default function register(api: any) {
         required: ["path"],
       },
       async execute(_toolCallId: string, params: Record<string, unknown>) {
-        return handleReadCos(fileReader, params as any, api.logger);
+        return handleReadCos(fileReader, params as any, api.logger, client);
       },
     },
     { name: "tdai_read_file" },
