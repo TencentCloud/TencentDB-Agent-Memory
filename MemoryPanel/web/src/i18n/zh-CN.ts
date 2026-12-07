@@ -24,6 +24,8 @@ export const zhCN = {
   'menu.desc.team_members': 'Team 成员 / 用户 / 角色',
   'menu.desc.team_agents': 'Agent / 可配置范围 / 固定资产',
   'menu.desc.api_keys': '管理你的 API Key，用于外部客户端接入',
+  'menu.llm_config': '模型配置',
+  'menu.desc.llm_config': '编辑网关 LLM 配置（tdai-gateway.yaml）',
 
   // ===== TabBar =====
   'tabbar.close': '关闭{{name}}',
@@ -1998,4 +2000,19 @@ export const zhCN = {
   // Toast
   'sessionDefault.notify.saved': '默认配置已保存，新 Session 将自动使用',
   'sessionDefault.notify.cleared': '默认配置已清除',
+
+  // ===== LLM Config =====
+  'llmConfig.title': '网关模型配置',
+  'llmConfig.save': '保存配置',
+  'llmConfig.configPath': '配置文件',
+  'llmConfig.baseUrl': '接口地址 (baseUrl)',
+  'llmConfig.baseUrlHint': 'OpenAI 兼容接口地址，如 https://api.example.com/v1',
+  'llmConfig.model': '模型名 (model)',
+  'llmConfig.modelHint': '实际调用的模型标识，如 deepseek-v3.2',
+  'llmConfig.apiKey': 'API Key',
+  'llmConfig.apiKeyHint': '留掩码 **** 表示沿用原值；也可填入新密钥覆盖',
+  'llmConfig.maxTokens': '最大输出 Token (maxTokens)',
+  'llmConfig.maxTokensHint': '单次响应最大输出 token 数',
+  'llmConfig.timeoutMs': '超时毫秒 (timeoutMs)',
+  'llmConfig.timeoutMsHint': '上游请求超时时间，单位毫秒',
 };

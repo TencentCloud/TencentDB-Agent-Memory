@@ -28,6 +28,7 @@ const PATH_TO_PAGE: Record<string, PageId> = {
   '/team/members': 'team_members',
   '/team/agents': 'team_agents',
   '/team/api-keys': 'api_keys',
+  '/llm-config': 'llm_config',
 };
 
 /** PageId → 路由 path */
@@ -46,6 +47,7 @@ function legacyHashToPath(): string | null {
   if (leaf === 'agents' || leaf === 'team_agents') return '/team/agents';
   if (leaf === 'team' || leaf === 'members' || leaf === 'team_members') return '/team/members';
   if (leaf === 'api_keys' || leaf === 'apikey' || leaf === 'api-keys') return '/team/api-keys';
+  if (leaf === 'llm_config' || leaf === 'llm-config' || leaf === 'llm') return '/llm-config';
   return null;
 }
 
