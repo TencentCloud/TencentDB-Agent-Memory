@@ -357,6 +357,11 @@ storage:
   # [cos=死 / sqlite=可默认7 / fs+memory=死] `ttl/` 前缀清理窗口（天）。
   ttlDays: 7
 
+  # [可] 本地状态静态加密密钥（AES-256-GCM，保护 user_key 与注入块缓存）。
+  # 强烈建议通过环境变量 `PROXY_STORAGE_ENCRYPTION_KEY` 注入（优先级高于此处配置），
+  # 不要将生产密钥明文提交进仓库。开启后兼容读取历史明文，下次写入自动升级为密文。
+  # encryptionKey: ""
+
   # ── COS 后端（生产多实例首选） ─────────────────────────────────────────────
   # 上线前必须在 COS 控制台配 lifecycle rule：
   #   `proxy_cache/ttl/`   前缀 N 天未修改 → 删除
