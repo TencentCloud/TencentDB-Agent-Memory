@@ -1107,6 +1107,12 @@ export class VectorStore implements IMemoryStore {
 
     this.logger?.debug?.(`${TAG} Initialized (dimensions=${this.dimensions})`);
 
+    // Flush WAL after schema init so any data created during init (or
+    // left over from a previous run) is visible in the main DB file.
+    try {
+      this.db.exec("PRAGMA wal_checkpoint(PASSIVE)");
+    } catch { /* non-fatal */ }
+
     return { needsReindex, reason: reindexReason };
   }
 
@@ -1307,6 +1313,12 @@ export class VectorStore implements IMemoryStore {
         }
 
         this.db.exec("COMMIT");
+        // Flush the WAL into the main database file (PASSIVE) so the committed
+        // rows are immediately visible to reads on this connection and to any
+        // fresh connection (issue #987: a pinned WAL snapshot hid own writes).
+        try {
+          this.db.exec("PRAGMA wal_checkpoint(PASSIVE)");
+        } catch { /* non-fatal — data is already committed */ }
       } catch (err) {
         try {
           this.db.exec("ROLLBACK");
@@ -1795,6 +1807,12 @@ export class VectorStore implements IMemoryStore {
         }
 
         this.db.exec("COMMIT");
+        // Flush the WAL into the main database file (PASSIVE) so the committed
+        // rows are immediately visible to reads on this connection and to any
+        // fresh connection (issue #987: a pinned WAL snapshot hid own writes).
+        try {
+          this.db.exec("PRAGMA wal_checkpoint(PASSIVE)");
+        } catch { /* non-fatal — data is already committed */ }
       } catch (err) {
         try {
           this.db.exec("ROLLBACK");
