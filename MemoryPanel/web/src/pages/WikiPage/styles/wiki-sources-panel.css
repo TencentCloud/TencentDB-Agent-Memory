@@ -847,3 +847,134 @@
   border-radius: 3px;
   background: #fff;
 }
+/* ══════════════════════════════════════════════════════════════════════
+ * 深色模式：文档预览「深色纸张」覆盖（深色下不允许白纸残留）
+ *
+ * 浅色模式（默认）完全保持原有白纸不变；以下规则仅在
+ * [theme-mode=dark]（Tea 官方深色包）或 .dark（Tailwind）下生效。
+ * 覆盖：Wiki 原生 iframe 容器 / Office(docx/xlsx) / Markdown 预览的
+ *       纸张底色、文字、表格、代码块、边框、合并单元格、单元格图片。
+ * ══════════════════════════════════════════════════════════════════════ */
+
+/* 转换后 HTML（pptx/xlsx/csv/odt/…）与原生 txt/html 的 iframe 外框 */
+[theme-mode='dark'] ._asset-document-frame,
+.dark ._asset-document-frame {
+  background: #1e1e1e;
+  border-color: #333333;
+  color-scheme: dark;
+}
+
+/* 原生渲染不可用时的兜底提示 */
+[theme-mode='dark'] ._asset-native-file-fallback,
+.dark ._asset-native-file-fallback {
+  color: #9e9e9e;
+  border-color: #333333;
+}
+
+/* Office 前端库渲染容器（docx-preview / SheetJS 旧路径） */
+[theme-mode='dark'] ._asset-office-file,
+.dark ._asset-office-file {
+  background: #161616;
+  border-color: #333333;
+  color-scheme: dark;
+}
+
+/* docx-preview 纸张：白纸 → 深色纸（!important 压过库注入的 background:white） */
+[theme-mode='dark'] ._asset-office-file ._asset-office-docx-wrapper > section._asset-office-docx,
+.dark ._asset-office-file ._asset-office-docx-wrapper > section._asset-office-docx {
+  background: #1e1e1e !important;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.6) !important;
+  color: #e5e5e5 !important;
+}
+[theme-mode='dark'] ._asset-office-file ._asset-office-docx-wrapper > section._asset-office-docx *,
+.dark ._asset-office-file ._asset-office-docx-wrapper > section._asset-office-docx * {
+  color: #e5e5e5 !important;
+  border-color: #3a3a3a;
+}
+[theme-mode='dark'] ._asset-office-file ._asset-office-docx-wrapper > section._asset-office-docx table,
+[theme-mode='dark'] ._asset-office-file ._asset-office-docx-wrapper > section._asset-office-docx td,
+[theme-mode='dark'] ._asset-office-file ._asset-office-docx-wrapper > section._asset-office-docx th,
+.dark ._asset-office-file ._asset-office-docx-wrapper > section._asset-office-docx table,
+.dark ._asset-office-file ._asset-office-docx-wrapper > section._asset-office-docx td,
+.dark ._asset-office-file ._asset-office-docx-wrapper > section._asset-office-docx th {
+  background: transparent !important;
+  border-color: #3a3a3a !important;
+}
+[theme-mode='dark'] ._asset-office-file ._asset-office-docx-wrapper > section._asset-office-docx a,
+.dark ._asset-office-file ._asset-office-docx-wrapper > section._asset-office-docx a {
+  color: #69a1ff !important;
+}
+
+/* xlsx / Office 表格（SheetJS 旧路径与 docx 内表格） */
+[theme-mode='dark'] ._asset-office-sheetname,
+.dark ._asset-office-sheetname {
+  color: #e5e5e5;
+}
+[theme-mode='dark'] ._asset-office-file table,
+.dark ._asset-office-file table {
+  background: #1e1e1e;
+  color: #e5e5e5;
+}
+[theme-mode='dark'] ._asset-office-file table td,
+[theme-mode='dark'] ._asset-office-file table th,
+.dark ._asset-office-file table td,
+.dark ._asset-office-file table th {
+  border-color: #3a3a3a;
+  color: #e5e5e5;
+}
+[theme-mode='dark'] ._asset-office-file table tr:first-child td,
+[theme-mode='dark'] ._asset-office-file table th,
+.dark ._asset-office-file table tr:first-child td,
+.dark ._asset-office-file table th {
+  background: #252525;
+}
+[theme-mode='dark'] ._asset-office-file table td[colspan],
+[theme-mode='dark'] ._asset-office-file table td[rowspan],
+.dark ._asset-office-file table td[colspan],
+.dark ._asset-office-file table td[rowspan] {
+  background: #1e1e1e;
+}
+[theme-mode='dark'] ._asset-office-file table img._asset-office-cellimg,
+.dark ._asset-office-file table img._asset-office-cellimg {
+  background: #1e1e1e;
+  border-color: #3a3a3a;
+}
+
+/* Markdown 手工粘贴入口 textarea：原 fallback #fff 在深色下是突兀白块 */
+[theme-mode='dark'] ._wiki-detail-md-editor,
+.dark ._wiki-detail-md-editor {
+  background: #1e1e1e;
+  color: #e5e5e5;
+  border-color: #3a3a3a;
+}
+
+/* Markdown 预览盒：prose-slate 默认深字在深色下对比不足，统一转浅色 */
+[theme-mode='dark'] ._md-view,
+.dark ._md-view {
+  color: #e5e5e5;
+}
+[theme-mode='dark'] ._md-view pre,
+[theme-mode='dark'] ._md-view code,
+.dark ._md-view pre,
+.dark ._md-view code {
+  background: #141414 !important;
+  color: #e5e5e5 !important;
+  border-color: #3a3a3a;
+}
+[theme-mode='dark'] ._md-view table,
+[theme-mode='dark'] ._md-view th,
+[theme-mode='dark'] ._md-view td,
+.dark ._md-view table,
+.dark ._md-view th,
+.dark ._md-view td {
+  border-color: #3a3a3a;
+}
+/* 知识图谱：react-sigma 控件默认白底（--sigma-* 变量），深色下统一转深 */
+[theme-mode='dark'] .react-sigma,
+.dark .react-sigma {
+  --sigma-background-color: #1e1e1e;
+  --sigma-controls-background-color: #252525;
+  --sigma-controls-background-color-hover: #333333;
+  --sigma-controls-border-color: #3a3a3a;
+  --sigma-controls-color: #e5e5e5;
+}

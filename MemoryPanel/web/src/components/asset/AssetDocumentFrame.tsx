@@ -16,14 +16,24 @@
  * - 产物由后端转换器生成（非用户原始字节直出），且 `extractAttachments:false`
  *   + `includeImages:false` 已堵住 data: URI 注入与膨胀路径。
  */
+import { useRef } from 'react';
+
+import { applyDarkToFrame, useDarkFrame } from './dark-frame';
+
 export function AssetDocumentFrame({ html }: { html: string }) {
+  const frameRef = useRef<HTMLIFrameElement>(null);
+  // 深色模式下向 iframe 文档注入深色纸张样式（外部 CSS 穿不透 iframe 边界）
+  useDarkFrame(frameRef);
+
   return (
     <iframe
+      ref={frameRef}
       className="_asset-document-frame"
       title="document-preview"
       srcDoc={html}
       sandbox="allow-same-origin"
       referrerPolicy="no-referrer"
+      onLoad={() => applyDarkToFrame(frameRef.current)}
     />
   );
 }

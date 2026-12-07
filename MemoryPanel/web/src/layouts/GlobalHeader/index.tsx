@@ -25,6 +25,7 @@ import { SettingsDialog } from '@/components/SettingsDialog';
 import { type TeamRole } from '@/services/useCurrentRole';
 import { TeamSwitcher } from './TeamSwitcher';
 import { LanguageSwitcher } from './LanguageSwitcher';
+import { ThemeToggle } from './ThemeToggle';
 import './style.css';
 
 export function GlobalHeader({
@@ -74,6 +75,7 @@ export function GlobalHeader({
           {t('header.guide')}
         </button>
 
+        <ThemeToggle />
         <LanguageSwitcher />
 
         <button
