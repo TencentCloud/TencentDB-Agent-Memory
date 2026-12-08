@@ -783,7 +783,7 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
         enabled: bool(llmGroup, "enabled") ?? false,
         baseUrl: str(llmGroup, "baseUrl") ?? "https://api.openai.com/v1",
         apiKey: str(llmGroup, "apiKey") ?? "",
-        model: str(llmGroup, "model") ?? "gpt-4o",
+        model: str(llmGroup, "model") ?? "gpt-6-luna",
         maxTokens: num(llmGroup, "maxTokens") ?? 4096,
         timeoutMs: num(llmGroup, "timeoutMs") ?? 120_000,
         provider,
