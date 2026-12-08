@@ -48,7 +48,7 @@ export default function DefaultAgentTemplateDialog({
   /** 已配置的模板（用于预填表单）；null = 首次新建 */
   initial: AgentTemplateConfig | null;
   onClose: () => void;
-  onSaved: (tpl: AgentTemplateConfig) => void;
+  onSaved: (tpl: AgentTemplateConfig, dialogMounted: boolean) => void;
 }) {
   const { t } = useTranslation();
   const [name, setName] = useState(initial?.name ?? '');
@@ -102,8 +102,7 @@ export default function DefaultAgentTemplateDialog({
         asset_ids: { skills, code_graphs: codeGraphs, wikis: llmWikis },
       };
       await agentsApi.setDefaultTemplate(team.team_id, template);
-      if (!mountedRef.current) return;
-      onSaved(template);
+      onSaved(template, mountedRef.current);
     } catch (err) {
       if (!mountedRef.current) return;
       tea.notify.error(getErrorMessage(err));

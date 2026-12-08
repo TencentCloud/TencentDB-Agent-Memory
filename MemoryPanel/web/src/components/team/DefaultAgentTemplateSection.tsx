@@ -18,6 +18,31 @@ import { tea } from '@/lib/tea-bridge';
 import { getErrorMessage } from '@/lib/error-message';
 import DefaultAgentTemplateDialog from './DefaultAgentTemplateDialog';
 
+/** 跨实例通知：同一团队在切换期间异步保存完成时，同步最新模板给当前挂载的视图。 */
+const savedTemplateListeners = new Map<string, Set<(tpl: AgentTemplateConfig) => void>>();
+
+function subscribeTemplateSaved(
+  teamId: string,
+  listener: (tpl: AgentTemplateConfig) => void,
+): () => void {
+  let set = savedTemplateListeners.get(teamId);
+  if (!set) {
+    set = new Set();
+    savedTemplateListeners.set(teamId, set);
+  }
+  set.add(listener);
+  return () => {
+    set.delete(listener);
+    if (set.size === 0) savedTemplateListeners.delete(teamId);
+  };
+}
+
+function notifyTemplateSaved(teamId: string, tpl: AgentTemplateConfig): void {
+  const listeners = savedTemplateListeners.get(teamId);
+  if (!listeners) return;
+  for (const fn of [...listeners]) fn(tpl);
+}
+
 function DefaultAgentTemplateContent({
   teamId,
   teamName,
@@ -30,6 +55,7 @@ function DefaultAgentTemplateContent({
   const [loading, setLoading] = useState(Boolean(teamId));
   const [showDialog, setShowDialog] = useState(false);
   const mountedRef = useRef(false);
+  const savedAfterMountRef = useRef(false);
 
   useLayoutEffect(() => {
     mountedRef.current = true;
@@ -37,6 +63,16 @@ function DefaultAgentTemplateContent({
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!teamId) return undefined;
+    return subscribeTemplateSaved(teamId, (saved) => {
+      if (!mountedRef.current) return;
+      savedAfterMountRef.current = true;
+      setTemplate(saved);
+      setLoading(false);
+    });
+  }, [teamId]);
 
   useEffect(() => {
     if (!teamId) {
@@ -49,13 +85,13 @@ function DefaultAgentTemplateContent({
     agentsApi
       .getDefaultTemplate(teamId)
       .then((data) => {
-        if (cancelled || !mountedRef.current) return;
+        if (cancelled || !mountedRef.current || savedAfterMountRef.current) return;
         // 未配置时后端返回 {}；以 name 是否存在判断是否已配置
         setTemplate(data && data.name ? data : null);
         setLoading(false);
       })
       .catch((err) => {
-        if (cancelled || !mountedRef.current) return;
+        if (cancelled || !mountedRef.current || savedAfterMountRef.current) return;
         tea.notify.error(getErrorMessage(err));
         setTemplate(null);
         setLoading(false);
@@ -71,9 +107,10 @@ function DefaultAgentTemplateContent({
     setShowDialog(true);
   }
 
-  function handleSaved(saved: AgentTemplateConfig) {
-    if (!mountedRef.current) return;
-    setTemplate(saved);
+  function handleSaved(saved: AgentTemplateConfig, dialogMounted: boolean) {
+    // 先广播给当前挂载的同团队实例（覆盖 A -> B -> A 期间旧弹窗提交落库的场景）
+    notifyTemplateSaved(teamId, saved);
+    if (!dialogMounted || !mountedRef.current) return;
     setShowDialog(false);
     tea.notify.success(t('defaultAgent.notify.saved'));
   }

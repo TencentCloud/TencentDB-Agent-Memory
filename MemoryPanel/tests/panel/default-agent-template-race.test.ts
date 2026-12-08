@@ -4,9 +4,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentTemplateConfig } from '../../web/src/lib/api/agents';
 
 const requireWeb = createRequire(new URL('../../web/package.json', import.meta.url));
-const React = requireWeb('react') as typeof import('react');
-const { createRoot } = requireWeb('react-dom/client') as typeof import('react-dom/client');
-const { JSDOM } = requireWeb('jsdom') as typeof import('jsdom');
+let hasWebDeps = true;
+try {
+  requireWeb.resolve('react');
+  requireWeb.resolve('react-dom/client');
+  requireWeb.resolve('jsdom');
+} catch {
+  hasWebDeps = false;
+}
+
+const React = hasWebDeps ? (requireWeb('react') as typeof import('react')) : (null as never);
+const { createRoot } = hasWebDeps
+  ? (requireWeb('react-dom/client') as typeof import('react-dom/client'))
+  : ({ createRoot: null as never });
+const { JSDOM } = hasWebDeps ? (requireWeb('jsdom') as typeof import('jsdom')) : ({ JSDOM: null as never });
 
 function createDeferred<T>() {
   let resolve!: (value: T) => void;
@@ -57,24 +68,23 @@ const resolvePkgEntries = (pkg: string) => {
   return [...new Set([pkgJson.module, pkgJson.main].filter(Boolean).map((p) => resolve(dir, p!)))];
 };
 
-for (const entry of resolvePkgEntries('react-i18next')) {
-  vi.doMock(entry, () => ({ useTranslation: () => ({ t: (k: string) => k }) }));
-}
-for (const entry of resolvePkgEntries('tea-icons-react')) {
-  vi.doMock(entry, () => {
-    const icon = () => null;
-    return { AddIcon: icon, EditIcon: icon, BooksIcon: icon, CodeIcon: icon, ToolsIcon: icon };
-  });
-}
 const teaComponentMock = () => {
   const Button = (p: { children?: React.ReactNode; disabled?: boolean; onClick?: () => void }) =>
     React.createElement('button', { type: 'button', disabled: Boolean(p.disabled), onClick: p.onClick }, p.children);
   const Input = Object.assign(
     (p: { value?: string; onChange?: (v: string) => void }) =>
-      React.createElement('input', { value: p.value ?? '', onChange: (e: { target: { value: string } }) => p.onChange?.(e.target.value) }),
+      React.createElement('input', {
+        value: p.value ?? '',
+        onInput: (e: { target: { value: string } }) => p.onChange?.(e.target.value),
+        onChange: (e: { target: { value: string } }) => p.onChange?.(e.target.value),
+      }),
     {
       TextArea: (p: { value?: string; onChange?: (v: string) => void }) =>
-        React.createElement('textarea', { value: p.value ?? '', onChange: (e: { target: { value: string } }) => p.onChange?.(e.target.value) }),
+        React.createElement('textarea', {
+          value: p.value ?? '',
+          onInput: (e: { target: { value: string } }) => p.onChange?.(e.target.value),
+          onChange: (e: { target: { value: string } }) => p.onChange?.(e.target.value),
+        }),
     },
   );
   const Modal = Object.assign(
@@ -94,17 +104,29 @@ const teaComponentMock = () => {
   );
   return { Button, Input, Modal, Tag: (p: { children?: React.ReactNode }) => React.createElement('span', null, p.children) };
 };
-for (const entry of resolvePkgEntries('tea-component')) {
-  vi.doMock(entry, teaComponentMock);
-}
 
-const { default: DefaultAgentTemplateSection } = await import(
-  '../../web/src/components/team/DefaultAgentTemplateSection'
-);
+let DefaultAgentTemplateSection: typeof import('../../web/src/components/team/DefaultAgentTemplateSection').default = null as never;
+if (hasWebDeps) {
+  for (const entry of resolvePkgEntries('react-i18next')) {
+    vi.doMock(entry, () => ({ useTranslation: () => ({ t: (k: string) => k }) }));
+  }
+  for (const entry of resolvePkgEntries('tea-icons-react')) {
+    vi.doMock(entry, () => {
+      const icon = () => null;
+      return { AddIcon: icon, EditIcon: icon, BooksIcon: icon, CodeIcon: icon, ToolsIcon: icon };
+    });
+  }
+  for (const entry of resolvePkgEntries('tea-component')) {
+    vi.doMock(entry, teaComponentMock);
+  }
+  DefaultAgentTemplateSection = (
+    await import('../../web/src/components/team/DefaultAgentTemplateSection')
+  ).default;
+}
 
 const GLOBAL_KEYS = ['window', 'document', 'HTMLElement', 'Node', 'IS_REACT_ACT_ENVIRONMENT'] as const;
 
-describe('DefaultAgentTemplateSection race-condition & lifecycle guards', () => {
+describe.skipIf(!hasWebDeps)('DefaultAgentTemplateSection race-condition & lifecycle guards', () => {
   let dom: InstanceType<typeof JSDOM>;
   let container: HTMLDivElement;
   let root: ReturnType<typeof createRoot>;
@@ -258,5 +280,59 @@ describe('DefaultAgentTemplateSection race-condition & lifecycle guards', () => 
     });
     expect(mocks.notifyError).not.toHaveBeenCalled();
     root = createRoot(container);
+  });
+
+  it('syncs remounted Team A view when an earlier save completes after A->B->A switch', async () => {
+    const reqA1 = createDeferred<AgentTemplateConfig>();
+    const reqB = createDeferred<AgentTemplateConfig>();
+    const reqA2 = createDeferred<AgentTemplateConfig>();
+    const saveA = createDeferred<{ ok: boolean }>();
+    let aLoads = 0;
+    mocks.getDefaultTemplate.mockImplementation((id) => {
+      if (id === 'team-b') return reqB.promise;
+      aLoads += 1;
+      return aLoads === 1 ? reqA1.promise : reqA2.promise;
+    });
+    mocks.setDefaultTemplate.mockReturnValueOnce(saveA.promise);
+
+    await renderSection('team-a', 'Team A');
+    await React.act(async () => {
+      reqA1.resolve({ name: 'Team A Old', description: 'Old Desc' });
+      await reqA1.promise;
+    });
+
+    // Open dialog, update name, and start saving
+    await React.act(async () => actionButton().click());
+    const nameInput = container.querySelector('[role="dialog"] input') as HTMLInputElement;
+    const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')?.set;
+    await React.act(async () => {
+      setter?.call(nameInput, 'Team A Updated');
+      nameInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+    });
+    const saveBtn = container.querySelector('.dialog-footer button') as HTMLButtonElement;
+    await React.act(async () => saveBtn.click());
+    expect(mocks.setDefaultTemplate).toHaveBeenCalledWith(
+      'team-a',
+      expect.objectContaining({ name: 'Team A Updated' }),
+    );
+
+    // Switch A -> B -> A before save completes; remounted A initially reads the old template
+    await renderSection('team-b', 'Team B');
+    await renderSection('team-a', 'Team A');
+    await React.act(async () => {
+      reqA2.resolve({ name: 'Team A Old', description: 'Old Desc' });
+      await reqA2.promise;
+    });
+    expect(container.querySelector('._memory-default-agent-name')?.textContent).toBe('Team A Old');
+
+    // Once the in-flight save commits, the remounted Team A view updates to the saved template
+    await React.act(async () => {
+      saveA.resolve({ ok: true });
+      await saveA.promise;
+    });
+    expect(container.querySelector('._memory-default-agent-name')?.textContent).toBe('Team A Updated');
+    expect(actionButton().disabled).toBe(false);
+    // Original dialog unmounted before commit, so no duplicate toast from the old dialog
+    expect(mocks.notifySuccess).not.toHaveBeenCalled();
   });
 });
