@@ -17,9 +17,36 @@
  *   - Anthropic /v1/messages   (SSE + JSON)
  */
 
+import { joinSseData } from "../../common/cfq-settle-collector.js";
+
+interface OpenAICompletionMetadata {
+  id: string;
+  created: number;
+}
+
+function readOpenAIFrame(block: string): OpenAICompletionMetadata | "terminal" | undefined {
+  const data = joinSseData(block);
+  if (data?.trim() === "[DONE]" || /^event: ?error\r?$/m.test(block)) return "terminal";
+  if (!data) return;
+
+  let event: Record<string, unknown> | null;
+  try {
+    event = JSON.parse(data);
+  } catch {
+    return;
+  }
+  if (event?.error) return "terminal";
+  if (event?.object === "chat.completion.chunk" &&
+      typeof event.id === "string" && event.id &&
+      typeof event.created === "number" && Number.isInteger(event.created) &&
+      Array.isArray(event.choices)) {
+    return { id: event.id, created: event.created };
+  }
+}
+
 /**
  * 把一段 markdown 文本包成 **OpenAI SSE chat.completion.chunk** 的前缀 chunks,
- * 作为 `ReadableStream<Uint8Array>` 返回。模型 / 时间戳用通用占位(客户端不校验)。
+ * 复用首个上游 completion 的 ID 和创建时间，供客户端聚合同一个回复。
  *
  * 产出的 SSE 片段形如:
  *   data: {"id":"...","object":"chat.completion.chunk","choices":[{"delta":{"role":"assistant"}}]}\n\n
@@ -28,9 +55,7 @@
  * 注意: 不发 "finish_reason":"stop" —— 这只是**前缀**, 后面还要接 LLM 原始流;
  *       如果加 finish_reason 客户端会以为流结束, 砍掉后续 LLM 输出。
  */
-function buildOpenAIPrefixSSE(notice: string, model: string): Uint8Array {
-  const id = "chatcmpl-notice-" + Date.now().toString(36);
-  const created = Math.floor(Date.now() / 1000);
+function buildOpenAIPrefixSSE(notice: string, model: string, { id, created }: OpenAICompletionMetadata): Uint8Array {
   // 把 markdown 文本 + 两个换行(与 LLM 回复分开)作为第一个 content delta。
   const content = notice + "\n\n";
   const roleChunk = JSON.stringify({
@@ -47,8 +72,8 @@ function buildOpenAIPrefixSSE(notice: string, model: string): Uint8Array {
 }
 
 /**
- * 用 markdown 提示包装一个 OpenAI SSE 响应流 —— 把提示作为**前缀 chunks** 发出,
- * 然后原样接上游 LLM 的流。
+ * 用 markdown 提示包装一个 OpenAI SSE 响应流 —— 在首个有效 completion 前插入提示，
+ * 并原样转发上游 SSE 帧。
  *
  * 空输入时返回 original stream, 不包装(无副作用)。
  */
@@ -58,23 +83,55 @@ export function prependNoticeToOpenAIStream(
   modelForChunk: string,
 ): ReadableStream<Uint8Array> {
   if (!notice) return original;
-  const prefix = buildOpenAIPrefixSSE(notice, modelForChunk);
-  // 用 TransformStream 的技巧: 第一次 pull 时先 enqueue prefix, 之后透传。
   const reader = original.getReader();
-  let prefixEmitted = false;
+  let pending = Buffer.alloc(0);
+  let waitingForCompletion = true;
+  let atStart = true;
+
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
-      if (!prefixEmitted) {
-        prefixEmitted = true;
-        controller.enqueue(prefix);
-        return;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (!waitingForCompletion) {
+          if (done) controller.close();
+          else controller.enqueue(value);
+          return;
+        }
+
+        if (value) pending = pending.length ? Buffer.concat([pending, value]) : Buffer.from(value);
+        let offset = 0;
+        // Latin-1 indices are byte offsets, so the original UTF-8 frames are forwarded intact.
+        for (const boundary of pending.toString("latin1").matchAll(/(?:\r\n|\r(?!\n)|\n){2}/g)) {
+          const end = boundary.index + boundary[0].length;
+          // A CR at the end of a network chunk may still be followed by an LF.
+          if (!done && end === pending.length && boundary[0].endsWith("\r")) break;
+          const bomLength = atStart && pending[0] === 0xef && pending[1] === 0xbb && pending[2] === 0xbf ? 3 : 0;
+          atStart = false;
+          const frame = readOpenAIFrame(pending.toString("utf8", offset + bomLength, boundary.index).replace(/\r(?!\n)/g, "\n"));
+          if (frame !== undefined) {
+            const insertionOffset = offset + bomLength;
+            if (insertionOffset) controller.enqueue(pending.subarray(0, insertionOffset));
+            if (frame !== "terminal") controller.enqueue(buildOpenAIPrefixSSE(notice, modelForChunk, frame));
+            controller.enqueue(pending.subarray(insertionOffset));
+            pending = Buffer.alloc(0);
+            waitingForCompletion = false;
+            if (done) controller.close();
+            return;
+          }
+          offset = end;
+        }
+        if (done) {
+          if (pending.length) controller.enqueue(pending);
+          controller.close();
+          return;
+        }
+        if (offset) {
+          // Forward complete keep-alive or non-completion frames while we await metadata.
+          controller.enqueue(pending.subarray(0, offset));
+          pending = pending.subarray(offset);
+          return;
+        }
       }
-      const { value, done } = await reader.read();
-      if (done) {
-        controller.close();
-        return;
-      }
-      controller.enqueue(value);
     },
     cancel(reason) {
       return reader.cancel(reason);
