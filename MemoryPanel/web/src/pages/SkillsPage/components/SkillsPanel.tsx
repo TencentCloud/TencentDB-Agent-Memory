@@ -26,7 +26,7 @@
  *
  */
 import { useTranslation } from 'react-i18next';
-import { Button, Select, Segment, Tag, Tooltip } from 'tea-component';
+import { Button, Pagination, Select, Segment, Tag, Tooltip } from 'tea-component';
 import { DeleteIcon } from 'tea-icons-react';
 import { tea } from '@/lib/tea-bridge';
 import { AssetPageHeader } from '@/components/asset/AssetPageHeader';
@@ -44,6 +44,7 @@ import SkillDetailPane from './SkillDetailPane';
 import ImportSkillDialog from './ImportSkillDialog';
 import ForkSkillDialog from './ForkSkillDialog';
 import { TAB_I18N_KEY, useSkillsPanel, type Tab } from '../hooks/useSkillsPanel';
+import { SKILL_PAGE_SIZE } from '@/lib/skill-pager';
 import '../styles/skills-list.css';
 
 export default function SkillsPanel({
@@ -78,7 +79,11 @@ export default function SkillsPanel({
     deleteLoading,
     exportLoading,
     visibilityMap,
-    skills,
+    // pagination
+    skillsTotal,
+    currentPage,
+    pageCount,
+    setSkillPage,
     // cache
     skillsWithCache,
     // handlers
@@ -96,8 +101,8 @@ export default function SkillsPanel({
         title={t('skills.title')}
         subtitle={
           activeTeam
-            ? t('skills.subtitle.team', { name: activeTeam.name, count: skills.length })
-            : t('skills.subtitle.global', { count: skills.length })
+            ? t('skills.subtitle.team', { name: activeTeam.name, count: skillsTotal })
+            : t('skills.subtitle.global', { count: skillsTotal })
         }
         scope={
           <Segment
@@ -187,12 +192,27 @@ export default function SkillsPanel({
                 )}
               </>
             }
-            count={t('skills.count', { count: skillsWithCache.length })}
+            count={t('skills.count', { count: skillsTotal })}
             loading={loading}
             items={skillsWithCache}
             selectedId={selectedSkillId}
             getItemId={(s) => s.skill_id}
             onSelect={(s) => setSelectedSkillId(s.skill_id)}
+            footer={
+              // 分页控件：只有 Agent 资产分页（team 资产一次取全，pageCount 恒为 1）。
+              // 超过一页才渲染，避免单页时多一行无意义的控件。
+              tab === 'fixed' && pageCount > 1 ? (
+                <Pagination
+                  pageIndex={currentPage}
+                  pageSize={SKILL_PAGE_SIZE}
+                  recordCount={skillsTotal}
+                  pageSizeVisible={false}
+                  onPagingChange={({ pageIndex }) => {
+                    if (pageIndex) setSkillPage(pageIndex);
+                  }}
+                />
+              ) : undefined
+            }
             emptyText={
               tab === 'fixed' && !selectedAgent
                 ? t('skills.empty.fixed.noAgent')
