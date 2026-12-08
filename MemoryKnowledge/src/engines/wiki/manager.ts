@@ -42,7 +42,7 @@ import {
 import { createLogger } from "../../logger.js";
 import { withSpan } from "../../telemetry.js";
 import { getIngestConcurrency } from "../../config.js";
-import { extractableExtensions } from "../../document-converter/format-registry.js";
+import { extractableExtensions, extOf } from "../../document-converter/format-registry.js";
 import { slugify } from "./ingest-v2/slug.js";
 import { DEFAULT_SCHEMA, DEFAULT_PURPOSE } from "./ingest-v2/template.js";
 
@@ -790,15 +790,16 @@ export async function runIngestIncremental(
  * 图片等不可抽取的格式会被排除，避免 ingest 阶段对它们强行调用解析器而报错。
  *
  * 扩展名集合取自格式注册表（单一真源），新增格式时只改注册表，
- * 扫描侧自动跟随，无需再动本函数。
+ * 扫描侧自动跟随，无需再动本函数。扩展名比较统一走 `extOf()`，
+ * 与上传侧一致，大小写不敏感（`.MD` / `.Markdown` / `.TXT` 等均命中）。
  */
-function findSourceFiles(dir: string): string[] {
-  const exts = extractableExtensions().map((e) => `.${e}`);
+export function findSourceFiles(dir: string): string[] {
+  const exts = new Set(extractableExtensions());
   const files: string[] = [];
   for (const entry of readdirSync(dir)) {
     const full = join(dir, entry);
     if (statSync(full).isDirectory()) files.push(...findSourceFiles(full));
-    else if (exts.some((e) => entry.endsWith(e))) {
+    else if (exts.has(extOf(entry))) {
       files.push(full);
     }
   }
