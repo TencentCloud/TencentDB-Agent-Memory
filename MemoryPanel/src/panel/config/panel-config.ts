@@ -109,6 +109,11 @@ export interface PanelConfig {
   /** 默认 Agent 模板文件的本地存储目录根（存 Panel 本地，按 {dir}/{instanceId}/{team_id}/template.json）。 */
   agentTemplateDir: string;
   /**
+   * 网关 tdai-gateway.yaml 路径（core 实际读取的那份，由 TDAI_GATEWAY_CONFIG 注入）。
+   * 面板 LLM 配置界面据此直接读写 llm 段；默认相对路径相对进程 cwd 解析。
+   */
+  llmConfigPath: string;
+  /**
    * 「可观测」功能开关（env PANEL_FEATURE_ANALYTICS_ENABLED）。
    *
    * 可观测页（线上调用情况）依赖内核侧 ClickHouse 埋点。未配置 CH 的部署打开
@@ -272,6 +277,7 @@ export function loadPanelConfig(): PanelConfig {
       proxyBaseUrl: env('KNOWLEDGE_LLM_PROXY_BASE_URL', 'http://127.0.0.1:8096'),
     },
     agentTemplateDir: env('TDAI_AGENT_TEMPLATE_DIR', './data/agent-templates'),
+    llmConfigPath: env('TDAI_GATEWAY_CONFIG', './config/tdai-gateway.yaml'),
     // 默认关闭（保守）：可观测页依赖内核 ClickHouse 埋点，未接入的部署不展示入口。
     featureAnalyticsEnabled: envBool('PANEL_FEATURE_ANALYTICS_ENABLED', false),
     clickhouse: {

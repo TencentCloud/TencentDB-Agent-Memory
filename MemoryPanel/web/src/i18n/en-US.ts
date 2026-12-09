@@ -24,6 +24,8 @@ export const enUS = {
   'menu.desc.team_members': 'Team members / users / roles',
   'menu.desc.team_agents': 'Agent / scope / fixed assets',
   'menu.desc.api_keys': 'Manage your API keys for external clients',
+  'menu.llm_config': 'Model config',
+  'menu.desc.llm_config': 'Edit gateway LLM config (tdai-gateway.yaml)',
 
   // ===== TabBar =====
   'tabbar.close': 'Close {{name}}',
@@ -2025,4 +2027,19 @@ export const enUS = {
   // Toast
   'sessionDefault.notify.saved': 'Default saved; new Sessions will use it automatically',
   'sessionDefault.notify.cleared': 'Default cleared',
+
+  // ===== LLM Config =====
+  'llmConfig.title': 'Gateway model config',
+  'llmConfig.save': 'Save config',
+  'llmConfig.configPath': 'Config file',
+  'llmConfig.baseUrl': 'Base URL',
+  'llmConfig.baseUrlHint': 'OpenAI-compatible endpoint, e.g. https://api.example.com/v1',
+  'llmConfig.model': 'Model',
+  'llmConfig.modelHint': 'Model identifier to call, e.g. deepseek-v3.2',
+  'llmConfig.apiKey': 'API key',
+  'llmConfig.apiKeyHint': 'Keep **** to reuse existing key, or enter a new one',
+  'llmConfig.maxTokens': 'Max output tokens',
+  'llmConfig.maxTokensHint': 'Max tokens per response',
+  'llmConfig.timeoutMs': 'Timeout (ms)',
+  'llmConfig.timeoutMsHint': 'Upstream request timeout in milliseconds',
 };

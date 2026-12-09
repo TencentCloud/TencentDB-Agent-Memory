@@ -1,0 +1,23 @@
+.tdai-llm-config-form {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  max-width: 640px;
+  margin-bottom: 24px;
+}
+
+.tdai-llm-config-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tdai-llm-config-label {
+  font-weight: 500;
+}
+
+.tdai-llm-config-hint,
+.tdai-llm-config-path {
+  font-size: 12px;
+  opacity: 0.7;
+}
