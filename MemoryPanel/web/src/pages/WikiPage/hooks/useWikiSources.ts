@@ -4,7 +4,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { knowledgeApi, wikiProgressPercent, wikiStageLabel, type GraphData, type WikiDetail, type WikiPage, type SourceProviderMeta, type WikiCrawlOptions, type WikiSourceListResult } from '@/lib/api/knowledge-api';
+import { knowledgeApi, wikiProgressPercent, wikiStageLabel, type GraphData, type WikiDetail, type WikiPage, type SourceProviderMeta, type WikiCrawlOptions, type WikiSourceImportResult, type WikiSourceListResult } from '@/lib/api/knowledge-api';
 import { useTeams, useAgents } from '@/services';
 import { readAuth } from '@/components/LoginGate';
 import { tea, confirmThenRun } from '@/lib/tea-bridge';
@@ -103,6 +103,7 @@ export function useWikiSources() {
   const [treeResult, setTreeResult] = useState<WikiSourceListResult | null>(null);
   const [selectedPageIds, setSelectedPageIds] = useState<string[]>([]);
   const [importing, setImporting] = useState(false);
+  const [importResult, setImportResult] = useState<WikiSourceImportResult | null>(null);
   /** 外部来源流程中刚创建的 wiki_id（列树 / 导入都用它）。 */
   const [pendingWikiId, setPendingWikiId] = useState<string>('');
 
@@ -153,13 +154,15 @@ export function useWikiSources() {
     if (!activeTeamId || !formSourceType || !formSourceUrl.trim() || !target) return;
     setImporting(true);
     try {
-      await knowledgeApi.source.wikiImport({
+      const result = await knowledgeApi.source.wikiImport({
         teamId: activeTeamId,
         wikiId: target,
         sourceUrl: formSourceUrl.trim(),
         providerId: formSourceType,
         pageIds: selectedPageIds,
       });
+      setImportResult(result);
+      setRawRefreshKey((k) => k + 1);
       // 关闭弹窗并清空外部来源临时状态
       setShowCreate(false);
       setShowAddDoc(false);
@@ -1042,6 +1045,7 @@ export function useWikiSources() {
         ...(params.provider_id ? { provider_id: params.provider_id } : {}),
         ...(params.page_ids ? { page_ids: params.page_ids } : {}),
       });
+      if (res.import_result) setImportResult(res.import_result);
 
       // 复合请求已回执：无论成功与否都可能改动 raw。
       // fetchSources 拉回新状态（pending/processing）—— sources 是唯一真相源，
@@ -1055,6 +1059,7 @@ export function useWikiSources() {
         fetchDetail(wikiId);
         return;
       }
+      if (res.ingest_skipped) return;
 
       // ✅ 复合请求被接受（任务真的排上了）才显示进度卡片：
       // 复位"已清除"标记让卡片出现，并把检查计数清零——否则第二次导入会
@@ -1596,6 +1601,8 @@ export function useWikiSources() {
     savingCred,
     fetchWikiTree,
     importWikiPages,
+    importResult,
+    dismissImportResult: () => setImportResult(null),
     loadWikiProviders,
     openAddDocExternal,
     ensureCredential,
