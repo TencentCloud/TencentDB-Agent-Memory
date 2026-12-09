@@ -546,31 +546,63 @@ export async function joinKnowledgeAssetsWithKs(
 
 // ── KS-only items（meta 未注册，如创建中/失败的 code-graph）──────────
 
+/** 分页扫描的硬上限：防止 KS 侧 total 异常或忽略 offset 时无限翻页。 */
+const KS_LIST_MAX_ITEMS = 10_000;
+
 async function fetchAllKnowledgeListItems<T>(
   fetchPage: (options: { limit: number; offset: number }) => Promise<{ items: T[]; total: number }>,
+  getId: (item: T) => string,
+  log: Pick<PanelDeps['logger'], 'warn'>,
 ): Promise<T[]> {
   const limit = 100;
   const all: T[] = [];
+  const seen = new Set<string>();
+  // 翻页位置按 KS 实际返回的条数推进（重叠页也不会重复请求同一区间）。
+  let fetched = 0;
   let total = Infinity;
-  while (all.length < total) {
-    const page = await fetchPage({ limit, offset: all.length });
+  while (fetched < total) {
+    const page = await fetchPage({ limit, offset: fetched });
     if (page.items.length === 0) break;
-    all.push(...page.items);
+    fetched += page.items.length;
+    const fresh = page.items.filter((item) => {
+      if (seen.has(getId(item))) return false;
+      seen.add(getId(item));
+      return true;
+    });
+    if (fresh.length === 0) {
+      // 一整页都是已见过的 ID：KS 没有按 offset 推进，继续翻页只会重复。
+      log.warn('[knowledge] list pagination stopped: page returned no new items', {
+        fetched,
+        reportedTotal: page.total,
+      });
+      break;
+    }
+    all.push(...fresh);
     // Bound the scan by the initial count, and stop earlier if the list shrinks.
     total = Math.min(total, page.total);
+    if (fetched < total && fetched >= KS_LIST_MAX_ITEMS) {
+      log.warn('[knowledge] list pagination stopped: item cap reached', { fetched });
+      break;
+    }
   }
   return all;
 }
 
 /** 从 KS 侧查列表，构造 meta 未注册的 KnowledgeAssetListItem。 */
 async function fetchKsOnlyItems(
-  kc: ReturnType<PanelDeps['knowledgeClientFactory']>,
+  deps: PanelDeps,
+  ctx: MetaCallContext,
   teamId: string,
   assetType: typeof ASSET_TYPE_WIKI | typeof ASSET_TYPE_CODE_GRAPH,
 ): Promise<KnowledgeAssetListItem[]> {
+  const kc = deps.knowledgeClientFactory(ctx.instanceId);
   try {
     if (assetType === ASSET_TYPE_WIKI) {
-      const items = await fetchAllKnowledgeListItems((options) => kc.wikiList(teamId, options));
+      const items = await fetchAllKnowledgeListItems(
+        (options) => kc.wikiList(teamId, options),
+        (ks) => ks.wiki_id,
+        deps.logger,
+      );
       return items.map((ks) => ({
         knowledge_id: ks.wiki_id,
         asset_type: ASSET_TYPE_WIKI,
@@ -593,7 +625,11 @@ async function fetchKsOnlyItems(
         updated_at: ks.updated_at,
       }));
     }
-    const items = await fetchAllKnowledgeListItems((options) => kc.codeGraphList(teamId, options));
+    const items = await fetchAllKnowledgeListItems(
+      (options) => kc.codeGraphList(teamId, options),
+      (ks) => ks.code_graph_id,
+      deps.logger,
+    );
     return items.map((ks) => ({
       knowledge_id: ks.code_graph_id,
       asset_type: ASSET_TYPE_CODE_GRAPH,
@@ -616,14 +652,41 @@ async function fetchKsOnlyItems(
       created_at: ks.created_at,
       updated_at: ks.updated_at,
     }));
-  } catch {
+  } catch (err) {
+    // KS 列表不可用不应让整个资产列表失败，但要留下线索，便于排查"KS-only 项整体消失"。
+    deps.logger.warn('[knowledge] KS-only asset list failed', {
+      teamId,
+      assetType,
+      error: String(err),
+    });
     return [];
   }
 }
 
 /**
+ * 团队池资产：给 caller 可访问的 meta 资产（任意 visibility / status），拆成
+ * - `knownIds`：所有已在 meta 登记的 asset_id；
+ * - `active`：团队池要展示的项（visibility=team 且状态有效）。
+ */
+export function splitTeamPoolAssets(assets: KnowledgeAssetMetaRaw[]): {
+  knownIds: Set<string>;
+  active: KnowledgeAssetMetaRaw[];
+} {
+  return {
+    knownIds: new Set(assets.map((asset) => asset.asset_id)),
+    active: assets.filter(
+      (asset) => asset.visibility === 'team' && isActiveMetaAsset(asset.status),
+    ),
+  };
+}
+
+/**
  * 合并 meta 资产列表与 KS 侧列表：meta 为主，KS 补充 meta 未注册的项。
- * 用于 team-assets / my-assets 接口，确保"创建中/失败"的资源也能展示。
+ * 用于 team-assets 接口，确保"创建中/失败"的资源也能展示。
+ *
+ * `knownIds` 必须是 meta 中该团队该类型的**全部** asset_id（含 archived / private 等
+ * 不进 `joined` 的项）：只拿 `joined` 的 ID 比对，会把已登记但被过滤掉的私密/归档
+ * 资产当成"meta 未注册"重新暴露出来。
  *
  * 权限说明：meta 侧已由 asset/list-accessible 做权限校验；
  * KS 侧返回的是 team 级别数据，调用方已通过 requireTeamMember 校验 team 归属。
@@ -634,15 +697,15 @@ export async function mergeWithKsOnlyItems(
   teamId: string,
   joined: KnowledgeAssetListItem[],
   assetType: typeof ASSET_TYPE_WIKI | typeof ASSET_TYPE_CODE_GRAPH,
+  knownIds: Iterable<string>,
 ): Promise<KnowledgeAssetListItem[]> {
-  const kc = deps.knowledgeClientFactory(ctx.instanceId);
-  const ksItems = await fetchKsOnlyItems(kc, teamId, assetType);
+  const ksItems = await fetchKsOnlyItems(deps, ctx, teamId, assetType);
   if (ksItems.length === 0) return joined;
 
-  const knownIds = new Set(joined.map((j) => j.knowledge_id));
+  const known = new Set(knownIds);
   const orphans = ksItems.filter((ks) => {
-    if (knownIds.has(ks.knowledge_id)) return false;
-    knownIds.add(ks.knowledge_id);
+    if (known.has(ks.knowledge_id)) return false;
+    known.add(ks.knowledge_id);
     return true;
   });
   return [...joined, ...orphans];
