@@ -127,6 +127,7 @@ export const enUS = {
     'Toggles are saved for the current user. When disabled, the proxy will not inject the corresponding capability for that user. Changes take effect immediately for new sessions.',
   'settings.loadingConfig': 'Loading current user resource configuration…',
   'settings.tag.saving': 'Saving',
+  'settings.tag.saved': 'Saved',
   'settings.tag.enabled': 'Enabled',
   'settings.tag.disabled': 'Disabled',
   'settings.module.wiki': 'Wiki Knowledge Base',

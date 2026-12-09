@@ -123,6 +123,7 @@ export const zhCN = {
     '开关按当前登录用户保存。关闭后，proxy 不会为该用户注入对应原子能力；变更对新会话即时生效。',
   'settings.loadingConfig': '正在读取当前用户资源配置…',
   'settings.tag.saving': '保存中',
+  'settings.tag.saved': '已保存',
   'settings.tag.enabled': '已开启',
   'settings.tag.disabled': '已关闭',
   'settings.module.wiki': 'Wiki 知识库',

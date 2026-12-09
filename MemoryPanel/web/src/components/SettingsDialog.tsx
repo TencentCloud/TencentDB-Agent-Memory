@@ -8,7 +8,7 @@
  * 后续可在 TABS 数组里追加其他 Tab（如通知、偏好设置等）。
  *
  */
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   Alert,
@@ -25,6 +25,7 @@ import {
 } from 'tea-icons-react';
 import { userConfigApi, type AssetCapabilityKey } from '@/lib/teamApi';
 import { tea } from '@/lib/tea-bridge';
+import { saveResourceToggle, type ResourceToggleState } from './resource-toggle-save';
 
 // ===== 资源模块 =====
 
@@ -73,54 +74,56 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
   const { t } = useTranslation();
   const activeTab: SettingsTab = 'permissions';
 
-  const [enabled, setEnabled] = useState<Record<string, boolean>>(() => ({
-    wiki: true,
-    code: true,
-    skill: true,
-    chat_memory: true,
+  const [toggles, setToggles] = useState<Record<AssetCapabilityKey, ResourceToggleState>>(() => ({
+    'llm_wiki.enabled': { enabled: true, status: 'idle' },
+    'code_graph.enabled': { enabled: true, status: 'idle' },
+    'skill.enabled': { enabled: true, status: 'idle' },
+    'chat_memory.enabled': { enabled: true, status: 'idle' },
   }));
   const [loading, setLoading] = useState(true);
-  const [savingKey, setSavingKey] = useState<AssetCapabilityKey | null>(null);
-  const [error, setError] = useState('');
+  const requests = useRef(new Map<AssetCapabilityKey, symbol>());
+  const [loadError, setLoadError] = useState('');
 
   useEffect(() => {
     let cancelled = false;
+    const activeRequests = requests.current;
     setLoading(true);
-    setError('');
+    setLoadError('');
     userConfigApi.getAssetCapabilities()
       .then((cfg) => {
         if (cancelled) return;
-        setEnabled({
-          wiki: cfg['llm_wiki.enabled'],
-          code: cfg['code_graph.enabled'],
-          skill: cfg['skill.enabled'],
-          chat_memory: cfg['chat_memory.enabled'],
+        setToggles({
+          'llm_wiki.enabled': { enabled: cfg['llm_wiki.enabled'], status: 'idle' },
+          'code_graph.enabled': { enabled: cfg['code_graph.enabled'], status: 'idle' },
+          'skill.enabled': { enabled: cfg['skill.enabled'], status: 'idle' },
+          'chat_memory.enabled': { enabled: cfg['chat_memory.enabled'], status: 'idle' },
         });
       })
       .catch((e) => {
-        if (!cancelled) setError(e instanceof Error ? e.message : String(e));
+        if (!cancelled) setLoadError(e instanceof Error ? e.message : String(e));
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
       });
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      activeRequests.clear();
+    };
   }, []);
 
   async function handleToggle(mod: ResourceModule, next: boolean) {
-    const previous = enabled[mod.id];
-    setEnabled((prev) => ({ ...prev, [mod.id]: next }));
-    setSavingKey(mod.paramKey);
-    setError('');
-    try {
-      await userConfigApi.setAssetCapability(mod.paramKey, next);
+    if (loading) return;
+    const key = mod.paramKey;
+    const saved = await saveResourceToggle({
+      key,
+      previous: toggles[key].enabled,
+      next,
+      requests: requests.current,
+      save: userConfigApi.setAssetCapability,
+      update: (state) => setToggles((prev) => ({ ...prev, [key]: state })),
+    });
+    if (saved) {
       tea.notify.success(t(next ? 'settings.notify.enabled' : 'settings.notify.disabled', { label: t(mod.labelKey) }));
-    } catch (e) {
-      setEnabled((prev) => ({ ...prev, [mod.id]: previous }));
-      const msg = e instanceof Error ? e.message : String(e);
-      setError(msg);
-      tea.notify.error(t('settings.notify.saveFailed', { msg }));
-    } finally {
-      setSavingKey(null);
     }
   }
 
@@ -136,55 +139,69 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
             <Text theme="weak" style={{ display: 'block', marginBottom: 16, fontSize: 12 }}>
               {t('settings.desc')}
             </Text>
-            {error && <Alert type="error" style={{ marginBottom: 12 }}>{error}</Alert>}
+            {loadError && <Alert type="error" style={{ marginBottom: 12 }}>{loadError}</Alert>}
             {loading && <Alert type="info" style={{ marginBottom: 12 }}>{t('settings.loadingConfig')}</Alert>}
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              {RESOURCE_MODULES.map((mod) => (
-                <div
-                  key={mod.id}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    padding: '10px 12px',
-                    border: '1px solid var(--tea-color-border-primary-default)',
-                    borderRadius: 6,
-                    background: enabled[mod.id]
-                      ? 'var(--tea-color-bg-brand-lighten-default)'
-                      : 'var(--tea-color-bg-primary-default)',
-                    transition: 'background-color 0.15s',
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-                    <span style={{ color: 'var(--tea-color-text-secondary)', flexShrink: 0 }}>
-                      {mod.icon}
-                    </span>
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                        <Text style={{ fontSize: 13, fontWeight: 500 }}>
-                          {t(mod.labelKey)}
+              {RESOURCE_MODULES.map((mod) => {
+                const toggle = toggles[mod.paramKey];
+                const saving = toggle.status === 'saving';
+                return (
+                  <div
+                    key={mod.id}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: '10px 12px',
+                      border: '1px solid var(--tea-color-border-primary-default)',
+                      borderRadius: 6,
+                      background: toggle.enabled
+                        ? 'var(--tea-color-bg-brand-lighten-default)'
+                        : 'var(--tea-color-bg-primary-default)',
+                      transition: 'background-color 0.15s',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                      <span style={{ color: 'var(--tea-color-text-secondary)', flexShrink: 0 }}>
+                        {mod.icon}
+                      </span>
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <Text style={{ fontSize: 13, fontWeight: 500 }}>
+                            {t(mod.labelKey)}
+                          </Text>
+                          {saving ? (
+                            <Tag theme="warning" variant="soft" size="sm">{t('settings.tag.saving')}</Tag>
+                          ) : toggle.enabled ? (
+                            <Tag theme="success" variant="soft" size="sm">{t('settings.tag.enabled')}</Tag>
+                          ) : (
+                            <Tag theme="default" variant="soft" size="sm">{t('settings.tag.disabled')}</Tag>
+                          )}
+                          {toggle.status === 'saved' && (
+                            <Tag theme="success" variant="soft" size="sm">{t('settings.tag.saved')}</Tag>
+                          )}
+                        </div>
+                        <Text theme="weak" style={{ fontSize: 12, marginTop: 2, display: 'block' }}>
+                          {t(mod.descKey)}
                         </Text>
-                        {savingKey === mod.paramKey ? (
-                          <Tag theme="warning" variant="soft" size="sm">{t('settings.tag.saving')}</Tag>
-                        ) : enabled[mod.id] ? (
-                          <Tag theme="success" variant="soft" size="sm">{t('settings.tag.enabled')}</Tag>
-                        ) : (
-                          <Tag theme="default" variant="soft" size="sm">{t('settings.tag.disabled')}</Tag>
+                        {toggle.status === 'failed' && (
+                          <div role="alert" style={{ marginTop: 4, overflowWrap: 'anywhere' }}>
+                            <Text theme="danger" style={{ fontSize: 12 }}>
+                              {t('settings.notify.saveFailed', { msg: toggle.error })}
+                            </Text>
+                          </div>
                         )}
                       </div>
-                      <Text theme="weak" style={{ fontSize: 12, marginTop: 2, display: 'block' }}>
-                        {t(mod.descKey)}
-                      </Text>
                     </div>
+                    <Switch
+                      value={toggle.enabled}
+                      disabled={loading || saving}
+                      onChange={(v) => void handleToggle(mod, v)}
+                    />
                   </div>
-                  <Switch
-                    value={enabled[mod.id]}
-                    disabled={loading || savingKey === mod.paramKey}
-                    onChange={(v) => void handleToggle(mod, v)}
-                  />
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         </div>
