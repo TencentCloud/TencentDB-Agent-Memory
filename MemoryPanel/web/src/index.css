@@ -53,7 +53,10 @@
   --heavy: var(--tea-color-border-secondary-default);
   /* 等宽字体栈（代码/密钥/ID 展示统一走此 token） */
   --font-mono: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace;
-  color-scheme: light;
+  /* 跟随 Tea 主题包（default-pack/default-dark）声明的 light/dark 模式，
+     使原生控件（滚动条、输入框）与当前明暗主题一致。
+     注意：不要写死 light，否则会覆盖 default-dark.css 的 dark 声明。 */
+  color-scheme: var(--tea-color-scheme-mode, light);
 }
 
 /* 映射到 Tailwind 可用的 bg-* / text-* / border-* */

@@ -3,6 +3,9 @@ import typography from '@tailwindcss/typography';
 /** @type {import('tailwindcss').Config} */
 export default {
   content: ['./index.html', './src/**/*.{ts,tsx}'],
+  // 深色主题由 <html class="dark"> 驱动（与 lib/theme.ts 的 applyTheme 同步），
+  // 而非仅跟随系统媒体查询，这样用户手动选择可以覆盖系统偏好。
+  darkMode: 'class',
   theme: {
     extend: {
       colors: {
