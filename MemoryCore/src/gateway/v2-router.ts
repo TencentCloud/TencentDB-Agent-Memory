@@ -15,6 +15,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
+import { nativeCapture } from "./antigravity.js";
 import type http from "node:http";
 import { classifyError } from "./error-handler.js";
 import type { IMemoryStore, L0Record, ProfileSyncRecord } from "../core/store/types.js";
@@ -151,6 +152,10 @@ function collectV3Missing(
 
 /** /v3 强 isolation 覆盖的 L0–L3 子路径（去掉前缀后的 path）。 */
 const V3_ALLOWED_SUBPATHS = new Set<string>([
+  "/native/antigravity/binding/resolve",
+  "/native/antigravity/capture/append",
+  "/native/antigravity/capture/status",
+  "/native/antigravity/context",
   "/conversation/add",
   "/conversation/query",
   "/conversation/search",
@@ -220,6 +225,7 @@ async function recordAudit(
 // ============================
 
 export interface V2RouterDeps {
+  nativeUserKey?: string;
   /** Get the default IMemoryStore (standalone fallback). */
   getStore: () => IMemoryStore | undefined;
   /** Get the default EmbeddingService (standalone fallback). */
@@ -432,6 +438,10 @@ const DATAPLANE_HANDLERS: Record<string, RouteHandler> = {
 };
 
 const routeTable: Record<string, RouteHandler> = {
+  "/v3/native/antigravity/binding/resolve": nativeHandler("bind"),
+  "/v3/native/antigravity/capture/append": nativeHandler("append"),
+  "/v3/native/antigravity/capture/status": nativeHandler("status"),
+  "/v3/native/antigravity/context": nativeHandler("context"),
   // L0–L3 数据面：历史读写接口保留 /v2 与 /v3 双入口；count 仅按 sdk-v3.yaml 暴露 /v3。
   ...Object.fromEntries(
     Object.entries(DATAPLANE_HANDLERS).flatMap(([sub, h]) => {
@@ -623,6 +633,7 @@ export async function handleV2Route(
         ? { enforce: true, legacyCompatMode: false, legacyPlaceholder: resolvedDeps.isolationConfig?.legacyPlaceholder ?? "" }
         : resolvedDeps.isolationConfig,
       requestIsolation: isoResolved.ctx,
+      nativeUserKey: typeof headers["x-tdai-user-key"] === "string" ? headers["x-tdai-user-key"] : undefined,
       // resolveIsolation always returns { ok: true } — missing fields are filled with defaults.
       // requestIsolationMissing is only set when the caller explicitly needs to reject incomplete
       // isolation (e.g. /v3 strict mode), which is handled separately above via collectV3Missing.
@@ -660,6 +671,24 @@ export async function handleV2Route(
 // ============================
 // L0 Conversation Handlers
 // ============================
+
+function nativeHandler(operation: "bind" | "append" | "status" | "context"): RouteHandler {
+  return async (body, auth, requestId, deps) => {
+    const metadata = await deps.getMetadataService?.(auth.serviceId);
+    if (!metadata) return errorEnvelope(503, "Metadata unavailable", requestId);
+    const outcome = await nativeCapture(operation === "context" ? "bind" : operation,
+      body, deps.nativeUserKey ?? "", auth.serviceId, requestId, metadata, async (event) => {
+      const result = await handleConversationAdd({
+        ...(body as Record<string, unknown>), messages: [{ role: event.role, content: event.content }],
+      }, auth, requestId, deps);
+      const data = result.data as { accepted_ids?: string[] } | undefined;
+      if (result.code !== 0 || data?.accepted_ids?.length !== 1) throw new Error("Native L0 write unconfirmed");
+      return data.accepted_ids[0];
+    });
+    if (operation !== "context" || outcome.code !== 0) return outcome;
+    return handleAtomicSearch({ query: (body as { query?: string }).query, limit: 4 }, auth, requestId, deps);
+  };
+}
 
 async function handleConversationAdd(body: unknown, auth: V2AuthContext, requestId: string, deps: V2RouterDeps): Promise<ApiResponseEnvelope> {
   const parsed = conversationAddRequestSchema.safeParse(body);

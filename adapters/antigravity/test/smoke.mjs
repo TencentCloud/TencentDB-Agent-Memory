@@ -1,0 +1,173 @@
+// node adapters/antigravity/test/smoke.mjs [--live]
+// Starts real, isolated Panel and MemoryCore services. --live runs the installed agy CLI.
+import assert from 'node:assert/strict';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
+import { userMessages } from '../src/transcript.mjs';
+
+const repo = fileURLToPath(new URL('../../../', import.meta.url));
+const work = await mkdtemp(join(tmpdir(), 'tdam-smoke-'));
+const children = [];
+const service = 'default';
+const gatewayKey = randomBytes(24).toString('hex');
+async function port() {
+  const server = createServer();
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const n = server.address().port;
+  await new Promise(done => server.close(done));
+  return n;
+}
+async function start(dir, entry, env, url) {
+  const child = spawn(process.execPath, ['--import', 'tsx', entry], {
+    cwd: join(repo, dir), env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+  });
+  children.push(child);
+  let stderr = '';
+  child.stdout.resume();
+  child.stderr.on('data', data => { stderr = (stderr + data).slice(-1500); });
+  for (let i = 0; i < 180; i++) {
+    if (child.exitCode !== null) throw Error(dir + ' startup failed: ' + stderr);
+    if (await fetch(url + '/health').then(r => r.ok).catch(() => false)) return;
+    await delay(250);
+  }
+  throw Error(dir + ' health check timed out: ' + stderr);
+}
+async function call(url, path, key, body, internal = false) {
+  const res = await fetch(url + path, { method: 'POST', headers: {
+    'content-type': 'application/json', 'x-tdai-service-id': service, 'x-tdai-user-key': key,
+    ...(internal ? { authorization: 'Bearer ' + gatewayKey } : {}),
+  }, body: JSON.stringify(body) });
+  const envelope = await res.json();
+  if (envelope.code !== 0) throw Error(path + ' ' + envelope.code + ' ' + envelope.message);
+  return envelope.data;
+}
+try {
+  const corePort = await port();
+  const core = 'http://127.0.0.1:' + corePort;
+  const cfg = join(work, 'core.yaml');
+  const yaml = await readFile(join(repo, 'MemoryCore/tdai-gateway.standalone.yaml'), 'utf8');
+  await writeFile(cfg, yaml.replace('https://api.openai.com/v1', 'http://127.0.0.1:1/v1'));
+  await start('MemoryCore', 'src/gateway/server.ts', { STORE_MODE: 'sqlite', TDAI_GATEWAY_PORT: String(corePort),
+    TDAI_GATEWAY_CONFIG: cfg, TDAI_DATA_DIR: join(work, 'data'), TDAI_GATEWAY_HOST: '127.0.0.1',
+    TDAI_GATEWAY_API_KEY: gatewayKey, TDAI_LLM_API_KEY: 'offline-test' }, core);
+  const admin = 'sk-mem-' + randomBytes(16).toString('hex');
+  const meta = (action, key, body) => call(core, '/v3/meta/' + action, key, body, true);
+  await call(core, '/v3/internal/meta/user/init-admin', '', { username: 'test-admin', user_key: admin }, true);
+  const user = await meta('user/create', admin, { username: 'capture-owner' });
+  const other = await meta('user/create', admin, { username: 'other' });
+  const key = user.default_user_key;
+  const team = await meta('team/create', key, { owner_user_id: user.user_id, name: 'day-one' });
+  const agent = await meta('agent/create', key, { team_id: team.team_id, owner_user_id: user.user_id, name: 'capture' });
+  const panelPort = await port();
+  const panel = 'http://127.0.0.1:' + panelPort;
+  const config = join(work, 'instances.json');
+  await writeFile(config, JSON.stringify({instances: [{id: service, name: service, gateway_endpoint: core, api_key: gatewayKey}]}));
+  await start('MemoryPanel', 'src/index.ts', { PORT: String(panelPort), HOST: '127.0.0.1', METADATA_INSTANCES_CONFIG: config }, panel);
+  const native = (action, body, credential = key) => call(panel, '/api/v1/native/antigravity/' + action, credential, body);
+  let session = randomUUID();
+  const target = () => ({ team_id: team.team_id, agent_id: agent.agent_id, session_id: 'agy-' + session });
+  const query = () => call(core, '/v3/conversation/query', key, { ...target(), user_id: user.user_id }, true);
+  const hookEnv = { ...process.env, TDAI_PANEL_URL: panel, TDAI_USER_KEY: key, TDAI_SERVICE_ID: service,
+    TDAI_TEAM_ID: team.team_id, TDAI_AGENT_ID: agent.agent_id, TDAI_AGY_STATE_DIR: join(work, 'ack') };
+  const replay = process.argv.indexOf('--replay');
+  if (replay !== -1) {
+    const raw = await readFile(process.argv[replay + 1], 'utf8');
+    const payloads = raw.trim().split(/\r?\n/).map(line => JSON.parse(line));
+    const stop = payloads.findLast(payload => payload.hookEventName === 'Stop');
+    session = stop.conversationId;
+    const expected = await Array.fromAsync(userMessages(stop.transcriptPath));
+    assert.ok(expected.length);
+    for (const payload of [...payloads, stop]) {
+      const child = spawn(process.execPath, [resolve(repo, 'adapters/antigravity/src/hook.mjs')], {
+        env: hookEnv, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+      });
+      let stderr = '';
+      let stdout = '';
+      child.stderr.on('data', s => { stderr += s; });
+      child.stdout.on('data', s => { stdout += s; });
+      child.stdin.end(JSON.stringify(payload));
+      const [code] = await once(child, 'close');
+      assert.equal(code, 0);
+      assert.equal(stdout, '{}');
+      assert.doesNotMatch(stderr, /\[tdam\]/);
+    }
+    const saved = await query();
+    assert.deepEqual(saved.messages.map(m => m.content).sort(), expected.map(m => m.content).sort());
+    console.log('PASS captured agy hooks -> plugin -> Panel -> Core, including replayed Stop:', saved.messages.length, 'L0 rows');
+    session = randomUUID();
+  }
+  const stopBeforeModel = process.argv.includes('--live-stop');
+  if (stopBeforeModel || process.argv.includes('--live')) {
+    // Workspace hooks only apply in this disposable workspace.
+    const dir = join(work, 'workspace');
+    await mkdir(join(dir, '.agents'), { recursive: true });
+    const command = 'node "' + resolve(repo, 'adapters/antigravity/src/hook.mjs') + '"';
+    const handler = [{ type: 'command', command, timeout: 20 }];
+    const hooks = { archive: { SessionStart: handler, PreInvocation: handler, Stop: handler } };
+    if (stopBeforeModel) {
+      const gate = join(dir, 'end-test.cjs');
+      const result = { injectSteps: [{ errorMessage: { userMessage: 'Synthetic archive test complete.' } }], terminationBehavior: 'terminate' };
+      await writeFile(gate, 'process.stdin.resume(); process.stdin.on("end", () => process.stdout.write(' +
+        JSON.stringify(JSON.stringify(result)) + '));');
+      hooks.stopTest = { PreInvocation: [{type: 'command', command: 'node "' + gate + '"', timeout: 5}] };
+    }
+    await writeFile(join(dir, '.agents/hooks.json'), JSON.stringify(hooks));
+    const prompt = 'Reply with ARCHIVE_OK. Preserve this synthetic day-one project convention: glacier blue. Do not use tools.';
+    const cli = spawn('agy', ['--print', prompt, '--print-timeout', '45s', '--output-format', 'json'], {
+      cwd: dir, windowsHide: true, env: { ...process.env, TDAI_PANEL_URL: panel, TDAI_USER_KEY: key,
+        TDAI_SERVICE_ID: service, TDAI_TEAM_ID: team.team_id, TDAI_AGENT_ID: agent.agent_id, TDAI_AGY_STATE_DIR: join(work, 'ack') },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let output = '';
+    cli.stdout.on('data', s => { output += s; });
+    cli.stderr.resume();
+    await once(cli, 'close');
+    const result = JSON.parse(output);
+    assert.ok(result.conversation_id);
+    session = result.conversation_id;
+    const saved = await query();
+    assert.ok(saved.messages.some(m => m.role === 'user' && m.content === prompt), 'live user message absent from Core');
+    console.log('live agy status:', result.status, 'finish:', result.finished_reason,
+      'verified L0 rows:', saved.messages.length);
+    if (stopBeforeModel) assert.equal(result.usage?.output_tokens ?? 0, 0);
+    session = randomUUID();
+  }
+  const events = await Array.fromAsync(userMessages(fileURLToPath(new URL('./fixtures/agy-1.5.25/transcript.jsonl', import.meta.url))));
+  assert.equal(events.length, 2);
+  await native('binding/resolve', target());
+  const send = event => native('capture/append', { ...target(), event });
+  const first = await send(events[0]);
+  assert.equal((await send(events[0])).record_id, first.record_id);
+  assert.equal((await native('capture/status', { ...target(), event: events[0] })).record_id, first.record_id);
+  await send(events[1]);
+  await send({ ...events[1], step: events[1].step + 10 });
+  await assert.rejects(send({ ...events[0], content: 'changed' }), /EVENT_CONFLICT/);
+  await assert.rejects(native('capture/append', { ...target(), event: events[0] }, other.default_user_key), /TARGET_NOT_WRITABLE/);
+  const secondAgent = await meta('agent/create', key, { team_id: team.team_id, owner_user_id: user.user_id, name: 'other-target' });
+  await assert.rejects(native('binding/resolve', { ...target(), agent_id: secondAgent.agent_id }), /BINDING_CONFLICT/);
+  const saved = await query();
+  assert.equal(saved.messages.length, 3);
+  assert.equal(saved.messages.filter(m => m.content === events[1].content).length, 2);
+  console.log('PASS Panel -> MemoryCore SQLite: stable binding, replay, repeated user turns, content conflict, denied writer');
+} finally {
+  for (const child of children.reverse()) {
+    if (child.exitCode === null && child.signalCode === null) {
+      const closed = once(child, 'close');
+      child.kill();
+      await closed;
+    }
+  }
+  // agy's workspace watcher may outlive the CLI on Windows.
+  await rm(work, { recursive: true, force: true, maxRetries: 4 }).catch(error => {
+    if (error.code !== 'EBUSY') throw error;
+    console.warn('Workspace watcher retained the temporary directory:', work);
+  });
+}

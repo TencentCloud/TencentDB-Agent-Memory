@@ -1,0 +1,7 @@
+{
+  "archive": {
+    "PreInvocation": [{ "type": "command", "command": "node ./src/hook.mjs", "timeout": 5 }],
+    "SessionStart": [{ "type": "command", "command": "node ./src/hook.mjs", "timeout": 8 }],
+    "Stop": [{ "type": "command", "command": "node ./src/hook.mjs", "timeout": 20 }]
+  }
+}

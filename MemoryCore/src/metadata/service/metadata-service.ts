@@ -259,6 +259,20 @@ export const DEFAULT_METADATA_QUOTA_LIMITS: MetadataQuotaLimits = {
 };
 
 export class MetadataService {
+  get nativeState(): Pick<IMetadataStore, "insertNativeState" | "readNativeState" | "replaceNativeState"> {
+    return this.store;
+  }
+
+  async canCaptureNativeSession(userId: string, teamId: string, agentId: string, taskId?: string): Promise<boolean> {
+    const [member, agent, team, task] = await Promise.all([
+      this.store.getTeamMember(teamId, userId), this.store.getAgentById(agentId),
+      this.store.getTeamById(teamId),
+      taskId ? this.store.getTaskById(taskId) : null,
+    ]);
+    return member?.status === "active" && team?.status === "active" && agent?.status === "active"
+      && agent.owner_user_id === userId && agent.team_id === teamId
+      && (!taskId || task?.team_id === teamId);
+  }
   private readonly quota: MetadataQuotaLimits;
   private readonly memorySystemUser?: MemorySystemUserConfig;
   private _configParams?: import("./config-param-service.js").IConfigParamService;

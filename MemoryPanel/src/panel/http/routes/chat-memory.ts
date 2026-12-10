@@ -120,6 +120,20 @@ interface MemoryBlockOut {
 }
 
 export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
+  for (const operation of ["binding/resolve", "capture/append", "capture/status", "context"]) {
+    const path = "/native/antigravity/" + operation;
+    api.post(path, validatePanelMetaHeaders(deps), async (c) => {
+      const ctx = buildCtx(c);
+      const caller = await resolveCallerUserId(deps, ctx);
+      if (!caller) return respondControlError(c, 401, "INVALID_USER_KEY");
+      const body = await readJson(c);
+      const response = await deps.kernelHttp.postEnvelope("/v3" + path, {
+        session_id: body.session_id, team_id: body.team_id, agent_id: body.agent_id,
+        task_id: body.task_id, event: body.event, query: body.query, user_id: caller,
+      }, toKernelCredentials(ctx, { timeoutMs: 15_000 }));
+      return respondEnvelope(c, response);
+    });
+  }
   // 4.1 团队资产 tab
   //
   // 产品语义：这个 tab 显示当前团队内所有已共享的记忆资产。

@@ -1,0 +1,6 @@
+{
+  "name": "tdam",
+  "displayName": "TencentDB Agent Memory",
+  "version": "0.1.0",
+  "description": "Archive Antigravity CLI conversations to TencentDB Agent Memory."
+}
