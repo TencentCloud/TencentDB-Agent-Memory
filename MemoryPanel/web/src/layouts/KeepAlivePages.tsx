@@ -29,6 +29,25 @@ import { resolveActivePage } from '@/constants/routes';
 import type { PageId } from '@/constants/menu';
 import { PageFrameActiveContext } from '@/lib/page-active';
 
+/**
+ * 拼装保活身份（ConsoleLayout 用它作为 `<KeepAlivePages key>`）。
+ *
+ * 缓存是跟着组件实例走的，所以"什么时候该丢掉整份缓存"必须显式写进 key：
+ *   - user_id / instance_id 变（跨 tab 换账号）→ 上一个用户的帧连同其列表数据
+ *     必须丢弃；
+ *   - team_id 变（同一用户切 Team）→ 帧里留着的是上个 Team 的滚动位置、
+ *     二级 tab、选中资产，属于跨租户串状态，同样要丢弃。
+ *
+ * 没变的维度不会影响 key，所以同一 Team 内切页签照常保活。
+ */
+export function buildKeepAliveKey(parts: {
+  userId?: string | null;
+  instanceId?: string | null;
+  teamId?: string | null;
+}): string {
+  return [parts.userId ?? 'anonymous', parts.instanceId ?? '', parts.teamId ?? ''].join(':');
+}
+
 export interface KeepAlivePagesProps {
   /** 已打开的页签（顺序即渲染顺序） */
   pages: PageId[];
