@@ -1,8 +1,6 @@
 # Agent 接入指南（Python）
 
-先按 [安装说明](./README_CN.md#安装) 安装 `tencentdb-agent-memory-sdk-python-v2`。
-本文的记忆读写示例使用 v2 的 `MemoryClient` 和 `AsyncMemoryClient`，第 7 节的元数据管理示例使用 v3 的 `MetadataClient`。
-SDK 的 API 速查见 [`README.md`](./README.md)。v3 记忆客户端的导入方式见 [v3 导入验证](./README_CN.md#v3-导入验证)。
+本文讲怎么把 `tencentdb-agent-memory-sdk-python-v2` 接到一个 AI Agent 里。SDK 的 14 个 API 速查见 [`README.md`](./README.md)，本文讲**怎么把它们组装成一套长期记忆**。
 
 ---
 
@@ -21,7 +19,7 @@ SDK 的 API 速查见 [`README.md`](./README.md)。v3 记忆客户端的导入�
 ## 0. 初始化
 
 ```python
-from tencentdb_agent_memory import MemoryClient, AsyncMemoryClient
+from tencentdb_agent_memory import MemoryClient, AsyncMemoryClient  # v2
 
 # 同步
 client = MemoryClient(
