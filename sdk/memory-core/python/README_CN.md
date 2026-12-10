@@ -1,23 +1,35 @@
-# tencentdb-agent-memory-sdk-python
+# TencentDB Agent Memory Python SDK
 
 **TencentDB Agent Memory** 的 Python SDK，同时支持 v2 和 v3 API。
 
 提供同步客户端（`MemoryClient`）和异步客户端（`AsyncMemoryClient`）。
 
-> **发布包名**：`tencentdb-agent-memory-sdk-python`（PyPI / `pip install`）
-> **导入路径**：`tencentdb_agent_memory`（Python 模块）
-
 ## 安装
 
 ```bash
-# 从 PyPI 安装（发布后）
-pip install tencentdb-agent-memory-sdk-python
+# 从 PyPI 安装（指定 SDK 预发布版本）
+python -m pip install tencentdb-agent-memory-sdk-python-v2==1.0.1b1
 
-# 从本地 .whl 安装
-pip install ./tencentdb_agent_memory_sdk_python-0.1.0-py3-none-any.whl
+# 或在构建完成后，从 SDK 目录安装 wheel：
+python -m pip install ./dist/tencentdb_agent_memory_sdk_python_v2-1.0.1b1-py3-none-any.whl
+```
+
+`tencentdb-agent-memory-sdk-python-v2` 发布包通过 `tencentdb_agent_memory`
+模块提供两版 API。旧包 `tencentdb-agent-memory-sdk-python` 缺少 `v3` 模块。
+两个发布包使用同一个导入名称，从旧包迁移时请在新的虚拟环境中安装。
+
+## v3 导入验证
+
+```python
+from tencentdb_agent_memory.v3 import MemoryClient
+
+print(MemoryClient.__module__)  # tencentdb_agent_memory.v3.client
 ```
 
 ## 快速开始
+
+本节和下方的异步示例使用 v2 API。为兼容现有代码，从顶层模块导入的 `MemoryClient`
+和 `AsyncMemoryClient` 对应 v2 客户端。
 
 ```python
 from tencentdb_agent_memory import MemoryClient
@@ -294,7 +306,7 @@ except TDAMError as e:
 ```bash
 # 构建 wheel
 python -m build
-# → dist/tencentdb_agent_memory_sdk_python-0.1.0-py3-none-any.whl
+# 输出示例：dist/tencentdb_agent_memory_sdk_python_v2-1.0.1b1-py3-none-any.whl
 
 # 或仅构建 wheel
 pip wheel . --no-deps -w dist/

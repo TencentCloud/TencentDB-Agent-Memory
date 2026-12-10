@@ -1,23 +1,37 @@
-# tencentdb-agent-memory-sdk-python
+# TencentDB Agent Memory Python SDK
 
-Python SDK for the **TencentDB Agent Memory v2 API**.
+Python SDK for the **TencentDB Agent Memory v2 and v3 APIs**.
 
 Provides synchronous (`MemoryClient`) and asynchronous (`AsyncMemoryClient`) clients.
-
-> **Distribution name**: `tencentdb-agent-memory-sdk-python` (PyPI / `pip install`)
-> **Import path**: `tencentdb_agent_memory` (Python module)
 
 ## Install
 
 ```bash
-# From PyPI (after publish)
-pip install tencentdb-agent-memory-sdk-python
+# From PyPI (select this SDK pre-release by version)
+python -m pip install tencentdb-agent-memory-sdk-python-v2==1.0.1b1
 
-# From local .whl
-pip install ./tencentdb_agent_memory_sdk_python-0.1.0-py3-none-any.whl
+# Or install the wheel from the SDK directory after building it:
+python -m pip install ./dist/tencentdb_agent_memory_sdk_python_v2-1.0.1b1-py3-none-any.whl
+```
+
+The `tencentdb-agent-memory-sdk-python-v2` distribution includes both API versions
+under the `tencentdb_agent_memory` import name. The older
+`tencentdb-agent-memory-sdk-python` distribution lacks the `v3` module. If you are
+migrating from that distribution, use a fresh virtual environment because both
+distributions use the same import name.
+
+## Verify the v3 import
+
+```python
+from tencentdb_agent_memory.v3 import MemoryClient
+
+print(MemoryClient.__module__)  # tencentdb_agent_memory.v3.client
 ```
 
 ## Quick Start
+
+This quick start and the async example below use the v2 API. The top-level
+`MemoryClient` and `AsyncMemoryClient` imports select v2 for compatibility.
 
 ```python
 from tencentdb_agent_memory import MemoryClient
@@ -276,7 +290,7 @@ except TDAMError as e:
 ```bash
 # Build wheel
 python -m build
-# → dist/tencentdb_agent_memory_sdk_python-0.1.0-py3-none-any.whl
+# Example output: dist/tencentdb_agent_memory_sdk_python_v2-1.0.1b1-py3-none-any.whl
 
 # Or just wheel
 pip wheel . --no-deps -w dist/
