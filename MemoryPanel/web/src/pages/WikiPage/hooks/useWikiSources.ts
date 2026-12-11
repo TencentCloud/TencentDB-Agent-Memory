@@ -4,8 +4,9 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { knowledgeApi, wikiProgressPercent, wikiStageLabel, type GraphData, type WikiDetail, type WikiPage, type SourceProviderMeta, type WikiCrawlOptions, type WikiSourceListResult } from '@/lib/api/knowledge-api';
+import { knowledgeApi, wikiProgressPercent, wikiStageLabel, type GraphData, type WikiDetail, type WikiPage, type SourceProviderMeta, type WikiCrawlOptions, type WikiSourceImportResult, type WikiSourceListResult } from '@/lib/api/knowledge-api';
 import { useTeams, useAgents } from '@/services';
+import { usePageActive } from '@/lib/page-active';
 import { readAuth } from '@/components/LoginGate';
 import { tea, confirmThenRun } from '@/lib/tea-bridge';
 import {
@@ -36,6 +37,9 @@ import {
 
 export function useWikiSources() {
   const { t } = useTranslation();
+  // 多标签页保活：页面被切走后仍常驻 DOM，加工轮询必须停，否则隐藏页会一直
+  // 每 2s 打一次 /wiki/get。
+  const pageActive = usePageActive();
   const [sources, setSources] = useState<WikiDetail[]>([]);
   const [loading, setLoading] = useState(false);
   // 默认展示 Agent 资产（fixed），避免用户误以为自己的资产在「团队资产」里
@@ -103,6 +107,7 @@ export function useWikiSources() {
   const [treeResult, setTreeResult] = useState<WikiSourceListResult | null>(null);
   const [selectedPageIds, setSelectedPageIds] = useState<string[]>([]);
   const [importing, setImporting] = useState(false);
+  const [importResult, setImportResult] = useState<WikiSourceImportResult | null>(null);
   /** 外部来源流程中刚创建的 wiki_id（列树 / 导入都用它）。 */
   const [pendingWikiId, setPendingWikiId] = useState<string>('');
 
@@ -153,13 +158,15 @@ export function useWikiSources() {
     if (!activeTeamId || !formSourceType || !formSourceUrl.trim() || !target) return;
     setImporting(true);
     try {
-      await knowledgeApi.source.wikiImport({
+      const result = await knowledgeApi.source.wikiImport({
         teamId: activeTeamId,
         wikiId: target,
         sourceUrl: formSourceUrl.trim(),
         providerId: formSourceType,
         pageIds: selectedPageIds,
       });
+      setImportResult(result);
+      setRawRefreshKey((k) => k + 1);
       // 关闭弹窗并清空外部来源临时状态
       setShowCreate(false);
       setShowAddDoc(false);
@@ -657,6 +664,10 @@ export function useWikiSources() {
 
   useEffect(() => {
     if (pollTargets.length === 0) return;
+    // 页面不在前台时完全不排定时器：多标签页保活后隐藏页仍挂载，若不拦住，
+    // 用户切走后加工进度仍在后台每 2s 轮询（无意义请求 + 干扰可观测）。
+    // 切回来时 pageActive 变化会重新建定时器，立刻补一轮 poll()。
+    if (!pageActive) return;
     // 只取 wiki_id：effect 刻意不依赖 sources 的其余字段，避免每轮 setSources
     // 都把定时器重建一次（那会让「预算」跟着抖动，且高频抖动 clearInterval）。
     const targetIds = pollTargets.map((s) => s.wiki_id);
@@ -771,8 +782,9 @@ export function useWikiSources() {
     // pollTargets 本身：每轮 setSources 都会产生新的数组引用，若依赖它，定时器
     // 会被每 2 秒重建一次（预算抖动 + 节奏漂移）。key 相同说明参与轮询的成员
     // 与状态完全一致，用旧闭包里的 targetIds 是安全的。
+    // pageActive 必须入依赖：页面被切回来时要重新起定时器。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pollTargetsKey, selectedWikiId, fetchDetail]);
+  }, [pollTargetsKey, selectedWikiId, fetchDetail, pageActive]);
 
   /**
    * 详情页进度卡片的会话阶段机（纯派生，不引入独立数据源）。
@@ -1042,6 +1054,7 @@ export function useWikiSources() {
         ...(params.provider_id ? { provider_id: params.provider_id } : {}),
         ...(params.page_ids ? { page_ids: params.page_ids } : {}),
       });
+      if (res.import_result) setImportResult(res.import_result);
 
       // 复合请求已回执：无论成功与否都可能改动 raw。
       // fetchSources 拉回新状态（pending/processing）—— sources 是唯一真相源，
@@ -1055,6 +1068,7 @@ export function useWikiSources() {
         fetchDetail(wikiId);
         return;
       }
+      if (res.ingest_skipped) return;
 
       // ✅ 复合请求被接受（任务真的排上了）才显示进度卡片：
       // 复位"已清除"标记让卡片出现，并把检查计数清零——否则第二次导入会
@@ -1596,6 +1610,8 @@ export function useWikiSources() {
     savingCred,
     fetchWikiTree,
     importWikiPages,
+    importResult,
+    dismissImportResult: () => setImportResult(null),
     loadWikiProviders,
     openAddDocExternal,
     ensureCredential,

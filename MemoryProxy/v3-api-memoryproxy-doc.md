@@ -75,7 +75,7 @@ MemoryProxy 的 v3 接口信封分两类，**与卷一 MemoryCore、卷二 Memor
 
 ### POST /v3/instance/proxy-destroy
 
-清理 proxy 侧某实例（spaceId）的缓存数据 + kernel-sts pool 里的 STS backend + ClickHouse 里该实例的会话 trace 时间索引（`session_trace_index`，见 [session-cos.md](./docs/session-cos.md) §6）。契约字段名对齐 Core 的 `/v3/instance/destroy`，路径用 `proxy-destroy` 动作区分。
+清理 proxy 侧某实例（spaceId）的缓存数据 + kernel-sts pool 里的 STS backend + ClickHouse 里该实例的会话 trace 时间索引（`session_trace_index`）。契约字段名对齐 Core 的 `/v3/instance/destroy`，路径用 `proxy-destroy` 动作区分。
 
 **鉴权**：`Authorization: Bearer <admin.apiKey>`（未配置则公开）。
 

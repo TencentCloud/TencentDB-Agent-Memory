@@ -9,7 +9,7 @@
  *
  * 6 个写动作：
  *   - create        新建 skill v1
- *   - update        替换 SKILL.md
+ *   - update        替换 SKILL.md（replace_resources=true 时连资源集合一起换）
  *   - patch         单点串替
  *   - delete        head status=archived
  *   - writeFiles    增/改资源
@@ -24,7 +24,11 @@
  */
 
 import { parseSkillFile, validateSkillFile } from "./skill-format.js";
-import { SkillResourceStore, type SkillResourcePayload } from "./skill-resource-store.js";
+import {
+  SkillResourceError,
+  SkillResourceStore,
+  type SkillResourcePayload,
+} from "./skill-resource-store.js";
 import type { ISkillStore, SkillSearchResult } from "./skill-store.interface.js";
 import { SkillVersioning } from "./skill-versioning.js";
 import { randomBase62 } from "../../utils/short-id.js";
@@ -55,6 +59,7 @@ const TAG = "[skill-core]";
 
 export type SkillCoreErrorCode =
   | "INVALID_FRONTMATTER"
+  | "INVALID_ARGUMENT"
   | "SKILL_FRONTMATTER_INVALID"
   | "SKILL_PATCH_NOT_UNIQUE"
   | "SKILL_NAME_DUPLICATE"
@@ -146,6 +151,14 @@ export interface UpdateInput extends IdFields {
   skill_id: string;
   expected_version: number;
   content: string;
+  /**
+   * 同名替换语义（默认关闭）。为 true 时 `resources` 即新版本的资源全集：
+   * head.manifest 中不在该集合里的 path 会被删除，集合内新增/变更的会被写入，
+   * 新版本的 manifest 恰等于 `resources`。skill_id 不变、版本 +1、旧版本保留。
+   */
+  replace_resources?: boolean;
+  /** 仅与 `replace_resources=true` 成对出现；`[]` 表示清空全部资源。 */
+  resources?: SkillResourcePayload[];
 }
 
 export interface PatchInput extends IdFields {
@@ -320,11 +333,54 @@ export class SkillCore {
       throw new SkillCoreError("INVALID_FRONTMATTER", "name change is not allowed across versions");
     }
 
+    // `replace_resources` 与 `resources` 必须成对出现。
+    // HTTP 层的 updateRequestSchema 已经拦了一次，但 SkillCore 是内部 API
+    // （skill-core-sink / extractor 也在调），只靠 schema 一层的话，任何新调用方
+    // 漏传 `resources` 都会被当成"空集合"→ 静默删光该 skill 的全部资源。
+    if (input.replace_resources === true && input.resources === undefined) {
+      throw new SkillCoreError(
+        "INVALID_ARGUMENT",
+        "resources is required when replace_resources=true (pass [] to clear all resources)",
+      );
+    }
+    if (input.replace_resources !== true && input.resources !== undefined) {
+      throw new SkillCoreError(
+        "INVALID_ARGUMENT",
+        "resources requires replace_resources=true; use writeFiles for incremental upsert",
+      );
+    }
+
     try {
+      // 同名替换（默认关闭）：把资源集合整体换成 input.resources。
+      // 两个细节决定了这段不能省：
+      //   1. 差集必须算 —— 只传 resourcesToWrite 不传 resourcesToRemove 会留下旧文件，
+      //      manifest 就不是"上传集合"而是"并集"。
+      //   2. 只把真正变化的文件交给 versioning —— appendNextVersion 的幂等判据是
+      //      "content_hash 相同 且 write/remove 都为空"，无脑传全量会让"内容完全
+      //      相同的重复导入"也升一版，版本号越堆越高。
+      //
+      // 整段放在 try 里：filterChangedResources 会调 readResource，抛出的
+      // RESOURCE_TOO_LARGE / INVALID_PATH 必须经 toCoreError 归一，否则网关会把
+      // 可操作的业务错误当成 50001 内部错误。
+      let resourcesToWrite: SkillResourcePayload[] | undefined;
+      let resourcesToRemove: string[] | undefined;
+      if (input.replace_resources === true) {
+        const incoming = dedupeByPath(input.resources ?? []);
+        const incomingPaths = new Set(incoming.map((r) => r.path));
+        // 历史 manifest 可能存过 `./a.sh` 之类的未归一化 path；比较时统一归一，
+        // 但删除时仍用原始 path（存储 key 是按原始 path 写的）。
+        resourcesToRemove = head.manifest
+          .filter((m) => !incomingPaths.has(normalizeResourcePath(m.path)))
+          .map((m) => m.path);
+        resourcesToWrite = await this.filterChangedResources(head, incoming);
+      }
+
       const result = await this.versioning.appendNextVersion(head, this.ctxOf(input), {
         content: input.content,
         name: head.name,
         description: file.frontmatter.description,
+        resourcesToWrite,
+        resourcesToRemove,
       });
       void this.versioning.cleanupExpiredVersionsForSkill(
         head.skill_id, this.versionTtlSeconds, this.maxNonHeadVersions,
@@ -672,6 +728,53 @@ export class SkillCore {
     return head;
   }
 
+  /**
+   * `replace_resources` 语义下的变更过滤：只保留"新版本需要真正写入"的文件。
+   *
+   * 判定顺序（从便宜到贵）：
+   *   1. head manifest 里没有该 path → 新增，必写；
+   *   2. size_bytes 不同（或可执行位不同）→ 内容必然不同，必写，不读旧字节；
+   *   3. size 相同 → 读旧版本字节按 base64 比对，相同则跳过。
+   *
+   * 代价：最坏 N 次 readResource（N = 上传文件数，网关侧上限 100），且只在
+   * `replace_resources=true` 时发生。换来的是"重复导入同一个包不产生新版本"，
+   * 否则版本号会随每次导入单调增长。
+   */
+  private async filterChangedResources(
+    head: Skill,
+    incoming: SkillResourcePayload[],
+  ): Promise<SkillResourcePayload[]> {
+    // manifest 侧也归一化：早期版本可能写入过 `./a.sh`。这里只用于比对，
+    // 实际读写仍使用 payload 里已归一化后的 path。
+    const byPath = new Map(
+      head.manifest.map((m) => [normalizeResourcePath(m.path), m]),
+    );
+    const changed: SkillResourcePayload[] = [];
+    for (const payload of incoming) {
+      const existing = byPath.get(payload.path);
+      // 先做便宜的 size / 可执行位判断，再决定是否解码。原实现无条件
+      // decodePayload，等于对每个（可能超大/非法 path 的）payload 先花一次
+      // 解码成本，才轮到 path / size 校验。
+      const size = payloadByteLength(payload);
+      if (
+        !existing ||
+        existing.size_bytes !== size ||
+        existing.is_executable !== (payload.is_executable ?? false)
+      ) {
+        changed.push(payload);
+        continue;
+      }
+      const bytes = decodePayload(payload);
+      const current = await this.resources.readResource(
+        head.skill_id, head.version, payload.path, "base64",
+      );
+      if (!current || !Buffer.from(current.content, "base64").equals(bytes)) {
+        changed.push(payload);
+      }
+    }
+    return changed;
+  }
+
   private ctxOf(input: { user_id?: string; team_id?: string; agent_id?: string; task_id?: string }) {
     return {
       user_id: input.user_id,
@@ -744,6 +847,56 @@ function countOccurrences(haystack: string, needle: string): number {
 
 function splitJoin(s: string, find: string, replace: string): string {
   return s.split(find).join(replace);
+}
+
+/**
+ * 资源 path 归一化：统一分隔符、去掉 `./` 与空段，拒绝绝对路径 / 越界 / NUL。
+ *
+ * 为什么必须在 dedupe / diff 之前做：`./a.sh` 与 `a.sh` 指向同一个文件，
+ * 但按原始字符串比较会被当成两条不同资源 —— dedupe 失效，`resourcesToRemove`
+ * 也会把旧的 `a.sh` 删掉后再写一条 `./a.sh`。归一化后两者是同一个 key。
+ * `..` 不做折叠（折叠会把 traversal 洗成合法路径），直接拒绝。
+ */
+function normalizeResourcePath(raw: string): string {
+  if (!raw || raw.includes("\0")) {
+    throw new SkillResourceError("INVALID_PATH", "empty path or NUL not allowed");
+  }
+  if (raw.startsWith("/") || raw.startsWith("\\")) {
+    throw new SkillResourceError("INVALID_PATH", `absolute path not allowed: ${raw}`);
+  }
+
+  const segments = raw.replace(/\\/g, "/").split("/");
+  if (segments.some((s) => s === "..")) {
+    throw new SkillResourceError("INVALID_PATH", `traversal not allowed: ${raw}`);
+  }
+
+  const normalized = segments.filter((s) => s !== "" && s !== ".").join("/");
+  if (!normalized) {
+    throw new SkillResourceError("INVALID_PATH", `empty path: ${raw}`);
+  }
+  return normalized;
+}
+
+/** 资源集合按归一化 path 去重（同 path 后者覆盖），避免同一版本里重复写同一文件。 */
+function dedupeByPath(list: SkillResourcePayload[]): SkillResourcePayload[] {
+  const byPath = new Map<string, SkillResourcePayload>();
+  for (const p of list) {
+    const path = normalizeResourcePath(p.path);
+    byPath.set(path, path === p.path ? p : { ...p, path });
+  }
+  return [...byPath.values()];
+}
+
+/** payload 解码前的字节长度（base64 不用先解码，避免为比较 size 付解码成本）。 */
+function payloadByteLength(p: SkillResourcePayload): number {
+  return p.encoding === "base64"
+    ? Buffer.byteLength(p.content, "base64")
+    : Buffer.byteLength(p.content, "utf-8");
+}
+
+/** payload 解码后的原始字节，用于与库中已有资源做字节比对。 */
+function decodePayload(p: SkillResourcePayload): Buffer {
+  return p.encoding === "base64" ? Buffer.from(p.content, "base64") : Buffer.from(p.content, "utf-8");
 }
 
 // ═════════════════════════════════════════════════════════════════════
