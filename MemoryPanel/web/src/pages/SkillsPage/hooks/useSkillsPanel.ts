@@ -16,6 +16,12 @@ import { getPanelSession } from '@/lib/panelSession';
 import { useTeams } from '@/services';
 import { useSkillDetailCache } from '@/services/use-skill-detail-cache';
 import { tea } from '@/lib/tea-bridge';
+import {
+  SKILL_PAGE_SIZE,
+  resolveSkillPage,
+  skillPageCount,
+  skillPageOffset,
+} from '@/lib/skill-pager';
 
 export type Tab = 'team' | 'fixed';
 
@@ -32,6 +38,11 @@ export function useSkillsPanel() {
   const myUserId = getPanelSession()?.user?.user_id ?? '';
   const [selectedAgent, setSelectedAgent] = useState<string>('');
   const [skills, setSkills] = useState<SkillSummary[]>([]);
+  // Agent 资产分页：page 记当前页（1 起），skillsTotal 是 skill/list 返回的全量条数。
+  // 两者分离后，页头与列表计数不再等于"本页已加载条数"。page 连同上下文 key 一起存，
+  // key 变了回落第 1 页（见 resolveSkillPage），避免切 team / agent 时用旧页码多打一次请求。
+  const [skillPager, setSkillPager] = useState<{ key: string; page: number }>({ key: '', page: 1 });
+  const [skillsTotal, setSkillsTotal] = useState(0);
 
   // team 内 agent 数据 —— 一次全量拉取，前端派生两份，避免之前分别为
   // 「name 映射（全量）」和「我 owner 的 agent（fixed 下拉）」发两次 agent/list：
@@ -133,9 +144,24 @@ export function useSkillsPanel() {
   // 切 tab / agent 仍按原逻辑清空 + loading（避免看到上一个 tab 的列表）。
   const prevTeamIdRef = useRef(activeTeamId);
 
+  // 分页上下文 key：只有切 team / agent 需要回到第 1 页；team 资产一次取全，不参与分页。
+  const pagerKey = tab === 'fixed' ? `${activeTeamId}|${selectedAgent}` : `${activeTeamId}|${tab}`;
+  const currentPage = resolveSkillPage(skillPager, pagerKey);
+  const pageCount = skillPageCount(skillsTotal);
+
+  // 换页：页码与上下文 key 一起写入，上下文变化时由 resolveSkillPage 回落第 1 页。
+  const setSkillPage = useCallback(
+    (page: number) => {
+      const next = Math.min(pageCount, Math.max(1, Math.trunc(page) || 1));
+      setSkillPager({ key: pagerKey, page: next });
+    },
+    [pagerKey, pageCount],
+  );
+
   const refresh = useCallback(async () => {
     if (!activeTeamId) {
       setSkills([]);
+      setSkillsTotal(0);
       setVisibilityMap({});
       return;
     }
@@ -196,6 +222,8 @@ export function useSkillsPanel() {
         })) as SkillSummary[];
         // 不再额外等待；直接用 asset 默认值渲染，缓存命中后自动更新。
         setSkills(items);
+        // team tab 一次取全，total 即已加载条数（与旧行为一致）。
+        setSkillsTotal(items.length);
         setVisibilityMap(visMap);
       } else {
         // 固定资产 = 指定 agent 拥有（owner）的 skill；这一 tab 侧重"某 agent 装备了什么"，
@@ -204,6 +232,7 @@ export function useSkillsPanel() {
         if (!selectedAgent) {
           if (seq !== refreshSeqRef.current) return;
           setSkills([]);
+          setSkillsTotal(0);
           setVisibilityMap({});
         } else {
           // visibility 徽章数据源：只拿**当前用户 owner** 的 skill 资产。
@@ -227,7 +256,9 @@ export function useSkillsPanel() {
             listSkills({
               team_id: activeTeamId,
               filters: { owner_agent_id: selectedAgent, status: ['active'] },
-              pagination: { limit: 200 },
+              // 每页固定 10 条，offset 由当前页码换算；total 用响应里的 total，
+              // 不再按已加载数组长度当作总量。
+              pagination: { limit: SKILL_PAGE_SIZE, offset: skillPageOffset(currentPage) },
             }),
             myUserId
               ? assetsApi
@@ -239,6 +270,7 @@ export function useSkillsPanel() {
           const vm: Record<string, Asset['visibility']> = {};
           for (const a of ownedAssets) vm[a.asset_id] = a.visibility;
           setSkills(listRes.items);
+          setSkillsTotal(listRes.total);
           setVisibilityMap(vm);
         }
       }
@@ -246,11 +278,12 @@ export function useSkillsPanel() {
       if (seq !== refreshSeqRef.current) return;
       tea.notify.error(err);
       setSkills([]);
+      setSkillsTotal(0);
       setVisibilityMap({});
     } finally {
       if (seq === refreshSeqRef.current) setLoading(false);
     }
-  }, [tab, selectedAgent, activeTeamId, myUserId]);
+  }, [tab, selectedAgent, activeTeamId, myUserId, currentPage]);
 
   // 同步 selectedAgent 到 teamAgents：
   //   - 切换 team 后，老 selectedAgent 可能已不在新 team 内，需要重置；
@@ -276,10 +309,19 @@ export function useSkillsPanel() {
     // 再触发一次**完全重复**的 list-accessible（进页面即多打一次接口）。
     const key =
       tab === 'fixed' ? `${activeTeamId}|${tab}|${selectedAgent}` : `${activeTeamId}|${tab}`;
-    if (fetchKeyRef.current === key) return;
-    fetchKeyRef.current = key;
+    // 分页后 key 带上页码：换页要真的换一页数据；切上下文时 pagerKey 变化让
+    // currentPage 先回落 1，与上下文 key 一起构成的新组合只打一次请求。
+    const pageKey = tab === 'fixed' ? `${key}|${currentPage}` : key;
+    if (fetchKeyRef.current === pageKey) return;
+    fetchKeyRef.current = pageKey;
     void refresh();
-  }, [activeTeamId, tab, selectedAgent, refresh]);
+  }, [activeTeamId, tab, selectedAgent, refresh, currentPage]);
+
+  // 删除等写入会让末页变空或越界：total 变化后把越过末页的页码拉回最后一页。
+  useEffect(() => {
+    if (tab !== 'fixed' || !selectedAgent || loading) return;
+    if (currentPage > pageCount) setSkillPager({ key: pagerKey, page: pageCount });
+  }, [tab, selectedAgent, loading, currentPage, pageCount, pagerKey]);
 
   // 选中项不在列表里时清空选中。
   // 跳过 loading 中间态：refresh 会先 setSkills([]) 再重新拉取，
@@ -443,6 +485,11 @@ export function useSkillsPanel() {
     deleteLoading,
     exportLoading,
     visibilityMap,
+    // pagination（仅 fixed tab 生效；team tab 一次取全，pageCount 恒为 1）
+    skillsTotal,
+    currentPage,
+    pageCount,
+    setSkillPage,
     // cache
     skillsWithCache,
     preloadSkillDetail,
