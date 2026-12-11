@@ -1,0 +1,18 @@
+{
+  "name": "@tencentdb-agent-memory/antigravity-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Official Google Antigravity (App 2.0 / IDE / CLI) plugin for TencentDB Agent Memory via Lifecycle Hooks and MCP (proxy-free).",
+  "engines": {
+    "node": ">=22.16.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "install:global": "node ./src/install.mjs --scope global",
+    "install:workspace": "node ./src/install.mjs --scope workspace",
+    "doctor": "node ./src/install.mjs --doctor",
+    "mcp": "node ./src/mcp-server.mjs"
+  },
+  "license": "MIT"
+}

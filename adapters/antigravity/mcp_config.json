@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "tencentdb-agent-memory": {
+      "command": "node",
+      "args": ["./src/mcp-server.mjs"]
+    }
+  }
+}

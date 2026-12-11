@@ -1,0 +1,17 @@
+{
+  "memoryCoreUrl": "http://127.0.0.1:8420",
+  "knowledgeUrl": "http://127.0.0.1:8424",
+  "serviceId": "default",
+  "userKey": "sk-mem-replace-with-your-user-key",
+  "bearerToken": "",
+  "knowledgeToken": "",
+  "teamId": "",
+  "agentId": "",
+  "userId": "",
+  "taskId": "default",
+  "hookTimeoutMs": 4000,
+  "mcpTimeoutMs": 15000,
+  "recallLimit": 5,
+  "skillCharBudget": 4000,
+  "skillCapture": false
+}
