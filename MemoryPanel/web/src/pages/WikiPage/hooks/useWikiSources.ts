@@ -3,6 +3,7 @@
  * 组件层只保留 JSX 渲染，状态 / 数据逻辑集中在此。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { knowledgeApi, wikiProgressPercent, wikiStageLabel, type GraphData, type WikiDetail, type WikiPage, type SourceProviderMeta, type WikiCrawlOptions, type WikiSourceListResult } from '@/lib/api/knowledge-api';
 import { useTeams, useAgents } from '@/services';
@@ -34,9 +35,12 @@ import {
   type ViewMode,
   type WikiScopeTab,
 } from '../constants/wiki-constants';
+import { canonicalWikiRef, pageRef } from '../components/wiki-navigation';
 
 export function useWikiSources() {
   const { t } = useTranslation();
+  const location = useLocation();
+  const navigate = useNavigate();
   // 多标签页保活：页面被切走后仍常驻 DOM，加工轮询必须停，否则隐藏页会一直
   // 每 2s 打一次 /wiki/get。
   const pageActive = usePageActive();
@@ -516,6 +520,11 @@ export function useWikiSources() {
   const [selectedPage, setSelectedPage] = useState<WikiPage | null>(null);
   const [readContent, setReadContent] = useState('');
   const [readLoading, setReadLoading] = useState(false);
+  const [missingPageRef, setMissingPageRef] = useState('');
+  const [readError, setReadError] = useState('');
+  const [pagesError, setPagesError] = useState('');
+  const [loadedWikiId, setLoadedWikiId] = useState('');
+  const [navigationRevision, setNavigationRevision] = useState(0);
   // 原始文档预览：
   // - format='native'：PDF/HTML/文本 → 原始字节交浏览器原生渲染（真正无损）
   // - format='html'  ：OOXML 等 → 转换后的 HTML（有损）
@@ -544,6 +553,9 @@ export function useWikiSources() {
   // 旧 tab 的数据会覆盖新 tab 的数据。每次 fetch 递增序号，
   // 响应回来时校验序号是否仍是最新，不是就丢弃。
   const fetchSeqRef = useRef(0);
+  const readSeqRef = useRef(0);
+  const detailSeqRef = useRef(0);
+  const restoredPageRef = useRef('');
 
   const fetchSources = useCallback(async () => {
     if (!activeTeamId) {
@@ -589,7 +601,18 @@ export function useWikiSources() {
   const prevTeamIdRef = useRef(activeTeamId);
   useEffect(() => {
     if (prevTeamIdRef.current === activeTeamId) return;
+    const previousTeamId = prevTeamIdRef.current;
     prevTeamIdRef.current = activeTeamId;
+    if (!previousTeamId) return;
+    ++readSeqRef.current;
+    ++detailSeqRef.current;
+    setLoadedWikiId('');
+    restoredPageRef.current = '';
+    const params = new URLSearchParams(location.search);
+    params.delete('wiki');
+    params.delete('page');
+    params.delete('raw');
+    navigate({ search: params.toString(), hash: '' }, { replace: true });
     setSubView('list');
     setSelectedWikiId('');
     setActiveTab('overview');
@@ -598,35 +621,45 @@ export function useWikiSources() {
     setSearchResults([]);
     setPageTypeFilter('all');
     setPages([]);
+    setPagesError('');
+    setMissingPageRef('');
+    setReadError('');
     setGraphData(null);
     setReadContent('');
     setRawPreview({});
     setShowAddDoc(false);
-  }, [activeTeamId]);
+  }, [activeTeamId, location.search, navigate]);
 
-  const fetchDetail = useCallback(async (wikiId: string) => {
-    setGraphLoading(true);
-    // 两个子请求各自兜底，外层 catch 抓不到；用标志位感知任一失败后统一提示，
-    // 避免加载失败时详情页静默空白、用户无从判断。
-    let hadError = false;
-    try {
-      const [g, p] = await Promise.all([
-        knowledgeApi.wiki.graph(wikiId).catch(() => {
-          hadError = true;
-          return null;
-        }),
-        knowledgeApi.wiki.pages(wikiId).catch(() => {
-          hadError = true;
-          return [];
-        }),
-      ]);
-      setGraphData(g);
-      setPages(Array.isArray(p) ? p : (p as { pages?: WikiPage[] } | null)?.pages || []);
-    } finally {
-      setGraphLoading(false);
-    }
-    if (hadError) tea.notify.error(t('wiki.notify.loadDetailFailed'));
-  }, []);
+  const fetchDetail = useCallback(
+    async (wikiId: string) => {
+      const seq = ++detailSeqRef.current;
+      setGraphLoading(true);
+      setPagesError('');
+      let graphFailed = false;
+      try {
+        const [g, p] = await Promise.all([
+          knowledgeApi.wiki.graph(wikiId).catch(() => {
+            graphFailed = true;
+            return null;
+          }),
+          knowledgeApi.wiki.pages(wikiId),
+        ]);
+        if (seq !== detailSeqRef.current) return;
+        setGraphData(g);
+        setPages(Array.isArray(p) ? p : (p as { pages?: WikiPage[] } | null)?.pages || []);
+        setLoadedWikiId(wikiId);
+        if (graphFailed) tea.notify.error(t('wiki.notify.loadDetailFailed'));
+      } catch (e: unknown) {
+        if (seq !== detailSeqRef.current) return;
+        setPages([]);
+        setLoadedWikiId(wikiId);
+        setPagesError((e instanceof Error ? e.message : String(e)) || t('wiki.notify.loadDetailFailed'));
+      } finally {
+        if (seq === detailSeqRef.current) setGraphLoading(false);
+      }
+    },
+    [t],
+  );
 
   /**
    * 需要轮询的 wiki 集合。
@@ -1149,93 +1182,204 @@ export function useWikiSources() {
       },
       async () => {
         await knowledgeApi.wiki.delete(wikiId);
-        if (selectedWikiId === wikiId) setSubView('list');
+        if (selectedWikiId === wikiId) returnToList();
         fetchSources();
       },
     );
   };
 
   const openDetail = (wikiId: string) => {
-    setSelectedWikiId(wikiId);
-    setActiveTab('overview');
+    const params = new URLSearchParams(location.search);
+    params.set('wiki', wikiId);
+    params.delete('page');
+    params.delete('raw');
+    navigate({ search: params.toString(), hash: '' });
+  };
+
+  const returnToList = () => {
+    const params = new URLSearchParams(location.search);
+    params.delete('wiki');
+    params.delete('page');
+    params.delete('raw');
+    navigate({ search: params.toString(), hash: '' });
+  };
+
+  const handleReadPage = (page: WikiPage, _syncUrl = true, fragment = '') => {
+    if (!selectedWikiId) return;
+    const params = new URLSearchParams(location.search);
+    params.set('wiki', selectedWikiId);
+    params.set('page', pageRef(page));
+    params.delete('raw');
+    restoredPageRef.current = '';
+    setNavigationRevision((v) => v + 1);
+    navigate({ search: params.toString(), hash: fragment });
+  };
+
+  const handleMissingPage = (ref: string) => {
+    handleReadPage({ path: ref, title: ref, type: 'other' });
+  };
+
+  const handleReadRaw = (filename: string) => {
+    if (!selectedWikiId) return;
+    const params = new URLSearchParams(location.search);
+    params.set('wiki', selectedWikiId);
+    params.delete('page');
+    params.set('raw', filename);
+    restoredPageRef.current = '';
+    setNavigationRevision((v) => v + 1);
+    navigate({ search: params.toString(), hash: '' });
+  };
+
+  useEffect(() => {
+    const targetWiki = new URLSearchParams(location.search).get('wiki') || '';
+    if (loading) return;
+    if (targetWiki === selectedWikiId) {
+      if (
+        targetWiki &&
+        loadedWikiId !== targetWiki &&
+        !graphLoading &&
+        sources.some((s) => s.wiki_id === targetWiki)
+      ) {
+        void fetchDetail(targetWiki);
+      }
+      return;
+    }
+    ++readSeqRef.current;
+    ++detailSeqRef.current;
+    restoredPageRef.current = '';
+    setSelectedWikiId(targetWiki);
     setSelectedPage(null);
+    setReadContent('');
+    setReadLoading(false);
+    setReadError('');
+    setRawPreview({});
+    setMissingPageRef('');
+    setPages([]);
+    setPagesError('');
+    setLoadedWikiId('');
+    setGraphData(null);
+    setGraphLoading(false);
     setSearchQuery('');
     setSearchResults([]);
     setPageTypeFilter('all');
-    // 切换到另一个 wiki 详情时，必须清空上一个 wiki 的详情级数据（页面列表 / 图谱 / 已读正文）。
-    // 否则新 wiki 的 fetchDetail 返回前，概览/图谱/页面 tab 会一闪而过上一个 wiki 的内容。
-    setPages([]);
-    setGraphData(null);
-    setReadContent('');
-    setRawPreview({});
-    setSubView('detail');
-    fetchDetail(wikiId);
-  };
-
-  const handleReadPage = async (page: WikiPage) => {
-    if (!selectedWikiId) return;
-    // 切换页面时先清空旧内容再进入 loading —— 否则派生的 metadata（来自 readContent）
-    // 会在新内容返回前残留上一个文档的标签，视觉上就是"闪一下旧文档"。
-    setSelectedPage(page);
-    setReadContent('');
-    // wiki 页是 markdown，按 markdown 渲染
-    setRawPreview({});
-    setReadLoading(true);
-    try {
-      const r = await knowledgeApi.wiki.read(
-        selectedWikiId,
-        (page as { id?: string }).id || page.path,
-      );
-      setReadContent(r?.content || '');
-    } catch (e: unknown) {
-      setReadContent('');
-      tea.notify.error((e instanceof Error ? e.message : String(e)) || t('wiki.notify.readPageFailed'));
-    } finally {
-      setReadLoading(false);
+    setActiveTab('overview');
+    setSubView(targetWiki ? 'detail' : 'list');
+    if (targetWiki && sources.some((s) => s.wiki_id === targetWiki)) {
+      void fetchDetail(targetWiki);
     }
-  };
+  }, [loading, location.search, selectedWikiId, sources, fetchDetail, loadedWikiId, graphLoading]);
 
-  /**
-   * 读取原始文档（raw/sources/ 下的上传文件）用于预览。
-   *
-   * 预览要的是**渲染原始文档本身**，不是把内容转成文本再显示：
-   * - 富文档（docx/pptx/xlsx/pdf/odt/...）→ KS 转成完整 HTML（保留分页幻灯片、
-   *   Excel 行列头、分页页面等原始版式）→ 前端 iframe 沙箱渲染；
-   * - 文本类（md/txt/csv）→ 原文 → Markdown 渲染。
-   * 形态由后端 `preview_format` 告知，前端据此选渲染器。
-   * 转换失败时展示可读原因而非空白面板。
-   */
-  const handleReadRaw = async (filename: string) => {
-    if (!selectedWikiId) return;
-    setSelectedPage({ path: `raw/${filename}`, title: filename, type: 'raw' });
+  useEffect(() => {
+    if (loading || !selectedWikiId || loadedWikiId !== selectedWikiId || graphLoading || pagesError) {
+      return;
+    }
+    const params = new URLSearchParams(location.search);
+    if (params.get('wiki') !== selectedWikiId) return;
+    const target = params.get('page');
+    const raw = params.get('raw');
+    const key = JSON.stringify([selectedWikiId, target, raw, location.hash]);
+    if (restoredPageRef.current === key) return;
+    restoredPageRef.current = key;
+    const seq = ++readSeqRef.current;
+    setSelectedPage(null);
     setReadContent('');
+    setReadLoading(false);
+    setReadError('');
     setRawPreview({});
-    setReadLoading(true);
-    try {
-      const r = await knowledgeApi.wiki.rawRead(selectedWikiId, [filename]);
-      const item = r?.items?.[0];
-      if (!item || item.not_found) {
-        setRawPreview({ error: t('wiki.notify.rawNotFound') });
-        return;
-      }
-      // 只看 preview_error，不要求 binary —— html/htm 是文本源（binary=false），
-      // 但预览同样要经转换层，失败时一样要给出可读原因。
-      if (item.preview_error) {
-        setRawPreview({
-          error: RAW_PREVIEW_ERROR_KEYS[item.preview_error] ?? t('wiki.rawPreview.failed'),
+    setMissingPageRef('');
+    if (!target && !raw) return;
+
+    if (raw) {
+      setActiveTab('pages');
+      setSelectedPage({ path: `raw/${raw}`, title: raw, type: 'raw' });
+      setReadLoading(true);
+      void knowledgeApi.wiki
+        .rawRead(selectedWikiId, [raw])
+        .then((r) => {
+          if (seq !== readSeqRef.current) return;
+          const item = r?.items?.[0];
+          if (!item || item.not_found) {
+            setRawPreview({ error: t('wiki.notify.rawNotFound') });
+            return;
+          }
+          if (item.preview_error) {
+            setRawPreview({
+              error: RAW_PREVIEW_ERROR_KEYS[item.preview_error] ?? t('wiki.rawPreview.failed'),
+            });
+            return;
+          }
+          setReadContent(item.content || '');
+          setRawPreview({ format: item.preview_format ?? 'markdown' });
+        })
+        .catch((e: unknown) => {
+          if (seq !== readSeqRef.current) return;
+          setRawPreview({
+            error: (e instanceof Error ? e.message : String(e)) || t('wiki.notify.readRawFailed'),
+          });
+        })
+        .finally(() => {
+          if (seq === readSeqRef.current) setReadLoading(false);
         });
-        return;
-      }
-      setReadContent(item.content || '');
-      setRawPreview({ format: item.preview_format ?? 'markdown' });
-    } catch (e: unknown) {
-      setRawPreview({
-        error: (e instanceof Error ? e.message : String(e)) || t('wiki.notify.readRawFailed'),
-      });
-    } finally {
-      setReadLoading(false);
+      return;
     }
-  };
+
+    const canonicalTarget = canonicalWikiRef(target!);
+    const page = pages.find((item) => pageRef(item) === canonicalTarget);
+    if (!page) {
+      setActiveTab('pages');
+      setMissingPageRef(canonicalTarget);
+      return;
+    }
+    setPageTypeFilter((current) => (current === 'all' || current === page.type ? current : 'all'));
+    setSelectedPage(page);
+    setReadLoading(true);
+    void knowledgeApi.wiki
+      .read(selectedWikiId, (page as { id?: string }).id || page.path)
+      .then((r) => {
+        if (seq === readSeqRef.current) setReadContent(r?.content || '');
+      })
+      .catch((e: unknown) => {
+        if (seq === readSeqRef.current) {
+          setReadError((e instanceof Error ? e.message : String(e)) || t('wiki.notify.readPageFailed'));
+        }
+      })
+      .finally(() => {
+        if (seq === readSeqRef.current) setReadLoading(false);
+      });
+  }, [
+    loading,
+    selectedWikiId,
+    loadedWikiId,
+    graphLoading,
+    pagesError,
+    pages,
+    location.search,
+    location.hash,
+    navigationRevision,
+    t,
+  ]);
+
+  useEffect(() => {
+    if (readLoading || !readContent || !location.hash) return;
+    let id: string;
+    try {
+      id = decodeURIComponent(location.hash.slice(1));
+    } catch {
+      return;
+    }
+    const frame = requestAnimationFrame(() =>
+      document.getElementById(id)?.scrollIntoView({ block: 'start' }),
+    );
+    return () => cancelAnimationFrame(frame);
+  }, [readLoading, readContent, location.hash]);
+
+  useEffect(
+    () => () => {
+      ++readSeqRef.current;
+      ++detailSeqRef.current;
+    },
+    [],
+  );
 
   const handleDeletePage = async (page: WikiPage) => {
     if (!selectedWikiId) return;
@@ -1250,6 +1394,11 @@ export function useWikiSources() {
         await knowledgeApi.wiki.pageDelete(selectedWikiId, [ref]);
         tea.notify.success(t('wiki.notify.pageDeleted'));
         if (selectedPage && ((selectedPage as { id?: string }).id || selectedPage.path) === ref) {
+          ++readSeqRef.current;
+          restoredPageRef.current = '';
+          const params = new URLSearchParams(location.search);
+          params.delete('page');
+          navigate({ search: params.toString(), hash: '' }, { replace: true });
           setSelectedPage(null);
           setReadContent('');
         }
@@ -1271,6 +1420,11 @@ export function useWikiSources() {
         await knowledgeApi.wiki.rawDelete(selectedWikiId, [filename]);
         tea.notify.success(t('wiki.notify.rawDeleted'));
         if (selectedPage?.path === `raw/${filename}`) {
+          ++readSeqRef.current;
+          restoredPageRef.current = '';
+          const params = new URLSearchParams(location.search);
+          params.delete('raw');
+          navigate({ search: params.toString(), hash: '' }, { replace: true });
           setSelectedPage(null);
           setReadContent('');
           setRawPreview({});
@@ -1554,6 +1708,9 @@ export function useWikiSources() {
     setReadContent,
     readLoading,
     setReadLoading,
+    missingPageRef,
+    readError,
+    pagesError,
     rawPreview,
     setRawPreview,
     handleReadRaw,
@@ -1616,7 +1773,9 @@ export function useWikiSources() {
     resumeIngestPolling,
     handleDelete,
     openDetail,
+    returnToList,
     handleReadPage,
+    handleMissingPage,
     handleDeletePage,
     handleDeleteRaw,
     handleSearch,

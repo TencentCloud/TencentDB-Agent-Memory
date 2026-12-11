@@ -40,7 +40,7 @@ export function WikiDetailView({ store }: { store: WikiSourcesStore }) {
   const {
     sources,
     selectedWikiId,
-    setSubView,
+    returnToList,
     fetchSources,
     displayIngestState,
     resumeIngestPolling,
@@ -53,12 +53,16 @@ export function WikiDetailView({ store }: { store: WikiSourcesStore }) {
     typeCounts,
     edgeCount,
     handleReadPage,
+    handleMissingPage,
     handleReadRaw,
     filteredPages,
     pageTypeFilter,
     setPageTypeFilter,
     selectedPage,
     readLoading,
+    missingPageRef,
+    readError,
+    pagesError,
     displayContent,
     metadata,
     rawPreview,
@@ -120,7 +124,7 @@ export function WikiDetailView({ store }: { store: WikiSourcesStore }) {
     return (
       <Card>
         <Card.Body>
-          <Button type="text" onClick={() => { fetchSources(); setSubView('list'); }}>
+          <Button type="text" onClick={() => { fetchSources(); returnToList(); }}>
             <ArrowLeftIcon size={12} /> {t('wiki.breadcrumb')}
           </Button>
           <StatusTip status="empty" emptyText={t('wiki.detail.notFound')} />
@@ -134,7 +138,7 @@ export function WikiDetailView({ store }: { store: WikiSourcesStore }) {
       <Card>
         <Card.Body className="_wiki-detail-header-body">
           <div className="_wiki-detail-breadcrumb">
-            <Button type="link" onClick={() => { fetchSources(); setSubView('list'); }}>
+            <Button type="link" onClick={() => { fetchSources(); returnToList(); }}>
               <ArrowLeftIcon size={12} /> {t('wiki.breadcrumb')}
             </Button>
             <span className="_wiki-detail-breadcrumb-sep">/</span>
@@ -414,7 +418,12 @@ export function WikiDetailView({ store }: { store: WikiSourcesStore }) {
             rawPreview={rawPreview}
             wikiId={selectedWikiId}
             rawRefreshKey={rawRefreshKey}
+            missingPageRef={missingPageRef}
+            readError={readError}
+            pagesError={pagesError}
+            pagesLoading={store.graphLoading}
             onReadPage={handleReadPage}
+            onMissingPage={handleMissingPage}
             onDeletePage={handleDeletePage}
             onDeleteRaw={handleDeleteRaw}
             onReadRaw={handleReadRaw}
