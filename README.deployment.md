@@ -427,7 +427,7 @@ memory:
 | POST | `/v2/conversation/query` | L0 查询对话 |
 | POST | `/v2/conversation/search` | L0 搜索对话 |
 | POST | `/v2/conversation/delete` | L0 删除对话 |
-| POST | `/v2/atomic/add` | L1 添加记忆 |
+| POST | `/v2/atomic/update` | 更新已存在的 L1 记忆（不提供 `/v2/atomic/add`） |
 | POST | `/v2/atomic/query` | L1 查询记忆 |
 | POST | `/v2/atomic/search` | L1 搜索记忆 |
 | POST | `/v2/atomic/delete` | L1 删除记忆 |
@@ -437,6 +437,8 @@ memory:
 | POST | `/v2/scenario/rm` | L2 删除场景 |
 | POST | `/v2/persona/read` | L3 读取画像 |
 | POST | `/v2/persona/write` | L3 写入画像 |
+
+写入新的对话内容请使用 `/v2/conversation/add`，服务会异步抽取 L1；`/v2/atomic/update` 仅更新已存在的 L1 记录。隔离字段可放在请求体或 `x-tdai-team-id`、`x-tdai-user-id`、`x-tdai-agent-id`、`x-tdai-session-id` 请求头中。为兼容旧调用，v2 缺失的 user/agent/session 会落入默认隔离桶；v3 数据面则强制校验 team/agent/user 三元组，详见 [v3 API 文档](MemoryCore/v3-api-memorycore-doc.md)。消息的 `timestamp` 为可选 ISO 8601 字符串（例如 `2026-11-21T08:00:00Z`），缺省时使用服务端接收时间。
 
 ---
 
