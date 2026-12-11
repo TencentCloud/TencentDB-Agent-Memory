@@ -98,6 +98,8 @@ export interface PollDeps {
   get: (codeGraphId: string) => Promise<CodeGraphDetail>;
   /** 到达 ready 时的登记动作（真实实现是 registerMeta + 刷新列表）。 */
   onReady: (detail: CodeGraphDetail) => Promise<void> | void;
+  /** 可选作废检查（例如切换团队或卸载后停止后续轮询与写回）。 */
+  isCancelled?: () => boolean;
 }
 
 /**
@@ -113,8 +115,10 @@ export async function pollOnce(
   const outcome: PollOutcome = { remove: [], updates: [] };
 
   for (const item of items) {
+    if (deps.isCancelled?.()) break;
     try {
       const detail = await deps.get(item.code_graph_id);
+      if (deps.isCancelled?.()) break;
       if (detail.status === 'ready') {
         // 先记录移除，再执行登记动作：登记失败也不能让已 ready 的图继续被轮询
         // （基线的 registerMeta 失败同样会移除条目）

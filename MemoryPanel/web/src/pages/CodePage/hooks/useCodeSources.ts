@@ -2,7 +2,7 @@
  * useCodeSources —— Code 资产页的全部状态与数据逻辑。
  * 组件层只保留 JSX 渲染，状态 / 数据逻辑集中在此。
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   knowledgeApi,
@@ -100,19 +100,44 @@ export function useCodeSources() {
     }
   }, [teamAgents, agentFilter]);
 
+  const mountedRef = useRef(true);
+  const activeTeamIdRef = useRef(activeTeamId);
+  activeTeamIdRef.current = activeTeamId;
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const isStaleForTeam = useCallback(
+    (teamId: string) => !mountedRef.current || activeTeamIdRef.current !== teamId,
+    [],
+  );
+
+  // 请求序号防竞态：快速切换 tab 时，先发的请求可能后返回，
+  // 旧 tab 的数据会覆盖新 tab 的数据。每次 fetch 递增序号，
+  // 响应回来时校验序号是否仍是最新，不是就丢弃。
+  const fetchSeqRef = useRef(0);
+  const fixedSeqRef = useRef(0);
+
   const fetchFixedBindings = useCallback(async () => {
-    if (!agentFilter) {
+    const seq = ++fixedSeqRef.current;
+    const teamId = activeTeamId;
+    if (!agentFilter || !teamId) {
       setFixedBoundIds(new Set());
       return;
     }
     try {
       const items = await knowledgeApi.code.agentFixed(agentFilter);
+      if (seq !== fixedSeqRef.current || isStaleForTeam(teamId)) return;
       setFixedBoundIds(new Set(items.map((it) => it.knowledge_id)));
     } catch (e: unknown) {
+      if (seq !== fixedSeqRef.current || isStaleForTeam(teamId)) return;
       tea.notify.error((e instanceof Error ? e.message : String(e)) || t('code.notify.loadFixedFailed'));
       setFixedBoundIds(new Set());
     }
-  }, [agentFilter, t]);
+  }, [agentFilter, activeTeamId, isStaleForTeam, t]);
 
   useEffect(() => {
     if (scopeTab === 'fixed') void fetchFixedBindings();
@@ -175,13 +200,9 @@ export function useCodeSources() {
   const [exploring, setExploring] = useState(false);
   const [exploreResult, setExploreResult] = useState('');
 
-  // 请求序号防竞态：快速切换 tab 时，先发的请求可能后返回，
-  // 旧 tab 的数据会覆盖新 tab 的数据。每次 fetch 递增序号，
-  // 响应回来时校验序号是否仍是最新，不是就丢弃。
-  const fetchSeqRef = useRef(0);
-
   const fetchSources = useCallback(async () => {
-    if (!activeTeamId) {
+    const teamId = activeTeamId;
+    if (!teamId) {
       setSources([]);
       setLoading(false);
       return;
@@ -194,21 +215,21 @@ export function useCodeSources() {
     try {
       // 资产统一为团队维度（visibility=team），无 private/我的资产概念。
       // fixed tab 也是拿全量 team 资产，再按 fixedBoundIds 过滤。
-      const data = await knowledgeApi.code.teamAssets(activeTeamId);
-      if (seq !== fetchSeqRef.current) return; // 已被后续请求取代
+      const data = await knowledgeApi.code.teamAssets(teamId);
+      if (seq !== fetchSeqRef.current || isStaleForTeam(teamId)) return; // 已被后续请求取代或已切团队
       const list = Array.isArray(data) ? data : [];
       setSources(list);
       // 已进入团队列表的失败终态让位给列表（列表返回的是 KS 实时 status / sync_error），
       // 避免旧的失败快照盖住后端已恢复的状态；列表里没有的仍保留，用于错误卡片兜底。
       setInFlight((prev) => reconcileTracked(prev, list));
     } catch (e: unknown) {
-      if (seq !== fetchSeqRef.current) return;
+      if (seq !== fetchSeqRef.current || isStaleForTeam(teamId)) return;
       tea.notify.error(e);
       setSources([]);
     } finally {
-      if (seq === fetchSeqRef.current) setLoading(false);
+      if (seq === fetchSeqRef.current && !isStaleForTeam(teamId)) setLoading(false);
     }
-  }, [activeTeamId, scopeTab]);
+  }, [activeTeamId, scopeTab, isStaleForTeam]);
 
   // 触发 fetchSources：依赖原始参数 + fetchSources，并用 key 去重防止短时间内重复触发。
   const fetchKeyRef = useRef<string>('');
@@ -232,13 +253,19 @@ export function useCodeSources() {
     // 隐藏页不排定时器：多标签页保活后本页仍挂载，但用户看不到图谱进度，
     // 后台每 8s 轮询是纯浪费。切回来时 pageActive 变化会重新 start。
     if (!activeTeamId || !hasPollable || !pageActive) return;
+    let cancelled = false;
+    const teamId = activeTeamId;
+    const isCancelled = () => cancelled || isStaleForTeam(teamId);
     const poll = async () => {
       const outcome = await pollOnce(pollableItems(inFlightRef.current), {
         get: (codeGraphId) => knowledgeApi.code.get(codeGraphId),
+        isCancelled,
         onReady: async (detail) => {
+          if (isCancelled()) return;
           try {
-            await knowledgeApi.code.registerMeta(activeTeamId, detail.code_graph_id);
+            await knowledgeApi.code.registerMeta(teamId, detail.code_graph_id);
           } catch (e: unknown) {
+            if (isCancelled()) return;
             // 幂等：asset 已存在 / 409 → 忽略；其它真错报出来便于排查
             // （callback S2S 是主力，这里只是兜底，但失败要可见）
             const msg = e instanceof Error ? e.message : String(e);
@@ -246,33 +273,42 @@ export function useCodeSources() {
               tea.notify.error(t('code.notify.metaFailed', { msg }));
             }
           }
+          if (isCancelled()) return;
           void fetchSources();
         },
       });
+      if (isCancelled()) return;
       if (outcome.remove.length > 0 || outcome.updates.length > 0) {
         setInFlight((prev) => applyPollOutcome(prev, outcome));
       }
     };
     const poller = createPoller({ intervalMs: 8000, run: poll });
     poller.start();
-    return () => poller.stop();
-  }, [hasPollable, activeTeamId, fetchSources, t, pageActive]);
+    return () => {
+      cancelled = true;
+      poller.stop();
+    };
+  }, [hasPollable, activeTeamId, fetchSources, isStaleForTeam, t, pageActive]);
 
   async function handleUnbindCode(codeGraphId: string) {
-    if (!agentFilter) return;
+    const teamId = activeTeamId;
+    if (!agentFilter || !teamId) return;
     const ok = await tea.confirm({
       message: t('code.confirm.unbind'),
       description: t('code.confirm.unbind.desc'),
       okText: t('code.confirm.unbind.ok'),
     });
-    if (!ok) return;
+    if (!ok || isStaleForTeam(teamId)) return;
     try {
       await knowledgeApi.code.unbind(codeGraphId, agentFilter);
+      if (isStaleForTeam(teamId)) return;
       tea.notify.success(t('code.notify.unbound'));
       if (selectedCodeAsset?.cgId === codeGraphId) setSelectedCodeAsset(null);
       await fetchFixedBindings();
+      if (isStaleForTeam(teamId)) return;
       await fetchSources();
     } catch (e: unknown) {
+      if (isStaleForTeam(teamId)) return;
       tea.notify.error((e instanceof Error ? e.message : String(e)) || t('code.notify.unbindFailed'));
     }
   }
@@ -288,14 +324,17 @@ export function useCodeSources() {
     // 每次打开注册弹窗都清掉上一次的 SSH 公钥态，避免残留旧公钥误导用户。
     setShowSshKey(false);
     setSshPublicKey('');
-    if (!activeTeamId) return;
+    const teamId = activeTeamId;
+    if (!teamId) return;
     try {
-      const providers = await knowledgeApi.source.providers(activeTeamId);
+      const providers = await knowledgeApi.source.providers(teamId);
+      if (isStaleForTeam(teamId)) return;
       setSourceProviders(providers);
     } catch {
+      if (isStaleForTeam(teamId)) return;
       setSourceProviders([]);
     }
-  }, [activeTeamId]);
+  }, [activeTeamId, isStaleForTeam]);
 
   /**
    * 注册 = 两段式（仅 SSH 仓库需要两段）：
@@ -308,22 +347,26 @@ export function useCodeSources() {
    * clone 必定失败并在列表里留一条 failed 记录，体验很差。
    */
   const ensureSshKey = async (): Promise<void> => {
-    if (!activeTeamId) return;
+    const teamId = activeTeamId;
+    if (!teamId) return;
     setSubmitting(true);
     try {
-      const info = await knowledgeApi.code.sshKeyEnsure(activeTeamId);
+      const info = await knowledgeApi.code.sshKeyEnsure(teamId);
+      if (isStaleForTeam(teamId)) return;
       setSshPublicKey(info.public_key);
       setShowSshKey(true);
     } catch (e: unknown) {
+      if (isStaleForTeam(teamId)) return;
       tea.notify.error(e);
     } finally {
-      setSubmitting(false);
+      if (!isStaleForTeam(teamId)) setSubmitting(false);
     }
   };
 
   const submitCreate = async (): Promise<void> => {
     const repo = formRepo.trim();
-    if (!repo || !formBranch.trim() || !activeTeamId) return;
+    const teamId = activeTeamId;
+    if (!repo || !formBranch.trim() || !teamId) return;
     if (!isValidGitUrl(repo)) {
       tea.notify.error(t('code.register.invalidUrl'));
       return;
@@ -348,7 +391,7 @@ export function useCodeSources() {
       const secret = (formCredential.secret ?? '').trim();
       const username = (formCredential.username ?? '').trim();
       const detail = await knowledgeApi.code.create({
-        teamId: activeTeamId,
+        teamId,
         repoUrl: repo,
         branch: formBranch.trim(),
         repoName: repo,
@@ -362,6 +405,7 @@ export function useCodeSources() {
               }
             : {}),
       });
+      if (isStaleForTeam(teamId)) return;
 
       setShowRegister(false);
       setShowSshKey(false);
@@ -378,9 +422,10 @@ export function useCodeSources() {
       tea.notify.info(t('code.notify.registered'));
       fetchSources();
     } catch (e: unknown) {
+      if (isStaleForTeam(teamId)) return;
       tea.notify.error(e);
     } finally {
-      setSubmitting(false);
+      if (!isStaleForTeam(teamId)) setSubmitting(false);
     }
   };
 
@@ -400,8 +445,11 @@ export function useCodeSources() {
   };
 
   const handleSync = async (cgId: string) => {
+    const teamId = activeTeamId;
+    if (!teamId) return;
     try {
       await knowledgeApi.code.sync(cgId);
+      if (isStaleForTeam(teamId)) return;
       // sync 是异步的，202 只代表已入队。这里把该仓库放回 inFlight（与 handleRegister 对齐），
       // 交给上面的 GET 轮询直到 status 回到 ready；否则只会拉一次 teamAssets 快照，
       // 详情头会永远停在那一刻的「构建中」。
@@ -416,13 +464,15 @@ export function useCodeSources() {
       }
       void fetchSources();
     } catch (e: unknown) {
+      if (isStaleForTeam(teamId)) return;
       tea.notify.error(e);
     }
   };
 
   const handleDelete = async (cgId: string) => {
+    const teamId = activeTeamId;
     const source = sources.find((s) => s.code_graph_id === cgId);
-    if (!source) return;
+    if (!source || !teamId) return;
     const ok = await tea.confirm({
       message: t('code.confirm.delete', {
         name: formatRepoName(source.repo_name, source.repo_url),
@@ -430,9 +480,10 @@ export function useCodeSources() {
       }),
       okText: t('code.action.delete'),
     });
-    if (!ok) return;
+    if (!ok || isStaleForTeam(teamId)) return;
     try {
       await knowledgeApi.code.delete(cgId);
+      if (isStaleForTeam(teamId)) return;
       // 乐观更新：立即从本地列表移除。后端删除是最终一致的，删除刚成功时再拉 teamAssets
       // 可能仍返回该仓库，导致列表不变、需手动刷新页面才消失。这里先本地摘除，
       // fetchSources 仅作兜底对齐。
@@ -443,6 +494,7 @@ export function useCodeSources() {
       tea.notify.success(t('code.notify.deleted'));
       fetchSources();
     } catch (e: unknown) {
+      if (isStaleForTeam(teamId)) return;
       tea.notify.error(e);
     }
   };
@@ -457,32 +509,38 @@ export function useCodeSources() {
   };
 
   const handleSearch = async () => {
-    if (!searchQuery.trim()) return;
+    const teamId = activeTeamId;
+    if (!searchQuery.trim() || !teamId) return;
     setSearching(true);
     setSearchResult('');
     try {
       const res = await knowledgeApi.code.search({ codeGraphId: selectedCgId, query: searchQuery, kind: 'any', limit: 20 });
+      if (isStaleForTeam(teamId)) return;
       setSearchResult(res?.text || JSON.stringify(res, null, 2));
     } catch (e: unknown) {
+      if (isStaleForTeam(teamId)) return;
       setSearchResult('');
       tea.notify.error(e);
     } finally {
-      setSearching(false);
+      if (!isStaleForTeam(teamId)) setSearching(false);
     }
   };
 
   const handleExplore = async () => {
-    if (!exploreQuery.trim()) return;
+    const teamId = activeTeamId;
+    if (!exploreQuery.trim() || !teamId) return;
     setExploring(true);
     setExploreResult('');
     try {
       const res = await knowledgeApi.code.explore(selectedCgId, exploreQuery);
+      if (isStaleForTeam(teamId)) return;
       setExploreResult(res?.text || JSON.stringify(res, null, 2));
     } catch (e: unknown) {
+      if (isStaleForTeam(teamId)) return;
       setExploreResult('');
       tea.notify.error(e);
     } finally {
-      setExploring(false);
+      if (!isStaleForTeam(teamId)) setExploring(false);
     }
   };
 
