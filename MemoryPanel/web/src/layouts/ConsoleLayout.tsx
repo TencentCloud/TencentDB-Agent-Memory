@@ -8,11 +8,12 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import { Layout, Menu } from 'tea-component';
 import { useTranslation } from 'react-i18next';
 import { useAuthStore } from '@/stores/auth';
+import { useTeams } from '@/stores/backend';
 import { useCurrentRole, type TeamRole } from '@/services/useCurrentRole';
 import { usePanelAnalyticsEnabled, useAnalyticsChConfigured } from '@/services/usePanelCapabilities';
 import { GlobalHeader } from '@/layouts/GlobalHeader';
 import { TabBar } from '@/layouts/TabBar';
-import { KeepAlivePages } from '@/layouts/KeepAlivePages';
+import { KeepAlivePages, buildKeepAliveKey } from '@/layouts/KeepAlivePages';
 import { OnboardingGuide, shouldShowOnboarding, resetOnboarding } from '@/layouts/OnboardingGuide';
 import { ITEM_ICON, usePageMeta, GROUP_ORDER_KEYS, type PageId } from '@/constants/menu';
 import { PAGE_TO_PATH, resolveActivePage } from '@/constants/routes';
@@ -38,8 +39,28 @@ export function ConsoleLayout() {
   const navigate = useNavigate();
   const location = useLocation();
   const { auth, logout } = useAuthStore();
+  // 切 Team 只改 activeTeamId（TeamSwitcher 刻意不 invalidate 缓存），
+  // 所以这里要主动把它纳入保活身份，才能让页面回到新 Team 自己的状态。
+  const { activeTeamId } = useTeams();
   const userRole: TeamRole | null = useCurrentRole();
   const PAGE_META = usePageMeta();
+
+  /**
+   * 保活身份 = user_id + instance_id + team_id，作为 KeepAlivePages 的 key。
+   *
+   * 缓存存活在组件实例里，身份一变就必须整份丢弃重挂：
+   *   - user_id / instance_id：跨 tab 换账号时 RouterProvider 不会卸载，帧里
+   *     还留着上一个用户的页面实例（连同他们的选中项 / 列表数据）；
+   *   - team_id：同一用户切 Team 时页面不重挂，会把上一个 Team 的滚动位置、
+   *     二级 tab、选中资产带到新 Team 的页面上，属于跨租户串状态。
+   *
+   * 同一 Team 内切页签三个维度都不变，保活逻辑不受影响。
+   */
+  const keepAliveIdentity = buildKeepAliveKey({
+    userId: auth?.user_id,
+    instanceId: auth?.instance_id,
+    teamId: activeTeamId,
+  });
 
   const activePage: PageId = useMemo(
     () => resolveActivePage(location.pathname),
@@ -213,6 +234,7 @@ export function ConsoleLayout() {
                   原实现是 key={pathname} 强制重挂载，切页签会丢失滚动位置 / 选中项 /
                   Agent 选项等页面内状态（见 KeepAlivePages 注释）。 */}
               <KeepAlivePages
+                key={keepAliveIdentity}
                 pages={openPages}
                 activePath={location.pathname}
                 isGuide={isGuide}
