@@ -23,7 +23,8 @@ async function run(input) {
     const url = base.href.replace(/\/+$/, '') + '/api/v1/native/antigravity/' + operation;
     const response = await fetch(url, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(3000),
       headers: { 'content-type': 'application/json', 'x-tdai-service-id': env.TDAI_SERVICE_ID, 'x-tdai-user-key': env.TDAI_USER_KEY },
-      body: JSON.stringify({ ...target, event, query }) });
+      body: JSON.stringify({ ...target, event, query,
+        event_id: event ? [target.session_id, event.step, event.fragment].join(':') : undefined }) });
     const envelope = await response.json();
     if (!response.ok || envelope.code !== 0) throw new Error('Panel rejected ' + operation + ' (' + (envelope.code ?? response.status) + ')');
     return envelope.data;

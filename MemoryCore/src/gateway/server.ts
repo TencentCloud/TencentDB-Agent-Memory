@@ -93,7 +93,7 @@ import {
 } from "../api-trace/index.js";
 import { readApiTraceEnabled } from "../utils/env-config.js";
 import { readMongoEnvConfig } from "../utils/env-config.js";
-import { makeSkillRouteTable } from "./skill-handlers.js";
+import { handleForceArchive, makeSkillRouteTable } from "./skill-handlers.js";
 import { handleV3AnalyticsRoute, createAnalyticsChClientAsync } from "./analytics/index.js";
 import type { AnalyticsChClient } from "./analytics/index.js";
 import type { SkillRouterDeps as SkillRouterDeps } from "./skill-handlers.js";
@@ -1166,6 +1166,9 @@ export class TdaiGateway {
           return wired;
         };
       }
+
+      v2Deps.flushNativeSkill = (body, auth, requestId) =>
+        handleForceArchive(body, auth, requestId, skillDeps);
 
       // ── Offload V2 routes (async ingest + mmd query) ──
       const offloadDeps: OffloadV2Deps = {

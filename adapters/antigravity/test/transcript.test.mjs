@@ -39,3 +39,11 @@ test('archives cancelled input and resumed answer without model thinking or eith
   assert.match(events[2].content, /hexagon/);
   assert.ok(events.every(e => !e.content.includes('[redacted]')));
 });
+
+test('resumed desktop Stop keeps the two identical replies at distinct positions', async () => {
+  const events = await Array.fromAsync(transcriptMessages(new URL('./fixtures/desktop-stop/transcript.jsonl', import.meta.url)));
+  assert.deepEqual(events.map(e => [e.step, e.fragment, e.role]), [
+    [0, 0, 'user'], [4, 0, 'assistant'], [5, 0, 'user'], [9, 0, 'assistant'],
+  ]);
+  assert.equal(events[1].content, events[3].content);
+});

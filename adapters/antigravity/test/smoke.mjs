@@ -3,8 +3,9 @@
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { once } from 'node:events';
-import { copyFile, mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, mkdir, readFile, writeFile, rm, rmdir } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { createInterface } from 'node:readline';
 import { tmpdir } from 'node:os';
@@ -52,18 +53,26 @@ async function call(url, path, key, body, internal = false) {
     ...(internal ? { authorization: 'Bearer ' + gatewayKey } : {}),
   }, body: JSON.stringify(body) });
   const envelope = await res.json();
+  assert.equal(res.status, envelope.code === 0 ? 200 : envelope.code >= 400 && envelope.code < 600 ? envelope.code : 502);
   if (envelope.code !== 0) throw Error(path + ' ' + envelope.code + ' ' + envelope.message);
   return envelope.data;
 }
+let mongo;
 try {
+  if (process.argv.includes('--mongo')) {
+    const require = createRequire(new URL('../../../MemoryCore/package.json', import.meta.url));
+    const { MongoMemoryReplSet } = require('mongodb-memory-server');
+    mongo = await MongoMemoryReplSet.create({ replSet: { count: 1 }, instanceOpts: [{ launchTimeout: 90_000 }] });
+  }
   const corePort = await port();
   const core = 'http://127.0.0.1:' + corePort;
   const cfg = join(work, 'core.yaml');
   const yaml = await readFile(join(repo, 'MemoryCore/tdai-gateway.standalone.yaml'), 'utf8');
   await writeFile(cfg, yaml.replace('https://api.openai.com/v1', 'http://127.0.0.1:1/v1'));
   await start('MemoryCore', 'src/gateway/server.ts', { STORE_MODE: 'sqlite', TDAI_GATEWAY_PORT: String(corePort),
+    TDAI_METADATA_MONGO_URI: mongo?.getUri() ?? '', TDAI_METADATA_SQLITE_BASE_DIR: mongo ? '' : join(work, 'meta'),
     TDAI_GATEWAY_CONFIG: cfg, TDAI_DATA_DIR: join(work, 'data'), TDAI_GATEWAY_HOST: '127.0.0.1',
-    TDAI_GATEWAY_API_KEY: gatewayKey, TDAI_LLM_API_KEY: 'offline-test' }, core);
+    TDAI_GATEWAY_API_KEY: gatewayKey, TDAI_SKILL_ENABLED: 'true', TDAI_LLM_API_KEY: 'offline-test' }, core);
   const admin = 'sk-mem-' + randomBytes(16).toString('hex');
   const meta = (action, key, body) => call(core, '/v3/meta/' + action, key, body, true);
   await call(core, '/v3/internal/meta/user/init-admin', '', { username: 'test-admin', user_key: admin }, true);
@@ -72,17 +81,25 @@ try {
   const key = user.default_user_key;
   const team = await meta('team/create', key, { owner_user_id: user.user_id, name: 'day-one' });
   await meta('team-member/add', key, { team_id: team.team_id, user_id: other.user_id, role: 'member' });
+  let sharedSkillId;
   for (const [owner, visibility] of [[user, 'private'], [other, 'team']]) {
     const asset = { asset_id: randomUUID(), asset_type: 'skill', source_type: 'manual', visibility,
       team_id: team.team_id, owner_user_id: owner.user_id, name: visibility + ' sample' };
     await meta('asset/create', owner.default_user_key, asset);
     if (visibility === 'team') {
+      sharedSkillId = asset.asset_id;
       assert.equal((await meta('asset/get', key, { asset_id: asset.asset_id })).asset_id, asset.asset_id);
     } else {
       await assert.rejects(meta('asset/get', other.default_user_key, { asset_id: asset.asset_id }), /not.found|404/i);
     }
   }
   const agent = await meta('agent/create', key, { team_id: team.team_id, owner_user_id: user.user_id, name: 'capture' });
+  const existingAssets = await meta('agent-fixed-asset/list-with-detail', key, { agent_id: agent.agent_id });
+  await meta('agent-fixed-asset/set', key, { agent_id: agent.agent_id, bindings: [
+    ...existingAssets.items.map(({ asset_id, asset_type, injection_mode, priority }) =>
+      ({ asset_id, asset_type, injection_mode, priority, created_by: user.user_id })),
+    { asset_id: sharedSkillId, asset_type: 'skill', injection_mode: 'reference', priority: 20, created_by: user.user_id },
+  ] });
   const panelPort = await port();
   const panel = 'http://127.0.0.1:' + panelPort;
   const config = join(work, 'instances.json');
@@ -99,6 +116,7 @@ try {
   const fixture = process.argv.includes('--fixture');
   if (replay !== -1 || desktop !== -1 || fixture) {
     let payloads;
+    let resumedFixtureId;
     if (fixture) {
       const sample = join(repo, 'adapters/antigravity/test/fixtures/desktop-multitool');
       const home = join(work, 'test-home');
@@ -114,6 +132,13 @@ try {
         await copyFile(join(sample, 'transcript-' + (i + 1) + '.jsonl'), transcriptPath);
         for (const event of payloads.filter(e => e.conversationId === id)) event.transcriptPath = transcriptPath;
       }
+      // Replay the verified App Stop snapshot in a separate, synthetic session.
+      resumedFixtureId = randomUUID();
+      const logs = join(home, '.gemini', 'antigravity', 'brain', resumedFixtureId, '.system_generated', 'logs');
+      await mkdir(logs, { recursive: true });
+      const transcriptPath = join(logs, 'transcript_full.jsonl');
+      await copyFile(join(sample, '..', 'desktop-stop', 'transcript.jsonl'), transcriptPath);
+      payloads.push({ hookEventName: 'Stop', conversationId: resumedFixtureId, transcriptPath });
     } else if (desktop !== -1) {
       const transcriptPath = resolve(process.argv[desktop + 1]);
       const conversationId = basename(dirname(dirname(dirname(transcriptPath))));
@@ -150,8 +175,8 @@ try {
       const replies = saved.messages.filter(m => m.role === 'assistant');
       if (desktop !== -1) assert.ok(replies.length > 0, 'missing archived desktop reply');
       const marker = fixture ? 'glacier blue\nhexagon' : process.env.TDAI_TEST_EXPECT_REPLY;
-      if (fixture) assert.equal(saved.messages.length, 2);
-      if (marker) assert.equal(replies.filter(m => m.content === marker).length, 1, 'expected reply missing or repeated');
+      if (fixture) assert.equal(saved.messages.length, id === resumedFixtureId ? 4 : 2);
+      if (marker) assert.equal(replies.filter(m => m.content === marker).length, id === resumedFixtureId ? 2 : 1, 'expected reply missing or repeated');
       for (const event of expected) {
         const receipt = await native('capture/status', { ...target(), event });
         assert.equal(receipt.status, 'confirmed');
@@ -227,14 +252,60 @@ try {
   }
   const events = await Array.fromAsync(transcriptMessages(fileURLToPath(new URL('./fixtures/agy-1.5.25/transcript.jsonl', import.meta.url))));
   assert.equal(events.length, 2);
-  await native('binding/resolve', target());
+  const binding = await native('binding/resolve', target());
+  assert.equal(binding.protocol_version, 1);
+  assert.ok(binding.capabilities.includes('skill/flush'));
+  const flush = (extra = {}, credential = key) => native('skill/flush', { ...target(), ...extra }, credential);
+  await assert.rejects(flush({ session_id: 'agy-' + randomUUID() }), /404 BINDING_NOT_FOUND/);
+  await assert.rejects(flush({ reason: 'x'.repeat(2001) }), /400 INVALID_FLUSH_REASON/);
+  assert.equal((await flush()).status, 'empty');
+  await call(core, '/v3/skill/conversation/add', key, { ...target(), user_id: user.user_id,
+    messages: [{ role: 'user', content: 'Synthetic Skill archive fixture.' }] }, true);
+  await assert.rejects(flush({ user_id: user.user_id }, other.default_user_key), /403 TARGET_NOT_WRITABLE/);
+  // A directory at the disposable task-index path makes publishing the archive fail.
+  // Removing it must allow the same buffered message to be archived on retry.
+  const taskIndex = join(work, 'data', 'skill_buffer', user.user_id, team.team_id, agent.agent_id, '_tasks.json');
+  await mkdir(taskIndex);
+  try {
+    await assert.rejects(flush(), /502 SKILL_ARCHIVE_FAILED/);
+  } finally {
+    await rmdir(taskIndex);
+  }
+  const archived = await flush({ reason: 'day-one contract' });
+  assert.equal(archived.status, 'archived');
+  assert.ok(archived.task_id && archived.archive_key);
+  assert.match(await readFile(join(work, 'data', archived.archive_key), 'utf8'), /Synthetic Skill archive fixture/);
+  assert.equal((await flush()).status, 'empty');
+  const startup = await native('context', { ...target(), phase: 'startup' });
+  assert.ok(startup.profile && startup.scenarios);
+  const turn = await native('context', { ...target(), phase: 'turn', query: 'glacier blue' });
+  assert.ok(Array.isArray(turn.items));
+  for (const [route, extra] of [
+    ['binding/resolve', {}], ['context', { phase: 'startup' }], ['assets/query', { operation: 'assets.list' }],
+  ]) {
+    await assert.rejects(native(route, { ...target(), ...extra }, other.default_user_key), /TARGET_NOT_WRITABLE/);
+  }
+  await assert.rejects(native('assets/query', { ...target(), operation: 'conversation.delete' }), /UNSUPPORTED_ASSET_OPERATION/);
   const send = event => native('capture/append', { ...target(), event });
   const first = await send(events[0]);
+  assert.equal(first.duplicate, false);
+  assert.equal(first.event_id, [target().session_id, events[0].step, events[0].fragment].join(':'));
+  assert.equal(first.channel, 'chat');
+  await assert.rejects(native('capture/append', { ...target(), event: events[0], event_id: 'different' }), /INVALID_EVENT_ID/);
+  const list = await native('assets/query', { ...target(), operation: 'assets.list' });
+  assert.ok(list.items.some(item => item.asset_type === 'chat_memory'));
+  assert.ok(list.items.some(item => item.asset_id === sharedSkillId));
+  await meta('asset/update', other.default_user_key, { asset_id: sharedSkillId, visibility: 'private' });
+  const afterRevoke = await native('assets/query', { ...target(), operation: 'assets.list' });
+  assert.ok(afterRevoke.items.every(item => item.asset_id !== sharedSkillId));
+  const history = await native('assets/query', { ...target(), operation: 'conversation.query' });
+  assert.deepEqual(history.messages.map(m => m.id), [first.record_id]);
   // Simulate a lost client acknowledgement after the real server committed the next event.
   await send(events[1]);
   const previous = await native('capture/status', { ...target(), event: events[1] });
   const retried = await send(events[1]);
   assert.equal(previous.status, 'confirmed');
+  assert.equal(retried.duplicate, true);
   assert.equal(retried.replay, true);
   assert.equal(retried.record_id, previous.record_id);
   assert.equal((await send(events[0])).record_id, first.record_id);
@@ -247,7 +318,7 @@ try {
   const saved = await query();
   assert.equal(saved.messages.length, 3);
   assert.equal(saved.messages.filter(m => m.content === events[1].content).length, 2);
-  console.log('PASS Panel -> MemoryCore SQLite: stable binding, replay, repeated user turns, content conflict, denied writer');
+  console.log('PASS five Panel HTTP contracts including archived Skill buffer with', mongo ? 'MongoDB' : 'SQLite', 'metadata, duplicate ID, conflict and denied writer');
 } finally {
   for (const child of children.reverse()) {
     if (child.exitCode === null && child.signalCode === null) {
@@ -256,6 +327,7 @@ try {
       await closed;
     }
   }
+  await mongo?.stop();
   // agy's workspace watcher may outlive the CLI on Windows.
   await rm(work, { recursive: true, force: true, maxRetries: 4 }).catch(error => {
     if (error.code !== 'EBUSY') throw error;

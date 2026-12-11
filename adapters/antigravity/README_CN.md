@@ -22,7 +22,7 @@
 | `TDAI_TASK_ID` | 可选任务 |
 | `TDAI_AGY_STATE_DIR` | 可选的本地已确认事件缓存目录，默认在用户目录下的 `.tdam/antigravity` |
 
-`SessionStart` 固定绑定。首个模型调用可读取当前目标的基础 L1 召回。`Stop` 只接受当前 CLI 或桌面端会话目录内的日志，通过服务端回执确认逐条写入。凭据无效、绑定冲突或网络中断会写诊断到 stderr，Hook 返回合法 JSON，让宿主正常继续。写入结果不明时保留回执并停止自动重发。
+`SessionStart` 固定绑定。首个模型调用可读取当前目标的基础 L1 召回。`Stop` 只接受当前 CLI 或桌面端会话目录内的日志，通过服务端回执确认逐条写入。凭据无效、绑定冲突或网络中断会写诊断到 stderr，Hook 返回合法 JSON，让宿主正常继续。写入结果未确认时保留本地读取位置。下次提交沿用原事件 ID，Core 在占用到期后允许一个写者重试。
 
 ## 验证
 
@@ -58,3 +58,32 @@ App 2.38.0 已验证真实助手日志回放。独立 IDE 2.10.0 的 Windows 包
 两次会话都使用 `antigravity/brain/<conversationId>`，目录名不能区分 App 和 IDE。每次的原生事件顺序都是 SessionStart、PreInvocation(0)、PreInvocation(1)、Stop，Stop 报告 fullyIdle 和 NO_TOOL_CALL。两次读取在同一模型步骤里发起，每次最终查询均恰有两条 L0：步骤 0 是用户提示，步骤 4 是包含两行的助手回复（glacier blue、hexagon）。两条工具结果和思考字段均未入库。混合事件文件按会话回放，每个 Stop 重复一次，并逐条核对 Core 回执、角色和正文。[双会话脱敏样本](test/fixtures/desktop-multitool/)
 
 本次旧探针共用快照文件，第二次 Stop 的快照与最终日志逐字节一致，第一次只保留了最终日志，无法独立核对该次 Stop 的刷盘时序。探针现在按会话保存最后一次 Stop 的快照。使用 `--fixture` 可以在隔离目录重现双会话回放，不需要安装宿主。
+
+### 第一天五个 HTTP 接口和桌面 Stop 验收（2026-12-11）
+
+Windows App 2.38.0 在同一测试会话追加一轮双文件读取后触发原生 Stop。探针在 Hook 内按会话复制的原始 JSONL 与宿主最终日志均为 3,736 字节，SHA-256 均为 `0f0b10503190cdaa5d785a9ed49e180ea7537680d4c2239c87b19e89be7cc884`。此前保留的另一个桌面会话 Stop 与其最终日志也已复核，均为 1,829 字节，SHA-256 为 `235b23ee44a96f543bb12a5296ff43d5f39e4439b8148b6c78145d926eaeb9b9`。仓库保存字段脱敏后的[恢复会话快照](test/fixtures/desktop-stop/transcript.jsonl)。回放取出两条用户消息（步骤 0、5）和两条内容相同的助手回复（步骤 4、9）。工具结果与思考内容不入库。
+
+事件 ID 使用 `agy-<conversationId>:<step_index>:<fragment>`。Core 在实例、用户、固定会话绑定和 chat 通道内去重，并单独比较角色与正文的摘要。旧调用方省略 ID 时由服务端按相同规则生成。
+
+| Panel POST 接口 | 第一天覆盖范围 |
+|---|---|
+| binding/resolve | 绑定并返回协议版本与能力；并发绑定一致；改变已有绑定的目标返回冲突 |
+| context | startup 返回当前绑定的画像和场景目录；turn 返回基础 L1 召回结果 |
+| capture/append | 新提交返回 duplicate=false；同事件重发返回 duplicate=true 和原 record_id；同 ID 不同内容返回 409 |
+| assets/query | assets.list 查询当前 Agent 的可见绑定资产；conversation.query 查询本会话的归档消息；其他操作名返回 400 |
+| skill/flush | 对已绑定会话复核写权限，归档已有 Skill 缓冲区并返回任务 ID；归档后再次调用返回 empty |
+
+占用状态为 `in_progress`，租期 60 秒。并发请求收到 `IN_PROGRESS` 和剩余等待毫秒数；到期后只有比较更新成功的写者能接管。成功状态为 `committed`。旧 confirmed 回执保留原 ID，旧 writing、uncertain 回执首次重放时进入一个完整租期。原有 capture/status 诊断接口仍按旧协议返回 confirmed。
+
+两种元数据存储运行同一组故障注入。在实际写入之前中断，租期后得到一次写入；模拟写入完成但未提交去重记录时，重试后共两次写入。提交后丢响应则只写一次。旧写者延迟返回不会覆盖接管者的结果。
+
+本地验收结果：五个 Panel HTTP 接口在 SQLite 和 MongoDB 元数据后端均通过。skill/flush 实测包含未绑定会话返回 404、其他用户返回 403、空缓冲返回 empty。在隔离目录制造归档任务索引写入故障后返回 502，恢复存储后重试得到 archived 和任务 ID，归档文件中保留了测试消息，再次调用返回 empty。此项验证到归档入队为止。
+
+从仓库根目录复跑 HTTP 契约与桌面回放：
+
+```sh
+node adapters/antigravity/test/smoke.mjs --fixture
+node adapters/antigravity/test/smoke.mjs --mongo
+```
+
+第二条命令使用隔离的 MongoDB 副本集保存绑定和去重记录，L0 数据面仍使用本地 SQLite。第二天继续验收四类资产的完整读取、插件侧 Skill 采集及管理命令。

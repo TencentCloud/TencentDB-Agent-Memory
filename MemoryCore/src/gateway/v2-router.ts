@@ -156,6 +156,8 @@ const V3_ALLOWED_SUBPATHS = new Set<string>([
   "/native/antigravity/capture/append",
   "/native/antigravity/capture/status",
   "/native/antigravity/context",
+  "/native/antigravity/assets/query",
+  "/native/antigravity/skill/flush",
   "/conversation/add",
   "/conversation/query",
   "/conversation/search",
@@ -226,6 +228,7 @@ async function recordAudit(
 
 export interface V2RouterDeps {
   nativeUserKey?: string;
+  flushNativeSkill?: (body: unknown, auth: V2AuthContext, requestId: string) => Promise<ApiResponseEnvelope>;
   /** Get the default IMemoryStore (standalone fallback). */
   getStore: () => IMemoryStore | undefined;
   /** Get the default EmbeddingService (standalone fallback). */
@@ -441,6 +444,8 @@ const routeTable: Record<string, RouteHandler> = {
   "/v3/native/antigravity/binding/resolve": nativeHandler("bind"),
   "/v3/native/antigravity/capture/append": nativeHandler("append"),
   "/v3/native/antigravity/capture/status": nativeHandler("status"),
+  "/v3/native/antigravity/skill/flush": nativeHandler("flush"),
+  "/v3/native/antigravity/assets/query": nativeHandler("assets"),
   "/v3/native/antigravity/context": nativeHandler("context"),
   // L0–L3 数据面：历史读写接口保留 /v2 与 /v3 双入口；count 仅按 sdk-v3.yaml 暴露 /v3。
   ...Object.fromEntries(
@@ -672,11 +677,15 @@ export async function handleV2Route(
 // L0 Conversation Handlers
 // ============================
 
-function nativeHandler(operation: "bind" | "append" | "status" | "context"): RouteHandler {
+function nativeHandler(operation: "bind" | "append" | "status" | "context" | "assets" | "flush"): RouteHandler {
   return async (body, auth, requestId, deps) => {
     const metadata = await deps.getMetadataService?.(auth.serviceId);
     if (!metadata) return errorEnvelope(503, "Metadata unavailable", requestId);
-    const outcome = await nativeCapture(operation === "context" ? "bind" : operation,
+    const input = (body ?? {}) as Record<string, unknown>;
+    if (operation === "append" && input.channel !== undefined && input.channel !== "chat") {
+      return errorEnvelope(400, "UNSUPPORTED_CAPTURE_CHANNEL", requestId);
+    }
+    const outcome = await nativeCapture(operation === "context" || operation === "assets" || operation === "flush" ? "check" : operation,
       body, deps.nativeUserKey ?? "", auth.serviceId, requestId, metadata, async (event) => {
       const result = await handleConversationAdd({
         ...(body as Record<string, unknown>), messages: [{ role: event.role, content: event.content }],
@@ -685,7 +694,44 @@ function nativeHandler(operation: "bind" | "append" | "status" | "context"): Rou
       if (result.code !== 0 || data?.accepted_ids?.length !== 1) throw new Error("Native L0 write unconfirmed");
       return data.accepted_ids[0];
     });
-    if (operation !== "context" || outcome.code !== 0) return outcome;
+    if (outcome.code !== 0) return outcome;
+    if (operation === "flush") {
+      if (!deps.flushNativeSkill) return errorEnvelope(503, "SKILL_UNAVAILABLE", requestId);
+      if (input.reason !== undefined && (typeof input.reason !== "string" || input.reason.length > 2000)) {
+        return errorEnvelope(400, "INVALID_FLUSH_REASON", requestId);
+      }
+      const result = await deps.flushNativeSkill({
+        space_id: auth.serviceId, user_id: input.user_id, team_id: input.team_id,
+        agent_id: input.agent_id, session_id: input.session_id, task_id: input.task_id, reason: input.reason,
+      }, auth, requestId);
+      if (result.code === 0) return result;
+      return errorEnvelope(result.code === 50301 ? 503 : 502, "SKILL_ARCHIVE_FAILED", requestId);
+    }
+    if (operation === "assets") {
+      const { operation: action, limit = 20, offset = 0 } = input;
+      if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 100 ||
+          typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) {
+        return errorEnvelope(400, "INVALID_PAGINATION", requestId);
+      }
+      if (action === "conversation.query") {
+        return handleConversationQuery({ session_id: input.session_id, limit, offset }, auth, requestId, deps);
+      }
+      if (action !== "assets.list") return errorEnvelope(400, "UNSUPPORTED_ASSET_OPERATION", requestId);
+      const page = await metadata.listAgentFixedAssetsWithDetail({
+        agent_id: input.agent_id as string, apply_visibility_filter: true, touch_usage: false, limit, offset,
+      });
+      return successEnvelope({ items: page.items, total: page.total, limit, offset }, requestId);
+    }
+    if (operation !== "context") return outcome;
+    if (input.phase === "startup") {
+      const [profile, scenarios] = await Promise.all([
+        handleCoreRead({}, auth, requestId, deps), handleScenarioLs({}, auth, requestId, deps),
+      ]);
+      if (profile.code !== 0) return profile;
+      if (scenarios.code !== 0) return scenarios;
+      return successEnvelope({ profile: profile.data, scenarios: scenarios.data }, requestId);
+    }
+    if (input.phase !== undefined && input.phase !== "turn") return errorEnvelope(400, "INVALID_CONTEXT_PHASE", requestId);
     return handleAtomicSearch({ query: (body as { query?: string }).query, limit: 4 }, auth, requestId, deps);
   };
 }

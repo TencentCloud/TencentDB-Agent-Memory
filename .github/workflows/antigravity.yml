@@ -25,3 +25,4 @@ jobs:
       - run: node --import tsx scripts/test-antigravity-state.ts --mongo
         working-directory: MemoryCore
       - run: node adapters/antigravity/test/smoke.mjs --fixture
+      - run: node adapters/antigravity/test/smoke.mjs --mongo

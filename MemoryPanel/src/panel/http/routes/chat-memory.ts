@@ -120,7 +120,7 @@ interface MemoryBlockOut {
 }
 
 export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
-  for (const operation of ["binding/resolve", "capture/append", "capture/status", "context"]) {
+  for (const operation of ["binding/resolve", "capture/append", "capture/status", "context", "assets/query", "skill/flush"]) {
     const path = "/native/antigravity/" + operation;
     api.post(path, validatePanelMetaHeaders(deps), async (c) => {
       const ctx = buildCtx(c);
@@ -129,7 +129,8 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
       const body = await readJson(c);
       const response = await deps.kernelHttp.postEnvelope("/v3" + path, {
         session_id: body.session_id, team_id: body.team_id, agent_id: body.agent_id,
-        task_id: body.task_id, event: body.event, query: body.query, user_id: caller,
+        task_id: body.task_id, event: body.event, event_id: body.event_id, query: body.query, user_id: caller,
+        operation: body.operation, reason: body.reason, phase: body.phase, limit: body.limit, offset: body.offset, channel: body.channel,
       }, toKernelCredentials(ctx, { timeoutMs: 15_000 }));
       return respondEnvelope(c, response);
     });

@@ -14,7 +14,7 @@
 |---|---|---|
 | 上午 | 准备 App、独立 IDE、CLI，记录版本。用轻量探针采集 `SessionStart`、`PreInvocation`、`Stop` 和脱敏 transcript。用同一个脚本化场景覆盖连续两次“继续”、一轮多次工具调用、取消和恢复。同步备好 SQLite、MongoDB 测试环境，以及分别拥有私有和共享资产的两个测试身份 | 样本能区分会话、用户轮次、模型调用和日志片段。记录各宿主最后一次 Stop 时日志是否写全。把样本和预期归档消息纳入测试，用于当天实现解析器 |
 | 下午 | 按 OpenClaw 的召回／采集分工搭建插件，按 Pi 的做法使用宿主会话 ID。实现 Panel 绑定解析、写权限校验，Core 固定绑定和两态去重表。让 SQLite、MongoDB 跑同一组唯一键、并发与迁移契约 | 同一会话并发绑定得到同一结果，显式改投另一 Agent 返回冲突。用另一个用户写入被拒。SQLite 和 MongoDB 都对已提交的同一事件返回 duplicate 和原 ID，对同键不同内容返回冲突 |
-| 晚上 | 接通 CLI → Hook → Panel → Core，完成 L0 写入、检查点和基础召回。模拟重复 Stop、已提交但响应丢失，并让实际会话启动服务端提炼。为服务端 PR 1 提供五个接口的契约测试；当天使用的宿主探针与客户端实现随 PR 2 交付 | 留下一份真实会话的脱敏日志、L0 查询和提交回执。两次“继续”都保留，注入文本不回写，重复 Stop 不增加记录。次日可用这段对话检验跨会话召回 |
+| 晚上 | 接通 CLI → Hook → Panel → Core，完成 L0 写入、检查点和基础召回。模拟重复 Stop、已提交但响应丢失，并让实际会话启动服务端提炼。第一天通过 HTTP 验收 binding/resolve、context、capture/append、assets/query、skill/flush 五个核心接口；当天使用的宿主探针与客户端实现随 PR 2 交付 | 留下一份真实会话的脱敏日志、L0 查询和提交回执。两次“继续”都保留，注入文本不回写，重复 Stop 不增加记录。次日可用这段对话检验跨会话召回 |
 
 工程参考：[OpenClaw 生命周期](../../MemoryCore/openclaw-plugin/index.ts) · [Pi 会话标识](../../MemoryCore/pi-plugin/index.ts) · [Panel 写权限](../../MemoryPanel/src/panel/http/routes/chat-memory.ts)
 
