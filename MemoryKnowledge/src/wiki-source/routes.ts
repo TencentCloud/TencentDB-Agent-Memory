@@ -119,7 +119,7 @@ export function createWikiSourceRoutes(deps: WikiSourceRouteDeps): Hono {
    * POST /import —— 拉取 + 写盘（后台语义：此处同步执行完再返回）。
    *
    * body: { wiki_id, source_url, provider_id, page_ids? }
-   *   page_ids 省略 → 导入全部非目录节点
+   *   page_ids 省略 → 导入全部非目录节点；空数组 → 不导入
    */
   app.post("/import", async (c) => {
     const a = actor(c);

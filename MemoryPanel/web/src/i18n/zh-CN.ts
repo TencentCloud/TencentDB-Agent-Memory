@@ -555,6 +555,8 @@ export const zhCN = {
   'wiki.register.import': '确认导入',
   'wiki.register.importing': '正在导入…',
   'wiki.register.imported': '已导入 {{n}} 篇文档',
+  'wiki.importResult.title': '外部 Wiki 导入结果',
+  'wiki.importResult.summary': '已导入 {{imported}} 篇 · 失败 {{failed}} 篇 · 跳过 {{skipped}} 个目录',
   'wiki.register.dirHint': '目录（不可单独导入）',
   'code.register.tokenPlaceholder': '粘贴你的 Personal Access Token',
   'code.register.tokenDoc': '如何获取令牌？',

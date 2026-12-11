@@ -83,7 +83,7 @@ export interface ImportParams {
   teamId: string;
   wikiId: string;
   sourceUrl: string;
-  /** 指定导入的页；省略 → 全部非目录节点。 */
+  /** 指定导入的页；省略 → 全部非目录节点；空数组 → 不导入。 */
   pageIds?: string[];
 }
 
@@ -100,16 +100,26 @@ export async function runImport(p: ImportParams): Promise<ImportResult> {
   const root = await provider.resolveRoot(ctx, p.sourceUrl);
   const all = await provider.listPages(ctx, root);
 
-  // 目录节点不可下载
-  const targets = p.pageIds?.length
-    ? all.filter((n) => !n.isDir && p.pageIds!.includes(n.externalId))
-    : all.filter((n) => !n.isDir);
-  const skippedDirs = all.length - targets.length;
-
-  const pageDelayMs = Number(process.env.WIKI_IMPORT_PAGE_DELAY_MS ?? 200) || 0;
-
   const failed: Array<{ id: string; error: string }> = [];
   const warnings: string[] = [];
+  const pages = all.filter((node) => !node.isDir);
+  const skippedDirs = all.length - pages.length;
+  const requested = p.pageIds === undefined ? undefined : new Set(p.pageIds);
+  if (requested) {
+    const nodesById = new Map(all.map((node) => [node.externalId, node]));
+    for (const id of requested) {
+      const node = nodesById.get(id);
+      if (!node) {
+        failed.push({ id, error: "requested page not found in current source listing" });
+      } else if (node.isDir) {
+        failed.push({ id, error: "requested page is a directory" });
+      }
+    }
+  }
+  const targets = requested ? pages.filter((node) => requested.has(node.externalId)) : pages;
+  if (targets.length === 0) return { imported: 0, skippedDirs, failed, warnings };
+
+  const pageDelayMs = Number(process.env.WIKI_IMPORT_PAGE_DELAY_MS ?? 200) || 0;
   let imported = 0;
   // 整轮导入内保持，避免不同批次产出同名文件互相覆盖
   const usedNames = new Set<string>();

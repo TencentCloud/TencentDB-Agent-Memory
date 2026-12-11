@@ -569,6 +569,8 @@ export const enUS = {
   'wiki.register.import': 'Confirm import',
   'wiki.register.importing': 'Importing…',
   'wiki.register.imported': 'Imported {{n}} documents',
+  'wiki.importResult.title': 'External Wiki import results',
+  'wiki.importResult.summary': 'Imported: {{imported}} · Failed: {{failed}} · Directories skipped: {{skipped}}',
   'wiki.register.dirHint': 'Directory (not importable alone)',
   'code.register.tokenPlaceholder': 'Paste your Personal Access Token',
   'code.register.tokenDoc': 'How to get a token?',
