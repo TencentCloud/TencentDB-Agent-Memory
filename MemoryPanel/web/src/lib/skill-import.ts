@@ -26,6 +26,64 @@ export function pickSameNameSkill(items: SkillSummary[], name: string): SkillSum
   return items.find((s) => s.name === target && s.status === 'active') ?? null;
 }
 
+function parseSkillFrontmatter(raw: string): {
+  frontmatter: string | null;
+  body: string;
+} {
+  const normalized = raw.replace(/\r\n?/g, '\n');
+  const fmMatch = normalized.match(/^---\n([\s\S]*?)\n---(?:\n|$)/);
+  if (!fmMatch) {
+    return { frontmatter: null, body: normalized };
+  }
+  return { frontmatter: fmMatch[1], body: normalized.slice(fmMatch[0].length) };
+}
+
+function readFrontmatterScalar(frontmatter: string | null, key: string): string {
+  if (!frontmatter) return '';
+  const match = frontmatter.match(new RegExp(`^${key}:[ \\t]*(.*)$`, 'm'));
+  if (!match) return '';
+  const value = match[1].trim();
+  if (!value) return '';
+  if (
+    (value.startsWith('"') && value.endsWith('"')) ||
+    (value.startsWith("'") && value.endsWith("'"))
+  ) {
+    return value.slice(1, -1).trim();
+  }
+  return value.replace(/[ \t]+#.*$/, '').trim();
+}
+
+export function extractSkillContent(
+  raw: string,
+  fallbackName: string | null,
+): { name: string; content: string } | null {
+  const { frontmatter } = parseSkillFrontmatter(raw);
+  const name = readFrontmatterScalar(frontmatter, 'name') || fallbackName || '';
+  if (!name) return null;
+  // 保留原始文本，避免已入库的 CRLF skill 重新导入时因 content_hash 改变而无故升版。
+  const content =
+    frontmatter !== null || raw.trimStart().startsWith('---')
+      ? raw
+      : `---\nname: ${name}\n---\n\n${raw}`;
+  return { name, content };
+}
+
+export function validateSkillFrontmatter(
+  raw: string,
+  name: string,
+): 'noFrontmatter' | 'noDescription' | 'invalidName' | 'bodyTooLong' | null {
+  const { frontmatter, body } = parseSkillFrontmatter(raw);
+  if (frontmatter === null) return 'noFrontmatter';
+  if (!readFrontmatterScalar(frontmatter, 'description')) {
+    return 'noDescription';
+  }
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(name) || name.length > 64) {
+    return 'invalidName';
+  }
+  if (body.length > 50_000) return 'bodyTooLong';
+  return null;
+}
+
 /**
  * `skill/list` 的 `name_prefix` 查询参数（只用于收窄结果集，命中仍需
  * `pickSameNameSkill` 做全等判定）。skill name 的合法字符集是
