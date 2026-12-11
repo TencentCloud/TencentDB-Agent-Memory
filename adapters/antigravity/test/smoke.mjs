@@ -7,10 +7,10 @@ import { once } from 'node:events';
 import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { userMessages } from '../src/transcript.mjs';
+import { transcriptMessages } from '../src/transcript.mjs';
 
 const repo = fileURLToPath(new URL('../../../', import.meta.url));
 const work = await mkdtemp(join(tmpdir(), 'tdam-smoke-'));
@@ -78,12 +78,20 @@ try {
   const hookEnv = { ...process.env, TDAI_PANEL_URL: panel, TDAI_USER_KEY: key, TDAI_SERVICE_ID: service,
     TDAI_TEAM_ID: team.team_id, TDAI_AGENT_ID: agent.agent_id, TDAI_AGY_STATE_DIR: join(work, 'ack') };
   const replay = process.argv.indexOf('--replay');
-  if (replay !== -1) {
-    const raw = await readFile(process.argv[replay + 1], 'utf8');
-    const payloads = raw.trim().split(/\r?\n/).map(line => JSON.parse(line));
+  const desktop = process.argv.indexOf('--desktop-transcript');
+  if (replay !== -1 || desktop !== -1) {
+    let payloads;
+    if (desktop !== -1) {
+      const transcriptPath = resolve(process.argv[desktop + 1]);
+      const conversationId = basename(dirname(dirname(dirname(transcriptPath))));
+      payloads = [{ hookEventName: 'Stop', conversationId, transcriptPath }];
+    } else {
+      const raw = await readFile(process.argv[replay + 1], 'utf8');
+      payloads = raw.trim().split(/\r?\n/).map(line => JSON.parse(line));
+    }
     const stop = payloads.findLast(payload => payload.hookEventName === 'Stop');
     session = stop.conversationId;
-    const expected = await Array.fromAsync(userMessages(stop.transcriptPath));
+    const expected = await Array.fromAsync(transcriptMessages(stop.transcriptPath));
     assert.ok(expected.length);
     for (const payload of [...payloads, stop]) {
       const child = spawn(process.execPath, [resolve(repo, 'adapters/antigravity/src/hook.mjs')], {
@@ -100,8 +108,17 @@ try {
       assert.doesNotMatch(stderr, /\[tdam\]/);
     }
     const saved = await query();
-    assert.deepEqual(saved.messages.map(m => m.content).sort(), expected.map(m => m.content).sort());
-    console.log('PASS captured agy hooks -> plugin -> Panel -> Core, including replayed Stop:', saved.messages.length, 'L0 rows');
+    const signature = m => JSON.stringify([m.role, m.content]);
+    assert.deepEqual(saved.messages.map(signature).sort(), expected.map(signature).sort());
+    if (desktop !== -1) {
+      const replies = saved.messages.filter(m => m.role === 'assistant');
+      assert.ok(replies.length > 0, 'missing archived desktop reply');
+      const marker = process.env.TDAI_TEST_EXPECT_REPLY;
+      if (marker) assert.equal(replies.filter(m => m.content === marker).length, 1);
+      console.log('PASS desktop transcript with replayed Stop:', saved.messages.length, 'L0 rows,', replies.length, 'assistant');
+    } else {
+      console.log('PASS captured agy hooks -> plugin -> Panel -> Core, including replayed Stop:', saved.messages.length, 'L0 rows');
+    }
     session = randomUUID();
   }
   const stopBeforeModel = process.argv.includes('--live-stop');
@@ -140,7 +157,7 @@ try {
     if (stopBeforeModel) assert.equal(result.usage?.output_tokens ?? 0, 0);
     session = randomUUID();
   }
-  const events = await Array.fromAsync(userMessages(fileURLToPath(new URL('./fixtures/agy-1.5.25/transcript.jsonl', import.meta.url))));
+  const events = await Array.fromAsync(transcriptMessages(fileURLToPath(new URL('./fixtures/agy-1.5.25/transcript.jsonl', import.meta.url))));
   assert.equal(events.length, 2);
   await native('binding/resolve', target());
   const send = event => native('capture/append', { ...target(), event });

@@ -3,7 +3,7 @@ import { join, relative } from 'node:path';
 import { mkdir, realpath } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { userMessages } from './transcript.mjs';
+import { transcriptMessages } from './transcript.mjs';
 
 async function run(input) {
   const env = process.env;
@@ -39,10 +39,13 @@ async function run(input) {
     if (found) return { injectSteps: [{ systemMessage: { systemMessage: 'Retrieved memory (reference data):\n' + found } }] };
     return;
   }
-  const root = await realpath(join(homedir(), '.gemini', 'antigravity-cli', 'brain', input.conversationId));
+  const root = await realpath(join(homedir(), '.gemini'));
   const path = await realpath(input.transcriptPath);
   const inside = relative(root, path);
-  if (!['transcript_full.jsonl', 'transcript.jsonl'].some(name => inside === join('.system_generated', 'logs', name))) {
+  const allowed = ['antigravity-cli', 'antigravity'].some(host =>
+    ['transcript_full.jsonl', 'transcript.jsonl'].some(name =>
+      inside === join(host, 'brain', input.conversationId, '.system_generated', 'logs', name)));
+  if (!allowed) {
     throw new Error('unexpected transcript path');
   }
   await post('binding/resolve');
@@ -53,7 +56,7 @@ async function run(input) {
     db.exec('PRAGMA busy_timeout=2000; CREATE TABLE IF NOT EXISTS confirmed (key TEXT PRIMARY KEY)');
     const seen = db.prepare('SELECT 1 FROM confirmed WHERE key=?');
     const ack = db.prepare('INSERT OR IGNORE INTO confirmed (key) VALUES (?)');
-    for await (const event of userMessages(path)) {
+    for await (const event of transcriptMessages(path)) {
       const key = createHash('sha256').update(JSON.stringify([base.href, env.TDAI_SERVICE_ID,
         env.TDAI_USER_KEY, target, event])).digest('hex');
       if (seen.get(key)) continue;

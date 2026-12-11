@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { userMessages } from '../src/transcript.mjs';
+import { transcriptMessages } from '../src/transcript.mjs';
 
 test('preserves distinct inputs, ignores system rows and partial tails, splits Unicode safely', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'agy-parser-'));
@@ -14,9 +14,17 @@ test('preserves distinct inputs, ignores system rows and partial tails, splits U
     const rows = [user, { ...user, source: 'SYSTEM' }, { ...user, step_index: 2 }];
     const path = join(dir, 'transcript_full.jsonl');
     await writeFile(path, rows.map(r => JSON.stringify(r)).join('\n') + '\n{"type":');
-    const events = await Array.fromAsync(userMessages(path));
+    const events = await Array.fromAsync(transcriptMessages(path));
     assert.deepEqual(events.map(e => [e.step, e.fragment]), [[0, 0], [0, 1], [2, 0], [2, 1]]);
     assert.equal(events[0].content.length, 8192);
     assert.equal(events[0].content + events[1].content, text);
   } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('reads the desktop user and visible assistant reply as distinct roles', async () => {
+  const path = new URL('./fixtures/desktop/transcript.jsonl', import.meta.url);
+  assert.deepEqual(await Array.fromAsync(transcriptMessages(path)), [
+    { step: 8, fragment: 0, role: 'user', content: '请只回复 AGY_DESKTOP_OK_7319' },
+    { step: 9, fragment: 0, role: 'assistant', content: 'AGY_DESKTOP_OK_7319' },
+  ]);
 });
