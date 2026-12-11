@@ -47,16 +47,28 @@ export function mergeTrackedSources(
 export function reconcileTracked(
   tracked: CodeGraphDetail[],
   sources: CodeGraphDetail[],
+  currentUserId?: string,
 ): CodeGraphDetail[] {
-  if (tracked.length === 0) return tracked;
-  const readyIds = new Set(
-    sources.filter((s) => s.status === 'ready').map((s) => s.code_graph_id),
+  const readyRegisteredIds = new Set(
+    sources
+      .filter((s) => s.status === 'ready' && s.meta_status !== 'unregistered')
+      .map((s) => s.code_graph_id),
   );
-  const next = tracked.filter(
-    (x) => !isTerminalFailure(x.status) || !readyIds.has(x.code_graph_id),
+  const kept = tracked.filter(
+    (x) => !isTerminalFailure(x.status) || !readyRegisteredIds.has(x.code_graph_id),
   );
-  // 没有变化时返回原引用，避免无意义的 setInFlight 触发重渲染
-  return next.length === tracked.length ? tracked : next;
+  const keptIds = new Set(kept.map((x) => x.code_graph_id));
+  const resumed = sources.filter((s) => {
+    if (!s.code_graph_id || keptIds.has(s.code_graph_id)) return false;
+    if (s.status === 'pending' || s.status === 'processing') return true;
+    return (
+      s.status === 'ready' &&
+      s.meta_status === 'unregistered' &&
+      Boolean(currentUserId && s.owner_user_id === currentUserId)
+    );
+  });
+  if (resumed.length === 0 && kept.length === tracked.length) return tracked;
+  return [...kept, ...resumed];
 }
 
 export interface PollOutcome {
@@ -98,6 +110,8 @@ export interface PollDeps {
   get: (codeGraphId: string) => Promise<CodeGraphDetail>;
   /** 到达 ready 时的登记动作（真实实现是 registerMeta + 刷新列表）。 */
   onReady: (detail: CodeGraphDetail) => Promise<void> | void;
+  /** 可选作废检查（例如切换团队或卸载后停止后续轮询与写回）。 */
+  isCancelled?: () => boolean;
 }
 
 /**
@@ -113,8 +127,10 @@ export async function pollOnce(
   const outcome: PollOutcome = { remove: [], updates: [] };
 
   for (const item of items) {
+    if (deps.isCancelled?.()) return { remove: [], updates: [] };
     try {
       const detail = await deps.get(item.code_graph_id);
+      if (deps.isCancelled?.()) return { remove: [], updates: [] };
       if (detail.status === 'ready') {
         // 先记录移除，再执行登记动作：登记失败也不能让已 ready 的图继续被轮询
         // （基线的 registerMeta 失败同样会移除条目）
@@ -124,6 +140,7 @@ export async function pollOnce(
         } catch {
           /* 登记动作失败不影响「已 ready 就移出轮询」 */
         }
+        if (deps.isCancelled?.()) return { remove: [], updates: [] };
       } else if (detail.status !== item.status) {
         outcome.updates.push({ item, detail });
       }
@@ -132,7 +149,7 @@ export async function pollOnce(
     }
   }
 
-  return outcome;
+  return deps.isCancelled?.() ? { remove: [], updates: [] } : outcome;
 }
 
 /**
