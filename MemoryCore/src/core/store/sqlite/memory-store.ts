@@ -58,7 +58,7 @@ import type {
   AuditEntry,
   AuditQueryFilter,
 } from "../types.js";
-import { DEFAULT_ISOLATION_ID, rowMatchesIsolation } from "../types.js";
+import { buildIsolationWhere, DEFAULT_ISOLATION_ID, rowMatchesIsolation } from "../types.js";
 import { SKILLS_DDL, SKILL_FTS_DDL } from "../../skill/skill-store-ddl.js";
 import type { Logger } from "../../types.js";
 import type {
@@ -78,6 +78,22 @@ import {
 } from "../../memory-generation-log/types.js";
 
 export type { L1RecordRow } from "../types.js";
+
+function prepareFtsSearch(db: DatabaseSync, matchSql: string) {
+  const orderAndLimit = " ORDER BY rank ASC LIMIT ?";
+  const statements = new Map([["", db.prepare(matchSql + orderAndLimit)]]);
+
+  return (query: string, limit: number, filter?: IsolationFilter) => {
+    const { clause, params } = buildIsolationWhere(filter);
+    // Cache by predicate shape. Scope values are always bound per invocation.
+    let statement = statements.get(clause);
+    if (!statement) {
+      statement = db.prepare(matchSql + " AND " + clause + orderAndLimit);
+      statements.set(clause, statement);
+    }
+    return statement.all(query, ...params, limit);
+  };
+}
 
 // ============================
 // Types
@@ -284,12 +300,12 @@ export class VectorStore implements IMemoryStore {
   // Prepared statements — FTS5 L1 (initialized in init())
   private stmtL1FtsInsert!: StatementSync;
   private stmtL1FtsDelete!: StatementSync;
-  private stmtL1FtsSearch!: StatementSync;
+  private searchL1FtsRows!: ReturnType<typeof prepareFtsSearch>;
 
   // Prepared statements — FTS5 L0 (initialized in init())
   private stmtL0FtsInsert!: StatementSync;
   private stmtL0FtsDelete!: StatementSync;
-  private stmtL0FtsSearch!: StatementSync;
+  private searchL0FtsRows!: ReturnType<typeof prepareFtsSearch>;
 
   /**
    * Create a VectorStore instance.
@@ -997,7 +1013,7 @@ export class VectorStore implements IMemoryStore {
 
       this.stmtL1FtsDelete = this.db.prepare("DELETE FROM l1_fts WHERE record_id = ?");
 
-      this.stmtL1FtsSearch = this.db.prepare(`
+      this.searchL1FtsRows = prepareFtsSearch(this.db, `
         SELECT record_id, content_original AS content, type, priority, scene_name,
                session_key, session_id, team_id, task_id, user_id, agent_id, version,
                timestamp_str, timestamp_start, timestamp_end,
@@ -1005,8 +1021,6 @@ export class VectorStore implements IMemoryStore {
                bm25(l1_fts) AS rank
         FROM l1_fts
         WHERE l1_fts MATCH ?
-        ORDER BY rank ASC
-        LIMIT ?
       `);
 
       // L0 FTS prepared statements
@@ -1018,14 +1032,12 @@ export class VectorStore implements IMemoryStore {
 
       this.stmtL0FtsDelete = this.db.prepare("DELETE FROM l0_fts WHERE record_id = ?");
 
-      this.stmtL0FtsSearch = this.db.prepare(`
+      this.searchL0FtsRows = prepareFtsSearch(this.db, `
         SELECT record_id, message_text_original AS message_text,
                session_key, session_id, team_id, task_id, user_id, agent_id, role, recorded_at, timestamp,
                bm25(l0_fts) AS rank
         FROM l0_fts
         WHERE l0_fts MATCH ?
-        ORDER BY rank ASC
-        LIMIT ?
       `);
 
       this.ftsAvailable = true;
@@ -3012,8 +3024,7 @@ export class VectorStore implements IMemoryStore {
   searchL1Fts(ftsQuery: string, limit = 20, filter?: IsolationFilter): FtsSearchResult[] {
     if (this.degraded || !this.ftsAvailable) return [];
     try {
-      const retrieveLimit = filter ? Math.max(limit * 5, limit) : limit;
-      const rows = this.stmtL1FtsSearch.all(ftsQuery, retrieveLimit) as Array<{
+      const rows = this.searchL1FtsRows(ftsQuery, limit, filter) as Array<{
         record_id: string;
         content: string;
         type: string;
@@ -3075,8 +3086,7 @@ export class VectorStore implements IMemoryStore {
   searchL0Fts(ftsQuery: string, limit = VectorStore.FTS_DEFAULT_LIMIT, filter?: IsolationFilter): L0FtsSearchResult[] {
     if (this.degraded || !this.ftsAvailable) return [];
     try {
-      const retrieveLimit = filter ? Math.max(limit * 5, limit) : limit;
-      const rows = this.stmtL0FtsSearch.all(ftsQuery, retrieveLimit) as Array<{
+      const rows = this.searchL0FtsRows(ftsQuery, limit, filter) as Array<{
         record_id: string;
         message_text: string;
         session_key: string;
