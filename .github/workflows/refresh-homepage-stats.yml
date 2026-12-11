@@ -1,6 +1,6 @@
 name: Refresh homepage stats.json
 
-# 定时刷新官网（GitHub Pages）根目录的 stats.json，让版本号 / star / fork
+# 定时刷新官网（GitHub Pages）根目录的 stats.json，让版本号 / star / fork / 社区数据
 # 在两次部署之间保持较新。前端（useLiveStats）请求同域 stats.json，
 # 失败时回退构建快照，因此本任务失败不影响线上站点。
 on:
