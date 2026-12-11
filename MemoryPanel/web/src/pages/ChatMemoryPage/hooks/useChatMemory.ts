@@ -35,6 +35,7 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
 
   const [blocks, setBlocks] = useState<MemoryBlock[]>([]);
   const [blocksLoading, setBlocksLoading] = useState(false);
+  const [blocksRefreshing, setBlocksRefreshing] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [layer, setLayer] = useState<MemoryLayer>('L1');
   const [layerPages, setLayerPages] = useState<
@@ -79,6 +80,7 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
   // 切 team 时静默刷新（保留旧列表直到新数据到达），不闪空不骨架屏；
   // 切 tab / agent 仍按原逻辑清空 + loading。
   const prevTeamIdRef = useRef(activeTeamId);
+  const loadedScopeKeyRef = useRef<string>('');
   // L0「自动扩展时间范围」的连续次数上限：窗口内到最早时自动往前扩展 24h，
   // 直到后端确认该记忆块在更早时间也没有记录（重新加载返回空 → l0Ended 置位）为止。
   // 该计数作为极端兜底（防止异常情况下无限循环），用户手动调整筛选会随组件重挂载而复位。
@@ -86,26 +88,41 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
 
   const fetchBlocks = useCallback(async () => {
     if (!activeTeamId) {
+      ++fetchSeqRef.current;
+      prevTeamIdRef.current = activeTeamId;
+      loadedScopeKeyRef.current = '';
       setBlocks([]);
       setBlocksLoading(false);
+      setBlocksRefreshing(false);
       return;
     }
-    // fixed tab 没选 agent 时不发请求，但要确保 loading 关闭
+    // fixed tab 没选 agent 时不发请求，但要确保 loading 关闭并作废旧的在飞请求
     if (scopeTab === 'fixed' && !agentFilter) {
+      ++fetchSeqRef.current;
+      prevTeamIdRef.current = activeTeamId;
+      loadedScopeKeyRef.current = '';
       setBlocks([]);
       setBlocksLoading(false);
+      setBlocksRefreshing(false);
       return;
     }
     const seq = ++fetchSeqRef.current;
-    // 切 team 时静默刷新（保留旧列表直到新数据到达），不闪空不骨架屏；
-    // 切 tab / agent 仍清空 + loading。
+    const scopeKey =
+      scopeTab === 'fixed'
+        ? `${activeTeamId}|${scopeTab}|${agentFilter}`
+        : `${activeTeamId}|${scopeTab}`;
+    // 切 team 时静默刷新（保留旧列表直到新数据到达）；同 scope 手动刷新也保留当前列表与详情，
+    // 仅在切 tab / agent 时立即清空旧列表，避免先闪现上一个筛选的数据。
     const teamChanged = prevTeamIdRef.current !== activeTeamId;
+    const sameScopeRefresh = loadedScopeKeyRef.current === scopeKey;
     prevTeamIdRef.current = activeTeamId;
+    setBlocksRefreshing(true);
     if (!teamChanged) {
       setBlocksLoading(true);
-      // 立即清空旧数据 —— 否则切 tab 时会先看到上一个 tab 的列表，
-      // 新数据到了才突然替换，视觉上就是"闪一下"。
-      setBlocks([]);
+      if (!sameScopeRefresh) {
+        loadedScopeKeyRef.current = '';
+        setBlocks([]);
+      }
     }
     try {
       let res: { items: ChatMemoryBlock[]; total?: number };
@@ -115,30 +132,46 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
         res = await chatMemoryApi.teamAssets(activeTeamId);
       }
       if (seq !== fetchSeqRef.current) return; // 已被后续请求取代
-      const mapped: MemoryBlock[] = res.items.map((b) => ({
-        id: b.id,
-        title: b.title,
-        summary: b.summary ?? '',
-        tags: [],
-        updated_at_ms: b.updated_at_ms,
-        agent_id: b.agent_id ?? undefined,
-        uploaded_by_user_id: b.uploaded_by_user_id,
-        scope: b.scope,
-        layer_counts: b.layer_counts,
-        bound_agent_count: b.bound_agent_count,
-        layers: { L0: [], L1: [], L2: [], L3: [] },
-        // 初始只填后端返回的**真实**计数（>0）；为 0 / 未落地的层留 undefined＝「未知」。
-        // 未知层的徽章显示占位，用户切到该 layer tab 时才按需请求真实计数，
-        // 避免选中一个块就顺带把其余 3 层各 ping 一次（纯预请求用户还没看的东西）。
-        layerCounts: buildInitialLayerCounts(b.layer_counts),
-      }));
-      setBlocks(mapped);
+      loadedScopeKeyRef.current = scopeKey;
+      setBlocks((prev) => {
+        const prevById = sameScopeRefresh ? new Map(prev.map((item) => [item.id, item])) : null;
+        return res.items.map((b) => {
+          const existing = prevById?.get(b.id);
+          return {
+            id: b.id,
+            title: b.title,
+            summary: b.summary ?? '',
+            tags: [],
+            updated_at_ms: b.updated_at_ms,
+            agent_id: b.agent_id ?? undefined,
+            uploaded_by_user_id: b.uploaded_by_user_id,
+            scope: b.scope,
+            layer_counts: b.layer_counts,
+            bound_agent_count: b.bound_agent_count,
+            layers: existing ? existing.layers : { L0: [], L1: [], L2: [], L3: [] },
+            l0Ended: existing ? existing.l0Ended : undefined,
+            // 初始只填后端返回的**真实**计数（>0）；为 0 / 未落地的层留 undefined＝「未知」。
+            // 未知层的徽章显示占位，用户切到该 layer tab 时才按需请求真实计数，
+            // 避免选中一个块就顺带把其余 3 层各 ping 一次（纯预请求用户还没看的东西）。
+            // 同 scope 刷新时保留已拉取的准确层计数，避免列表假计数反向覆盖。
+            layerCounts: existing
+              ? { ...buildInitialLayerCounts(b.layer_counts), ...existing.layerCounts }
+              : buildInitialLayerCounts(b.layer_counts),
+          };
+        });
+      });
     } catch (e: unknown) {
       if (seq !== fetchSeqRef.current) return;
       tea.notify.error((e instanceof Error ? e.message : String(e)) || t('memory.notify.loadFailed'));
-      setBlocks([]);
+      if (!sameScopeRefresh) {
+        loadedScopeKeyRef.current = '';
+        setBlocks([]);
+      }
     } finally {
-      if (seq === fetchSeqRef.current) setBlocksLoading(false);
+      if (seq === fetchSeqRef.current) {
+        setBlocksLoading(false);
+        setBlocksRefreshing(false);
+      }
     }
     // 注：不再在这里 setSelectedId —— 之前 fetchBlocks 的 useCallback 依赖
     // 了 selectedId，导致每次选中一个 block 都重新 fetch 整个列表（卡顿主因）。
@@ -164,12 +197,13 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
   }, [activeTeamId, scopeTab, agentFilter, fetchBlocks]);
 
   // 列表变化后，仅当当前选中的记忆块已不在列表中时清空选中。
-  // 进入页面不自动选中第一个（与 skill 行为保持一致），由用户点击后再加载详情。
+  // 跳过 blocksLoading / blocksRefreshing 中间态，避免刷新或切筛选加载瞬间把选中误置空。
   useEffect(() => {
+    if (blocksLoading || blocksRefreshing) return;
     if (selectedId && !blocks.some((b) => b.id === selectedId)) {
       setSelectedId(null);
     }
-  }, [blocks, selectedId]);
+  }, [blocks, selectedId, blocksLoading, blocksRefreshing]);
 
   // ── 层分页加载 ──
   const selected = useMemo(
@@ -614,6 +648,7 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
     // state
     blocks,
     blocksLoading,
+    blocksRefreshing,
     selectedId,
     setSelectedId,
     layer,
