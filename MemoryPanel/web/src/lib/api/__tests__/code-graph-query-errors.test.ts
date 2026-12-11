@@ -11,7 +11,7 @@ describe('CodeGraph query error in the browser client', () => {
       data: { deleted_ids: [], failed: [{ id: 'cg-1', reason: 'index busy' }] },
     })));
 
-    const { knowledgeApi } = await import('../src/lib/api/knowledge-api');
+    const { knowledgeApi } = await import('../knowledge-api');
     await expect(knowledgeApi.code.delete('cg-1')).resolves.toEqual({
       deleted_ids: [], failed: [{ id: 'cg-1', reason: 'index busy' }],
     });
@@ -31,7 +31,7 @@ describe('CodeGraph query error in the browser client', () => {
       data: null,
     }, { status })));
 
-    const { knowledgeApi, KnowledgeApiError } = await import('../src/lib/api/knowledge-api');
+    const { knowledgeApi, KnowledgeApiError } = await import('../knowledge-api');
     await expect(knowledgeApi.code.search({ codeGraphId: 'cg-1', query: 'foo' })).rejects.toMatchObject({
       name: KnowledgeApiError.name,
       code: status,
@@ -47,7 +47,7 @@ describe('CodeGraph query error in the browser client', () => {
       code: 503, message: 'service unavailable', request_id: 'req-2', data: null,
     }, { status: 503 })));
 
-    const { knowledgeApi } = await import('../src/lib/api/knowledge-api');
+    const { knowledgeApi } = await import('../knowledge-api');
     await expect(knowledgeApi.code.explore('cg-1', 'foo')).rejects.toMatchObject({
       code: 503,
       errorCode: undefined,
@@ -65,8 +65,8 @@ describe('CodeGraph query error in the browser client', () => {
       },
     })));
 
-    const { knowledgeApi } = await import('../src/lib/api/knowledge-api');
-    const { codeGraphServedIndex } = await import('../src/pages/CodePage/hooks/code-query-error');
+    const { knowledgeApi } = await import('../knowledge-api');
+    const { codeGraphServedIndex } = await import('@/pages/CodePage/hooks/code-query-error');
     const result = await knowledgeApi.code.search({ codeGraphId: 'cg-1', query: 'foo' });
     expect(codeGraphServedIndex(result)).toEqual({
       commitHash: 'abc123', lastSyncAt: '2026-09-28T00:00:00.000Z',

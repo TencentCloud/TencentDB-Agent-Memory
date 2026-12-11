@@ -38,15 +38,18 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
+      # Panel component tests also load React and jsdom from the web package.
+      - name: Install web dependencies
+        working-directory: MemoryPanel/web
+        run: npm ci
       - name: Install and test Panel
         working-directory: MemoryPanel
         run: |
           npm ci
           npm test
           npm run typecheck
-      - name: Install and test web
+      - name: Test and build web
         working-directory: MemoryPanel/web
         run: |
-          npm ci
           npm test
           npm run build

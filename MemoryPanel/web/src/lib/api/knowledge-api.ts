@@ -83,6 +83,9 @@ export interface ImportAndIngestResult {
   status?: string;
   /** true = 取消了旧任务并排队了新任务 */
   queued?: boolean;
+  /** 外部 Wiki 导入结果；零写入时跳过抽取。 */
+  import_result?: WikiSourceImportResult;
+  ingest_skipped?: boolean;
   /** 失败时返回 */
   failed_at?: 'write' | 'ingest';
   error_code?: string;
