@@ -127,11 +127,39 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
       const caller = await resolveCallerUserId(deps, ctx);
       if (!caller) return respondControlError(c, 401, "INVALID_USER_KEY");
       const body = await readJson(c);
-      const response = await deps.kernelHttp.postEnvelope("/v3" + path, {
-        session_id: body.session_id, team_id: body.team_id, agent_id: body.agent_id,
-        task_id: body.task_id, event: body.event, event_id: body.event_id, query: body.query, user_id: caller,
-        operation: body.operation, reason: body.reason, phase: body.phase, limit: body.limit, offset: body.offset, channel: body.channel,
+      const native = (fields: Record<string, unknown>) => deps.kernelHttp.postEnvelope("/v3" + path, {
+        session_id: body.session_id, team_id: body.team_id, agent_id: body.agent_id, user_id: caller,
+        task_id: body.task_id, ...fields,
       }, toKernelCredentials(ctx, { timeoutMs: 15_000 }));
+      const action = body.operation;
+      if (operation === "assets/query" && (action === "skill.read" || action === "kb.tools" || action === "kb.read")) {
+        const inspected = await native({ operation: "asset.inspect", asset_id: body.asset_id });
+        if (inspected.code !== 0) return respondEnvelope(c, inspected);
+        const asset = inspected.data as { asset_id: string; asset_type: string };
+        if (action === "skill.read") {
+          if (asset.asset_type !== "skill") return respondControlError(c, 400, "EXPECTED_SKILL");
+          const params: Record<string, unknown> = { skill_id: asset.asset_id, team_id: body.team_id };
+          if (body.path !== undefined) {
+            if (typeof body.path !== "string" || !/^[\p{L}\p{N}_./ -]+$/u.test(body.path) ||
+                body.path.split("/").some(p => !p || p === ".." || p === ".")) return respondControlError(c, 400, "INVALID_PATH");
+            params.path = body.path;
+          }
+          return respondEnvelope(c, await deps.skillKernel.invoke(body.path ? "files/read" : "get", params, ctx));
+        }
+        if (asset.asset_type !== "llm_wiki" && asset.asset_type !== "code_graph") return respondControlError(c, 400, "EXPECTED_KNOWLEDGE");
+        const client = deps.knowledgeClientFactory(ctx.instanceId);
+        const catalog = await client.listReadTools(asset.asset_id);
+        if (action === "kb.tools") return respondEnvelope(c, okEnvelope(c, catalog));
+        if (typeof body.tool !== "string" || !catalog.tools.some(t => t.name === body.tool) ||
+            !body.params || typeof body.params !== "object" || Array.isArray(body.params)) return respondControlError(c, 400, "INVALID_KNOWLEDGE_TOOL");
+        const data = await client.callReadTool(asset.asset_id, body.tool, body.params as Record<string, unknown>);
+        return respondEnvelope(c, okEnvelope(c, data));
+      }
+      const response = await native({
+        event: body.event, event_id: body.event_id, query: body.query, operation: action,
+        reason: body.reason, phase: body.phase, limit: body.limit, offset: body.offset, channel: body.channel,
+        asset_id: body.asset_id, path: body.path,
+      });
       return respondEnvelope(c, response);
     });
   }

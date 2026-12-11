@@ -10,7 +10,8 @@ const binding = z.object({
 });
 const event = z.object({
   step: z.number().int().nonnegative(), fragment: z.number().int().nonnegative(),
-  role: z.enum(["user", "assistant"]), content: z.string().min(1).max(8192),
+  role: z.enum(["user", "assistant", "tool_pair"]),
+  tool_name: z.string().min(1).max(128).optional(), result: z.string().max(8192).optional(), content: z.string().min(1).max(8192),
 });
 export type CaptureMessage = z.infer<typeof event>;
 type Operation = "bind" | "append" | "status" | "check";
@@ -21,11 +22,18 @@ function digest(fields: unknown[]): string {
 }
 
 export async function nativeCapture(operation: Operation, body: unknown, userKey: string, instanceId: string, requestId: string,
-  metadata: MetadataService, append: (message: CaptureMessage) => Promise<string>, now = Date.now) {
+  metadata: MetadataService, append: (message: CaptureMessage) => Promise<string | Record<string, unknown>>, now = Date.now) {
   const parsed = binding.safeParse(body);
   if (!parsed.success) return errorEnvelope(400, "INVALID_BINDING", requestId);
   const input = event.safeParse((body as { event?: unknown }).event);
   if (operation === "append" && !input.success) return errorEnvelope(400, "INVALID_CAPTURE_EVENT", requestId);
+  const channel = (body as {channel?: unknown}).channel ?? "chat";
+  if (operation === "append" && input.success) {
+    const pair = input.data.role === "tool_pair";
+    if ((channel !== "chat" && channel !== "skill") || (pair && (channel !== "skill" || !input.data.tool_name || input.data.result === undefined))) {
+      return errorEnvelope(400, "INVALID_CAPTURE_CHANNEL_OR_PAIR", requestId);
+    }
+  }
   const { user_id, team_id, agent_id, session_id, task_id } = parsed.data;
   const eventId = input.success ? [session_id, input.data.step, input.data.fragment].join(":") : undefined;
   const suppliedId = (body as { event_id?: unknown }).event_id;
@@ -65,8 +73,8 @@ export async function nativeCapture(operation: Operation, body: unknown, userKey
   }
   if (!input.success) return errorEnvelope(400, "INVALID_CAPTURE_EVENT", requestId);
   const msg = input.data;
-  const receipt = digest(["chat", key, msg.step, msg.fragment]);
-  const fingerprint = digest([msg.role, msg.content]);
+  const receipt = digest([channel, key, msg.step, msg.fragment]);
+  const fingerprint = digest(msg.role === "tool_pair" ? [msg.role, msg.tool_name, msg.content, msg.result] : [msg.role, msg.content]);
   const claim = JSON.stringify({ fingerprint, status: "in_progress", owner: randomUUID(), expires_at: now() + CAPTURE_LEASE_MS });
   const busy = (expires: number) => errorEnvelope(409, "IN_PROGRESS", requestId, {
     retryable: true, retry_after_ms: Math.max(1, expires - now()),
@@ -81,7 +89,7 @@ export async function nativeCapture(operation: Operation, body: unknown, userKey
         if (previous.status === "confirmed") {
           await state.replaceNativeState(receipt, raw, JSON.stringify({ ...previous, status: "committed" }));
         }
-        return successEnvelope({ receipt, event_id: eventId, channel: "chat", record_id: previous.record_id, duplicate: true, replay: true }, requestId);
+        return successEnvelope({ receipt, event_id: eventId, channel, result: previous.result, record_id: previous.record_id, duplicate: true, replay: true }, requestId);
       }
       if (previous.status === "writing" || previous.status === "uncertain") {
         // Give outstanding pre-upgrade requests a full lease before allowing takeover.
@@ -98,15 +106,16 @@ export async function nativeCapture(operation: Operation, body: unknown, userKey
       if (await state.replaceNativeState(receipt, raw, claim)) break;
     }
   }
-  let record_id: string;
+  let result: string | Record<string, unknown>;
   try {
-    record_id = await append(msg);
+    result = await append(msg);
   } catch {
     return errorEnvelope(503, "CAPTURE_UNCONFIRMED", requestId, { retryable: true });
   }
-  const committed = JSON.stringify({ fingerprint, status: "committed", record_id });
+  const record_id = typeof result === "string" ? result : undefined;
+  const committed = JSON.stringify({ fingerprint, status: "committed", record_id, result });
   if (!await state.replaceNativeState(receipt, claim, committed)) {
     return errorEnvelope(409, "LEASE_LOST", requestId, { retryable: true });
   }
-  return successEnvelope({ receipt, event_id: eventId, channel: "chat", record_id, duplicate: false, replay: false }, requestId);
+  return successEnvelope({ receipt, event_id: eventId, channel, result, record_id, duplicate: false, replay: false }, requestId);
 }

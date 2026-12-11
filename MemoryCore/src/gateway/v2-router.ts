@@ -228,6 +228,7 @@ async function recordAudit(
 
 export interface V2RouterDeps {
   nativeUserKey?: string;
+  appendNativeSkill?: V2RouterDeps["flushNativeSkill"];
   flushNativeSkill?: (body: unknown, auth: V2AuthContext, requestId: string) => Promise<ApiResponseEnvelope>;
   /** Get the default IMemoryStore (standalone fallback). */
   getStore: () => IMemoryStore | undefined;
@@ -682,11 +683,18 @@ function nativeHandler(operation: "bind" | "append" | "status" | "context" | "as
     const metadata = await deps.getMetadataService?.(auth.serviceId);
     if (!metadata) return errorEnvelope(503, "Metadata unavailable", requestId);
     const input = (body ?? {}) as Record<string, unknown>;
-    if (operation === "append" && input.channel !== undefined && input.channel !== "chat") {
-      return errorEnvelope(400, "UNSUPPORTED_CAPTURE_CHANNEL", requestId);
-    }
     const outcome = await nativeCapture(operation === "context" || operation === "assets" || operation === "flush" ? "check" : operation,
       body, deps.nativeUserKey ?? "", auth.serviceId, requestId, metadata, async (event) => {
+      if (input.channel === "skill") {
+        const id = [input.session_id, event.step, event.fragment].join(":");
+        const messages = event.role === "tool_pair" ? [
+          { role: "tool_call", tool_name: event.tool_name, tool_call_id: id, content: event.content },
+          { role: "tool_result", tool_name: event.tool_name, tool_call_id: id, content: event.result },
+        ] : [{ role: event.role, content: event.content }];
+        const saved = await deps.appendNativeSkill?.({ ...input, space_id: auth.serviceId, messages }, auth, requestId);
+        if (saved?.code !== 0 || !saved.data) throw new Error("Skill append unconfirmed");
+        return saved.data as Record<string, unknown>;
+      }
       const result = await handleConversationAdd({
         ...(body as Record<string, unknown>), messages: [{ role: event.role, content: event.content }],
       }, auth, requestId, deps);
@@ -712,6 +720,24 @@ function nativeHandler(operation: "bind" | "append" | "status" | "context" | "as
       if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 100 ||
           typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) {
         return errorEnvelope(400, "INVALID_PAGINATION", requestId);
+      }
+      let source = deps;
+      let asset;
+      if (input.asset_id !== undefined) {
+        asset = typeof input.asset_id === "string" && await metadata.getVisibleFixedAsset(input.agent_id as string, input.asset_id);
+        if (!asset) return errorEnvelope(403, "ASSET_NOT_BOUND", requestId);
+        if (action === "asset.inspect") return successEnvelope({ asset_id: asset.asset_id, asset_type: asset.asset_type }, requestId);
+        if (asset.asset_type !== "chat_memory") return errorEnvelope(400, "EXPECTED_CHAT_MEMORY", requestId);
+        const [target] = await metadata.resolveChatMemoryTargets([asset.asset_id]);
+        source = { ...deps, requestIsolation: { teamId: target.team_id, userId: asset.owner_user_id,
+          agentId: target.agent_id, sessionId: input.session_id as string } };
+      }
+      if (action === "memory.find") return handleAtomicSearch({ query: input.query, limit }, auth, requestId, source);
+      if (action === "chat.find") return handleConversationSearch({ query: input.query, limit }, auth, requestId, source);
+      if (action === "scene.read") {
+        if (typeof input.path !== "string" || !/^[\p{L}\p{N}_./-]+$/u.test(input.path) ||
+            input.path.split("/").some(part => !part || part === ".." || part === ".")) return errorEnvelope(400, "INVALID_PATH", requestId);
+        return handleScenarioRead({ path: input.path }, auth, requestId, source);
       }
       if (action === "conversation.query") {
         return handleConversationQuery({ session_id: input.session_id, limit, offset }, auth, requestId, deps);

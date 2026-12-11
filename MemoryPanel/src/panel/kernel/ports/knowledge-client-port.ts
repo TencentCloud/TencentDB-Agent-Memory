@@ -281,6 +281,8 @@ export interface SourceCredentialStatus {
 // ── Port ──
 
 export interface KnowledgeClientPort {
+  listReadTools(id: string): Promise<{tools: Array<{name: string}>}>;
+  callReadTool(id: string, name: string, params: Record<string, unknown>): Promise<unknown>;
   // Wiki — 资产层（create/list 带 IdFields；get/ingest/delete 仅资产 id 寻址）
   /**
    * 创建 wiki。

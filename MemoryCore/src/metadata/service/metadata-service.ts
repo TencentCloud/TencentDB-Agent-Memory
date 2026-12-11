@@ -1653,6 +1653,14 @@ export class MetadataService {
     this.ensuredSkillAssets.set(assetId, true);
   }
 
+  async getVisibleFixedAsset(agentId: string, assetId: string) {
+    const [agent, asset, fixed] = await Promise.all([
+      this.store.getAgentById(agentId), this.getAssetById(assetId), this.store.getAgentFixedAsset(agentId, assetId),
+    ]);
+    if (!agent || !asset || !fixed || FILTERED_STATUSES.includes(asset.status) || !canBindAsset(agent, asset)) return null;
+    return asset;
+  }
+
   async listAgentFixedAssetsWithDetail(
     params: ListWithDetailParams,
   ): Promise<AgentFixedAssetDetailResult> {
