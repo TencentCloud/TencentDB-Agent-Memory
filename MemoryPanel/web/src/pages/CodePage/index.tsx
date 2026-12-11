@@ -6,7 +6,7 @@ export function CodePage() {
   const { activeTeamId } = useTeams();
   return (
     <ResourcePage>
-      <CodeSourcesPanel key={activeTeamId || '__none__'} />
+      <CodeSourcesPanel key={activeTeamId ?? '__none__'} teamId={activeTeamId} />
     </ResourcePage>
   );
 }
