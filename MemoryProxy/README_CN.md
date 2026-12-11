@@ -235,6 +235,7 @@ TDAI_MEMORY_SYSTEM_USER_ID   # memory 内部服务账号 user_id
 TDAI_MEMORY_SYSTEM_USER_KEY  # memory 内部服务账号 apiKey（仅供运维查看）
 TDAI_PROXY_ADMIN_API_KEY     # 运维端点鉴权 shared secret
 PROXY_DB_PATH                # sqlite 后端 db 路径（storage.sqlite.dbPath 未配时使用）
+PROXY_STORAGE_ENCRYPTION_KEY # 可选：AES-256-GCM 静态加密密钥（加密落盘的 user_key 与注入块缓存）
 ```
 
 ## 存储后端选型
@@ -251,6 +252,8 @@ PROXY_DB_PATH                # sqlite 后端 db 路径（storage.sqlite.dbPath �
 Key 布局统一为 `proxy_cache/{ttl|nottl}/{spaceId}/{userId}/{agentSource}/{sessionId}/...`；`ttl/` 只放热缓存（可重建），`nottl/` 放 binding 等必须持久化的业务态。
 
 降级链：`cos → sqlite → fs → memory`。任一后端 init 失败自动降级，`/health` 端点会暴露 `storage.effective` 作为观测锚点。
+
+> **安全说明**：本地 SQLite（`proxy.db`、`-wal`、`-shm`）与 FS 状态文件会保存会话 `user_key` 凭证及注入块缓存（画像 / Prompt / Skill 清单等），属高敏感文件，POSIX 环境下会自动收紧目录权限为 `0700`、文件权限为 `0600`。若宿主机 bind mount 或纳入备份，建议配置 `PROXY_STORAGE_ENCRYPTION_KEY`（或 `storage.encryptionKey`）开启 AES-256-GCM 落盘加密；已有的明文记录仍可平滑兼容读取，下次写回时自动升级为密文。
 
 ## Docker
 

@@ -251,6 +251,7 @@ TDAI_MEMORY_SYSTEM_USER_ID   # user_id of the memory internal service account
 TDAI_MEMORY_SYSTEM_USER_KEY  # apiKey of the memory internal service account (ops reference only)
 TDAI_PROXY_ADMIN_API_KEY     # shared secret for ops endpoint auth
 PROXY_DB_PATH                # sqlite backend db path (used when storage.sqlite.dbPath is empty)
+PROXY_STORAGE_ENCRYPTION_KEY # optional AES-256-GCM key to encrypt persisted state (user_key & injection cache)
 ```
 
 ## Choosing a storage backend
@@ -267,6 +268,8 @@ With `storage.enabled=true`, all session/injection/Skill state (`inj:*` / `sk:*`
 The key layout is uniformly `proxy_cache/{ttl|nottl}/{spaceId}/{userId}/{agentSource}/{sessionId}/...`; `ttl/` holds hot cache (rebuildable), `nottl/` holds business state such as bindings that must persist.
 
 Degradation chain: `cos → sqlite → fs → memory`. If any backend fails to init, it degrades automatically, and the `/health` endpoint exposes `storage.effective` as the observability anchor.
+
+> **Security note:** Local SQLite (`proxy.db`, `-wal`, `-shm`) and FS state files store session `user_key` credentials and cached injection blocks (persona / prompt / skill listings). Their parent directory is tightened to `0700` and files to `0600` on POSIX systems. For bind-mounted or shared hosts, set `PROXY_STORAGE_ENCRYPTION_KEY` (or `storage.encryptionKey`) to enable transparent AES-256-GCM encryption at rest; legacy plaintext entries remain readable and are upgraded on rewrite.
 
 ## Docker
 

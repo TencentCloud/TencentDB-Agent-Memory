@@ -17,6 +17,7 @@
 import type Database from "better-sqlite3";
 
 import type { ContextBlock } from "../injection/types.js";
+import { maybeDecryptStorageValue, maybeEncryptStorageValue } from "../storage/crypto.js";
 import { getDb } from "./index.js";
 
 export interface HookCacheEntry {
@@ -109,7 +110,7 @@ class SqliteHookCacheRepo implements HookCacheRepo {
       this.putStmt.run(
         compositeSid(spaceId, userId, agentSource, sessionId),
         hookId,
-        JSON.stringify(blocks),
+        maybeEncryptStorageValue(JSON.stringify(blocks)),
         Date.now(),
       );
     } catch (err) {
@@ -133,7 +134,7 @@ class SqliteHookCacheRepo implements HookCacheRepo {
       const tx = this.db.transaction((items: HookCacheEntry[]) => {
         const now = Date.now();
         for (const e of items) {
-          this.putStmt.run(cs, e.hookId, JSON.stringify(e.blocks), now);
+          this.putStmt.run(cs, e.hookId, maybeEncryptStorageValue(JSON.stringify(e.blocks)), now);
         }
       });
       tx(entries);
@@ -158,7 +159,7 @@ class SqliteHookCacheRepo implements HookCacheRepo {
         hookId,
       ) as { blocks_json: string } | undefined;
       if (!row) return null;
-      const parsed = JSON.parse(row.blocks_json) as ContextBlock[];
+      const parsed = JSON.parse(maybeDecryptStorageValue(row.blocks_json)) as ContextBlock[];
       return Array.isArray(parsed) ? parsed : null;
     } catch {
       return null;
@@ -178,7 +179,7 @@ class SqliteHookCacheRepo implements HookCacheRepo {
       const out: HookCacheEntry[] = [];
       for (const r of rows) {
         try {
-          const blocks = JSON.parse(r.blocks_json) as ContextBlock[];
+          const blocks = JSON.parse(maybeDecryptStorageValue(r.blocks_json)) as ContextBlock[];
           if (Array.isArray(blocks)) {
             out.push({ hookId: r.hook_id, blocks });
           }

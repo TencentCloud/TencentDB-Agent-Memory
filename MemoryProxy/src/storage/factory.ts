@@ -19,6 +19,14 @@ import { MemoryStorage } from "./memory-storage.js";
 import { FsStorage } from "./fs-storage.js";
 import { SqliteStorage } from "./sqlite-storage.js";
 import { CosStorage } from "./cos-storage.js";
+import { EncryptedProxyStorage } from "./encrypted-storage.js";
+import {
+  ENCRYPTION_KEY_ENV,
+  ensureSqliteParentDir,
+  getActiveStorageEncryptionKey,
+  setActiveStorageEncryptionKey,
+  tightenSqliteFilePermissions,
+} from "./crypto.js";
 import type { CosLikeBackend, KernelStsCosOptions } from "./cos-types.js";
 
 const TAG = "[storage]";
@@ -35,6 +43,11 @@ export interface StorageConfig {
   backend: ProxyStorageType;
   /** `ttl/` 前缀下对象的生存期（天）。只对 ttl 前缀生效。 */
   ttlDays: number;
+  /**
+   * 可选：本地状态静态加密密钥（AES-256-GCM）。
+   * 环境变量 `PROXY_STORAGE_ENCRYPTION_KEY` 优先级高于此配置项。
+   */
+  encryptionKey?: string;
 
   cos: {
     /**
@@ -119,6 +132,8 @@ export async function initProxyStorage(config: StorageConfig): Promise<ProxyStor
 export function getProxyStorage(config: StorageConfig): ProxyStorage {
   if (_instance) return _instance;
   _requested = config.backend;
+  setActiveStorageEncryptionKey(config.encryptionKey);
+  const encKey = getActiveStorageEncryptionKey(config.encryptionKey);
 
   // ── cos：唯一正确的多节点共享后端，装配失败硬失败，绝不降级 ──────────────
   //
@@ -132,11 +147,12 @@ export function getProxyStorage(config: StorageConfig): ProxyStorage {
     try {
       const created = tryCreate("cos", config);
       if (!created) throw new Error("cos backend factory returned null");
+      const wrapped = wrapWithEncryptionIfNeeded(created, "cos", encKey);
       console.log(`${TAG} activated cos backend`);
       _effective = "cos";
-      _instance = created;
-      startSweeperIfNeeded(created, config);
-      return created;
+      _instance = wrapped;
+      startSweeperIfNeeded(wrapped, config);
+      return wrapped;
     } catch (err) {
       _lastError = err instanceof Error ? err.message : String(err);
       console.error(
@@ -169,10 +185,11 @@ export function getProxyStorage(config: StorageConfig): ProxyStorage {
       } else {
         console.log(`${TAG} activated ${backend} backend`);
       }
+      const wrapped = wrapWithEncryptionIfNeeded(created, backend, encKey);
       _effective = backend;
-      _instance = created;
-      startSweeperIfNeeded(created, config);
-      return created;
+      _instance = wrapped;
+      startSweeperIfNeeded(wrapped, config);
+      return wrapped;
     } catch (err) {
       _lastError = err instanceof Error ? err.message : String(err);
       // 装配失败也升级为 error（之前是 warn）
@@ -266,6 +283,26 @@ function tryCreate(backend: ProxyStorageType, config: StorageConfig): ProxyStora
   }
 }
 
+function wrapWithEncryptionIfNeeded(
+  storage: ProxyStorage,
+  backend: ProxyStorageType,
+  encKey: Buffer | null,
+): ProxyStorage {
+  if (backend === "memory") return storage;
+  if (encKey) {
+    console.log(`${TAG} at-rest encryption enabled (AES-256-GCM) for ${backend} backend`);
+    return new EncryptedProxyStorage(storage, encKey);
+  }
+  if (backend === "sqlite" || backend === "fs") {
+    console.warn(
+      `${TAG} WARNING: at-rest encryption is disabled for ${backend} backend ` +
+        `(set ${ENCRYPTION_KEY_ENV} or storage.encryptionKey). ` +
+        `State files (mode 0600) may contain plaintext user_key credentials and cached injection blocks.`,
+    );
+  }
+  return storage;
+}
+
 function openSqliteDb(dbPath: string): any {
   // Lazy require —— better-sqlite3 是 optional dependency，某些镜像加载会失败。
   let Database: any;
@@ -274,19 +311,25 @@ function openSqliteDb(dbPath: string): any {
   } catch (err) {
     throw new Error(`better-sqlite3 unavailable: ${err instanceof Error ? err.message : String(err)}`);
   }
-  if (dbPath && dbPath.trim().length > 0) return new Database(dbPath);
   // 默认路径复用 db/index.ts 的 resolveDbPath 逻辑：环境变量 > ~/.tdai-memory-proxy/proxy.db。
   // 不通过 require ../db/index.js —— tsx 下 ESM 会失败 —— 直接内联一次。
   const os = _require("node:os");
   const path = _require("node:path");
-  const fs = _require("node:fs");
-  const fromEnv = process.env.PROXY_DB_PATH;
-  const resolved =
-    fromEnv && fromEnv.trim().length > 0
-      ? fromEnv.trim()
-      : path.join(os.homedir(), ".tdai-memory-proxy", "proxy.db");
-  fs.mkdirSync(path.dirname(resolved), { recursive: true, mode: 0o700 });
-  return new Database(resolved);
+  let resolved: string;
+  if (dbPath && dbPath.trim().length > 0) {
+    resolved = dbPath.trim();
+  } else {
+    const fromEnv = process.env.PROXY_DB_PATH;
+    resolved =
+      fromEnv && fromEnv.trim().length > 0
+        ? fromEnv.trim()
+        : path.join(os.homedir(), ".tdai-memory-proxy", "proxy.db");
+  }
+  ensureSqliteParentDir(resolved);
+  const db = new Database(resolved);
+  // Tighten DB file (and WAL/SHM siblings if present) to 0600 — matches db/index.ts.
+  tightenSqliteFilePermissions(resolved);
+  return db;
 }
 
 // kernel-sts COS 装配逻辑已迁到 cost-guard submodule
