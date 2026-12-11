@@ -84,3 +84,27 @@ python scripts/migrate-v2-to-v3/v2-to-v3-migrate.py ~/.memory-tencentdb/memory-t
 **Q: 全新安装需要跑迁移吗？**
 
 不需要。迁移脚本仅用于从旧版（v1.x）升级到新版（v2.0.0+）的存量用户。全新安装的新版 Gateway 会自动创建 v3 格式的数据。
+
+## 将历史会话映射到面板已有的记忆资产
+
+适用于 Hermes 等旧接口写入、已升级到 v3 结构的 SQLite 数据库。先停掉
+Gateway，核对 Chat Memory 资产所属的团队、Agent 和用户 ID。面板的所有者
+视角按资产所有者的用户 ID 查询，请确认这些对话确实属于该用户。工具无法
+跨服务核验资产归属。如果多人共用同一个旧会话键，请勿整组迁移。
+
+```bash
+python3 remap_legacy_memory.py /path/to/vectors.db --list
+# 用确认过的会话键和目标 ID 替换示例值，先预览条数
+python3 remap_legacy_memory.py /path/to/vectors.db --session-key hermes:a \
+  --team-id team-a --agent-id agt-a --user-id alice
+# 核对后再写入，备份路径必须尚不存在
+python3 remap_legacy_memory.py /path/to/vectors.db --session-key hermes:a \
+  --team-id team-a --agent-id agt-a --user-id alice \
+  --apply --backup /path/to/vectors.before.db
+```
+
+仅迁移 `session_key` 完全匹配且三个身份字段均为 `default` 的记录。
+L0、L1 和已有的 FTS5 索引在同一事务内更新。记录 ID、向量、时间戳、
+任务、L2/L3 画像和后续写入方式保持不变。重启后打开目标资产，将时间范围
+调到原记录所在时间。如需在产生新写入前回滚，请停掉 Gateway，将数据库
+和对应的 WAL、SHM 文件一起移走，再将备份恢复为 `vectors.db`。
