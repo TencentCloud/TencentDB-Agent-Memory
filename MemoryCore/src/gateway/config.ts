@@ -588,26 +588,36 @@ export type GatewayConfigOverrides = Omit<Partial<GatewayConfig>, "server" | "da
 export function loadGatewayConfig(overrides?: GatewayConfigOverrides): GatewayConfig {
   let fileConfig: Record<string, unknown> = {};
 
-  // Try to load config file
-  const configPath = resolveConfigPath();
-  if (configPath) {
+  // Try config files in resolution order. Reading is the source of truth so
+  // path errors such as ELOOP/EACCES are not lost by a preflight probe.
+  for (const { path: configPath, explicit } of resolveConfigCandidates()) {
     try {
       const raw = fs.readFileSync(configPath, "utf-8");
-      if (configPath.endsWith(".json")) {
-        fileConfig = JSON.parse(raw);
-      } else {
-      // Full YAML support (arbitrary nesting, anchors, lists, multi-line).
-        // We still postprocess ${VAR} env-var interpolation on string leaves
-        // below so existing configs that relied on the previous simple parser
-        // keep working.
-        const parsed = YAML.parse(raw);
-        fileConfig = (parsed && typeof parsed === "object" && !Array.isArray(parsed))
-          ? parsed as Record<string, unknown>
-          : {};
+      const parsed = configPath.endsWith(".json") ? JSON.parse(raw) : YAML.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("config root must be a YAML/JSON object");
       }
-      fileConfig = expandEnvVars(fileConfig) as Record<string, unknown>;
-    } catch {
-      // Config file is optional — malformed files fall back to env-only config.
+      // Full YAML support (arbitrary nesting, anchors, lists, multi-line).
+      // We still postprocess ${VAR} env-var interpolation on string leaves
+      // below so existing configs that relied on the previous simple parser
+      // keep working.
+      fileConfig = expandEnvVars(parsed) as Record<string, unknown>;
+      break;
+    } catch (err) {
+      const code = getErrorCode(err);
+      const message = formatConfigLoadError(configPath, err);
+      if (explicit) {
+        if (code !== "ENOENT") throw new Error(message, { cause: err });
+        process.stderr.write(
+          `[tdai-gateway] WARNING: TDAI_GATEWAY_CONFIG=${configPath} does not exist; ` +
+          "falling back to automatic discovery and environment variables.\n",
+        );
+        continue;
+      }
+      if (code === "ENOENT") continue;
+      process.stderr.write(`${message}; falling back to environment variables.\n`);
+      fileConfig = {};
+      break;
     }
   }
 
@@ -1056,25 +1066,39 @@ export function loadGatewayConfig(overrides?: GatewayConfigOverrides): GatewayCo
 // Helpers
 // ============================
 
-function resolveConfigPath(): string | null {
+interface ResolvedConfigPath {
+  path: string;
+  explicit: boolean;
+}
+
+function* resolveConfigCandidates(): Generator<ResolvedConfigPath> {
   // 1. Explicit env var
   const explicit = getEnv("TDAI_GATEWAY_CONFIG")?.trim();
-  if (explicit && fs.existsSync(explicit)) return explicit;
+  if (explicit) yield { path: explicit, explicit: true };
 
   // 2. CWD
   for (const name of ["tdai-gateway.yaml", "tdai-gateway.json"]) {
     const p = path.join(process.cwd(), name);
-    if (fs.existsSync(p)) return p;
+    yield { path: p, explicit: false };
   }
 
   // 3. Default data dir
   const dataDir = resolveDefaultDataDir();
   for (const name of ["tdai-gateway.yaml", "tdai-gateway.json"]) {
     const p = path.join(dataDir, name);
-    if (fs.existsSync(p)) return p;
+    yield { path: p, explicit: false };
   }
+}
 
-  return null;
+function getErrorCode(err: unknown): string | undefined {
+  if (!err || typeof err !== "object" || !("code" in err)) return undefined;
+  return typeof err.code === "string" ? err.code : undefined;
+}
+
+function formatConfigLoadError(configPath: string, err: unknown): string {
+  const detail = err instanceof Error ? err.message : String(err);
+  const code = getErrorCode(err);
+  return `[tdai-gateway] failed to load config ${configPath}${code ? ` (${code})` : ""}: ${detail}`;
 }
 
 function resolveDefaultDataDir(): string {
