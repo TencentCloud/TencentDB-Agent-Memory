@@ -1067,7 +1067,7 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
     const layer = layerRaw as "L0" | "L1" | "L2" | "L3";
 
     // 反解 team_id / agent_id（先做基础前缀过滤，拿到 asset.team_id 后再用权威 team_id 精确切分）
-    if (!parseChatMemoryAssetId(blockId)) {
+    if (!isAgentChatMemoryAssetId(blockId)) {
       // 用户自建 UserAsset —— 没有关联 agent，无 layer 数据可拉，直接返空
       return respondEnvelope(
         c,
@@ -1100,8 +1100,8 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
       return respondControlError(c, 400, "NOT_CHAT_MEMORY");
     }
 
-    const parsed = parseChatMemoryAssetId(blockId, asset.team_id);
-    if (!parsed) {
+    const agentId = extractChatMemoryAgentId(blockId, asset.team_id);
+    if (!agentId) {
       return respondEnvelope(
         c,
         okEnvelope(c, { layer, items: [], total: 0, limit, offset }),
@@ -1128,8 +1128,8 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
 
     // v3 严格 isolation：session_id 必填。管理面聚合场景传 'default'
     const idFields = {
-      team_id: parsed.teamId,
-      agent_id: parsed.agentId,
+      team_id: asset.team_id,
+      agent_id: agentId,
       user_id: ownerUserId,
       session_id: "default",
     };
@@ -1489,7 +1489,7 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
         return respondControlError(c, 400, "INVALID_LAYER");
       const layer = layerRaw as "L0" | "L1";
 
-      if (!parseChatMemoryAssetId(blockId))
+      if (!isAgentChatMemoryAssetId(blockId))
         return respondControlError(c, 400, "NOT_AGENT_MEMORY");
 
       const meUserId = await resolveCallerUserId(deps, ctx);
@@ -1510,13 +1510,13 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
       if (asset.owner_user_id !== meUserId)
         return respondControlError(c, 403, "NOT_ASSET_OWNER");
 
-      const parsed = parseChatMemoryAssetId(blockId, asset.team_id);
-      if (!parsed) return respondControlError(c, 400, "NOT_AGENT_MEMORY");
+      const agentId = extractChatMemoryAgentId(blockId, asset.team_id);
+      if (!agentId) return respondControlError(c, 400, "NOT_AGENT_MEMORY");
 
       // 数据面按 asset owner 的 user_id 隔离（与 /chat-memory/layer 保持一致）。
       const idFields = {
-        team_id: parsed.teamId,
-        agent_id: parsed.agentId,
+        team_id: asset.team_id,
+        agent_id: agentId,
         user_id: asset.owner_user_id,
         session_id: "default",
       };
@@ -1607,7 +1607,7 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
       if ((layer === "L1" || layer === "L2") && !itemId)
         return respondControlError(c, 400, "MISSING_ITEM_ID");
 
-      if (!parseChatMemoryAssetId(blockId))
+      if (!isAgentChatMemoryAssetId(blockId))
         return respondControlError(c, 400, "NOT_AGENT_MEMORY");
 
       const meUserId = await resolveCallerUserId(deps, ctx);
@@ -1628,13 +1628,13 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
       if (asset.owner_user_id !== meUserId)
         return respondControlError(c, 403, "NOT_ASSET_OWNER");
 
-      const parsed = parseChatMemoryAssetId(blockId, asset.team_id);
-      if (!parsed) return respondControlError(c, 400, "NOT_AGENT_MEMORY");
+      const agentId = extractChatMemoryAgentId(blockId, asset.team_id);
+      if (!agentId) return respondControlError(c, 400, "NOT_AGENT_MEMORY");
 
       // 数据面按 asset owner 的 user_id 隔离（与 /chat-memory/layer 一致）。
       const idFields = {
-        team_id: parsed.teamId,
-        agent_id: parsed.agentId,
+        team_id: asset.team_id,
+        agent_id: agentId,
         user_id: asset.owner_user_id,
         session_id: "default",
       };
@@ -1709,7 +1709,7 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
     if (!query) return respondControlError(c, 400, "MISSING_QUERY");
 
     // 自建 UserAsset 无关联 agent → 无 L1 数据可搜，直接返空（与 layer 语义一致）。
-    if (!parseChatMemoryAssetId(blockId))
+    if (!isAgentChatMemoryAssetId(blockId))
       return respondEnvelope(c, okEnvelope(c, { items: [], total: 0 }));
 
     const meUserId = await resolveCallerUserId(deps, ctx);
@@ -1728,8 +1728,8 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
     if (asset.asset_type !== "chat_memory")
       return respondControlError(c, 400, "NOT_CHAT_MEMORY");
 
-    const parsed = parseChatMemoryAssetId(blockId, asset.team_id);
-    if (!parsed)
+    const agentId = extractChatMemoryAgentId(blockId, asset.team_id);
+    if (!agentId)
       return respondEnvelope(c, okEnvelope(c, { items: [], total: 0 }));
 
     const canRead = await authorizeChatMemoryRead(
@@ -1742,8 +1742,8 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
     if (!canRead) return respondControlError(c, 403, "ASSET_NOT_ACCESSIBLE");
 
     const idFields = {
-      team_id: parsed.teamId,
-      agent_id: parsed.agentId,
+      team_id: asset.team_id,
+      agent_id: agentId,
       user_id: asset.owner_user_id,
       session_id: "default",
     };
@@ -1822,36 +1822,29 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
   });
 }
 
+const CHAT_MEMORY_ASSET_PREFIX = "chat_memory-";
+
+function isAgentChatMemoryAssetId(assetId: string): boolean {
+  return (
+    assetId.startsWith(CHAT_MEMORY_ASSET_PREFIX) &&
+    assetId.length > CHAT_MEMORY_ASSET_PREFIX.length
+  );
+}
+
 /**
- * 从 chat_memory-{team_id}-{agent_id} 解出 team_id / agent_id。
- * 已知权威 team_id 时优先按精确前缀切分（team_id / agent_id 均含 `-` 也不会歧义）；
- * 否则先匹配新编号 `-agt`，再对旧编号回退按最后一个 `-` 切分。
+ * 结合权威 asset.team_id 从 chat_memory-{team_id}-{agent_id} 提取 agent_id。
+ * 不猜测连字符位置，避免 team_id 不匹配时越权路由到其他团队。
  */
-export function parseChatMemoryAssetId(
+export function extractChatMemoryAgentId(
   assetId: string,
-  knownTeamId?: string,
-): { teamId: string; agentId: string } | null {
-  if (!assetId.startsWith("chat_memory-")) return null;
-  const inner = assetId.slice("chat_memory-".length);
-  if (knownTeamId) {
-    const prefix = `${knownTeamId}-`;
-    if (inner.startsWith(prefix) && inner.length > prefix.length) {
-      return { teamId: knownTeamId, agentId: inner.slice(prefix.length) };
-    }
+  teamId: string,
+): string | null {
+  if (!teamId) return null;
+  const prefix = `${CHAT_MEMORY_ASSET_PREFIX}${teamId}-`;
+  if (!assetId.startsWith(prefix) || assetId.length <= prefix.length) {
+    return null;
   }
-  const dashAgt = inner.lastIndexOf("-agt");
-  if (dashAgt > 0) {
-    return {
-      teamId: inner.slice(0, dashAgt),
-      agentId: inner.slice(dashAgt + 1),
-    };
-  }
-  const lastDash = inner.lastIndexOf("-");
-  if (lastDash <= 0 || lastDash === inner.length - 1) return null;
-  return {
-    teamId: inner.slice(0, lastDash),
-    agentId: inner.slice(lastDash + 1),
-  };
+  return assetId.slice(prefix.length);
 }
 
 // ============================================================================

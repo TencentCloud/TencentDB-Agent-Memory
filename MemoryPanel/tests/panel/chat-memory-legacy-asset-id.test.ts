@@ -70,6 +70,16 @@ async function startGateway(calls: GatewayCall[]): Promise<{ server: http.Server
         visibility: 'private',
       },
     ],
+    [
+      'chat_memory-team-other-bot',
+      {
+        asset_id: 'chat_memory-team-other-bot',
+        team_id: 'team-actual',
+        asset_type: 'chat_memory',
+        owner_user_id: 'usr-owner',
+        visibility: 'private',
+      },
+    ],
   ]);
 
   const server = http.createServer(async (req, res) => {
@@ -123,6 +133,19 @@ async function startGateway(calls: GatewayCall[]): Promise<{ server: http.Server
         data: { content: `L3:${body.team_id}:${body.agent_id}`, version: 1 },
       });
     }
+    if (reqPath === '/v3/atomic/search') {
+      return sendJson(res, {
+        code: 0,
+        message: 'ok',
+        data: { items: [{ id: 'atm-1', content: `SEARCH:${body.team_id}:${body.agent_id}`, score: 0.9 }], total: 1 },
+      });
+    }
+    if (reqPath === '/v3/atomic/update') {
+      return sendJson(res, { code: 0, message: 'ok', data: { updated: true } });
+    }
+    if (reqPath === '/v3/atomic/delete') {
+      return sendJson(res, { code: 0, message: 'ok', data: { deleted_count: 1 } });
+    }
     sendJson(res, { code: 404, message: `UNHANDLED:${reqPath}`, data: null });
   });
 
@@ -138,17 +161,21 @@ describe('POST /api/v1/chat-memory/layer legacy asset id', () => {
   let workDir: string;
   let savedEnv: Record<string, string | undefined>;
 
-  async function postLayer(blockId: string, layer: 'L0' | 'L1' | 'L2' | 'L3') {
-    const res = await fetch(`${panelUrl}/api/v1/chat-memory/layer`, {
+  async function postJson(endpoint: string, payload: Record<string, unknown>) {
+    const res = await fetch(`${panelUrl}${endpoint}`, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
         [META_HEADER_SERVICE_ID]: INSTANCE_ID,
         [META_HEADER_USER_KEY]: OWNER_KEY,
       },
-      body: JSON.stringify({ block_id: blockId, layer }),
+      body: JSON.stringify(payload),
     });
     return { status: res.status, body: (await res.json()) as Envelope };
+  }
+
+  async function postLayer(blockId: string, layer: 'L0' | 'L1' | 'L2' | 'L3') {
+    return postJson('/api/v1/chat-memory/layer', { block_id: blockId, layer });
   }
 
   beforeEach(async () => {
@@ -228,5 +255,54 @@ describe('POST /api/v1/chat-memory/layer legacy asset id', () => {
     expect(userAsset.status).toBe(200);
     expect((userAsset.body.data as { items: unknown[]; total: number }).total).toBe(0);
     expect(calls).toHaveLength(0);
+
+    calls.length = 0;
+    const searchRes = await postJson('/api/v1/chat-memory/search', {
+      block_id: 'chat_memory-team-prod-alpha-legacy-bot-1',
+      layer: 'L1',
+      query: 'hello',
+    });
+    expect(searchRes.status).toBe(200);
+    expect(calls.find((c) => c.path === '/v3/atomic/search')?.body).toMatchObject({
+      team_id: 'team-prod-alpha',
+      agent_id: 'legacy-bot-1',
+    });
+
+    calls.length = 0;
+    const updateRes = await postJson('/api/v1/chat-memory/layer-update', {
+      block_id: 'chat_memory-team-prod-alpha-legacy-bot-1',
+      layer: 'L1',
+      id: 'atm-1',
+      content: 'updated',
+    });
+    expect(updateRes.status).toBe(200);
+    expect(calls.find((c) => c.path === '/v3/atomic/update')?.body).toMatchObject({
+      team_id: 'team-prod-alpha',
+      agent_id: 'legacy-bot-1',
+    });
+
+    calls.length = 0;
+    const deleteRes = await postJson('/api/v1/chat-memory/layer-delete', {
+      block_id: 'chat_memory-team-prod-alpha-legacy-bot-1',
+      layer: 'L1',
+      ids: ['atm-1'],
+    });
+    expect(deleteRes.status).toBe(200);
+    expect(calls.find((c) => c.path === '/v3/atomic/delete')?.body).toMatchObject({
+      team_id: 'team-prod-alpha',
+      agent_id: 'legacy-bot-1',
+    });
+
+    calls.length = 0;
+    const mismatchedLayer = await postLayer('chat_memory-team-other-bot', 'L1');
+    expect(mismatchedLayer.status).toBe(200);
+    expect((mismatchedLayer.body.data as { total: number }).total).toBe(0);
+    const mismatchedDelete = await postJson('/api/v1/chat-memory/layer-delete', {
+      block_id: 'chat_memory-team-other-bot',
+      layer: 'L1',
+      ids: ['atm-1'],
+    });
+    expect(mismatchedDelete.status).toBe(400);
+    expect(calls.filter((c) => !c.path.startsWith('/v3/meta/'))).toHaveLength(0);
   });
 });
