@@ -118,8 +118,18 @@ export function WikiDetailView({ store }: { store: WikiSourcesStore }) {
     (displayIngestState.active || displayIngestState.status === 'failed');
   const isIngestingNow = displayIngestState.active;
 
-  // 选中 Wiki 已不存在（被删除或刷新失败）时给出可返回的空态，避免死胡同
+  // 选中 Wiki 已不存在（被删除或刷新失败）时给出可返回的空态，避免死胡同；
+  // 列表首次加载未完成前先显示 loading，避免冷启动深链短暂闪现 notFound。
   if (!source) {
+    if (store.loading || !store.sourcesReady) {
+      return (
+        <Card>
+          <Card.Body>
+            <StatusTip status="loading" />
+          </Card.Body>
+        </Card>
+      );
+    }
     return (
       <Card>
         <Card.Body>

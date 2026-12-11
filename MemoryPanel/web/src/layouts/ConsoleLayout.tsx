@@ -8,6 +8,7 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import { Layout, Menu } from 'tea-component';
 import { useTranslation } from 'react-i18next';
 import { useAuthStore } from '@/stores/auth';
+import { useTeams } from '@/services';
 import { useCurrentRole, type TeamRole } from '@/services/useCurrentRole';
 import { usePanelAnalyticsEnabled, useAnalyticsChConfigured } from '@/services/usePanelCapabilities';
 import { GlobalHeader } from '@/layouts/GlobalHeader';
@@ -53,6 +54,7 @@ export function ConsoleLayout() {
   const navigate = useNavigate();
   const location = useLocation();
   const { auth, logout } = useAuthStore();
+  const { activeTeamId } = useTeams();
   const userRole: TeamRole | null = useCurrentRole();
   const PAGE_META = usePageMeta();
 
@@ -74,6 +76,16 @@ export function ConsoleLayout() {
   const [openPages, setOpenPages] = useState<PageId[]>(() => (isGuide ? [] : [activePage]));
 
   const lastUrlByPageRef = useRef(new Map<PageId, string>());
+  const prevTeamIdRef = useRef(activeTeamId);
+
+  useEffect(() => {
+    if (prevTeamIdRef.current === activeTeamId) return;
+    const previousTeamId = prevTeamIdRef.current;
+    prevTeamIdRef.current = activeTeamId;
+    if (!previousTeamId) return;
+    // 切团队后清掉保活页签记住的旧深链 URL，避免切回后台页签时恢复上一个团队的资产参数
+    lastUrlByPageRef.current.clear();
+  }, [activeTeamId]);
 
   useEffect(() => {
     // /guide 独立页不把 workbench_board 等页面追加进标签栏，避免返回时多出标签

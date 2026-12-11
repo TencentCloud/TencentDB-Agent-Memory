@@ -46,6 +46,7 @@ export function useWikiSources() {
   const pageActive = usePageActive();
   const [sources, setSources] = useState<WikiDetail[]>([]);
   const [loading, setLoading] = useState(false);
+  const [sourcesLoadedTeamId, setSourcesLoadedTeamId] = useState<string>('');
   // 默认展示 Agent 资产（fixed），避免用户误以为自己的资产在「团队资产」里
   const [scopeTab, setScopeTab] = useState<WikiScopeTab>('fixed');
   const [keyword, setKeyword] = useState('');
@@ -561,8 +562,10 @@ export function useWikiSources() {
 
   const fetchSources = useCallback(async () => {
     if (!activeTeamId) {
+      ++fetchSeqRef.current;
       setSources([]);
       setLoading(false);
+      setSourcesLoadedTeamId('');
       return;
     }
     const seq = ++fetchSeqRef.current;
@@ -586,7 +589,10 @@ export function useWikiSources() {
       tea.notify.error(e);
       setSources([]);
     } finally {
-      if (seq === fetchSeqRef.current) setLoading(false);
+      if (seq === fetchSeqRef.current) {
+        setLoading(false);
+        setSourcesLoadedTeamId(activeTeamId);
+      }
     }
   }, [activeTeamId, scopeTab]);
 
@@ -1724,6 +1730,8 @@ export function useWikiSources() {
     return { displayContent: text, metadata: null };
   }, [readContent]);
 
+  const sourcesReady = Boolean(activeTeamId && sourcesLoadedTeamId === activeTeamId && !loading);
+
   return {
     // context
     activeTeam,
@@ -1733,6 +1741,7 @@ export function useWikiSources() {
     // list view
     sources,
     loading,
+    sourcesReady,
     scopeTab,
     setScopeTab,
     keyword,
