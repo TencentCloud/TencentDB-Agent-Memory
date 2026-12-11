@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { createInterface } from 'node:readline';
 import { tmpdir } from 'node:os';
@@ -96,9 +96,25 @@ try {
     TDAI_TEAM_ID: team.team_id, TDAI_AGENT_ID: agent.agent_id, TDAI_AGY_STATE_DIR: join(work, 'ack') };
   const replay = process.argv.indexOf('--replay');
   const desktop = process.argv.indexOf('--desktop-transcript');
-  if (replay !== -1 || desktop !== -1) {
+  const fixture = process.argv.includes('--fixture');
+  if (replay !== -1 || desktop !== -1 || fixture) {
     let payloads;
-    if (desktop !== -1) {
+    if (fixture) {
+      const sample = join(repo, 'adapters/antigravity/test/fixtures/desktop-multitool');
+      const home = join(work, 'test-home');
+      Object.assign(hookEnv, { HOME: home, USERPROFILE: home });
+      const raw = await readFile(join(sample, 'hooks.jsonl'), 'utf8');
+      payloads = raw.trim().split(/\r?\n/).map(line => JSON.parse(line));
+      const conversations = [...new Set(payloads.map(e => e.conversationId))];
+      assert.equal(conversations.length, 2);
+      for (const [i, id] of conversations.entries()) {
+        const logs = join(home, '.gemini', 'antigravity', 'brain', id, '.system_generated', 'logs');
+        await mkdir(logs, { recursive: true });
+        const transcriptPath = join(logs, 'transcript_full.jsonl');
+        await copyFile(join(sample, 'transcript-' + (i + 1) + '.jsonl'), transcriptPath);
+        for (const event of payloads.filter(e => e.conversationId === id)) event.transcriptPath = transcriptPath;
+      }
+    } else if (desktop !== -1) {
       const transcriptPath = resolve(process.argv[desktop + 1]);
       const conversationId = basename(dirname(dirname(dirname(transcriptPath))));
       payloads = [{ hookEventName: 'Stop', conversationId, transcriptPath }];
@@ -106,35 +122,44 @@ try {
       const raw = await readFile(process.argv[replay + 1], 'utf8');
       payloads = raw.trim().split(/\r?\n/).map(line => JSON.parse(line));
     }
-    const stop = payloads.findLast(payload => payload.hookEventName === 'Stop');
-    session = stop.conversationId;
-    const expected = await Array.fromAsync(transcriptMessages(stop.transcriptPath));
-    assert.ok(expected.length);
-    for (const payload of [...payloads, stop]) {
-      const child = spawn(process.execPath, [resolve(repo, 'adapters/antigravity/src/hook.mjs')], {
-        env: hookEnv, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
-      });
-      let stderr = '';
-      let stdout = '';
-      child.stderr.on('data', s => { stderr += s; });
-      child.stdout.on('data', s => { stdout += s; });
-      child.stdin.end(JSON.stringify(payload));
-      const [code] = await once(child, 'close');
-      assert.equal(code, 0);
-      assert.equal(stdout, '{}');
-      assert.doesNotMatch(stderr, /\[tdam\]/);
-    }
-    const saved = await query();
-    const signature = m => JSON.stringify([m.role, m.content]);
-    assert.deepEqual(saved.messages.map(signature).sort(), expected.map(signature).sort());
-    if (desktop !== -1) {
+    const groups = Map.groupBy(payloads, e => e.conversationId);
+    assert.ok(groups.size, 'empty event sample');
+    for (const [id, group] of groups) {
+      const stop = group.findLast(payload => payload.hookEventName === 'Stop');
+      assert.ok(stop, 'no Stop for conversation ' + id);
+      session = id;
+      const expected = await Array.fromAsync(transcriptMessages(stop.transcriptPath));
+      assert.ok(expected.length);
+      for (const payload of [...group, stop]) {
+        const child = spawn(process.execPath, [resolve(repo, 'adapters/antigravity/src/hook.mjs')], {
+          env: hookEnv, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+        });
+        let stderr = '';
+        let stdout = '';
+        child.stderr.on('data', s => { stderr += s; });
+        child.stdout.on('data', s => { stdout += s; });
+        child.stdin.end(JSON.stringify(payload));
+        const [code] = await once(child, 'close');
+        assert.equal(code, 0);
+        assert.equal(stdout, '{}');
+        assert.doesNotMatch(stderr, /\[tdam\]/);
+      }
+      const saved = await query();
+      const signature = m => JSON.stringify([m.role, m.content]);
+      assert.deepEqual(saved.messages.map(signature).sort(), expected.map(signature).sort());
       const replies = saved.messages.filter(m => m.role === 'assistant');
-      assert.ok(replies.length > 0, 'missing archived desktop reply');
-      const marker = process.env.TDAI_TEST_EXPECT_REPLY;
-      if (marker) assert.equal(replies.filter(m => m.content === marker).length, 1);
-      console.log('PASS desktop transcript with replayed Stop:', saved.messages.length, 'L0 rows,', replies.length, 'assistant');
-    } else {
-      console.log('PASS captured agy hooks -> plugin -> Panel -> Core, including replayed Stop:', saved.messages.length, 'L0 rows');
+      if (desktop !== -1) assert.ok(replies.length > 0, 'missing archived desktop reply');
+      const marker = fixture ? 'glacier blue\nhexagon' : process.env.TDAI_TEST_EXPECT_REPLY;
+      if (fixture) assert.equal(saved.messages.length, 2);
+      if (marker) assert.equal(replies.filter(m => m.content === marker).length, 1, 'expected reply missing or repeated');
+      for (const event of expected) {
+        const receipt = await native('capture/status', { ...target(), event });
+        assert.equal(receipt.status, 'confirmed');
+        const message = saved.messages.find(m => m.id === receipt.record_id);
+        assert.ok(message);
+        assert.equal(signature(message), signature(event));
+      }
+      console.log('PASS per-session Stop replay:', saved.messages.length, 'confirmed L0 rows,', replies.length, 'assistant');
     }
     session = randomUUID();
   }
@@ -187,7 +212,7 @@ try {
     const stops = payloads.filter(e => e.hookEventName === 'Stop');
     assert.equal(stops.length, prompts.length);
     const stop = stops.at(-1);
-    const snapshot = await Array.fromAsync(transcriptMessages(join(probeDir, 'transcript_full.jsonl')));
+    const snapshot = await Array.fromAsync(transcriptMessages(join(probeDir, 'snapshots', session, 'transcript_full.jsonl')));
     assert.deepEqual(snapshot, await Array.fromAsync(transcriptMessages(stop.transcriptPath)));
     assert.deepEqual(snapshot.filter(m => m.role === 'user').map(m => m.content), prompts);
     for (const event of snapshot) {

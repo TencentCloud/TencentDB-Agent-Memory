@@ -31,7 +31,7 @@
 ```sh
 agy plugin validate adapters/antigravity --strict
 node --test adapters/antigravity/test/transcript.test.mjs
-node adapters/antigravity/test/smoke.mjs
+node adapters/antigravity/test/smoke.mjs --fixture
 node adapters/antigravity/test/smoke.mjs --live-stop
 node adapters/antigravity/test/smoke.mjs --replay "<本机测试探针生成的 events.ndjson>"
 node adapters/antigravity/test/smoke.mjs --desktop-transcript "<桌面测试会话的 transcript_full.jsonl 绝对路径>"
@@ -53,4 +53,8 @@ Windows 上的 `agy 1.5.28` 通过 ACP 的 `session/cancel` 返回 `cancelled`�
 
 另在 `--live-stop` 下恢复同一会话两次，每次都发送“继续”。从 Core 查询到三个独立用户步骤 0、2、4，每条 L0 的 ID 都与对应的 confirmed 回执一致。Core 为这个会话触发了 L1 提炼任务入队。该测试使用离线模型配置，入队记录不证明已经产出 L1。两种真实存储均通过并发绑定和回执竞争测试。Panel 测试使用同团队的两个用户，覆盖私有资产不可见、团队资产可读、他人 Agent 不可写，以及客户端丢弃已提交回执后重复发送返回原记录 ID。
 
-App 2.38.0 已验证真实助手日志回放。独立 IDE 2.10.0 的 Windows 包已实装，其 `chat` 命令本次在 renderer 日志报 `workbench.action.chat.newChat` 未注册。App 和独立 IDE 的原生 Hook 自动触发仍需宿主样本。
+App 2.38.0 已验证真实助手日志回放。独立 IDE 2.10.0 的 Windows 包已实装，其 `chat` 命令本次在 renderer 日志报 `workbench.action.chat.newChat` 未注册。随后由测试者分别在 App 和独立 IDE 中手动发送同一句测试提示，两个会话均在已安装探针的工作区触发原生 Hook。
+
+两次会话都使用 `antigravity/brain/<conversationId>`，目录名不能区分 App 和 IDE。每次的原生事件顺序都是 SessionStart、PreInvocation(0)、PreInvocation(1)、Stop，Stop 报告 fullyIdle 和 NO_TOOL_CALL。两次读取在同一模型步骤里发起，每次最终查询均恰有两条 L0：步骤 0 是用户提示，步骤 4 是包含两行的助手回复（glacier blue、hexagon）。两条工具结果和思考字段均未入库。混合事件文件按会话回放，每个 Stop 重复一次，并逐条核对 Core 回执、角色和正文。[双会话脱敏样本](test/fixtures/desktop-multitool/)
+
+本次旧探针共用快照文件，第二次 Stop 的快照与最终日志逐字节一致，第一次只保留了最终日志，无法独立核对该次 Stop 的刷盘时序。探针现在按会话保存最后一次 Stop 的快照。使用 `--fixture` 可以在隔离目录重现双会话回放，不需要安装宿主。
