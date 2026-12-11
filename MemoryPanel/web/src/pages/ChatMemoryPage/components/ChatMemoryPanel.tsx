@@ -140,7 +140,7 @@ export default function ChatMemoryPanel(
             <Button
               onClick={() => fetchBlocks()}
               loading={blocksLoading}
-              disabled={blocksLoading}
+              disabled={blocksLoading || !activeTeamId || (scopeTab === 'fixed' && !agentFilter)}
             >
               {t('memory.refresh')}
             </Button>
