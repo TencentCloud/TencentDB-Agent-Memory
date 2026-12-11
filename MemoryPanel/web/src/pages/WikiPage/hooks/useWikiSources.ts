@@ -35,7 +35,7 @@ import {
   type ViewMode,
   type WikiScopeTab,
 } from '../constants/wiki-constants';
-import { canonicalWikiRef, pageRef } from '../components/wiki-navigation';
+import { canonicalWikiRef, pageRef, slugifyHeading } from '../components/wiki-navigation';
 
 export function useWikiSources() {
   const { t } = useTranslation();
@@ -553,35 +553,11 @@ export function useWikiSources() {
   // 旧 tab 的数据会覆盖新 tab 的数据。每次 fetch 递增序号，
   // 响应回来时校验序号是否仍是最新，不是就丢弃。
   const isWikiRoute = location.pathname === '/wiki';
-  const prevIsWikiRouteRef = useRef(isWikiRoute);
-  const lastWikiUrlRef = useRef<{ search: string; hash: string }>({
-    search: isWikiRoute ? location.search : '',
-    hash: isWikiRoute ? location.hash : '',
-  });
   const fetchSeqRef = useRef(0);
   const readSeqRef = useRef(0);
   const detailSeqRef = useRef(0);
   const restoredPageRef = useRef('');
-
-  useEffect(() => {
-    const wasWikiRoute = prevIsWikiRouteRef.current;
-    prevIsWikiRouteRef.current = isWikiRoute;
-    if (!isWikiRoute) return;
-    if (location.search || location.hash) {
-      lastWikiUrlRef.current = { search: location.search, hash: location.hash };
-      return;
-    }
-    // KeepAlive 保活切回 /wiki 时，标签栏 navigate('/wiki') 不带查询参数；
-    // 若用户之前停留在某个 wiki 详情页，则把 URL 参数平滑补回以保持保活状态一致。
-    if (!wasWikiRoute && selectedWikiId && (lastWikiUrlRef.current.search || lastWikiUrlRef.current.hash)) {
-      navigate(lastWikiUrlRef.current, { replace: true });
-      return;
-    }
-    // 用户在 /wiki 页内按浏览器后退回到裸 /wiki 时，同步清掉缓存，允许后续 effect 退回列表。
-    if (wasWikiRoute) {
-      lastWikiUrlRef.current = { search: '', hash: '' };
-    }
-  }, [isWikiRoute, location.search, location.hash, selectedWikiId, navigate]);
+  const loadedContentRef = useRef('');
 
   const fetchSources = useCallback(async () => {
     if (!activeTeamId) {
@@ -634,7 +610,7 @@ export function useWikiSources() {
     ++detailSeqRef.current;
     setLoadedWikiId('');
     restoredPageRef.current = '';
-    lastWikiUrlRef.current = { search: '', hash: '' };
+    loadedContentRef.current = '';
     if (isWikiRoute) {
       const params = new URLSearchParams(location.search);
       params.delete('wiki');
@@ -1222,9 +1198,7 @@ export function useWikiSources() {
     params.set('wiki', wikiId);
     params.delete('page');
     params.delete('raw');
-    const search = params.toString();
-    lastWikiUrlRef.current = { search: search ? `?${search}` : '', hash: '' };
-    navigate({ search, hash: '' });
+    navigate({ search: params.toString(), hash: '' });
   };
 
   const returnToList = () => {
@@ -1232,14 +1206,13 @@ export function useWikiSources() {
     params.delete('wiki');
     params.delete('page');
     params.delete('raw');
-    const search = params.toString();
-    lastWikiUrlRef.current = { search: search ? `?${search}` : '', hash: '' };
-    navigate({ search, hash: '' });
+    navigate({ search: params.toString(), hash: '' });
   };
 
   const clearSelectedPage = () => {
     ++readSeqRef.current;
     restoredPageRef.current = '';
+    loadedContentRef.current = '';
     setSelectedPage(null);
     setReadContent('');
     setReadLoading(false);
@@ -1251,9 +1224,7 @@ export function useWikiSources() {
     if (!params.has('page') && !params.has('raw') && !location.hash) return;
     params.delete('page');
     params.delete('raw');
-    const search = params.toString();
-    lastWikiUrlRef.current = { search: search ? `?${search}` : '', hash: '' };
-    navigate({ search, hash: '' }, { replace: true });
+    navigate({ search: params.toString(), hash: '' }, { replace: true });
   };
 
   const handleReadPage = (page: WikiPage, _syncUrl = true, fragment = '') => {
@@ -1264,13 +1235,11 @@ export function useWikiSources() {
     params.delete('raw');
     restoredPageRef.current = '';
     setNavigationRevision((v) => v + 1);
-    const search = params.toString();
-    lastWikiUrlRef.current = { search: search ? `?${search}` : '', hash: fragment };
-    navigate({ search, hash: fragment });
+    navigate({ search: params.toString(), hash: fragment });
   };
 
-  const handleMissingPage = (ref: string) => {
-    handleReadPage({ path: ref, title: ref, type: 'other' });
+  const handleMissingPage = (ref: string, fragment = '') => {
+    handleReadPage({ path: ref, title: ref, type: 'other' }, true, fragment);
   };
 
   const handleReadRaw = (filename: string) => {
@@ -1281,18 +1250,13 @@ export function useWikiSources() {
     params.set('raw', filename);
     restoredPageRef.current = '';
     setNavigationRevision((v) => v + 1);
-    const search = params.toString();
-    lastWikiUrlRef.current = { search: search ? `?${search}` : '', hash: '' };
-    navigate({ search, hash: '' });
+    navigate({ search: params.toString(), hash: '' });
   };
 
   useEffect(() => {
     if (!isWikiRoute) return;
     const targetWiki = new URLSearchParams(location.search).get('wiki') || '';
     if (loading) return;
-    // KeepAlive 切回 /wiki 的首帧（!wasWikiRoute）URL 尚未被上面 effect 恢复，暂跳过同步；
-    // 若用户本来就在 /wiki 上点浏览器后退（targetWiki === '' 且 lastWikiUrlRef 已清空），则正常退回列表。
-    if (!targetWiki && selectedWikiId && lastWikiUrlRef.current.search) return;
     if (targetWiki === selectedWikiId) {
       if (
         targetWiki &&
@@ -1307,6 +1271,7 @@ export function useWikiSources() {
     ++readSeqRef.current;
     ++detailSeqRef.current;
     restoredPageRef.current = '';
+    loadedContentRef.current = '';
     setSelectedWikiId(targetWiki);
     setSelectedPage(null);
     setReadContent('');
@@ -1347,18 +1312,27 @@ export function useWikiSources() {
     const key = JSON.stringify([selectedWikiId, target, raw, location.hash]);
     if (restoredPageRef.current === key) return;
     restoredPageRef.current = key;
-    const seq = ++readSeqRef.current;
-    setSelectedPage(null);
-    setReadContent('');
-    setReadLoading(false);
-    setReadError('');
-    setRawPreview({});
-    setMissingPageRef('');
-    if (!target && !raw) return;
+    if (!target && !raw) {
+      ++readSeqRef.current;
+      loadedContentRef.current = '';
+      setSelectedPage(null);
+      setReadContent('');
+      setReadLoading(false);
+      setReadError('');
+      setRawPreview({});
+      setMissingPageRef('');
+      return;
+    }
 
     if (raw) {
+      const seq = ++readSeqRef.current;
+      loadedContentRef.current = '';
       setActiveTab('pages');
       setSelectedPage({ path: `raw/${raw}`, title: raw, type: 'raw' });
+      setReadContent('');
+      setReadError('');
+      setRawPreview({});
+      setMissingPageRef('');
       setReadLoading(true);
       void knowledgeApi.wiki
         .rawRead(selectedWikiId, [raw])
@@ -1393,17 +1367,40 @@ export function useWikiSources() {
     const canonicalTarget = canonicalWikiRef(target!);
     const page = pages.find((item) => pageRef(item) === canonicalTarget);
     if (!page) {
+      ++readSeqRef.current;
+      loadedContentRef.current = '';
       setActiveTab('pages');
+      setSelectedPage(null);
+      setReadContent('');
+      setReadLoading(false);
+      setReadError('');
+      setRawPreview({});
       setMissingPageRef(canonicalTarget);
       return;
     }
+    setActiveTab((current) => (current === 'graph' ? 'graph' : 'pages'));
     setPageTypeFilter((current) => (current === 'all' || current === page.type ? current : 'all'));
+    // 同页仅 #fragment 跳转时保留已加载正文，不重复发 read 请求也不清空页面。
+    const contentKey = `${selectedWikiId}|${canonicalTarget}`;
+    if (loadedContentRef.current === contentKey && !readError) {
+      setSelectedPage(page);
+      setMissingPageRef('');
+      return;
+    }
+    const seq = ++readSeqRef.current;
+    loadedContentRef.current = '';
     setSelectedPage(page);
+    setReadContent('');
+    setReadError('');
+    setRawPreview({});
+    setMissingPageRef('');
     setReadLoading(true);
     void knowledgeApi.wiki
       .read(selectedWikiId, (page as { id?: string }).id || page.path)
       .then((r) => {
-        if (seq === readSeqRef.current) setReadContent(r?.content || '');
+        if (seq !== readSeqRef.current) return;
+        loadedContentRef.current = contentKey;
+        setReadContent(r?.content || '');
       })
       .catch((e: unknown) => {
         if (seq === readSeqRef.current) {
@@ -1424,22 +1421,24 @@ export function useWikiSources() {
     location.search,
     location.hash,
     navigationRevision,
+    readError,
     t,
   ]);
 
   useEffect(() => {
     if (!isWikiRoute || readLoading || !readContent || !location.hash) return;
-    let id: string;
+    let decoded: string;
     try {
-      id = decodeURIComponent(location.hash.slice(1));
+      decoded = decodeURIComponent(location.hash.slice(1));
     } catch {
       return;
     }
+    const targetId = document.getElementById(decoded) ? decoded : slugifyHeading(decoded);
     const frame = requestAnimationFrame(() =>
-      document.getElementById(id)?.scrollIntoView({ block: 'start' }),
+      document.getElementById(targetId)?.scrollIntoView({ block: 'start' }),
     );
     return () => cancelAnimationFrame(frame);
-  }, [isWikiRoute, readLoading, readContent, location.hash]);
+  }, [isWikiRoute, readLoading, readContent, location.hash, navigationRevision]);
 
   useEffect(
     () => () => {

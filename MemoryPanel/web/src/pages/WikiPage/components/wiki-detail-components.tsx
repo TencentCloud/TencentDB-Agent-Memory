@@ -4,7 +4,7 @@
  * GraphTabContent / PagesTabContent / RawFilesSection）。
  * 均为纯展示组件，数据与回调由外层注入，不含业务状态。
  */
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Alert, Button, Card, StatusTip, Tag, Text } from 'tea-component';
 import {
@@ -26,6 +26,7 @@ import { AssetNativeFile } from '@/components/asset/AssetNativeFile';
 import { AssetOfficeFile } from '@/components/asset/AssetOfficeFile';
 import { TYPE_COLORS, TYPE_COLOR_FALLBACK, type WikiScopeTab } from '../constants/wiki-constants';
 import { KnowledgeGraphEmbed } from './wiki-ui';
+import { WikiMarkdown } from './wiki-markdown';
 import {
   ancestorRefs,
   buildWikiTree,
@@ -227,7 +228,7 @@ export function PagesTabContent({
   pagesError: string;
   pagesLoading: boolean;
   onReadPage: (p: WikiPage, syncUrl?: boolean, fragment?: string) => void;
-  onMissingPage: (ref: string) => void;
+  onMissingPage: (ref: string, fragment?: string) => void;
   onReadRaw: (filename: string) => void;
   onDeletePage: (p: WikiPage) => Promise<void> | void;
   onDeleteRaw: (filename: string) => Promise<void> | void;
@@ -235,9 +236,9 @@ export function PagesTabContent({
   const { t } = useTranslation();
   const { width: leftW, onMouseDown } = useResizable(320, 220, 480, 'left');
   const [openFolders, setOpenFolders] = useState<Set<string>>(() => new Set());
-  const visibleRefs = new Set(pages.map(pageRef));
-  const tree = buildWikiTree(allPages, visibleRefs);
+  const tree = useMemo(() => buildWikiTree(pages), [pages]);
   const selectedRef = selectedPage ? pageRef(selectedPage) : '';
+  const navRef = useRef<HTMLElement | null>(null);
   const revealedRef = useRef('');
 
   useEffect(() => {
@@ -259,8 +260,8 @@ export function PagesTabContent({
   useEffect(() => {
     if (readLoading) return;
     const frame = requestAnimationFrame(() => {
-      const item = document.querySelector('._wiki-detail-page-row.is-active');
-      const nav = item?.closest('nav');
+      const nav = navRef.current;
+      const item = nav?.querySelector('._wiki-detail-page-row.is-active');
       if (!item || !nav) return;
       const row = item.getBoundingClientRect();
       const viewport = nav.getBoundingClientRect();
@@ -292,8 +293,7 @@ export function PagesTabContent({
   const revealFolder = (path: string) => {
     setOpenFolders((previous) => {
       const next = new Set(previous);
-      ancestorRefs(`${path}/page`).forEach((ancestor) => next.add(ancestor));
-      next.add(path);
+      ancestorRefs(path, true).forEach((ancestor) => next.add(ancestor));
       return next;
     });
   };
@@ -393,7 +393,11 @@ export function PagesTabContent({
             </button>
           ))}
         </div>
-        <nav className="_wiki-detail-page-list" aria-label={t('wiki.detail.pages.navigation')}>
+        <nav
+          ref={navRef}
+          className="_wiki-detail-page-list"
+          aria-label={t('wiki.detail.pages.navigation')}
+        >
           {pagesLoading ? (
             <StatusTip status="loading" />
           ) : pagesError ? (
@@ -490,20 +494,18 @@ export function PagesTabContent({
               // 其余按 Markdown 渲染
               <Card className="_wiki-detail-content-card">
                 <Card.Body>
-                  <AssetMarkdown
-                    content={displayContent}
-                    wiki={
-                      selectedPage.type === 'raw'
-                        ? undefined
-                        : {
-                            wikiId,
-                            currentPageRef: selectedRef,
-                            pages: allPages,
-                            onNavigate: (page, fragment) => onReadPage(page, true, fragment),
-                            onMissing: onMissingPage,
-                          }
-                    }
-                  />
+                  {selectedPage.type === 'raw' ? (
+                    <AssetMarkdown content={displayContent} />
+                  ) : (
+                    <WikiMarkdown
+                      content={displayContent}
+                      wikiId={wikiId}
+                      currentPageRef={selectedRef}
+                      pages={allPages}
+                      onNavigate={(page, fragment) => onReadPage(page, true, fragment)}
+                      onMissing={onMissingPage}
+                    />
+                  )}
                 </Card.Body>
               </Card>
             )}
