@@ -113,13 +113,84 @@ export const ASSET_CONFIRM_FORM_TITLE = "会话初始化 — 是否关联团队�
  */
 const SKIP_HINT = '（请选择最匹配的选项，当前暂不支持自定义输入。若选择跳过，本次 Session 将不注入团队资产）';
 
+/** 表单文案语言：zh = 默认中文（legacy 行为不变），en = 英文。由 SessionInitConfig.locale 透传。 */
+export type DshFormLocale = "zh" | "en";
+
+/** dsh en locale 的 asset_confirm 选项 label（extractor 双语匹配用，见 codebuddy/extractor.ts）。 */
+export const ASSET_CONFIRM_YES_EN = "Yes, associate team assets";
+export const ASSET_CONFIRM_NO_EN = "No, do not associate";
+
+interface DshFormStrings {
+  teamTitle: string;
+  agentTaskTitle: string;
+  retryTitle: string;
+  assetConfirmTitle: string;
+  skipLabel: string;
+  moreLabel: string;
+  assetYes: string;
+  assetNo: string;
+  assetYesDesc: string;
+  assetNoDesc: string;
+  skipHint: string;
+  assetHeader: string;
+  assetQuestion: string;
+  teamQuestion: string;
+  agentQuestion: (teamName: string) => string;
+  taskQuestion: (teamName: string) => string;
+}
+
+const STR_ZH: DshFormStrings = {
+  teamTitle: TEAM_FORM_TITLE,
+  agentTaskTitle: AGENT_TASK_FORM_TITLE,
+  retryTitle: RETRY_FORM_TITLE,
+  assetConfirmTitle: ASSET_CONFIRM_FORM_TITLE,
+  skipLabel: SKIP_LABEL,
+  moreLabel: MORE_LABEL,
+  assetYes: ASSET_CONFIRM_YES,
+  assetNo: ASSET_CONFIRM_NO,
+  assetYesDesc: "选择 Team / Agent / Task,注入团队上下文",
+  assetNoDesc: "本次不注入任何内容,直接放行",
+  skipHint: SKIP_HINT,
+  assetHeader: "关联资产",
+  assetQuestion: "本次对话是否要关联团队资产?",
+  teamQuestion: "请选择本次会话所属的 Team:",
+  agentQuestion: (teamName) => `请选择「${teamName}」下要使用的 Agent:`,
+  taskQuestion: (teamName) => `请选择「${teamName}」下要关联的任务:`,
+};
+
+const STR_EN: DshFormStrings = {
+  teamTitle: "Session setup — select team",
+  agentTaskTitle: "Session setup — select agent and task",
+  retryTitle: "Could not recognize your selection, please try again",
+  assetConfirmTitle: "Session setup — associate team assets?",
+  skipLabel: "Do not associate (skip injection, continue directly)",
+  moreLabel: "More →",
+  assetYes: ASSET_CONFIRM_YES_EN,
+  assetNo: ASSET_CONFIRM_NO_EN,
+  assetYesDesc: "Select a team / agent / task and inject team context",
+  assetNoDesc: "Inject nothing this time, continue directly",
+  skipHint: " (Please select the closest option; custom input is not supported yet. Choosing skip means no team assets will be injected into this session.)",
+  assetHeader: "Team assets",
+  assetQuestion: "Associate team assets with this conversation?",
+  teamQuestion: "Select the team for this session:",
+  agentQuestion: (teamName) => `Select an agent under "${teamName}":`,
+  taskQuestion: (teamName) => `Select a task to associate under "${teamName}":`,
+};
+
+const STRINGS: Record<DshFormLocale, DshFormStrings> = { zh: STR_ZH, en: STR_EN };
+
 /** Returns true if the given string contains any dsh form title marker. */
 export function containsFormTitle(s: string): boolean {
   return (
     s.includes(TEAM_FORM_TITLE) ||
     s.includes(AGENT_TASK_FORM_TITLE) ||
     s.includes(RETRY_FORM_TITLE) ||
-    s.includes(ASSET_CONFIRM_FORM_TITLE)
+    s.includes(ASSET_CONFIRM_FORM_TITLE) ||
+    // en locale 标题同样要认：切换语言后、进行中会话的历史里可能混排两种标题。
+    s.includes(STR_EN.teamTitle) ||
+    s.includes(STR_EN.agentTaskTitle) ||
+    s.includes(STR_EN.retryTitle) ||
+    s.includes(STR_EN.assetConfirmTitle)
   );
 }
 
@@ -159,6 +230,11 @@ export interface FormData {
    * 否则账户默认失效的原因在 dsh 客户端上会静默丢失。
    */
   notice?: string;
+  /**
+   * 表单文案语言：未设置时走 zh（默认行为不变）。
+   * 由 `session/index.ts` 从 SessionInitConfig.locale 透传（sessionInit.locale: en|zh）。
+   */
+  locale?: DshFormLocale;
 }
 
 // ── ask_user_question input schema (dsh snake_case + 必填 id) ──────────────────
@@ -180,6 +256,7 @@ interface DshAskQuestion {
 
 function buildAskUserQuestionArgs(data: FormData): { questions: DshAskQuestion[] } {
   const { teams, stage, selectedTeamId, retry, notice } = data;
+  const s = STRINGS[data.locale ?? "zh"];
   // v3.3: 回退原因横幅 —— 与 CC/WB 同款挂在每个 question 前缀上。
   const titlePrefix = (retry ? "⚠️ " : "") + (notice ? `ℹ️ ${notice} ` : "");
   const questions: DshAskQuestion[] = [];
@@ -187,11 +264,11 @@ function buildAskUserQuestionArgs(data: FormData): { questions: DshAskQuestion[]
   if (stage === "asset_confirm") {
     questions.push({
       id: "asset_confirm",
-      question: titlePrefix + "本次对话是否要关联团队资产?" + SKIP_HINT,
-      header: "关联资产",
+      question: titlePrefix + s.assetQuestion + s.skipHint,
+      header: s.assetHeader,
       options: [
-        { label: ASSET_CONFIRM_YES, description: "选择 Team / Agent / Task,注入团队上下文" },
-        { label: ASSET_CONFIRM_NO, description: "本次不注入任何内容,直接放行" },
+        { label: s.assetYes, description: s.assetYesDesc },
+        { label: s.assetNo, description: s.assetNoDesc },
       ],
       multi_select: false,
     });
@@ -212,7 +289,7 @@ function buildAskUserQuestionArgs(data: FormData): { questions: DshAskQuestion[]
     }
     questions.push({
       id: "team_select",
-      question: titlePrefix + "请选择本次会话所属的 Team:" + SKIP_HINT,
+      question: titlePrefix + s.teamQuestion + s.skipHint,
       header: "Team",
       options: teamOpts,
       multi_select: false,
@@ -239,7 +316,7 @@ function buildAskUserQuestionArgs(data: FormData): { questions: DshAskQuestion[]
 
     questions.push({
       id: "agent_select",
-      question: titlePrefix + `请选择「${team.team_name}」下要使用的 Agent:` + SKIP_HINT,
+      question: titlePrefix + s.agentQuestion(team.team_name) + s.skipHint,
       header: "Agent",
       options: combinedOptions,
       multi_select: false,
@@ -267,7 +344,7 @@ function buildAskUserQuestionArgs(data: FormData): { questions: DshAskQuestion[]
 
     questions.push({
       id: "task_select",
-      question: titlePrefix + `请选择「${team.team_name}」下要关联的任务:` + SKIP_HINT,
+      question: titlePrefix + s.taskQuestion(team.team_name) + s.skipHint,
       header: "Task",
       options: taskOpts,
       multi_select: false,

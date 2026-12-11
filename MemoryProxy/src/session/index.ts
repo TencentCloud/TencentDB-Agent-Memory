@@ -224,6 +224,9 @@ export async function handleSessionInit(
       protocol: reqCtx.protocol,
       // v3.3: 账户默认失效原因透传（同 workbuddy 段）。
       notice: cbFd.notice,
+      // 表单文案语言（sessionInit.locale，默认 zh）：仅 dsh form 消费，
+      // 未配置时保持legacy 中文行为不变。
+      locale: config.locale,
     };
     result.response = buildDshFormResponse(dshFd);
   }
