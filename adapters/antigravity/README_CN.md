@@ -45,4 +45,12 @@ node adapters/antigravity/test/smoke.mjs --desktop-transcript "<桌面测试会�
 node --import tsx scripts/test-antigravity-state.ts --mongo
 ```
 
-本次以 `--live-stop` 启动真实 CLI，在预调用阶段设置测试终止 Hook。该次 CLI 的结果为 ERROR，模型输出为 0，实际 Stop 经插件、Panel 写入了 1 条合成用户消息，已从 Core 查询正文。同时通过了插件严格校验、原始 Hook 回放（两条用户消息）、双用户权限、重复发言，以及 SQLite、MongoDB 回执并发和写入结果不确定的测试。桌面端的成功回复另用 `--desktop-transcript` 验证。该模式用真实 transcript 构造 Stop 输入，经插件与 Panel 写入隔离的 SQLite MemoryCore。重复 Stop 后从 Core 查回两条用户提示、一条助手回复。设置 `TDAI_TEST_EXPECT_REPLY` 可额外断言指定正文的助手回复恰好一条。桌面端原生 Hook 自动触发、CLI 成功回复、独立 IDE 和真实 L1 提炼效果仍待实测。
+本次以 `--live-stop` 启动真实 CLI，在预调用阶段设置测试终止 Hook。该次 CLI 的结果为 ERROR，模型输出为 0，实际 Stop 经插件、Panel 写入了 1 条合成用户消息，已从 Core 查询正文。同时通过了插件严格校验、原始 Hook 回放（两条用户消息）、双用户权限、重复发言，以及 SQLite、MongoDB 回执并发和写入结果不确定的测试。桌面端的成功回复另用 `--desktop-transcript` 验证。该模式用真实 transcript 构造 Stop 输入，经插件与 Panel 写入隔离的 SQLite MemoryCore。重复 Stop 后从 Core 查回两条用户提示、一条助手回复。设置 `TDAI_TEST_EXPECT_REPLY` 可额外断言指定正文的助手回复恰好一条。
+
+## 第一天补测记录
+
+Windows 上的 `agy 1.5.28` 通过 ACP 的 `session/cancel` 返回 `cancelled`。取消回合观察到 SessionStart 和 PreInvocation。随后用 `--conversation` 恢复同一 ID，模型分两次读合成文件，触发编号 0、1、2 的三个 PreInvocation，最后一次 Stop 的原因为 `NO_TOOL_CALL`。该次 Stop 快照与会话结束后的完整日志逐字节相同。经 Panel 写入 SQLite MemoryCore 并重复回放 Stop 后，L0 只含步骤 0、1 的用户输入和步骤 7 的助手回复。两个工具结果、系统消息和思考字段均未入库。[脱敏事件与日志](test/fixtures/agy-1.5.28/)
+
+另在 `--live-stop` 下恢复同一会话两次，每次都发送“继续”。从 Core 查询到三个独立用户步骤 0、2、4，每条 L0 的 ID 都与对应的 confirmed 回执一致。Core 为这个会话触发了 L1 提炼任务入队。该测试使用离线模型配置，入队记录不证明已经产出 L1。两种真实存储均通过并发绑定和回执竞争测试。Panel 测试使用同团队的两个用户，覆盖私有资产不可见、团队资产可读、他人 Agent 不可写，以及客户端丢弃已提交回执后重复发送返回原记录 ID。
+
+App 2.38.0 已验证真实助手日志回放。独立 IDE 2.10.0 的 Windows 包已实装，其 `chat` 命令本次在 renderer 日志报 `workbench.action.chat.newChat` 未注册。App 和独立 IDE 的原生 Hook 自动触发仍需宿主样本。

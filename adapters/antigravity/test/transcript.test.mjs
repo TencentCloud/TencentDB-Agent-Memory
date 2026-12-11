@@ -28,3 +28,14 @@ test('reads the desktop user and visible assistant reply as distinct roles', asy
     { step: 9, fragment: 0, role: 'assistant', content: 'AGY_DESKTOP_OK_7319' },
   ]);
 });
+
+test('archives cancelled input and resumed answer without model thinking or either tool result', async () => {
+  const path = new URL('./fixtures/agy-1.5.28/transcript.jsonl', import.meta.url);
+  const events = await Array.fromAsync(transcriptMessages(path));
+  assert.deepEqual(events.map(e => [e.step, e.role]), [[0, 'user'], [1, 'user'], [7, 'assistant']]);
+  assert.match(events[0].content, /^TDAM_CANCEL_SAMPLE/);
+  assert.match(events[1].content, /^TDAM_RESUME_SAMPLE/);
+  assert.match(events[2].content, /glacier blue/);
+  assert.match(events[2].content, /hexagon/);
+  assert.ok(events.every(e => !e.content.includes('[redacted]')));
+});

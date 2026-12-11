@@ -1,0 +1,27 @@
+name: Antigravity archive
+on:
+  pull_request:
+    branches: [feat/server_team]
+    paths:
+      - '.github/workflows/antigravity.yml'
+      - 'adapters/antigravity/**'
+      - 'MemoryCore/**'
+      - 'MemoryPanel/**'
+permissions:
+  contents: read
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm install --prefix MemoryCore --legacy-peer-deps --ignore-scripts
+      - run: npm ci --prefix MemoryPanel --replace-registry-host=always
+      - run: npm run build --prefix MemoryPanel
+      - run: node --test adapters/antigravity/test/transcript.test.mjs
+      - run: node --import tsx scripts/test-antigravity-state.ts --mongo
+        working-directory: MemoryCore
+      - run: node adapters/antigravity/test/smoke.mjs

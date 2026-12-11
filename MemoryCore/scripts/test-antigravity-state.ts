@@ -19,6 +19,12 @@ async function check(store: IMetadataStore) {
   let calls = 0;
   const write = async () => { calls++; return "msg-1"; };
   const send = () => nativeCapture("append", body, "key", "instance", "trace", metadata, write);
+  const bindings = await Promise.all(Array.from({ length: 12 }, () =>
+    nativeCapture("bind", body, "key", "instance", "trace", metadata, write)));
+  for (const binding of bindings) {
+    assert.equal(binding.code, 0);
+    assert.deepEqual(binding.data, bindings[0].data);
+  }
   await Promise.all(Array.from({ length: 12 }, send));
   assert.equal(calls, 1);
   const replay = (await send()).data as { record_id: string; replay: boolean };

@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
+import { createInterface } from 'node:readline';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,13 +26,18 @@ async function port() {
   await new Promise(done => server.close(done));
   return n;
 }
+const enqueued = new Set();
 async function start(dir, entry, env, url) {
   const child = spawn(process.execPath, ['--import', 'tsx', entry], {
     cwd: join(repo, dir), env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
   });
   children.push(child);
   let stderr = '';
-  child.stdout.resume();
+  const lines = createInterface({ input: child.stdout });
+  lines.on('line', line => {
+    const match = /\[(agy-[\da-f-]+)\] Threshold reached \(\d+\), L1 task enqueued/i.exec(line);
+    if (match && dir === 'MemoryCore') enqueued.add(match[1]);
+  });
   child.stderr.on('data', data => { stderr = (stderr + data).slice(-1500); });
   for (let i = 0; i < 180; i++) {
     if (child.exitCode !== null) throw Error(dir + ' startup failed: ' + stderr);
@@ -65,6 +71,17 @@ try {
   const other = await meta('user/create', admin, { username: 'other' });
   const key = user.default_user_key;
   const team = await meta('team/create', key, { owner_user_id: user.user_id, name: 'day-one' });
+  await meta('team-member/add', key, { team_id: team.team_id, user_id: other.user_id, role: 'member' });
+  for (const [owner, visibility] of [[user, 'private'], [other, 'team']]) {
+    const asset = { asset_id: randomUUID(), asset_type: 'skill', source_type: 'manual', visibility,
+      team_id: team.team_id, owner_user_id: owner.user_id, name: visibility + ' sample' };
+    await meta('asset/create', owner.default_user_key, asset);
+    if (visibility === 'team') {
+      assert.equal((await meta('asset/get', key, { asset_id: asset.asset_id })).asset_id, asset.asset_id);
+    } else {
+      await assert.rejects(meta('asset/get', other.default_user_key, { asset_id: asset.asset_id }), /not.found|404/i);
+    }
+  }
   const agent = await meta('agent/create', key, { team_id: team.team_id, owner_user_id: user.user_id, name: 'capture' });
   const panelPort = await port();
   const panel = 'http://127.0.0.1:' + panelPort;
@@ -136,25 +153,51 @@ try {
         JSON.stringify(JSON.stringify(result)) + '));');
       hooks.stopTest = { PreInvocation: [{type: 'command', command: 'node "' + gate + '"', timeout: 5}] };
     }
-    await writeFile(join(dir, '.agents/hooks.json'), JSON.stringify(hooks));
     const prompt = 'Reply with ARCHIVE_OK. Preserve this synthetic day-one project convention: glacier blue. Do not use tools.';
-    const cli = spawn('agy', ['--print', prompt, '--print-timeout', '45s', '--output-format', 'json'], {
-      cwd: dir, windowsHide: true, env: { ...process.env, TDAI_PANEL_URL: panel, TDAI_USER_KEY: key,
-        TDAI_SERVICE_ID: service, TDAI_TEAM_ID: team.team_id, TDAI_AGENT_ID: agent.agent_id, TDAI_AGY_STATE_DIR: join(work, 'ack') },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    let output = '';
-    cli.stdout.on('data', s => { output += s; });
-    cli.stderr.resume();
-    await once(cli, 'close');
-    const result = JSON.parse(output);
-    assert.ok(result.conversation_id);
-    session = result.conversation_id;
+    const probeDir = join(work, 'probe');
+    const probe = [{ type: 'command', command: 'node "' + resolve(repo, 'adapters/antigravity/test/probe.cjs') + '"', timeout: 10 }];
+    hooks.probe = { SessionStart: probe, PreInvocation: probe, Stop: probe };
+    await writeFile(join(dir, '.agents/hooks.json'), JSON.stringify(hooks));
+    async function turn(text, previous) {
+      const args = ['--print', text, '--print-timeout', '45s', '--output-format', 'json'];
+      if (previous) args.push('--conversation', previous);
+      const cli = spawn('agy', args, { cwd: dir, windowsHide: true,
+        env: { ...hookEnv, AGY_PROBE_DIR: probeDir }, stdio: ['ignore', 'pipe', 'pipe'] });
+      let output = '';
+      cli.stdout.on('data', s => { output += s; });
+      cli.stderr.resume();
+      await once(cli, 'close');
+      const result = JSON.parse(output);
+      assert.ok(result.conversation_id);
+      if (previous) assert.equal(result.conversation_id, previous);
+      if (stopBeforeModel) assert.equal(result.usage?.output_tokens ?? 0, 0);
+      return result.conversation_id;
+    }
+    session = await turn(prompt);
+    const prompts = [prompt];
+    if (stopBeforeModel) {
+      for (const text of ['继续', '继续']) {
+        await turn(text, session);
+        prompts.push(text);
+      }
+    }
     const saved = await query();
-    assert.ok(saved.messages.some(m => m.role === 'user' && m.content === prompt), 'live user message absent from Core');
-    console.log('live agy status:', result.status, 'finish:', result.finished_reason,
-      'verified L0 rows:', saved.messages.length);
-    if (stopBeforeModel) assert.equal(result.usage?.output_tokens ?? 0, 0);
+    assert.deepEqual(saved.messages.filter(m => m.role === 'user').map(m => m.content).sort(), [...prompts].sort());
+    const payloads = (await readFile(join(probeDir, 'events.ndjson'), 'utf8')).trim().split(/\r?\n/).map(JSON.parse);
+    const stops = payloads.filter(e => e.hookEventName === 'Stop');
+    assert.equal(stops.length, prompts.length);
+    const stop = stops.at(-1);
+    const snapshot = await Array.fromAsync(transcriptMessages(join(probeDir, 'transcript_full.jsonl')));
+    assert.deepEqual(snapshot, await Array.fromAsync(transcriptMessages(stop.transcriptPath)));
+    assert.deepEqual(snapshot.filter(m => m.role === 'user').map(m => m.content), prompts);
+    for (const event of snapshot) {
+      const receipt = await native('capture/status', { ...target(), event });
+      assert.equal(receipt.status, 'confirmed');
+      assert.ok(saved.messages.some(m => m.id === receipt.record_id));
+    }
+    assert.ok(enqueued.has('agy-' + session), 'missing per-session Core L1 enqueue');
+    console.log('PASS live CLI: distinct user steps', snapshot.filter(m => m.role === 'user').map(m => m.step),
+      'confirmed L0 rows', saved.messages.length, 'final Stop snapshot complete, Core L1 enqueued');
     session = randomUUID();
   }
   const events = await Array.fromAsync(transcriptMessages(fileURLToPath(new URL('./fixtures/agy-1.5.25/transcript.jsonl', import.meta.url))));
@@ -162,9 +205,15 @@ try {
   await native('binding/resolve', target());
   const send = event => native('capture/append', { ...target(), event });
   const first = await send(events[0]);
+  // Simulate a lost client acknowledgement after the real server committed the next event.
+  await send(events[1]);
+  const previous = await native('capture/status', { ...target(), event: events[1] });
+  const retried = await send(events[1]);
+  assert.equal(previous.status, 'confirmed');
+  assert.equal(retried.replay, true);
+  assert.equal(retried.record_id, previous.record_id);
   assert.equal((await send(events[0])).record_id, first.record_id);
   assert.equal((await native('capture/status', { ...target(), event: events[0] })).record_id, first.record_id);
-  await send(events[1]);
   await send({ ...events[1], step: events[1].step + 10 });
   await assert.rejects(send({ ...events[0], content: 'changed' }), /EVENT_CONFLICT/);
   await assert.rejects(native('capture/append', { ...target(), event: events[0] }, other.default_user_key), /TARGET_NOT_WRITABLE/);
