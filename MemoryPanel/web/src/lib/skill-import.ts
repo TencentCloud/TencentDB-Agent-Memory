@@ -27,6 +27,58 @@ export function pickSameNameSkill(items: SkillSummary[], name: string): SkillSum
 }
 
 /**
+ * 统一 SKILL.md 文本换行符（CRLF / 单独 CR → LF），对齐 Core 侧 `parseSkillFile`。
+ * 仅用于主文件 SKILL.md 文本，禁止用于资源文件字节内容。
+ */
+export function normalizeSkillLineEndings(raw: string): string {
+  return raw.replace(/\r\n?/g, '\n');
+}
+
+/**
+ * 从归一化后的 SKILL.md 文本中解析 frontmatter 的 `name` 与规范化正文。
+ * 目录名仅在 frontmatter 缺失 `name` 时作为回退。
+ */
+export function extractSkillContent(
+  raw: string,
+  fallbackName: string | null,
+): { name: string; content: string } | null {
+  const normalized = normalizeSkillLineEndings(raw);
+  const fmMatch = normalized.match(/^---\n([\s\S]*?)\n---(?:\n|$)/);
+  const nameMatch = fmMatch?.[1].match(/^name:\s*(.+)$/m);
+  const name = nameMatch?.[1].trim().replace(/^["']|["']$/g, '') || fallbackName || '';
+  if (!name) return null;
+  // 确保 content 以 `---\n` 开头（v3 frontmatter 格式要求）。
+  const content = normalized.trimStart().startsWith('---')
+    ? normalized
+    : `---\nname: ${name}\n---\n\n${normalized}`;
+  return { name, content };
+}
+
+/**
+ * 压缩包导入的前置校验（对齐后端 skill-format.ts）：
+ * 返回首个违规项类型，全部合法时返回 null。
+ */
+export function validateSkillFrontmatter(
+  raw: string,
+  name: string,
+): 'noFrontmatter' | 'noDescription' | 'invalidName' | 'bodyTooLong' | null {
+  const normalized = normalizeSkillLineEndings(raw);
+  const fmMatch = normalized.match(/^---\n([\s\S]*?)\n---(?:\n|$)/);
+  if (!fmMatch) return 'noFrontmatter';
+  const fm = fmMatch[1];
+  const descMatch = fm.match(/^description:\s*(.*)$/m);
+  if (!descMatch || !descMatch[1].trim().replace(/^["']|["']$/g, '')) {
+    return 'noDescription';
+  }
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(name) || name.length > 64) {
+    return 'invalidName';
+  }
+  const body = normalized.slice(fmMatch[0].length);
+  if (body.length > 50_000) return 'bodyTooLong';
+  return null;
+}
+
+/**
  * `skill/list` 的 `name_prefix` 查询参数（只用于收窄结果集，命中仍需
  * `pickSameNameSkill` 做全等判定）。skill name 的合法字符集是
  * `^[a-z0-9][a-z0-9-]*$`（见 skill-format.ts），不含 LIKE 的 `%` / `_` 通配符，
