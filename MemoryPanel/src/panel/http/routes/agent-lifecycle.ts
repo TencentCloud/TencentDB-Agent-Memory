@@ -88,7 +88,17 @@ async function listAgentSkills(
     const batch = extractListItems<SkillRow>(env);
     all.push(...batch);
     const total = (env.data as { total?: number } | null)?.total ?? all.length;
-    if (batch.length === 0 || all.length >= total) break;
+    if (batch.length === 0) {
+      // status 过滤按页生效：中间页可能整页为空，但 total 仍统计后面页的
+      // active skill（与 fetchAllMetaListItems 同一语义）。遇到空页就 break
+      // 会把这些 skill 留在已归档 agent 名下，形成永远清不掉的脏数据。
+      if (typeof total === 'number' && offset < total) {
+        offset += SKILL_LIST_PAGE;
+        continue;
+      }
+      break;
+    }
+    if (all.length >= total) break;
     offset += SKILL_LIST_PAGE;
   }
   return { ok: true, items: all };

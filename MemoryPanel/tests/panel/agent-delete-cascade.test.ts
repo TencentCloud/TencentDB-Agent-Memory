@@ -196,6 +196,34 @@ describe('POST /api/v1/agent/delete-cascade', () => {
     expect(paths.lastIndexOf('/v3/skill/delete')).toBeLessThan(paths.indexOf('/v3/meta/agent/archive'));
   });
 
+  it('continues past an empty filtered page when skill/list total still reports remaining skills', async () => {
+    // Regression: skill/list applies the status filter per page. A page can come back
+    // empty while `total` still counts matching skills on later pages (same case the
+    // knowledge fetchAllMetaListItems helper already handles). Breaking on the first
+    // empty batch silently leaked the agent's active skills behind the archive.
+    state.skills.set('skl-1', { skill_id: 'skl-1', version: 1, owner_agent_id: 'agt-1' });
+    state.skillListOverride = (reqOffset) => {
+      if (reqOffset === 0) {
+        return { code: 0, message: 'ok', data: { items: [], total: 1 } };
+      }
+      if (reqOffset === 100) {
+        return {
+          code: 0,
+          message: 'ok',
+          data: { items: [{ skill_id: 'skl-1', version: 1, owner_agent_id: 'agt-1' }], total: 1 },
+        };
+      }
+      return undefined;
+    };
+
+    const res = await deleteCascade();
+    expect(res.status).toBe(200);
+    expect((res.body.data as { deleted_skill_count: number }).deleted_skill_count).toBe(1);
+    expect(state.skills.size).toBe(0);
+    expect(state.agentStatus).toBe('archived');
+    expect(state.calls.some((c) => c.path === '/v3/skill/delete')).toBe(true);
+  });
+
   it('aborts with 500 SKILL_DELETE_FAILED and keeps agent active if skill/delete fails', async () => {
     state.skills.set('skl-1', { skill_id: 'skl-1', version: 1, owner_agent_id: 'agt-1' });
     state.skills.set('skl-2', { skill_id: 'skl-2', version: 1, owner_agent_id: 'agt-1' });
