@@ -37,7 +37,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: "24"
+          # Match the Panel deployment image and the repository PR workflow.
+          node-version: "22"
       # Panel component tests also load React and jsdom from the web package.
       - name: Install web dependencies
         working-directory: MemoryPanel/web
