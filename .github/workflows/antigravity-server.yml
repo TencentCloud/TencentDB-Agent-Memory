@@ -21,6 +21,8 @@ jobs:
         with:
           node-version: '24'
       - run: npm install --prefix MemoryCore --legacy-peer-deps --ignore-scripts --registry=https://registry.npmjs.org --replace-registry-host=always
+      # The mirror embeds /npm/ in its tarball URLs. Preserve the locked versions and integrity hashes.
+      - run: sed -i 's#https://mirrors.tencent.com/npm/#https://registry.npmjs.org/#g' MemoryPanel/package-lock.json
       - run: npm ci --prefix MemoryPanel --registry=https://registry.npmjs.org --replace-registry-host=always
       - run: npm run build --prefix MemoryPanel
       - run: node --import tsx scripts/test-antigravity-state.ts --mongo

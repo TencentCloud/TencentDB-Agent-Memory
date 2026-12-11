@@ -297,6 +297,32 @@ export async function withNativeTestbed({ startKnowledge, verify } = {}) {
     await meta('asset/update', other.default_user_key, { asset_id: sharedSkillId, visibility: 'private' });
     const afterRevoke = await native('assets/query', { ...target(), operation: 'assets.list' });
     assert.ok(afterRevoke.items.every((item) => item.asset_id !== sharedSkillId));
+    const source = await meta('agent/create', other.default_user_key, {
+      team_id: team.team_id, owner_user_id: other.user_id, name: 'shared-memory-source',
+    });
+    const sourceTarget = { ...target(), agent_id: source.agent_id, session_id: 'agy-' + randomUUID() };
+    await native('binding/resolve', sourceTarget, other.default_user_key);
+    const sourceEvent = { ...events[0], content: 'shared cobalt convention' };
+    await native('capture/append', { ...sourceTarget, event: sourceEvent }, other.default_user_key);
+    const sourceBindings = await meta('agent-fixed-asset/list-with-detail', other.default_user_key, {
+      agent_id: source.agent_id,
+    });
+    const sourceId = sourceBindings.items.find((item) => item.asset_type === 'chat_memory').asset_id;
+    await meta('asset/update', other.default_user_key, { asset_id: sourceId, visibility: 'team' });
+    const current = await meta('agent-fixed-asset/list-with-detail', key, { agent_id: agent.agent_id, apply_visibility_filter: true });
+    await meta('agent-fixed-asset/set', key, {
+      agent_id: agent.agent_id,
+      bindings: [...current.items.map(({ asset_id, asset_type }) => ({ asset_id, asset_type, created_by: user.user_id })),
+        { asset_id: sourceId, asset_type: 'chat_memory', created_by: user.user_id }],
+    });
+    const sharedRead = () => native('assets/query', {
+      ...target(), asset_id: sourceId, operation: 'chat.find', query: 'cobalt',
+    });
+    assert.match(JSON.stringify(await sharedRead()), /shared cobalt convention/);
+    await assert.rejects(native('capture/append', { ...sourceTarget, event: sourceEvent }), /403 TARGET_NOT_WRITABLE/);
+    await meta('asset/update', other.default_user_key, { asset_id: sourceId, visibility: 'private' });
+    await assert.rejects(sharedRead(), /403 ASSET_NOT_BOUND/);
+    console.log('PASS shared Chat Memory read, denied source Agent write and revoked read');
     const history = await native('assets/query', { ...target(), operation: 'conversation.query' });
     assert.deepEqual(
       history.messages.map((m) => m.id),
