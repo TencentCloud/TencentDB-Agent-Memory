@@ -152,22 +152,22 @@ export async function runImport(p: ImportParams): Promise<ImportResult> {
       contents = await fetchOneByOne(provider, ctx, ids, failed, pageDelayMs);
     }
 
+    // 落盘：文件名用标题（可读），外部 id 仅用于重名兜底
+    const files: Array<{ filename: string; content: string }> = [];
     for (const c of contents) {
       if (c.fidelity === "lossy") warnings.push(`${c.externalId}: content lossy`);
+      if (!c.markdown.trim()) {
+        failed.push({ id: c.externalId, error: "empty markdown" });
+        continue;
+      }
+      // c.title 可能为空（provider 只回正文），用列表阶段标题兜底
+      const title = c.title || titleById.get(c.externalId);
+      // 已导入过 → 复用历史文件名：远端改名也不串档、不新建垃圾文件
+      const known = nameByExternalId?.[c.externalId];
+      const filename = known || buildFilename(title, c.externalId, usedNames);
+      if (nameByExternalId) nameByExternalId[c.externalId] = filename;
+      files.push({ filename, content: c.markdown });
     }
-
-    // 落盘：文件名用标题（可读），外部 id 仅用于重名兜底
-    const files = contents
-      .filter((c) => c.markdown)
-      .map((c) => {
-        // c.title 可能为空（provider 只回正文），用列表阶段标题兜底
-        const title = c.title || titleById.get(c.externalId);
-        // 已导入过 → 复用历史文件名：远端改名也不串档、不新建垃圾文件
-        const known = nameByExternalId?.[c.externalId];
-        const filename = known || buildFilename(title, c.externalId, usedNames);
-        if (nameByExternalId) nameByExternalId[c.externalId] = filename;
-        return { filename, content: c.markdown };
-      });
 
     for (const writeBatch of packByLimit(files, WRITE_BATCH_FILES, WRITE_BATCH_BYTES)) {
       const res = await p.wikiService.rawWriteMany(
