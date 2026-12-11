@@ -9,17 +9,27 @@ const SAMPLE_CRLF = SAMPLE_LF.replace(/\n/g, '\r\n');
 const SAMPLE_CR = SAMPLE_LF.replace(/\n/g, '\r');
 
 describe('SKILL.md line-ending normalization (#1934)', () => {
-  it('extracts frontmatter name consistently across LF, CRLF, and CR-only', () => {
-    const expected = { name: 'actual-skill', content: SAMPLE_LF };
-    expect(extractSkillContent(SAMPLE_LF, 'folder-name')).toEqual(expected);
-    expect(extractSkillContent(SAMPLE_CRLF, 'folder-name')).toEqual(expected);
-    expect(extractSkillContent(SAMPLE_CR, 'folder-name')).toEqual(expected);
-
-    const noNameCr = '---\rdescription: Demo skill\r---\r\r# Body\r';
-    expect(extractSkillContent(noNameCr, 'folder-name')).toEqual({
-      name: 'folder-name',
-      content: '---\ndescription: Demo skill\n---\n\n# Body\n',
+  it('extracts frontmatter name consistently across LF, CRLF, and CR-only while preserving raw content', () => {
+    expect(extractSkillContent(SAMPLE_LF, 'folder-name')).toEqual({
+      name: 'actual-skill',
+      content: SAMPLE_LF,
     });
+    expect(extractSkillContent(SAMPLE_CRLF, 'folder-name')).toEqual({
+      name: 'actual-skill',
+      content: SAMPLE_CRLF,
+    });
+    expect(extractSkillContent(SAMPLE_CR, 'folder-name')).toEqual({
+      name: 'actual-skill',
+      content: SAMPLE_CR,
+    });
+
+    expect(extractSkillContent('---\rname: actual-skill # note\r---\r# Body', 'folder-name')?.name).toBe(
+      'actual-skill',
+    );
+    expect(extractSkillContent('---\rname: eof-skill\r---', 'folder-name')?.name).toBe('eof-skill');
+    expect(extractSkillContent('---\rdescription: Demo skill\r---\r\r# Body\r', 'folder-name')?.name).toBe(
+      'folder-name',
+    );
   });
 
   it('validates frontmatter consistently across LF, CRLF, and CR-only', () => {
@@ -29,5 +39,7 @@ describe('SKILL.md line-ending normalization (#1934)', () => {
     expect(validateSkillFrontmatter('---\rname: actual-skill\r---\r\rBody', 'actual-skill')).toBe(
       'noDescription',
     );
+    expect(validateSkillFrontmatter('plain markdown', 'actual-skill')).toBe('noFrontmatter');
+    expect(validateSkillFrontmatter(SAMPLE_CR, 'Bad_Name')).toBe('invalidName');
   });
 });

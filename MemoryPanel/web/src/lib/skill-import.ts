@@ -26,22 +26,45 @@ export function pickSameNameSkill(items: SkillSummary[], name: string): SkillSum
   return items.find((s) => s.name === target && s.status === 'active') ?? null;
 }
 
-export function normalizeSkillLineEndings(raw: string): string {
-  return raw.replace(/\r\n?/g, '\n');
+function parseSkillFrontmatter(raw: string): {
+  frontmatter: string | null;
+  body: string;
+} {
+  const normalized = raw.replace(/\r\n?/g, '\n');
+  const fmMatch = normalized.match(/^---\n([\s\S]*?)\n---(?:\n|$)/);
+  if (!fmMatch) {
+    return { frontmatter: null, body: normalized };
+  }
+  return { frontmatter: fmMatch[1], body: normalized.slice(fmMatch[0].length) };
+}
+
+function readFrontmatterScalar(frontmatter: string | null, key: string): string {
+  if (!frontmatter) return '';
+  const match = frontmatter.match(new RegExp(`^${key}:[ \\t]*(.*)$`, 'm'));
+  if (!match) return '';
+  const value = match[1].trim();
+  if (!value) return '';
+  if (
+    (value.startsWith('"') && value.endsWith('"')) ||
+    (value.startsWith("'") && value.endsWith("'"))
+  ) {
+    return value.slice(1, -1).trim();
+  }
+  return value.replace(/[ \t]+#.*$/, '').trim();
 }
 
 export function extractSkillContent(
   raw: string,
   fallbackName: string | null,
 ): { name: string; content: string } | null {
-  const normalized = normalizeSkillLineEndings(raw);
-  const fmMatch = normalized.match(/^---\n([\s\S]*?)\n---(?:\n|$)/);
-  const nameMatch = fmMatch?.[1].match(/^name:\s*(.+)$/m);
-  const name = nameMatch?.[1].trim().replace(/^["']|["']$/g, '') || fallbackName || '';
+  const { frontmatter } = parseSkillFrontmatter(raw);
+  const name = readFrontmatterScalar(frontmatter, 'name') || fallbackName || '';
   if (!name) return null;
-  const content = normalized.trimStart().startsWith('---')
-    ? normalized
-    : `---\nname: ${name}\n---\n\n${normalized}`;
+  // 保留原始文本，避免已入库的 CRLF skill 重新导入时因 content_hash 改变而无故升版。
+  const content =
+    frontmatter !== null || raw.trimStart().startsWith('---')
+      ? raw
+      : `---\nname: ${name}\n---\n\n${raw}`;
   return { name, content };
 }
 
@@ -49,18 +72,14 @@ export function validateSkillFrontmatter(
   raw: string,
   name: string,
 ): 'noFrontmatter' | 'noDescription' | 'invalidName' | 'bodyTooLong' | null {
-  const normalized = normalizeSkillLineEndings(raw);
-  const fmMatch = normalized.match(/^---\n([\s\S]*?)\n---(?:\n|$)/);
-  if (!fmMatch) return 'noFrontmatter';
-  const fm = fmMatch[1];
-  const descMatch = fm.match(/^description:\s*(.*)$/m);
-  if (!descMatch || !descMatch[1].trim().replace(/^["']|["']$/g, '')) {
+  const { frontmatter, body } = parseSkillFrontmatter(raw);
+  if (frontmatter === null) return 'noFrontmatter';
+  if (!readFrontmatterScalar(frontmatter, 'description')) {
     return 'noDescription';
   }
   if (!/^[a-z0-9][a-z0-9-]*$/.test(name) || name.length > 64) {
     return 'invalidName';
   }
-  const body = normalized.slice(fmMatch[0].length);
   if (body.length > 50_000) return 'bodyTooLong';
   return null;
 }

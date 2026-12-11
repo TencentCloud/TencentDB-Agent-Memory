@@ -627,8 +627,11 @@ async function buildZipPlan(file: File): Promise<SkillPlan> {
   }
   // 校验 SKILL.md 本身（name/description 必填、name 合规），避免批量导到一半才失败。
   const raw = await readAsUtf8(plan.mainFile!.file);
-  const { name } = await resolveSkillContent(plan);
-  validateSkillText(raw, name);
+  const resolved = extractSkillContent(raw, plan.skillName);
+  if (!resolved) {
+    throw new Error(i18n.t('importSkill.error.noName'));
+  }
+  validateSkillText(raw, resolved.name);
   return plan;
 }
 
