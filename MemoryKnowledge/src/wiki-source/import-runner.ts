@@ -122,9 +122,18 @@ export async function runImport(p: ImportParams): Promise<ImportResult> {
   const canUseMap =
     typeof p.wikiService.readImportNameMap === "function" &&
     typeof p.wikiService.writeImportNameMap === "function";
-  const nameByExternalId: Record<string, string> | null = canUseMap
-    ? p.wikiService.readImportNameMap!(p.serviceId, p.teamId, p.wikiId, p.providerId)
-    : null;
+  let nameByExternalId: Record<string, string> | null = null;
+  if (canUseMap) {
+    try {
+      nameByExternalId =
+        p.wikiService.readImportNameMap!(p.serviceId, p.teamId, p.wikiId, p.providerId) ?? null;
+    } catch (err) {
+      // 读不到旧映射只影响文件名复用，不能阻断本轮导入；也不要写回，
+      // 否则会用不完整映射覆盖已有的 import-map。
+      const msg = err instanceof Error ? err.message : String(err);
+      warnings.push(`import name map load failed, falling back to title-based names: ${msg}`);
+    }
+  }
   if (nameByExternalId) {
     // 历史文件名先占座：防止新文档生成同名文件，顶掉旧文档的位置
     for (const fn of Object.values(nameByExternalId)) {
@@ -190,13 +199,18 @@ export async function runImport(p: ImportParams): Promise<ImportResult> {
 
   // 映射落盘：文件已写完，保存失败不阻断本轮结果（只影响下一轮复用）
   if (canUseMap && nameByExternalId) {
-    p.wikiService.writeImportNameMap!(
-      p.serviceId,
-      p.teamId,
-      p.wikiId,
-      p.providerId,
-      nameByExternalId,
-    );
+    try {
+      p.wikiService.writeImportNameMap!(
+        p.serviceId,
+        p.teamId,
+        p.wikiId,
+        p.providerId,
+        nameByExternalId,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      warnings.push(`import name map save failed: ${msg}`);
+    }
   }
 
   return { imported, skippedDirs, failed, warnings };
