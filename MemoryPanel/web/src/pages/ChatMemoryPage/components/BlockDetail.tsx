@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import moment, { type Moment } from 'moment';
-import { Button, DatePicker, Dropdown, Input, List, Modal, Pagination } from 'tea-component';
+import { Button, DatePicker, Dropdown, Input, List, Modal, Pagination, Segment } from 'tea-component';
 import { type MemoryLayer, type MemoryBlock, type AtomicItem } from '../constants/types';
 import { useLayers } from '../constants/constants';
 import { getLayerCount, extractRole, formatDisplayTime } from '../utils/utils';
@@ -432,6 +432,8 @@ export function BlockDetail({
   canEdit,
   onSaveLayerItem,
   onSearchLayer,
+  memoryView,
+  onViewChange,
   onRefresh,
 }: {
   block: MemoryBlock;
@@ -462,12 +464,14 @@ export function BlockDetail({
   onSearchLayer?: (l: 'L0' | 'L1', query: string) => Promise<ChatMemorySearchHit[]>;
   /** 手动刷新当前层数据与四层计数；未传则不显示刷新按钮 */
   onRefresh?: () => void;
+  memoryView: 'mine' | 'owner';
+  onViewChange?: (view: 'mine' | 'owner') => void;
 }) {
   const { t } = useTranslation();
   const LAYERS = useLayers();
   // 分页只针对「当前时间窗口内」的条目：layerTotal 是窗口内总数（父级从 BFF 的
   // res.total 取），列表数据也是窗口内的，两者一致才不会有「全量总页数翻到空页」。
-  // layerCounts 里的全量总数只用于层徽章计数，不参与分页。
+  // 当前层徽章和分页都使用窗口计数，全量总数在筛选提示中单独标明。
   const total = layerTotal ?? getLayerCount(block, layer);
   const pageCount = Math.max(1, Math.ceil(total / layerPageSize));
   // L0 改为「下拉加载更多」交互；L1 / L2 / L3 使用翻页器
@@ -637,6 +641,16 @@ export function BlockDetail({
                 <UsergroupIcon size={10} /> {t('memory.detail.teamPool')}
               </span>
             )}
+            {searchable && onViewChange && (
+              <Segment
+                value={memoryView}
+                onChange={(value) => onViewChange(value === 'mine' ? 'mine' : 'owner')}
+                options={[
+                  { value: 'mine', text: t('memory.detail.myMemory') },
+                  { value: 'owner', text: t('memory.detail.ownerMemory') },
+                ]}
+              />
+            )}
             {block.uploaded_by_user_id && (
               <span className="_memory-detail-meta-item">
                 {t('memory.list.uploadedBy')}
@@ -716,13 +730,20 @@ export function BlockDetail({
         </div>
       </div>
 
+      {showTimeFilter && mode !== 'search' && !layerLoading && !rangeTooLarge &&
+        block.layerCounts[layer] !== undefined && layerTotal !== block.layerCounts[layer] && (
+          <div className="_memory-detail-meta">
+            {t('memory.detail.windowCount', { layer, visible: layerTotal, all: block.layerCounts[layer] })}
+          </div>
+        )}
       <div className="_memory-detail-layers">
         {LAYERS.map((l) => {
           const active = l.id === layer;
           const loadedLen =
             l.id === 'L0' ? block.layers.L0.length : block.layers[l.id as MemoryLayer].length;
           const known = block.layerCounts[l.id as MemoryLayer] !== undefined || loadedLen > 0;
-          const cnt = getLayerCount(block, l.id as MemoryLayer);
+          const cnt = active && showTimeFilter && mode !== 'search'
+            ? layerTotal : getLayerCount(block, l.id as MemoryLayer);
           return (
             <button
               key={l.id}
