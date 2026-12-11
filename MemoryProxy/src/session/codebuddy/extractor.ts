@@ -16,6 +16,10 @@
 
 import type { SessionInitData, TeamOption } from "../types.js";
 import { SKIP_LABEL, PATH_SEP, ASSET_CONFIRM_YES, ASSET_CONFIRM_NO } from "./form.js";
+// dsh 表单 en locale 的选项 label（见 session/dsh/form.ts）。asset_confirm 的
+// 答案匹配必须双语兼容：进行中的会话可能是在 zh 表单下开始、用 en label
+// （或反过来）作答——只认一种语言会让选择识别失败、表单循环重试。
+import { ASSET_CONFIRM_YES_EN, ASSET_CONFIRM_NO_EN } from "../dsh/form.js";
 
 // ── Markers ────────────────────────────────────────────────────────────────────
 
@@ -97,8 +101,10 @@ export function extractAssetConfirm(content: string): boolean | null {
   if (!answer) return null;
 
   // 精准匹配 (无长度限制): 完整选项文本命中即返
-  if (answer.includes(ASSET_CONFIRM_YES)) return true;
-  if (answer.includes(ASSET_CONFIRM_NO)) return false;
+  // 双语：zh label（CB/dsh zh 表单）与 en label（dsh en locale 表单）都认，
+  // 与当前实际渲染表单的 locale 无关，避免切换语言后进行中会话答不上来。
+  if (answer.includes(ASSET_CONFIRM_YES) || answer.includes(ASSET_CONFIRM_YES_EN)) return true;
+  if (answer.includes(ASSET_CONFIRM_NO) || answer.includes(ASSET_CONFIRM_NO_EN)) return false;
 
   // 安全阀: 超过 80 字符大概率是问题原文 + 答案粘一起, 不走宽松正则
   const allowLoosePattern = answer.length <= 80;
@@ -107,6 +113,9 @@ export function extractAssetConfirm(content: string): boolean | null {
     if (/^(?:是|确认)[，,\s]/i.test(answer)) return true;
     // 宽松"否"匹配: 必须以"否"或"不"开头 (自由文本 "否" / "不" / "不关联")
     if (/^(?:否|不[，,\s]?|本次不)/i.test(answer)) return false;
+    // 宽松 en 匹配: 锚定开头 + 单词边界, 与 zh 锚点同等克制（自由文本 yes/no/skip 兜底）
+    if (/^(?:yes|confirm|associate)\b/i.test(answer)) return true;
+    if (/^(?:no\b|skip\b|do not\b|not associate\b)/i.test(answer)) return false;
   }
   return null;
 }
