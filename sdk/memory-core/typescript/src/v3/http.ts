@@ -77,7 +77,13 @@ export class V3HttpTransport {
       if (this.dispatcher) fetchOptions.dispatcher = this.dispatcher;
       const url = `${this.endpoint}${path}${query && query.size > 0 ? `?${query.toString()}` : ""}`;
       const response = await fetch(url, fetchOptions as RequestInit);
-      const responseText = await response.text().catch(() => "");
+      const responseText = await response.text().catch((error: unknown) => {
+        // A timeout while reading a success body is not a non-JSON response; let
+        // the AbortError through as the v2 transport does. Error statuses stay
+        // TDAMError so callers keep the HTTP code.
+        if (response.ok && controller.signal.aborted) throw error;
+        return "";
+      });
       const headerRequestId =
         response.headers.get("x-qcloud-transaction-id") ??
         response.headers.get("x-trace-id") ??
