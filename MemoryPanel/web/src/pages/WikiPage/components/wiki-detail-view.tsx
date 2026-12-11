@@ -69,7 +69,6 @@ export function WikiDetailView({ store }: { store: WikiSourcesStore }) {
     rawRefreshKey,
     handleDeletePage,
     handleDeleteRaw,
-    setSelectedPage,
     searchQuery,
     setSearchQuery,
     handleSearch,
@@ -400,7 +399,7 @@ export function WikiDetailView({ store }: { store: WikiSourcesStore }) {
                 ({ path: node.id, title: node.label, type: node.type } as any);
               handleReadPage(page);
             }}
-            onClearSelection={() => setSelectedPage(null)}
+            onClearSelection={store.clearSelectedPage}
           />
         </TabPanel>
         <TabPanel id="pages">
