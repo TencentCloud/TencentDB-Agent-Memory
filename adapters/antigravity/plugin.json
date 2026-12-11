@@ -1,6 +1,7 @@
 {
   "name": "tdam",
   "displayName": "TencentDB Agent Memory",
-  "version": "0.1.0",
-  "description": "Archive Antigravity CLI conversations to TencentDB Agent Memory."
+  "version": "0.2.0",
+  "description": "Recall project memory, read bound assets and archive Antigravity conversations.",
+  "logo": "logo.svg"
 }

@@ -1,10 +1,14 @@
 name: Antigravity archive
 on:
+  push:
+    branches: [codex/antigravity-native]
   pull_request:
     branches: [feat/server_team]
     paths:
       - '.github/workflows/antigravity.yml'
       - 'adapters/antigravity/**'
+      - 'agents/asset-import.ts'
+      - 'MemoryKnowledge/src/store/wiki-service.ts'
       - 'MemoryCore/**'
       - 'MemoryPanel/**'
 permissions:
@@ -19,6 +23,8 @@ jobs:
         with:
           node-version: '24'
       - run: npm install --prefix MemoryCore --legacy-peer-deps --ignore-scripts
+      # The mirror embeds /npm/ in its tarball URLs. Preserve the locked versions and integrity hashes.
+      - run: sed -i 's#https://mirrors.tencent.com/npm/#https://registry.npmjs.org/#g' MemoryPanel/package-lock.json
       - run: npm ci --prefix MemoryPanel --replace-registry-host=always
       - run: npm run build --prefix MemoryPanel
       - run: node --test adapters/antigravity/test/transcript.test.mjs
@@ -26,3 +32,24 @@ jobs:
         working-directory: MemoryCore
       - run: node adapters/antigravity/test/smoke.mjs --fixture
       - run: node adapters/antigravity/test/smoke.mjs --mongo
+
+  candidate:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: node --test adapters/antigravity/test/transcript.test.mjs adapters/antigravity/test/candidate.test.mjs
+      - run: python adapters/antigravity/package.py dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tdam-${{ runner.os }}-${{ github.sha }}
+          path: dist/tdam-*.zip

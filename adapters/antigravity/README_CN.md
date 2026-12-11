@@ -1,5 +1,39 @@
 # Antigravity 归档开发说明
 
+## 候选包 0.2.0
+
+需要 Node.js 24、已安装的 `agy`，以及启用原生协议的 Panel／Core。业务凭据通过环境变量 `TDAI_USER_KEY` 提供。解压候选包后，从插件目录执行以下命令。工作区路径用于选择安装位置与用户私有档案；省略 `--workspace` 则使用用户级安装。
+
+```sh
+node src/manage.mjs install --workspace .
+node src/manage.mjs setup --workspace . --panel https://panel.example.org --service INSTANCE --team TEAM --agent AGENT
+node src/manage.mjs doctor --workspace .
+node src/manage.mjs status --workspace .
+```
+
+在这组示例中，将 `.` 换成实际项目目录。安装目标应位于解压目录之外。setup 默认启用记忆召回和对话采集。使用 `--no-recall`、`--no-capture` 分别关闭，使用 `--skill` 启用 Skill 采集，包含已验证的文件读取调用参数和结果。重新运行 setup 可调整设置。凭据来自进程环境，档案只保存目标与开关。升级使用新包的 `node src/manage.mjs upgrade --workspace PROJECT`，卸载使用 `uninstall`，确认记录保存在用户状态目录中。
+
+新会话启动时，Hook 注入当前目标的画像、场景和资产目录；每轮首个模型调用取得相关 L1 和可见 Skill。注入有长度上限，读取失败时宿主继续运行。stdio 服务 `mem` 的只读工具如下。
+
+| 工具 | 参数与用途 |
+|---|---|
+| status | 查看固定绑定和协议能力 |
+| mem_find / chat_find | query 检索 L1 或原始对话，可传已配装的 chat_memory asset_id |
+| scene_read | path 读取场景文件，可传已配装的 chat_memory asset_id |
+| skill_find / skill_read | query 查目录，asset_id 读正文，附加 path 读附件 |
+| kb_list / kb_tools / kb_read | 列出知识资产、发现指定资产的实际工具、传入 asset_id / tool / params 执行只读操作 |
+
+历史导入使用和 Stop 相同的事件标识、解析器及服务端绑定。选中宿主原始 UUID；预演只读取日志，返回两个通道的数量。仓库中的 `agents/asset-import.ts --source antigravity --sessions UUID --extract both --dry-run` 提供同一入口。实际发送时使用 CLI 的 `--session UUID` 或显式 `--all`。Skill 可在 Chat Memory 完成后单独补发。
+
+```sh
+node src/manage.mjs import --workspace PROJECT --session UUID --extract both --dry-run
+node src/manage.mjs import --workspace PROJECT --session UUID --extract memory
+node src/manage.mjs sync --workspace PROJECT --session UUID --extract skill
+node src/manage.mjs flush --workspace PROJECT --session UUID
+```
+
+
+
 此分支提供 Windows `agy 1.5.25` 的首条归档链路。CLI 的工作区 Hook 调用 Panel，Panel 使用调用者身份访问 MemoryCore。解析器支持 CLI 实测的用户输入和桌面端实测的助手文本回复。
 
 ## 本次采样

@@ -1197,6 +1197,7 @@ export async function uploadSession(client: PanelClient, ctx: WriteCtx, input: S
 // ── CLI 解析与主流程 ──
 interface CliOpts {
   command: 'import';
+  dryRun?: boolean;
   agentId?: string;
   teamId?: string;
   teamName?: string;
@@ -1239,6 +1240,7 @@ function parseCli(argv: string[]): CliOpts {
       yes: { type: 'boolean' },
       extract: { type: 'string', default: 'both' },
       source: { type: 'string', default: 'auto' },
+      'dry-run': { type:'boolean' },
     },
   });
   const command: CliOpts['command'] = 'import';
@@ -1247,6 +1249,7 @@ function parseCli(argv: string[]): CliOpts {
   const yes = values.y === true || values.yes === true;
   return {
     command,
+    dryRun:values['dry-run'],
     agentId: values['agent-id'],
     teamId: values['team-id'],
     teamName: values['team-name'],
@@ -1351,10 +1354,23 @@ async function selectItems<T>(
 
 async function main(): Promise<void> {
   const opts = parseCli(process.argv.slice(2));
-  KIND = resolveSource(opts.source, opts.workspace);
   if (opts.envFile) loadEnvFile(opts.envFile);
   if (opts.userKey) process.env.TDAI_USER_KEY = opts.userKey;
-
+  if (opts.source === 'antigravity') {
+    if (!opts.sessions && !opts.yes && !opts.dryRun) throw new Error('Select --sessions UUID or confirm all sessions with --yes');
+    if (opts.target !== 'agent') throw new Error('Antigravity requires a fixed Agent binding');
+    if (opts.agentId) process.env.TDAI_AGENT_ID = opts.agentId;
+    if (opts.teamId) process.env.TDAI_TEAM_ID = opts.teamId;
+    if (!process.env.TDAI_PANEL_URL) process.env.TDAI_PANEL_URL = process.env.PANEL_URL || '';
+    const { manage } = await import('../adapters/antigravity/src/manage.mjs');
+    const args = ['import', '--extract', opts.extract, ...(opts.sessions ? ['--session', opts.sessions] : ['--all'])];
+    if (opts.workspace) args.push('--workspace', opts.workspace);
+    if (opts.dryRun) args.push('--dry-run');
+    console.log(JSON.stringify(await manage(args)));
+    return;
+  }
+  if (opts.dryRun) throw new Error('--dry-run currently supports --source antigravity');
+  KIND = resolveSource(opts.source, opts.workspace);
   const cfg = await loadConfigFromEnv(opts.interactive);
   const client = new PanelClient(cfg);
   // 单文件专属源：直接锁定为自身 KIND
