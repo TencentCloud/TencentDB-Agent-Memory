@@ -145,7 +145,7 @@ extraction. Set these in the Hermes process environment:
 ```bash
 export MEMORY_TENCENTDB_LLM_API_KEY="sk-..."
 export MEMORY_TENCENTDB_LLM_BASE_URL="https://api.openai.com/v1"   # optional
-export MEMORY_TENCENTDB_LLM_MODEL="gpt-4o"                         # optional
+export MEMORY_TENCENTDB_LLM_MODEL="gpt-6-luna"                     # optional
 ```
 
 ### 3. Start the Gateway
@@ -235,7 +235,7 @@ eliminates a silent no-op.
 |-----------------------------------|------------------------------|-------------------------------------|
 | `MEMORY_TENCENTDB_LLM_API_KEY`    | —                            | LLM API key (required for L1/L2/L3) |
 | `MEMORY_TENCENTDB_LLM_BASE_URL`   | `https://api.openai.com/v1`  | OpenAI-compatible API base URL      |
-| `MEMORY_TENCENTDB_LLM_MODEL`      | `gpt-4o`                     | Model name                          |
+| `MEMORY_TENCENTDB_LLM_MODEL`      | `gpt-6-luna`                 | Model name                          |
 
 > ⚠️ Only `MEMORY_TENCENTDB_*` env vars are honored by this provider for the
 > Gateway location and LLM credentials. Data-directory resolution is

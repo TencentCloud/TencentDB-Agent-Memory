@@ -164,7 +164,7 @@
           "enabled": { "type": "boolean", "default": false, "description": "是否启用独立 LLM 模式。关闭时使用 OpenClaw 宿主模型。" },
           "baseUrl": { "type": "string", "default": "https://api.openai.com/v1", "description": "OpenAI-compatible API 地址" },
           "apiKey": { "type": "string", "description": "API Key" },
-          "model": { "type": "string", "default": "gpt-4o", "description": "模型名称（如 gpt-4o, deepseek-v3, claude-sonnet-4-6）" },
+          "model": { "type": "string", "default": "gpt-6-luna", "description": "模型名称（如 gpt-6-luna, deepseek-v3, claude-sonnet-4-6）" },
           "maxTokens": { "type": "number", "default": 4096, "description": "最大输出 token 数" },
           "timeoutMs": { "type": "number", "default": 120000, "description": "请求超时（毫秒）" },
           "stream": { "type": "boolean", "default": false, "description": "是否用流式请求(streamText)调用上游。默认 false(非流式)。个别只接受流式请求的 OpenAI 兼容上游需置 true。⚠️ 仅在启用独立 LLM(llm.enabled=true)时生效；未启用时走 OpenClaw host runner，此开关被忽略。" }

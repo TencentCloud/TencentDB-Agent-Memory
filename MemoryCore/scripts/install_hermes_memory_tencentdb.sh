@@ -276,7 +276,7 @@ export MEMORY_TENCENTDB_GATEWAY_PORT="8420"
 # LLM 配置（按需修改）
 # export MEMORY_TENCENTDB_LLM_API_KEY="sk-..."
 # export MEMORY_TENCENTDB_LLM_BASE_URL="https://api.openai.com/v1"
-# export MEMORY_TENCENTDB_LLM_MODEL="gpt-4o"
+# export MEMORY_TENCENTDB_LLM_MODEL="gpt-6-luna"
 ENVEOF
 
 echo "[memory-tencentdb] Environment variables written to $ENVFILE"
@@ -361,7 +361,7 @@ echo ""
 echo "  NOTE: Before using the memory plugin, configure LLM credentials in ~/.hermes/.env:"
 echo "    MEMORY_TENCENTDB_LLM_API_KEY=your-api-key"
 echo "    MEMORY_TENCENTDB_LLM_BASE_URL=https://api.openai.com/v1"
-echo "    MEMORY_TENCENTDB_LLM_MODEL=gpt-4o"
+echo "    MEMORY_TENCENTDB_LLM_MODEL=gpt-6-luna"
 echo ""
 echo "  (For systemd-managed hermes-gateway, ~/.hermes/.env is the authoritative config."
 echo "   /etc/profile.d/ is only used for interactive SSH sessions.)"
