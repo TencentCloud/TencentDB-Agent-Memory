@@ -15,6 +15,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
+import { nativeCapture } from "./antigravity.js";
 import type http from "node:http";
 import { classifyError } from "./error-handler.js";
 import type { IMemoryStore, L0Record, ProfileSyncRecord } from "../core/store/types.js";
@@ -151,6 +152,12 @@ function collectV3Missing(
 
 /** /v3 强 isolation 覆盖的 L0–L3 子路径（去掉前缀后的 path）。 */
 const V3_ALLOWED_SUBPATHS = new Set<string>([
+  "/native/antigravity/binding/resolve",
+  "/native/antigravity/capture/append",
+  "/native/antigravity/capture/status",
+  "/native/antigravity/context",
+  "/native/antigravity/assets/query",
+  "/native/antigravity/skill/flush",
   "/conversation/add",
   "/conversation/query",
   "/conversation/search",
@@ -220,6 +227,9 @@ async function recordAudit(
 // ============================
 
 export interface V2RouterDeps {
+  nativeUserKey?: string;
+  appendNativeSkill?: V2RouterDeps["flushNativeSkill"];
+  flushNativeSkill?: (body: unknown, auth: V2AuthContext, requestId: string) => Promise<ApiResponseEnvelope>;
   /** Get the default IMemoryStore (standalone fallback). */
   getStore: () => IMemoryStore | undefined;
   /** Get the default EmbeddingService (standalone fallback). */
@@ -432,6 +442,12 @@ const DATAPLANE_HANDLERS: Record<string, RouteHandler> = {
 };
 
 const routeTable: Record<string, RouteHandler> = {
+  "/v3/native/antigravity/binding/resolve": nativeHandler("bind"),
+  "/v3/native/antigravity/capture/append": nativeHandler("append"),
+  "/v3/native/antigravity/capture/status": nativeHandler("status"),
+  "/v3/native/antigravity/skill/flush": nativeHandler("flush"),
+  "/v3/native/antigravity/assets/query": nativeHandler("assets"),
+  "/v3/native/antigravity/context": nativeHandler("context"),
   // L0–L3 数据面：历史读写接口保留 /v2 与 /v3 双入口；count 仅按 sdk-v3.yaml 暴露 /v3。
   ...Object.fromEntries(
     Object.entries(DATAPLANE_HANDLERS).flatMap(([sub, h]) => {
@@ -623,6 +639,7 @@ export async function handleV2Route(
         ? { enforce: true, legacyCompatMode: false, legacyPlaceholder: resolvedDeps.isolationConfig?.legacyPlaceholder ?? "" }
         : resolvedDeps.isolationConfig,
       requestIsolation: isoResolved.ctx,
+      nativeUserKey: typeof headers["x-tdai-user-key"] === "string" ? headers["x-tdai-user-key"] : undefined,
       // resolveIsolation always returns { ok: true } — missing fields are filled with defaults.
       // requestIsolationMissing is only set when the caller explicitly needs to reject incomplete
       // isolation (e.g. /v3 strict mode), which is handled separately above via collectV3Missing.
@@ -660,6 +677,90 @@ export async function handleV2Route(
 // ============================
 // L0 Conversation Handlers
 // ============================
+
+function nativeHandler(operation: "bind" | "append" | "status" | "context" | "assets" | "flush"): RouteHandler {
+  return async (body, auth, requestId, deps) => {
+    const metadata = await deps.getMetadataService?.(auth.serviceId);
+    if (!metadata) return errorEnvelope(503, "Metadata unavailable", requestId);
+    const input = (body ?? {}) as Record<string, unknown>;
+    const outcome = await nativeCapture(operation === "context" || operation === "assets" || operation === "flush" ? "check" : operation,
+      body, deps.nativeUserKey ?? "", auth.serviceId, requestId, metadata, async (event) => {
+      if (input.channel === "skill") {
+        const id = [input.session_id, event.step, event.fragment].join(":");
+        const messages = event.role === "tool_pair" ? [
+          { role: "tool_call", tool_name: event.tool_name, tool_call_id: id, content: event.content },
+          { role: "tool_result", tool_name: event.tool_name, tool_call_id: id, content: event.result },
+        ] : [{ role: event.role, content: event.content }];
+        const saved = await deps.appendNativeSkill?.({ ...input, space_id: auth.serviceId, messages }, auth, requestId);
+        if (saved?.code !== 0 || !saved.data) throw new Error("Skill append unconfirmed");
+        return saved.data as Record<string, unknown>;
+      }
+      const result = await handleConversationAdd({
+        ...(body as Record<string, unknown>), messages: [{ role: event.role, content: event.content }],
+      }, auth, requestId, deps);
+      const data = result.data as { accepted_ids?: string[] } | undefined;
+      if (result.code !== 0 || data?.accepted_ids?.length !== 1) throw new Error("Native L0 write unconfirmed");
+      return data.accepted_ids[0];
+    });
+    if (outcome.code !== 0) return outcome;
+    if (operation === "flush") {
+      if (!deps.flushNativeSkill) return errorEnvelope(503, "SKILL_UNAVAILABLE", requestId);
+      if (input.reason !== undefined && (typeof input.reason !== "string" || input.reason.length > 2000)) {
+        return errorEnvelope(400, "INVALID_FLUSH_REASON", requestId);
+      }
+      const result = await deps.flushNativeSkill({
+        space_id: auth.serviceId, user_id: input.user_id, team_id: input.team_id,
+        agent_id: input.agent_id, session_id: input.session_id, task_id: input.task_id, reason: input.reason,
+      }, auth, requestId);
+      if (result.code === 0) return result;
+      return errorEnvelope(result.code === 50301 ? 503 : 502, "SKILL_ARCHIVE_FAILED", requestId);
+    }
+    if (operation === "assets") {
+      const { operation: action, limit = 20, offset = 0 } = input;
+      if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 100 ||
+          typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) {
+        return errorEnvelope(400, "INVALID_PAGINATION", requestId);
+      }
+      let source = deps;
+      let asset;
+      if (input.asset_id !== undefined) {
+        asset = typeof input.asset_id === "string" && await metadata.getVisibleFixedAsset(input.agent_id as string, input.asset_id);
+        if (!asset) return errorEnvelope(403, "ASSET_NOT_BOUND", requestId);
+        if (action === "asset.inspect") return successEnvelope({ asset_id: asset.asset_id, asset_type: asset.asset_type }, requestId);
+        if (asset.asset_type !== "chat_memory") return errorEnvelope(400, "EXPECTED_CHAT_MEMORY", requestId);
+        const [target] = await metadata.resolveChatMemoryTargets([asset.asset_id]);
+        source = { ...deps, requestIsolation: { teamId: target.team_id, userId: asset.owner_user_id,
+          agentId: target.agent_id, sessionId: input.session_id as string } };
+      }
+      if (action === "memory.find") return handleAtomicSearch({ query: input.query, limit }, auth, requestId, source);
+      if (action === "chat.find") return handleConversationSearch({ query: input.query, limit }, auth, requestId, source);
+      if (action === "scene.read") {
+        if (typeof input.path !== "string" || !/^[\p{L}\p{N}_./-]+$/u.test(input.path) ||
+            input.path.split("/").some(part => !part || part === ".." || part === ".")) return errorEnvelope(400, "INVALID_PATH", requestId);
+        return handleScenarioRead({ path: input.path }, auth, requestId, source);
+      }
+      if (action === "conversation.query") {
+        return handleConversationQuery({ session_id: input.session_id, limit, offset }, auth, requestId, deps);
+      }
+      if (action !== "assets.list") return errorEnvelope(400, "UNSUPPORTED_ASSET_OPERATION", requestId);
+      const page = await metadata.listAgentFixedAssetsWithDetail({
+        agent_id: input.agent_id as string, apply_visibility_filter: true, touch_usage: false, limit, offset,
+      });
+      return successEnvelope({ items: page.items, total: page.total, limit, offset }, requestId);
+    }
+    if (operation !== "context") return outcome;
+    if (input.phase === "startup") {
+      const [profile, scenarios] = await Promise.all([
+        handleCoreRead({}, auth, requestId, deps), handleScenarioLs({}, auth, requestId, deps),
+      ]);
+      if (profile.code !== 0) return profile;
+      if (scenarios.code !== 0) return scenarios;
+      return successEnvelope({ profile: profile.data, scenarios: scenarios.data }, requestId);
+    }
+    if (input.phase !== undefined && input.phase !== "turn") return errorEnvelope(400, "INVALID_CONTEXT_PHASE", requestId);
+    return handleAtomicSearch({ query: (body as { query?: string }).query, limit: 4 }, auth, requestId, deps);
+  };
+}
 
 async function handleConversationAdd(body: unknown, auth: V2AuthContext, requestId: string, deps: V2RouterDeps): Promise<ApiResponseEnvelope> {
   const parsed = conversationAddRequestSchema.safeParse(body);

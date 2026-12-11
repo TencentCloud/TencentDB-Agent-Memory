@@ -104,6 +104,14 @@ export class HttpKnowledgeClient implements KnowledgeClientPort {
     }
   }
 
+  listReadTools(id: string): Promise<{tools: Array<{name: string}>}> {
+    return this.post('/v3/tools/list', { knowledge_id: id });
+  }
+
+  callReadTool(id: string, name: string, params: Record<string, unknown>): Promise<unknown> {
+    return this.post('/v3/tools/call', { knowledge_id: id, tool_name: name, params });
+  }
+
   /** POST 便捷封装（绝大多数 KS 接口是 POST + JSON body）。 */
   private async post<T>(path: string, body: unknown): Promise<T> {
     return this.request<T>('POST', path, { body });

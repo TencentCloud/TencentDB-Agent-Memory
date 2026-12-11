@@ -112,6 +112,21 @@ export class SqliteMetadataStore implements IMetadataStore {
     this.dbPath = dbPath;
   }
 
+  insertNativeState(key: string, value: string): boolean {
+    return this.db.prepare("INSERT INTO meta_native_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING")
+      .run(key, value).changes === 1;
+  }
+
+  readNativeState(key: string): string | null {
+    const row = this.db.prepare("SELECT value FROM meta_native_state WHERE key = ?").get(key);
+    return row ? String(row.value) : null;
+  }
+
+  replaceNativeState(key: string, expected: string, value: string): boolean {
+    return this.db.prepare("UPDATE meta_native_state SET value = ? WHERE key = ? AND value = ?")
+      .run(value, key, expected).changes === 1;
+  }
+
   init(): void {
     if (this.initialized) return;
     const { DatabaseSync: DbSync } = requireNodeSqlite();
@@ -121,6 +136,7 @@ export class SqliteMetadataStore implements IMetadataStore {
     this.db = new DbSync(this.dbPath);
     this.db.exec("PRAGMA busy_timeout = 5000");
     this.db.exec("PRAGMA foreign_keys = ON");
+    this.db.exec("CREATE TABLE IF NOT EXISTS meta_native_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
     this.createSchema();
     this.initialized = true;
   }

@@ -1,0 +1,29 @@
+name: Antigravity server contracts
+on:
+  pull_request:
+    branches: [feat/server_team]
+    paths:
+      - '.github/workflows/antigravity-server.yml'
+      - 'MemoryCore/**'
+      - 'MemoryPanel/src/**'
+      - 'MemoryKnowledge/src/store/wiki-service.ts'
+  push:
+    branches: [codex/antigravity-server]
+permissions:
+  contents: read
+jobs:
+  contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm install --prefix MemoryCore --legacy-peer-deps --ignore-scripts --registry=https://registry.npmjs.org --replace-registry-host=always
+      - run: npm ci --prefix MemoryPanel --registry=https://registry.npmjs.org --replace-registry-host=always
+      - run: npm run build --prefix MemoryPanel
+      - run: node --import tsx scripts/test-antigravity-state.ts --mongo
+        working-directory: MemoryCore
+      - run: node MemoryCore/scripts/test-antigravity-http.mjs
+      - run: node MemoryCore/scripts/test-antigravity-http.mjs --mongo

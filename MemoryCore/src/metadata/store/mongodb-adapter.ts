@@ -193,6 +193,27 @@ export class MongoMetadataStore implements IMetadataStore {
     return { items: docs as T[], total };
   }
 
+  async insertNativeState(key: string, value: string): Promise<boolean> {
+    try {
+      await this.col<{ _id: string; value: string }>("meta_native_state").insertOne({ _id: key, value });
+      return true;
+    } catch (error) {
+      if ((error as { code?: number }).code === 11000) return false;
+      throw error;
+    }
+  }
+
+  async readNativeState(key: string): Promise<string | null> {
+    const row = await this.col<{ _id: string; value: string }>("meta_native_state").findOne({ _id: key });
+    return row?.value ?? null;
+  }
+
+  async replaceNativeState(key: string, expected: string, value: string): Promise<boolean> {
+    const result = await this.col<{ _id: string; value: string }>("meta_native_state")
+      .updateOne({ _id: key, value: expected }, { $set: { value } });
+    return result.modifiedCount === 1;
+  }
+
   async init(): Promise<void> {
     // 25 个 ensureIndex 全部并行:createIndex 幂等,不同 collection/index 互不冲突,
     // 服务器侧原来就是各自 create,唯一开销是 RTT。串行 25 × ~70ms ≈ 1.8s,
