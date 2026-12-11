@@ -1113,9 +1113,9 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
     );
     if (!canRead) return respondControlError(c, 403, "ASSET_NOT_ACCESSIBLE");
 
-    // chat_memory 数据是 asset owner 写入（用其 user_id 隔离），caller 未必是 owner
-    // （借入场景）。用 asset.owner_user_id 作为数据面 user_id。
-    const ownerUserId = asset.owner_user_id;
+    // Existing clients use the asset owner. Only L0/L1 are personal layers.
+    const personal = layer === "L0" || layer === "L1";
+    const readUserId = personal && body?.view === "mine" ? meUserId : asset.owner_user_id;
 
     const cred = toKernelCredentials(ctx, { timeoutMs: 15_000 });
 
@@ -1123,7 +1123,7 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
     const idFields = {
       team_id: parsed.teamId,
       agent_id: parsed.agentId,
-      user_id: ownerUserId,
+      user_id: readUserId,
       session_id: "default",
     };
 
@@ -1730,7 +1730,7 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
     const idFields = {
       team_id: parsed.teamId,
       agent_id: parsed.agentId,
-      user_id: asset.owner_user_id,
+      user_id: body?.view === "mine" ? meUserId : asset.owner_user_id,
       session_id: "default",
     };
     const cred = toKernelCredentials(ctx, { timeoutMs: 30_000 });

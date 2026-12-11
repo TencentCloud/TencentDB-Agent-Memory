@@ -37,6 +37,8 @@ export default function ChatMemoryPanel(
     activeTeam,
     activeTeamId,
     currentUserId,
+    memoryView,
+    changeMemoryView,
     ownedTeamAgents,
     scopeTabLabels,
     // state
@@ -177,7 +179,7 @@ export default function ChatMemoryPanel(
                 const isOwner = b.uploaded_by_user_id === currentUserId;
                 const canToggleScope = scopeTab === 'fixed' && isOwner && !!b.scope;
                 const canUnbind = scopeTab === 'fixed' && !isSelfChatMemory(b);
-                const l0Count = b.layer_counts?.L0_messages ?? 0;
+                const l0Count = b.layerCounts.L0 ?? 0;
                 return (
                   <div className="_memory-card">
                     {/* 第 1 行：标题（左） + 蓝色计数徽章（右） */}
@@ -190,7 +192,7 @@ export default function ChatMemoryPanel(
                           </span>
                         )}
                       </span>
-                      {l0Count > 0 && <span className="_memory-card-count">{l0Count}</span>}
+                      {l0Count > 0 && <span className="_memory-card-count" title={t('memory.detail.allTimeL0')}>{l0Count}</span>}
                     </div>
 
                     {/* 第 2 行：资产真实 id，等宽灰色 */}
@@ -251,6 +253,10 @@ export default function ChatMemoryPanel(
               <div className="_memory-detail-empty-card">{t('memory.detail.empty')}</div>
             ) : (
               <BlockDetail
+                key={JSON.stringify([currentUserId, selected.id, memoryView])}
+                memoryView={memoryView}
+                onViewChange={selected.uploaded_by_user_id && selected.uploaded_by_user_id !== currentUserId
+                  ? changeMemoryView : undefined}
                 block={selected}
                 layer={layer}
                 onLayerChange={setLayer}

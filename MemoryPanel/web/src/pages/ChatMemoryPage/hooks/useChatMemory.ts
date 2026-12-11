@@ -37,6 +37,8 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
   const [blocksLoading, setBlocksLoading] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [layer, setLayer] = useState<MemoryLayer>('L1');
+  const viewGeneration = useRef(0);
+  const [memoryView, setMemoryView] = useState<'mine' | 'owner'>('mine');
   const [layerPages, setLayerPages] = useState<
     Record<string, Partial<Record<MemoryLayer, number>>>
   >({});
@@ -127,10 +129,8 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
         layer_counts: b.layer_counts,
         bound_agent_count: b.bound_agent_count,
         layers: { L0: [], L1: [], L2: [], L3: [] },
-        // 初始只填后端返回的**真实**计数（>0）；为 0 / 未落地的层留 undefined＝「未知」。
-        // 未知层的徽章显示占位，用户切到该 layer tab 时才按需请求真实计数，
-        // 避免选中一个块就顺带把其余 3 层各 ping 一次（纯预请求用户还没看的东西）。
-        layerCounts: buildInitialLayerCounts(b.layer_counts),
+        // Asset totals do not identify the viewer. Fetch personal counts by view.
+        layerCounts: { ...buildInitialLayerCounts(b.layer_counts), L0: undefined, L1: undefined },
       }));
       setBlocks(mapped);
     } catch (e: unknown) {
@@ -192,9 +192,9 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
   // 仅手动刷新（nonce 变化）时才忽略 layerCounts 缓存强制重拉四层计数。
   const layerCountNonceRef = useRef(refreshNonce);
   useEffect(() => {
+    const seq = ++layerCountSeqRef.current;
     if (!selected?.id) return;
     const blockId = selected.id;
-    const seq = ++layerCountSeqRef.current;
     const forceRefresh = layerCountNonceRef.current !== refreshNonce;
     layerCountNonceRef.current = refreshNonce;
 
@@ -204,7 +204,7 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
       if (!forceRefresh && selected.layerCounts[l] !== undefined) return;
 
       chatMemoryApi
-        .layer(blockId, l, 1, 0)
+        .layer(blockId, l, 1, 0, { view: memoryView })
         .then((res) => {
           if (seq !== layerCountSeqRef.current) return; // 已被后续选中取代
           setBlocks((prev) =>
@@ -217,7 +217,7 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
           // 单层计数失败不阻断其他层，静默忽略
         });
     });
-  }, [selected?.id, refreshNonce]);
+  }, [selected?.id, refreshNonce, memoryView]);
 
   // 切换记忆块时，时间筛选器重置为默认「前一天 ~ 当前」（业务确认：每次打开都重置）
   useEffect(() => {
@@ -236,6 +236,7 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
       return;
     }
     let cancelled = false;
+    const generation = viewGeneration.current;
     setLayerLoading(true);
     // 时间筛选仅对 L0 / L1 生效；L2 / L3 是聚合产物，不传时间参数
     const useTimeFilter = layer === 'L0' || layer === 'L1';
@@ -247,13 +248,10 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
         layer,
         pageSize,
         layerPage * pageSize,
-        undefined,
-        undefined,
-        timeStart,
-        timeEnd,
+        { timeStart, timeEnd, view: memoryView },
       )
       .then((res) => {
-        if (cancelled) return;
+        if (cancelled || generation !== viewGeneration.current) return;
         setRangeTooLarge(false);
         // 带时间筛选时 res.total 是「当前时间窗口内」的数量，单独保存供分页用
         // （layerCounts 仍是全量总数，不能动）。L2/L3 无时间维度，窗口总数 = 全量。
@@ -289,7 +287,7 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
         );
       })
       .catch((e: unknown) => {
-        if (cancelled) return;
+        if (cancelled || generation !== viewGeneration.current) return;
         // 范围过大：不弹错误提示，交由 BlockDetail 渲染「记忆条数过多」引导
         if (isRangeTooLargeError(e)) {
           setRangeTooLarge(true);
@@ -298,12 +296,12 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
         tea.notify.error(e instanceof Error ? e.message : t('memory.notify.layerFailed'));
       })
       .finally(() => {
-        if (!cancelled) setLayerLoading(false);
+        if (!cancelled && generation === viewGeneration.current) setLayerLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [selected?.id, layer, layerPage, pageSize, timeRange.start, timeRange.end, refreshNonce, t]);
+  }, [selected?.id, layer, layerPage, pageSize, timeRange.start, timeRange.end, refreshNonce, memoryView, t]);
 
   const handleLayerPageChange = useCallback(
     (nextPage: number) => {
@@ -322,7 +320,26 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
   // 原因：VDB 对大 offset 的 scan+skip 成本高，用时间戳过滤可将查询从 O(offset+limit)
   // 降为 O(limit)。数组保持后端的新→旧顺序，渲染层再反转为旧→新，追加项出现在顶部。
   const [l0MoreLoading, setL0MoreLoading] = useState(false);
+  function changeMemoryView(next: 'mine' | 'owner') {
+    if (next === memoryView) return;
+    viewGeneration.current++;
+    l0AutoExpandCountRef.current = 0;
+    layerCountSeqRef.current++;
+    setMemoryView(next);
+    setL0MoreLoading(false);
+    setRangeTooLarge(false);
+    setWindowTotals({});
+    setLayerPages({});
+    setBlocks((prev) => prev.map((block) => ({
+      ...block,
+      layers: { ...block.layers, L0: [], L1: [] },
+      layerCounts: { ...block.layerCounts, L0: undefined, L1: undefined },
+      l0Ended: false,
+    })));
+  }
+
   const handleL0LoadMore = useCallback(async () => {
+    const generation = viewGeneration.current;
     if (!selected?.id || layer !== 'L0' || l0MoreLoading) return;
     const items = selected.layers.L0;
     const total = selected.layerCounts.L0 ?? items.length;
@@ -342,10 +359,9 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
         'L0',
         pageSize,
         0,
-        undefined,
-        beforeTs,
-        timeStart,
+        { beforeTs, timeStart, view: memoryView },
       );
+      if (generation !== viewGeneration.current) return;
       const noMore = res.items.length === 0;
       setBlocks((prev) =>
         prev.map((b) => {
@@ -375,11 +391,12 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
         return;
       }
     } catch (e: unknown) {
+      if (generation !== viewGeneration.current) return;
       tea.notify.error((e instanceof Error ? e.message : String(e)) || t('memory.notify.layerFailed'));
     } finally {
-      setL0MoreLoading(false);
+      if (generation === viewGeneration.current) setL0MoreLoading(false);
     }
-  }, [selected, layer, l0MoreLoading, pageSize, timeRange.start, t]);
+  }, [selected, layer, l0MoreLoading, pageSize, timeRange.start, memoryView, t]);
 
   const handleLayerItemLoad = useCallback(
     async (itemId: string) => {
@@ -405,7 +422,7 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
       }
       setLayerItemLoadingId(itemId);
       try {
-        const res = await chatMemoryApi.layer(selected.id, 'L2', 1, 0, itemId);
+        const res = await chatMemoryApi.layer(selected.id, 'L2', 1, 0, { path: itemId });
         const loaded = res.items[0] ? mapLayerItem(res.items[0]) : null;
         if (!loaded) return;
         setBlocks((prev) =>
@@ -464,10 +481,10 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
   const searchLayer = useCallback(
     async (targetLayer: 'L0' | 'L1', query: string): Promise<ChatMemorySearchHit[]> => {
       if (!selected?.id) return [];
-      const res = await chatMemoryApi.searchLayer(selected.id, targetLayer, query, 30);
+      const res = await chatMemoryApi.searchLayer(selected.id, targetLayer, query, 30, undefined, memoryView);
       return res.items ?? [];
     },
-    [selected?.id],
+    [selected?.id, memoryView],
   );
 
   // ── 过滤与辅助 ──
@@ -608,6 +625,8 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
     activeTeam,
     activeTeamId,
     currentUserId,
+    memoryView,
+    changeMemoryView,
     ownedTeamAgents,
     teamAgents,
     scopeTabLabels,
