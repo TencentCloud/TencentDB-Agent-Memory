@@ -226,7 +226,7 @@ function buildSceneSystemPrompt(maxScenes: number, maxSceneBytes: number): strin
 -----META-START-----
 created: {{EXISTING_CREATED_TIME_OR_CURRENT_TIME}}
 updated: {{CURRENT_TIME}}
-summary: [30-40 words concise summary for indexing]
+summary: [30-40 words concise summary for indexing, max 200 Unicode code points]
 heat: [Integer]
 -----META-END-----
 
@@ -503,7 +503,7 @@ function buildWorkSceneSystemPrompt(maxScenes: number, maxSceneBytes: number): s
 -----META-START-----
 created: {{EXISTING_CREATED_TIME_OR_CURRENT_TIME}}
 updated: {{CURRENT_TIME}}
-summary: [30-40 words concise summary for indexing, focusing on reusable method or working logic]
+summary: [30-40 words concise summary for indexing, focusing on reusable method or working logic, max 200 Unicode code points]
 heat: [Integer]
 -----META-END-----
 

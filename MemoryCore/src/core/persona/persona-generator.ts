@@ -20,6 +20,7 @@ import { StoragePaths } from "../storage/types.js";
 import type { ResolvedMemoryPrompt } from "../memory-prompt/types.js";
 import { composeMemorySystemPrompt, resolveTemplateContext } from "../memory-prompt/composer.js";
 import { checkTemplateOutput, l3TemplateMaxChars } from "../memory-prompt/template.js";
+import { capProfileText, codePointLength } from "../profile/profile-length.js";
 
 const TAG = "[memory-tdai] [persona]";
 
@@ -171,6 +172,11 @@ export class PersonaGenerator {
       ? StoragePaths.checkpoint
       : await (async () => { const path = await import("node:path"); return path.default.join(this.dataDir, ".metadata", "recall_checkpoint.json"); })();
 
+    const maxPersonaCodePoints = l3TemplateMaxChars(this.promptMode);
+    const promptExistingPersona = existingPersona
+      ? capProfileText(existingPersona, maxPersonaCodePoints)
+      : undefined;
+
     const { systemPrompt: baseSystemPrompt, userPrompt } = buildPersonaPrompt({
       mode,
       promptMode: this.promptMode,
@@ -179,7 +185,7 @@ export class PersonaGenerator {
       sceneCount: index.length,
       changedSceneCount: changedScenes.length,
       changedScenesContent,
-      existingPersona,
+      existingPersona: promptExistingPersona,
       triggerInfo: triggerReason,
       personaFilePath,
       checkpointPath,
@@ -268,12 +274,25 @@ export class PersonaGenerator {
       }
     }
 
-    // 10. Strip any navigation the LLM might have added + sanitize for safe injection
-    personaText = escapeXmlTags(stripSceneNavigation(personaText).trim());
+    // 10. Strip any navigation the LLM might have added + sanitize for safe injection,
+    //     then enforce the L3 code-point cap so XML entity expansion cannot push past budget.
+    const sanitizedPersona = escapeXmlTags(stripSceneNavigation(personaText).trim());
 
-    if (!personaText) {
+    if (!sanitizedPersona) {
       this.logger?.error(`【P1】${TAG} LLM wrote empty ${targetFile} — skipping`);
       return "failed";
+    }
+
+    // Record template format diagnostics against the raw pre-cap candidate so
+    // observability still sees when the model exceeded the prompt target.
+    this.reportTemplateViolations(sanitizedPersona);
+
+    personaText = capProfileText(sanitizedPersona, maxPersonaCodePoints);
+    if (personaText !== sanitizedPersona) {
+      this.logger?.warn(
+        `${TAG} Enforced L3 ${targetLabel} length cap ` +
+        `(${codePointLength(sanitizedPersona)} → ${codePointLength(personaText)} code points, max=${maxPersonaCodePoints})`,
+      );
     }
 
     const personaUnchanged =
@@ -292,15 +311,16 @@ export class PersonaGenerator {
 
     const elapsedMs = Date.now() - startMs;
     this.logger?.info(`${TAG} ${targetFile} written (${finalContent.length} chars) in ${elapsedMs}ms`);
-    this.reportTemplateViolations(personaText);
 
     // ── l3_persona_generation metric ──
+    const personaBodyCodePoints = codePointLength(personaText);
+    const prevPersonaBodyCodePoints = existingPersona ? codePointLength(existingPersona) : 0;
     if (this.instanceId && this.logger) {
       report("l3_persona_generation", {
         triggerReason: triggerReason ?? "unknown",
         mode: existingPersona ? "incremental" : "initial",
         newPersonaContent: personaText,
-        newPersonaLength: personaText.length,
+        newPersonaLength: personaBodyCodePoints,
         totalDurationMs: elapsedMs,
         success: true,
         error: null,
@@ -312,8 +332,8 @@ export class PersonaGenerator {
       reportL3LatencyMetrics({
         instanceId: this.instanceId ?? "",
         generationLatencyMs: elapsedMs,
-        personaLengthBefore: existingPersona ? existingPersona.length : 0,
-        personaLengthAfter: finalContent.length,
+        personaLengthBefore: prevPersonaBodyCodePoints,
+        personaLengthAfter: personaBodyCodePoints,
         personaTextBefore: existingPersona ?? "",
         personaTextAfter: personaText,
         hasError: false,
