@@ -123,6 +123,7 @@ export async function listSceneFiles(
         }
       }
 
+      const markers = new Set<string>();
       let marker: string | undefined;
       while (true) {
         const res = await backend.listObjects(StoragePaths.sceneBlocksDir, {
@@ -131,9 +132,9 @@ export async function listSceneFiles(
           ...(marker ? { marker } : {}),
         });
         collect(res.entries);
-        if (!res.nextMarker || res.nextMarker === marker || res.entries.length === 0) {
-          break;
-        }
+        if (!res.nextMarker) break;
+        if (markers.has(res.nextMarker)) throw new Error("Scene listing returned a repeated marker");
+        markers.add(res.nextMarker);
         marker = res.nextMarker;
       }
       return out;
@@ -214,7 +215,7 @@ export async function syncSceneIndex(dataDir: string, storage?: StorageAdapter):
   // P2-D2: rowfs 模式索引实时派生，不落盘（scene_index.json 退役）。
   const derivable = asSceneIndexDerivable(storage);
   if (derivable) return derivable.deriveSceneIndex();
-  const files = await listSceneFiles(dataDir, storage);
+  const files = await listSceneFiles(dataDir, storage, { throwOnError: true });
 
   const entries: SceneIndexEntry[] = [];
   for (const file of files) {
