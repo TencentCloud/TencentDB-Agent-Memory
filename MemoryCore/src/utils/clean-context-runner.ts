@@ -1,21 +1,22 @@
 /**
  * CleanContextRunner: executes LLM calls in a fully isolated context
- * using runEmbeddedPiAgent (same mechanism as the llm-task extension).
+ * using the host's embedded agent runtime.
  *
  * Guarantees:
- * 1. Blank conversation history (temporary session file)
+ * 1. Blank conversation history (fresh session key or legacy temporary file)
  * 2. Independent system prompt (only the task prompt)
  * 3. No tool calls when enableTools=false (disableTools:true — no tool definitions sent to API)
  * 4. No contamination from the main agent's context
  */
 
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import fsSync from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import type { OpenClawPluginApi } from "openclaw/plugin-sdk/core";
 import { getEnv } from "./env.js";
+import { compareVersionXYZ, parseVersionXYZ } from "./ensure-hook-policy.js";
 import { report } from "../core/report/reporter.js";
 import type { Logger } from "../core/types.js";
 
@@ -52,44 +53,84 @@ const TAG = "[memory-tdai] [runner]";
 
 type RunnerLogger = Logger;
 
-// Dynamic import type — runEmbeddedPiAgent is an internal API
-// Prefer the public plugin runtime signature so host-injected runtimes stay assignable.
-type RunEmbeddedPiAgentFn = OpenClawPluginApi["runtime"]["agent"]["runEmbeddedPiAgent"];
-
-export interface EmbeddedAgentRuntimeLike {
-  runEmbeddedPiAgent?: RunEmbeddedPiAgentFn;
+// Only the part of the host protocol we use. Neither method name is present
+// in every supported SDK, and the session target changed separately.
+interface EmbeddedAgentParams {
+  sessionId: string;
+  sessionFile?: string;
+  sessionKey?: string;
+  agentId?: string;
+  runId: string;
+  workspaceDir: string;
+  config?: unknown;
+  prompt: string;
+  timeoutMs: number;
+  provider?: string;
+  model?: string;
+  disableTools?: boolean;
+  extraSystemPrompt?: string;
+  streamParams?: { maxTokens?: number };
 }
 
+interface EmbeddedAgentResult {
+  payloads?: Array<{ text?: string; isError?: boolean }>;
+}
+
+export interface EmbeddedAgentRuntimeLike {
+  runEmbeddedAgent?(params: EmbeddedAgentParams): Promise<EmbeddedAgentResult>;
+  runEmbeddedPiAgent?(params: EmbeddedAgentParams): Promise<EmbeddedAgentResult>;
+}
+
+type RunEmbeddedPiAgentFn = NonNullable<EmbeddedAgentRuntimeLike["runEmbeddedAgent"]>;
+
 let _preferredAgentRuntime: EmbeddedAgentRuntimeLike | undefined;
+let _preferredHostVersion: string | undefined;
 
 export function setPreferredEmbeddedAgentRuntime(
   agentRuntime: EmbeddedAgentRuntimeLike | undefined,
+  hostVersion?: string,
 ): void {
   _preferredAgentRuntime = agentRuntime;
+  _preferredHostVersion = agentRuntime ? hostVersion : undefined;
 }
+
+interface EmbeddedRunner {
+  runtime: EmbeddedAgentRuntimeLike;
+  name: keyof EmbeddedAgentRuntimeLike;
+  run: RunEmbeddedPiAgentFn;
+  hostVersion?: string;
+}
+
+type ReadRunner = (runtime: EmbeddedAgentRuntimeLike) => EmbeddedRunner | undefined;
 
 function resolveInjectedRunEmbeddedPiAgent(
   agentRuntime?: EmbeddedAgentRuntimeLike,
-): RunEmbeddedPiAgentFn | undefined {
-  const candidate =
-    agentRuntime?.runEmbeddedPiAgent ?? _preferredAgentRuntime?.runEmbeddedPiAgent;
-  return typeof candidate === "function" ? candidate : undefined;
+  read: ReadRunner = readLegacyRunner,
+): EmbeddedRunner | undefined {
+  const registered = _preferredAgentRuntime;
+  const registeredVersion = _preferredHostVersion;
+  const explicit = agentRuntime && read(agentRuntime);
+  if (explicit) {
+    if (typeof explicit.run !== "function") return undefined;
+    return { ...explicit, hostVersion: agentRuntime === registered ? registeredVersion : undefined };
+  }
+  const preferred = registered && registered !== agentRuntime && read(registered);
+  return preferred && typeof preferred.run === "function" ? { ...preferred, hostVersion: registeredVersion } : undefined;
 }
 
-async function resolveRunEmbeddedPiAgent(
+async function resolveRunner(
   agentRuntime: EmbeddedAgentRuntimeLike | undefined,
   logger?: RunnerLogger,
-): Promise<RunEmbeddedPiAgentFn> {
-  const injected = resolveInjectedRunEmbeddedPiAgent(agentRuntime);
+  read: ReadRunner = readLegacyRunner,
+): Promise<EmbeddedRunner> {
+  const injected = resolveInjectedRunEmbeddedPiAgent(agentRuntime, read);
   if (injected) {
-    logger?.debug?.(
-      `${TAG} resolveRunEmbeddedPiAgent: using injected runtime.agent.runEmbeddedPiAgent`,
-    );
-    logger?.debug?.(`${TAG} [l1-debug] RESOLVE source=injected`);
+    const source = injected.runtime === agentRuntime ? "injected" : "preferred";
+    logger?.debug?.(`${TAG} [l1-debug] RESOLVE source=${source}:${injected.name}`);
     return injected;
   }
   logger?.debug?.(`${TAG} [l1-debug] RESOLVE source=dist-fallback`);
-  return loadRunEmbeddedPiAgent(logger);
+  return loadRunEmbeddedPiAgent(logger, read);
 }
 
 // ── Core import (mirrors voice-call/core-bridge.ts — dist/ only, no jiti) ──
@@ -130,9 +171,9 @@ function resolveOpenClawRoot(): string {
   throw new Error("Unable to resolve OpenClaw root. Set OPENCLAW_ROOT or run `pnpm build`.");
 }
 
-let _loadPromise: Promise<RunEmbeddedPiAgentFn> | null = null;
+let _loadPromise: Promise<EmbeddedRunner> | null = null;
 
-function loadRunEmbeddedPiAgent(logger?: RunnerLogger): Promise<RunEmbeddedPiAgentFn> {
+function loadRunEmbeddedPiAgent(logger?: RunnerLogger, read: ReadRunner = readLegacyRunner): Promise<EmbeddedRunner> {
   if (_loadPromise) return _loadPromise;
 
   _loadPromise = (async () => {
@@ -142,11 +183,12 @@ function loadRunEmbeddedPiAgent(logger?: RunnerLogger): Promise<RunEmbeddedPiAge
       throw new Error(`Missing core module at ${distPath}. Run \`pnpm build\` or install the official package.`);
     }
     const mod = await import(pathToFileURL(distPath).href);
-    if (typeof mod.runEmbeddedPiAgent !== "function") {
-      throw new Error("runEmbeddedPiAgent not exported from dist/extensionAPI.js");
+    const runner = read(mod);
+    if (!runner || typeof runner.run !== "function") {
+      throw new Error("Embedded agent runner not exported from dist/extensionAPI.js");
     }
-    logger?.info(`${TAG} loadRunEmbeddedPiAgent: dist/ import OK (${Date.now() - t0}ms)`);
-    return mod.runEmbeddedPiAgent as RunEmbeddedPiAgentFn;
+    logger?.info(`${TAG} loadRunEmbeddedPiAgent: dist/ import OK (${runner.name}, ${Date.now() - t0}ms)`);
+    return runner;
   })();
 
   _loadPromise.catch(() => { _loadPromise = null; });
@@ -162,16 +204,21 @@ export function prewarmEmbeddedAgent(
   logger?: RunnerLogger,
   agentRuntime?: EmbeddedAgentRuntimeLike,
 ): void {
-  if (resolveInjectedRunEmbeddedPiAgent(agentRuntime)) {
-    logger?.debug?.(
-      `${TAG} prewarmEmbeddedAgent: runtime capability already available, skipping legacy preload`,
-    );
-    return;
-  }
-
-  loadRunEmbeddedPiAgent(logger).catch((err) => {
+  const warn = (err: unknown) => {
     logger?.warn(`${TAG} prewarmEmbeddedAgent: failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
-  });
+  };
+  try {
+    if (resolveInjectedRunEmbeddedPiAgent(agentRuntime, pickRunner)) {
+      logger?.debug?.(
+        `${TAG} prewarmEmbeddedAgent: runtime capability already available, skipping legacy preload`,
+      );
+      return;
+    }
+    loadRunEmbeddedPiAgent(logger, pickRunner).catch(warn);
+  } catch (err) {
+    // Lazy runtime properties can fail synchronously during host startup.
+    warn(err);
+  }
 }
 
 function collectText(payloads: Array<{ text?: string; isError?: boolean }> | undefined): string {
@@ -179,6 +226,27 @@ function collectText(payloads: Array<{ text?: string; isError?: boolean }> | und
     .filter((p) => !p.isError && typeof p.text === "string")
     .map((p) => p.text ?? "");
   return texts.join("\n").trim();
+}
+
+function resolveHostVersion(hostVersion: string | undefined, logger?: RunnerLogger) {
+  let raw: unknown = hostVersion;
+  let version = parseVersionXYZ(raw);
+  if (!version) {
+    try {
+      const manifest = path.join(resolveOpenClawRoot(), "package.json");
+      const pkg = JSON.parse(fsSync.readFileSync(manifest, "utf8")) as { version?: unknown };
+      raw = pkg.version;
+      version = parseVersionXYZ(raw);
+    } catch (err) {
+      logger?.debug?.(`${TAG} version lookup failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return { raw, version };
+}
+
+function readLegacyRunner(runtime: EmbeddedAgentRuntimeLike): EmbeddedRunner | undefined {
+  const run = runtime.runEmbeddedPiAgent;
+  return run == null ? undefined : { run, runtime, name: "runEmbeddedPiAgent" };
 }
 
 // ── Model resolution utilities ──
@@ -279,10 +347,94 @@ export interface CleanContextRunnerOptions {
   modelRef?: string;
   /** Preferred runtime seam. When absent, falls back to the legacy dist bridge. */
   agentRuntime?: EmbeddedAgentRuntimeLike;
+  /** Host version when supplied directly by the embedding runtime. */
+  hostVersion?: string;
   /** Allow the LLM to use tools (read_file, write_to_file, etc). Default: false */
   enableTools?: boolean;
   /** Logger instance for detailed tracing */
   logger?: RunnerLogger;
+}
+
+// 2026.4.24 exposes both names but still requires sessionFile. From
+// 2026.6.11 a key is sufficient, and SQLite-only hosts reject file paths.
+function resolveSessionProtocol(runner: EmbeddedRunner, version: ReturnType<typeof parseVersionXYZ>, logger?: RunnerLogger) {
+  if (!version) {
+    // 4.24 exposes both names through lazy getters. Follow normal property
+    // shadowing, but treat a getter as a legacy hint without executing it.
+    let newOnly = runner.name === "runEmbeddedAgent";
+    for (let owner: object | null = runner.runtime; newOnly && owner; owner = Object.getPrototypeOf(owner)) {
+      const legacy = Object.getOwnPropertyDescriptor(owner, "runEmbeddedPiAgent");
+      if (!legacy) continue;
+      newOnly = !legacy.get && typeof legacy.value !== "function";
+      break;
+    }
+    logger?.warn(`${TAG} Unknown OpenClaw version, using ${newOnly ? "sessionKey" : "legacy sessionFile"} for ${runner.name}`);
+    return { keyed: newOnly, supportsFiles: !newOnly };
+  }
+  return {
+    keyed: compareVersionXYZ(version, [2026, 6, 11]) >= 0,
+    supportsFiles: compareVersionXYZ(version, [2026, 8, 1]) < 0,
+  };
+}
+
+/** Read only the ownership prefix. Never reuse a user's chat as a run target. */
+export function parseSessionAgentId(sessionKey: string): string | undefined {
+  const key = sessionKey.trim();
+  if (!/^agent:/i.test(key)) return undefined;
+  const owner = /^agent:([^:]+):[^:]/i.exec(key)?.[1].trim();
+  if (!owner) throw new Error("Malformed OpenClaw agent session key");
+  return owner.toLowerCase();
+}
+
+function resolveSessionAgentId(config: unknown, agentId: string | undefined, keyed: boolean): string {
+  const agents = (config as {
+    agents?: { entries?: Record<string, unknown>; list?: { id: string }[] };
+  } | undefined)?.agents;
+  let owner = agentId?.trim();
+  if (!owner) {
+    // A configured default is not evidence of which agent owns the input.
+    // Only file-backed hosts also treat an empty list as an implicit main.
+    const ids = agents?.entries ? Object.keys(agents.entries) : agents?.list?.map((item) => item.id);
+    if (ids && (ids.length > 1 || (keyed && ids.length === 0))) {
+      throw new Error("Cannot determine embedded run agentId from the OpenClaw agent roster");
+    }
+    owner = ids?.length ? ids[0] : "main";
+  }
+  if (!owner || !/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(owner)) throw new Error("Invalid OpenClaw agentId");
+  return owner.toLowerCase();
+}
+
+// A queued L1 job can outlive the chat's gateway work scope. The public SDK
+// owns admission (including suspend/drain) independently of transcript storage.
+async function runBackgroundL1<T>(work: () => Promise<T>, logger?: RunnerLogger): Promise<T> {
+  const entry = "openclaw/plugin-sdk/webhook-request-guards";
+  let sdk: { runDetachedWebhookWork?: (run: () => Promise<T>) => Promise<T> };
+  try {
+    sdk = await import(entry);
+  } catch (err) {
+    // Optional peers may be absent or lack this subpath. Surface other
+    // loader errors, including an installed SDK that failed to initialize.
+    if (!(err instanceof Error)) throw err;
+    const code = "code" in err ? err.code : undefined;
+    const missing = (code === "ERR_PACKAGE_PATH_NOT_EXPORTED" && err.message.includes("./plugin-sdk/webhook-request-guards")) ||
+      ((code === "ERR_MODULE_NOT_FOUND" || code === "MODULE_NOT_FOUND") &&
+        (err.message.includes("'openclaw'") || err.message.includes(`'${entry}'`))) ||
+      err.message.startsWith(`Could not resolve "${entry}"`);
+    if (!missing) throw err;
+    logger?.debug?.(`${TAG} optional webhook SDK unavailable: ${err.message}`);
+    return work();
+  }
+  // Never resubmit after an admission or model error.
+  return typeof sdk.runDetachedWebhookWork === "function" ? sdk.runDetachedWebhookWork(work) : work();
+}
+
+function pickRunner(runtime: EmbeddedAgentRuntimeLike): EmbeddedRunner | undefined {
+  const modern = runtime.runEmbeddedAgent;
+  if (typeof modern === "function") {
+    return { runtime, name: "runEmbeddedAgent", run: modern.bind(runtime) };
+  }
+  const legacy = readLegacyRunner(runtime);
+  if (typeof legacy?.run === "function") return { ...legacy, run: legacy.run.bind(runtime) };
 }
 
 // Stable empty directory used as default workspaceDir so that:
@@ -347,6 +499,8 @@ export class CleanContextRunner {
     /** Optional system prompt. When provided, `prompt` is used as the user message. */
     systemPrompt?: string;
     taskId: string;
+    /** Owner of the fresh internal session, never a user chat key. */
+    agentId?: string;
     timeoutMs?: number;
     maxTokens?: number;
     workspaceDir?: string;
@@ -360,19 +514,23 @@ export class CleanContextRunner {
       path.join(resolveOpenClawTmpDir(), `memory-tdai-${params.taskId}-`),
     );
     const cleanWorkspace = params.workspaceDir ?? await getCleanWorkspaceDir();
+    const internalL1 = params.taskId === "l1-extraction" || params.taskId === "l1-conflict-detection";
     this.logger?.debug?.(`${TAG} run() tmpDir=${tmpDir}, cleanWorkspace=${cleanWorkspace}`);
 
     try {
-      const sessionFile = path.join(tmpDir, "session.json");
-
-      // Phase 1: Resolve runEmbeddedPiAgent (prefer runtime, fallback to legacy dist bridge)
+      // Phase 1: Prefer the injected runtime over the legacy dist bridge.
       const importStartMs = Date.now();
-      const runEmbeddedPiAgent = await resolveRunEmbeddedPiAgent(
+      const runner = await resolveRunner(
         this.options.agentRuntime,
         this.logger,
+        pickRunner,
       );
       const importElapsedMs = Date.now() - importStartMs;
       this.logger?.debug?.(`${TAG} run() runner resolution phase: ${importElapsedMs}ms`);
+
+      const runEmbeddedPiAgent = runner.run;
+      const version = runner.hostVersion ?? (runner.runtime === this.options.agentRuntime ? this.options.hostVersion : undefined);
+      const host = resolveHostVersion(version, this.logger);
 
       // Derive a config with plugins disabled to prevent loadOpenClawPlugins
       // from re-registering plugins when the workspaceDir differs from the
@@ -416,10 +574,17 @@ export class CleanContextRunner {
       // (actual [system] role), so user prompt only contains the actual content.
       const effectivePrompt = params.prompt;
 
-      const ts = Date.now();
-      const sessionId = `memory-${params.taskId}-session-${ts}`;
-      const runId = `memory-${params.taskId}-run-${ts}`;
-      this.logger?.debug?.(`${TAG} run() starting embedded agent: sessionId=${sessionId}, runId=${runId}, provider=${this.resolvedProvider ?? "(default)"}, model=${this.resolvedModel ?? "(default)"}`);
+      const protocol = resolveSessionProtocol(runner, host.version, this.logger);
+      // Legacy L2/L3 and utility work already has an isolated file target.
+      // Keep that contract when the caller supplied no host identity.
+      const fileOnly = !internalL1 && !params.agentId && protocol.supportsFiles;
+      const keyed = protocol.keyed && !fileOnly;
+      const agentId = fileOnly ? undefined : resolveSessionAgentId(this.options.config, params.agentId, keyed);
+      // Unlike a temporary file, the key alone must isolate concurrent runs.
+      const suffix = keyed ? randomUUID() : Date.now();
+      const sessionId = `memory-${params.taskId}-session-${suffix}`;
+      const runId = `memory-${params.taskId}-run-${suffix}`;
+      this.logger?.debug?.(`${TAG} run() starting embedded agent: sessionId=${sessionId}, runId=${runId}, target=${keyed ? "sessionKey" : "sessionFile"}, provider=${this.resolvedProvider ?? "(default)"}, model=${this.resolvedModel ?? "(default)"}`);
 
       // [l1-debug] INVOKE — what are we about to send to the embedded agent?
       const sysPromptOverrideLen =
@@ -442,9 +607,12 @@ export class CleanContextRunner {
       const effectiveSystemPrompt =
         params.systemPrompt ||
         "You are a precise data extraction and generation assistant. Follow the user instructions exactly. Respond only with the requested output format.";
-      const result = await runEmbeddedPiAgent({
+      const invoke = () => runEmbeddedPiAgent({
         sessionId,
-        sessionFile,
+        ...(keyed || params.agentId ? { agentId } : {}),
+        ...(keyed
+          ? { sessionKey: `agent:${agentId}:${sessionId}` }
+          : { sessionFile: path.join(tmpDir, "session.json") }),
         workspaceDir: cleanWorkspace,
         config: cleanConfig,
         prompt: effectivePrompt,
@@ -464,6 +632,7 @@ export class CleanContextRunner {
           maxTokens: params.maxTokens,
         },
       });
+      const result = await (internalL1 ? runBackgroundL1(invoke, this.logger) : invoke());
       const agentElapsedMs = Date.now() - agentStartMs;
       this.logger?.debug?.(`${TAG} run() embedded agent completed: ${agentElapsedMs}ms`);
 
@@ -490,7 +659,7 @@ export class CleanContextRunner {
       }
 
       // Phase 3: Collect output
-      const text = collectText((result as Record<string, unknown>).payloads as Array<{ text?: string; isError?: boolean }> | undefined);
+      const text = collectText(result.payloads);
       const totalMs = Date.now() - runStartMs;
 
       if (!text) {
