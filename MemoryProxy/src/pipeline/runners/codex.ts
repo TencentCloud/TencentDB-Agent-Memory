@@ -1754,11 +1754,11 @@ export function consumeCodexStream(stream: ReadableStream<Uint8Array>, ctx: Code
         if (done) break;
 
         sseBuf += decoder.decode(value, { stream: true });
-        const parts = sseBuf.split("\n\n");
+        const parts = sseBuf.split(/\r?\n\r?\n/);
         sseBuf = parts.pop() ?? "";
 
         for (const part of parts) {
-          const lines = part.split("\n");
+          const lines = part.split(/\r?\n/);
           let dataStr = "";
           for (const line of lines) {
             if (line.startsWith("data: ")) dataStr = line.slice(6);
