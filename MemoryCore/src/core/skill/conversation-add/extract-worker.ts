@@ -48,6 +48,11 @@ export interface SkillCandidatesSink {
   }): Promise<void>;
 }
 
+export interface TransientFailureStreak {
+  readonly taskKey: string;
+  count: number;
+}
+
 export interface SkillConversationExtractWorkerOptions {
   workerId: string;
   buffer: SkillBufferStorage;
@@ -111,6 +116,8 @@ export interface SkillConversationExtractWorkerOptions {
    * 之后每 N 次打一条 warn，防日志刷屏。默认 60。
    */
   transientLogSampleEvery?: number;
+  /** 池内一次性 worker 共享此表。独立 worker 默认自行持有。 */
+  transientFailStreak?: Map<string, TransientFailureStreak>;
 }
 
 export class SkillConversationExtractWorker {
@@ -119,16 +126,13 @@ export class SkillConversationExtractWorker {
   private closed = false;
   private started = false;
   private loopPromise: Promise<void> | null = null;
-  /**
-   * per-task_id transient 失败计数（进程内计数，不落盘）。用于 warn 采样：
-   * 首次失败打 error，之后每 transientLogSampleEvery 次打一条 warn。进程重启
-   * 后重新计数没关系——采样目的只是限日志频次，不是审计。
-   */
-  private readonly transientFailStreak = new Map<string, number>();
+  private readonly transientFailStreak: Map<string, TransientFailureStreak>;
+  private static readonly MAX_TRANSIENT_STREAKS = 10_000;
 
   constructor(opts: SkillConversationExtractWorkerOptions) {
     this.opts = opts;
     this.logger = opts.logger;
+    this.transientFailStreak = opts.transientFailStreak ?? new Map<string, TransientFailureStreak>();
   }
 
   start(): void {
@@ -158,6 +162,7 @@ export class SkillConversationExtractWorker {
         await this.loopPromise;
       } catch { /* swallow */ }
     }
+    if (!this.opts.transientFailStreak) this.transientFailStreak.clear();
   }
 
   /**
@@ -235,6 +240,7 @@ export class SkillConversationExtractWorker {
     // 兼容老观测面板按 agent_key 做过滤/聚合的 SQL。instance_id 单独作为字段带上,
     // 供后端按 instance 维度分组过滤 (对应池化重构后的排障需要)。
     const agentKey = `${agent.space_id}|${agent.user_id}|${agent.team_id}|${agent.agent_id}`;
+    const streakKey = `${instanceId}|${agentKey}`;
     // [obs] worker 段结构化事件：consume_start → acquire_lock → read_head →
     //   read_archive → extractor → apply_candidates → delete_task → consume_done。
     // 拿到 task_id 之前用 agent_key + worker_id 定位；拿到 task_id 之后每条事件
@@ -311,20 +317,23 @@ export class SkillConversationExtractWorker {
         // 把 removeAgent 收进同一把锁，跟 trigger-service.ts 的 fix
         // （enqueueAgent 挪进写 task 的临界区）配合，保证两侧互斥。
         const t0Head = Date.now();
-        const head = await q.withTasksMutex(agent, mutexOpts, async () => {
+        const current = await q.withTasksMutex(agent, mutexOpts, async () => {
           const doc = await this.opts.buffer.readTasks(agent);
           const first = doc.tasks[0] ?? null;
           if (!first) {
+            // 上次移除任务可能已落盘但丢失了写回执。
+            this.transientFailStreak.delete(streakKey);
             await q.removeAgent(agent);
+            return null;
           }
-          return first;
+          return { head: first, streak: this.trackHead(streakKey, first) };
         });
         obsLogger.info("skill.worker.read_head", {
           worker_id: workerId, agent_key: agentKey, instance_id: instanceId,
-          dur_ms: Date.now() - t0Head, has_head: !!head,
+          dur_ms: Date.now() - t0Head, has_head: !!current,
         });
 
-        if (!head) {
+        if (!current) {
           // tasks 空 → agent 已在上面的临界区内下线，跳出
           obsLogger.info("skill.worker.consume_done", {
             worker_id: workerId, agent_key: agentKey, instance_id: instanceId,
@@ -332,6 +341,14 @@ export class SkillConversationExtractWorker {
           });
           return { agent, processedTaskIds, dropped };
         }
+
+        const { head, streak } = current;
+        // 租约过期后旧抽取可能迟到，只能修改当时拿到的计数，不能清掉后续任务。
+        const clearStreak = () => {
+          if (this.transientFailStreak.get(streakKey) === streak) {
+            this.transientFailStreak.delete(streakKey);
+          }
+        };
 
         // task_id 就位：从此往下所有事件都带 task_id，跟 handler 侧同 task_id
         // 关联（handler 的 skill.trigger.enqueue_agent 已经带过一次）。
@@ -431,7 +448,7 @@ export class SkillConversationExtractWorker {
           const errMsg = (err as Error).message ?? String(err);
           const category = classifyError(err as Error);
           if (category === "transient") {
-            this.logTransientFailure(head.task_id, errMsg);
+            this.logTransientFailure(streak, head.task_id, errMsg);
             // 注意：outcome 用 `retry_transient` 简写，不含 "transient" 关键字 ——
             // DLQ 单测用 .includes("transient") 判定 transient 采样计数，
             // 避免 obsLogger 事件也被算进去。
@@ -447,7 +464,7 @@ export class SkillConversationExtractWorker {
           }
           // permanent
           // 清掉 transient 计数器，避免历史 transient 干扰后续采样。
-          this.transientFailStreak.delete(head.task_id);
+          clearStreak();
           obsLogger.info("skill.worker.task_done", {
             worker_id: workerId, task_id: head.task_id, instance_id: instanceId,
             outcome: "dlq_or_retry", dur_ms: Date.now() - t0Task,
@@ -475,6 +492,8 @@ export class SkillConversationExtractWorker {
             doc.updated_at_ms = this.opts.now?.() ?? Date.now();
             await this.opts.buffer.writeTasks(agent, doc);
           }
+          // 成功或幽灵任务已移除。写回失败仍需重试，后续队列操作失败则不再保留计数。
+          clearStreak();
           remainingTasks = doc.tasks.length;
           if (isDowngrade) {
             if (doc.tasks.length > 0) {
@@ -543,14 +562,29 @@ export class SkillConversationExtractWorker {
     }
   }
 
+  // 每个 agent 只消费队首。重读同一任务时复用计数，换成同 ID 的新归档时重新计数。
+  private trackHead(key: string, head: SkillTaskEntry): TransientFailureStreak {
+    const taskKey = JSON.stringify([
+      head.task_id, head.task_ref_id, head.session_id, head.archive_key, head.archived_at_ms, head.enqueued_at_ms,
+    ]);
+    const previous = this.transientFailStreak.get(key);
+    const streak = previous?.taskKey === taskKey ? previous : { taskKey, count: 0 };
+    // 任务可能在其他进程结束，本地看不到清理事件。按最近消费顺序淘汰旧计数。
+    this.transientFailStreak.delete(key);
+    this.transientFailStreak.set(key, streak);
+    if (this.transientFailStreak.size > SkillConversationExtractWorker.MAX_TRANSIENT_STREAKS) {
+      const oldest = this.transientFailStreak.keys().next().value;
+      if (oldest !== undefined) this.transientFailStreak.delete(oldest);
+    }
+    return streak;
+  }
+
   /**
    * transient 失败日志采样：首次以 error 级别打印，之后每 N 次以 warn 级
    * 打一条摘要，防日志刷屏。N 由 `transientLogSampleEvery` 控制（默认 60）。
    */
-  private logTransientFailure(taskId: string, errMsg: string): void {
-    const prev = this.transientFailStreak.get(taskId) ?? 0;
-    const streak = prev + 1;
-    this.transientFailStreak.set(taskId, streak);
+  private logTransientFailure(state: TransientFailureStreak, taskId: string, errMsg: string): void {
+    const streak = ++state.count;
     const every = this.opts.transientLogSampleEvery ?? 60;
     if (streak === 1) {
       this.logger.error(
