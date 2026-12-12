@@ -18,6 +18,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type http from "node:http";
 import { classifyError } from "./error-handler.js";
 import type { IMemoryStore, L0Record, ProfileSyncRecord } from "../core/store/types.js";
+import { l1TimeFilter } from "../core/store/l1-time-filter.js";
 import type { EmbeddingService } from "../core/store/embedding.js";
 import { createScopedStorageAdapter, scopeProfileStorageView, type StorageAdapter } from "../core/storage/adapter.js";
 import { StoragePaths } from "../core/storage/types.js";
@@ -821,6 +822,13 @@ async function handleConversationAdd(body: unknown, auth: V2AuthContext, request
   );
 }
 
+function conversationTimestampField(timestamp: number): Pick<ConversationItem, "timestamp"> {
+  const date = new Date(timestamp);
+  // /capture 可写入超出 Date 范围的数值（年份为 NaN），响应只接受四位年份。
+  const year = date.getUTCFullYear();
+  return year >= 0 && year <= 9999 ? { timestamp: date.toISOString() } : {};
+}
+
 async function handleConversationQuery(body: unknown, _auth: V2AuthContext, requestId: string, deps: V2RouterDeps): Promise<ApiResponseEnvelope> {
   const parsed = conversationQueryRequestSchema.safeParse(body);
   if (!parsed.success) return errorEnvelope(400, formatZodError(parsed.error), requestId);
@@ -859,7 +867,8 @@ async function handleConversationQuery(body: unknown, _auth: V2AuthContext, requ
       task_id: r.task_id,
       role: r.role as ConversationItem["role"],
       content: r.message_text,
-      timestamp: r.recorded_at,
+      ...conversationTimestampField(r.timestamp),
+      recorded_at: r.recorded_at,
     }));
 
     return successEnvelope<ConversationQueryData>({ messages, total: result.total }, requestId);
@@ -886,7 +895,8 @@ async function handleConversationQuery(body: unknown, _auth: V2AuthContext, requ
     task_id: r.task_id,
     role: r.role as ConversationItem["role"],
     content: r.message_text,
-    timestamp: r.recorded_at,
+    ...conversationTimestampField(r.timestamp),
+    recorded_at: r.recorded_at,
   }));
 
   return successEnvelope<ConversationQueryData>({ messages, total }, requestId);
@@ -1162,8 +1172,8 @@ async function handleAtomicQuery(body: unknown, _auth: V2AuthContext, requestId:
   if (iso?.userId) filtered = filtered.filter((r) => r.user_id === iso.userId);
   if (iso?.agentId) filtered = filtered.filter((r) => r.agent_id === iso.agentId);
   if (iso?.taskId) filtered = filtered.filter((r) => r.task_id === iso.taskId);
-  if (time_start) filtered = filtered.filter((r) => r.updated_time >= time_start);
-  if (time_end) filtered = filtered.filter((r) => r.updated_time <= time_end);
+  if (time_start) filtered = filtered.filter(l1TimeFilter(">=", time_start));
+  if (time_end) filtered = filtered.filter(l1TimeFilter("<=", time_end));
   const total = filtered.length;
   const page = filtered.slice(offset, offset + limit);
   const items: AtomicDetail[] = page.map((r) => ({
