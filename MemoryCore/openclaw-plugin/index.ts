@@ -5,7 +5,7 @@
  * 使用 /v3/* API 与强制 team/agent/user isolation，
  * 提供四层记忆的自动捕获、召回和工具调用能力。
  *
- * COS 读文件旁路：createMemoryFileReader（/v2/cos/secret + STS），工具 tdai_read_file。
+ * tdai_read_file 通过 MemoryClient 读取画像和场景，其他文件通过 COS STS 读取。
  * 本插件不包含任何数据处理逻辑（无 VDB/Embedding/Pipeline），也不含 Offload；
  * 所有记忆操作委托给远端 Gateway。
  */
@@ -143,9 +143,8 @@ export default function register(api: any) {
       name: "tdai_read_file",
       label: "Read Memory File",
       description:
-        "Read a memory pipeline file from object storage by relative path " +
-        "(e.g. Scene Navigation paths like 'scene_blocks/xxx.md', or 'persona.md'). " +
-        "Uses STS credentials from the Memory Gateway.",
+        "Read 'persona.md' or a full 'scene_blocks/' path through the scoped Memory Gateway. " +
+        "Other relative paths, including ordinary Markdown files, use COS with STS credentials.",
       parameters: {
         type: "object",
         properties: {

@@ -14,23 +14,6 @@ interface Logger {
 }
 
 const SCENE_BLOCKS_PREFIX = "scene_blocks/";
-const NON_SCENARIO_ROOTS = [".metadata/", ".backup/", "conversations/", "records/"];
-
-function resolveScenarioRelativePath(trimmedPath: string): string | null {
-  if (trimmedPath.startsWith(SCENE_BLOCKS_PREFIX)) {
-    const rel = trimmedPath.slice(SCENE_BLOCKS_PREFIX.length);
-    return rel && !rel.endsWith("/") ? rel : null;
-  }
-  if (
-    trimmedPath !== "persona.md" &&
-    trimmedPath.endsWith(".md") &&
-    !trimmedPath.startsWith(".") &&
-    !NON_SCENARIO_ROOTS.some((prefix) => trimmedPath.startsWith(prefix))
-  ) {
-    return trimmedPath;
-  }
-  return null;
-}
 
 export async function handleReadCos(
   reader: MemoryFileReader,
@@ -63,8 +46,8 @@ export async function handleReadCos(
         return { content: [{ type: "text" as const, text: core.content }] };
       }
 
-      const scenarioPath = resolveScenarioRelativePath(trimmed);
-      if (scenarioPath) {
+      if (trimmed.startsWith(SCENE_BLOCKS_PREFIX)) {
+        const scenarioPath = trimmed.slice(SCENE_BLOCKS_PREFIX.length);
         const scenario = await client.readScenario({ path: scenarioPath });
         if (scenario.content == null) {
           return { content: [{ type: "text" as const, text: `File not found: "${trimmed}"` }] };
