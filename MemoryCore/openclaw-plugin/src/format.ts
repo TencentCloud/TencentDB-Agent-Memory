@@ -190,7 +190,7 @@ function snapToNaturalBoundary(
 
 /**
  * Ensure `/scenario/ls` relative paths (e.g. `foo.md`) carry the `scene_blocks/`
- * key prefix expected by `tdai_read_file` (`MemoryFileReader.read`).
+ * key prefix expected by `tdai_read_file`.
  */
 export function toReadableScenarioPath(rawPath: string): string | null {
   const trimmed = rawPath.trim().replace(/^\/+/, "");
