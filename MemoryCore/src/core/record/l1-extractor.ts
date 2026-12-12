@@ -17,7 +17,7 @@ import { applyL1Template, formatExtractionPrompt, getExtractMemoriesSystemPrompt
 import { batchDedup } from "./l1-dedup.js";
 import { writeMemory, generateMemoryId, resolveMemoryEventTime } from "./l1-writer.js";
 import type { ExtractedMemory, MemoryRecord, MemoryType, DedupDecision } from "./l1-writer.js";
-import { CleanContextRunner } from "../../utils/clean-context-runner.js";
+import { CleanContextRunner, parseSessionAgentId } from "../../utils/clean-context-runner.js";
 import { sanitizeJsonForParse, shouldExtractL1 } from "../../utils/sanitize.js";
 import type { IMemoryStore } from "../store/types.js";
 import type { EmbeddingService } from "../store/embedding.js";
@@ -194,10 +194,15 @@ export async function extractL1Memories(params: {
   // never happen again.
   let scenes: SceneSegment[];
   let earlyEmptyReason: L1EmptyReason | undefined;
+  let hostAgentId: string | undefined;
   try {
+    // The storage agentId can be a tenancy placeholder. Only the original
+    // OpenClaw session key identifies the host agent for both L1 calls.
+    if (!options.llmRunner) hostAgentId = parseSessionAgentId(sessionKey);
     const outcome = await callLlmExtraction({
       newMessages,
       backgroundMessages,
+      hostAgentId,
       previousSceneName: options.previousSceneName,
       config,
       logger,
@@ -320,6 +325,7 @@ export async function extractL1Memories(params: {
       const dedupStartMs = Date.now();
       const decisions = await batchDedup({
         memories: memoriesWithIds,
+        hostAgentId,
         config,
         logger,
         model: options.model,
@@ -490,6 +496,7 @@ export async function extractL1Memories(params: {
 async function callLlmExtraction(params: {
   newMessages: ConversationMessage[];
   backgroundMessages: ConversationMessage[];
+  hostAgentId?: string;
   previousSceneName?: string;
   config: unknown;
   logger?: Logger;
@@ -550,6 +557,7 @@ async function callLlmExtraction(params: {
     result = await runner.run({
       prompt: userPrompt,
       systemPrompt,
+      agentId: params.hostAgentId,
       taskId: "l1-extraction",
       timeoutMs: 180_000,
       ...traceParams,
