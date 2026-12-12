@@ -19,7 +19,7 @@ import { LocalStorageBackend } from "../storage/local-backend.js";
 import { CompositeStorageBackend } from "../storage/composite-backend.js";
 import { StorageAdapter, createScopedStorageAdapter } from "../storage/adapter.js";
 import { pageEntries, sortByKey } from "../storage/list-page.js";
-import { listSceneFiles } from "./scene-index.js";
+import { listSceneFiles, syncSceneIndex } from "./scene-index.js";
 
 /** `stat`/`readdir` calls issued by the filesystem backend, counted per test. */
 const syscalls = { stat: 0, readdir: 0 };
@@ -162,6 +162,47 @@ describe("listSceneFiles enumeration cost", () => {
     // single-pass path exists to avoid, and it must stay correct.
     expect(syscalls.stat).toBeGreaterThan(fileCount);
   }, 20_000);
+});
+
+describe("syncSceneIndex pagination", () => {
+  const index = ".metadata/scene_index.json";
+  const previous = JSON.stringify([{ filename: "old.md" }]);
+
+  async function setup() {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "tdai-scene-sync-"));
+    const backend = pagedOnly(new LocalStorageBackend(root));
+    const storage = new StorageAdapter(backend);
+    await storage.writeFile(index, previous);
+    await storage.writeFile("scene_blocks/a.md", "a");
+    return { root, storage, list: vi.spyOn(backend, "listObjects") };
+  }
+
+  it.each(["error", "repeated marker", "marker cycle"])("keeps the previous index on %s", async (failure) => {
+    const { root, storage, list } = await setup();
+    const page = await storage.getBackend().listObjects("scene_blocks/");
+    list.mockResolvedValueOnce({ ...page, nextMarker: "a" });
+    if (failure === "error") {
+      list.mockRejectedValueOnce(new Error("page two failed"));
+    } else {
+      if (failure === "marker cycle") list.mockResolvedValueOnce({ ...page, nextMarker: "b" });
+      list.mockResolvedValueOnce({ ...page, nextMarker: "a" });
+    }
+    await expect(syncSceneIndex(root, storage)).rejects.toThrow();
+    expect(await storage.readFile(index)).toBe(previous);
+  });
+
+  it("follows a continuation marker even on an empty page", async () => {
+    const { root, storage, list } = await setup();
+    list.mockResolvedValueOnce({ entries: [], nextMarker: "0" });
+    expect(await syncSceneIndex(root, storage)).toMatchObject([{ filename: "a.md" }]);
+  });
+
+  it("clears a stale index after a complete empty listing", async () => {
+    const { root, storage, list } = await setup();
+    list.mockResolvedValueOnce({ entries: [] });
+    await syncSceneIndex(root, storage);
+    expect(await storage.readFile(index)).toBe("[]");
+  });
 });
 
 describe("listSceneFiles single-pass routing across wrappers", () => {
