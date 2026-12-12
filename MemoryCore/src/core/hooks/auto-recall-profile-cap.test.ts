@@ -329,6 +329,13 @@ describe("Recall profile & scene navigation length caps (#2085)", () => {
     expect(missingRead.content[0]?.text).toContain("File not found");
     expect(unscopedReader.read).not.toHaveBeenCalled();
 
+    for (const key of ["foo.md", "notes/project.md"]) {
+      unscopedReader.read.mockResolvedValueOnce("ordinary object");
+      const result = await handleReadCos(unscopedReader, { path: key }, undefined, clientAlpha);
+      expect(result.content[0]?.text).toBe("ordinary object");
+      expect(unscopedReader.read).toHaveBeenLastCalledWith(key);
+    }
+
     // End-to-end check on wired `openclaw-plugin/index.ts` `register(api)` -> `tdai_read_file.execute`
     const server = createServer(async (req, res) => {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
