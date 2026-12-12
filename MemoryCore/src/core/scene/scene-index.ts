@@ -6,6 +6,7 @@ import { parseSceneBlock } from "./scene-format.js";
 import { capSceneSummary } from "../profile/profile-length.js";
 import type { StorageAdapter } from "../storage/adapter.js";
 import { StoragePaths } from "../storage/types.js";
+import type { ListEntry } from "../storage/types.js";
 
 export interface SceneIndexEntry {
   filename: string;
@@ -96,14 +97,9 @@ export async function listSceneFiles(
       const backend = storage.getBackend();
       const out: string[] = [];
       const seen = new Set<string>();
-      let marker: string | undefined;
-      while (true) {
-        const res = await backend.listObjects(StoragePaths.sceneBlocksDir, {
-          recursive: true,
-          maxKeys: pageSize,
-          ...(marker ? { marker } : {}),
-        });
-        for (const e of res.entries) {
+
+      const collect = (entries: readonly ListEntry[]): void => {
+        for (const e of entries) {
           if (e.isDirectory || !e.key.endsWith(".md")) continue;
           const rel = e.key.startsWith(StoragePaths.sceneBlocksDir)
             ? e.key.slice(StoragePaths.sceneBlocksDir.length)
@@ -113,6 +109,28 @@ export async function listSceneFiles(
             out.push(rel);
           }
         }
+      };
+
+      // Single-pass fast path: a local backend cannot resume a listing, so
+      // every marker page re-walks the whole directory (O(pages x N) stat
+      // calls). Ask for the full set once when the backend offers it; a
+      // routing wrapper answers `null` for a namespace that can only page.
+      if (typeof backend.listAllObjects === "function") {
+        const all = await backend.listAllObjects(StoragePaths.sceneBlocksDir, { recursive: true });
+        if (all) {
+          collect(all);
+          return out;
+        }
+      }
+
+      let marker: string | undefined;
+      while (true) {
+        const res = await backend.listObjects(StoragePaths.sceneBlocksDir, {
+          recursive: true,
+          maxKeys: pageSize,
+          ...(marker ? { marker } : {}),
+        });
+        collect(res.entries);
         if (!res.nextMarker || res.nextMarker === marker || res.entries.length === 0) {
           break;
         }

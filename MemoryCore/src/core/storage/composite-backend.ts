@@ -30,6 +30,7 @@ import { classifyPath } from "./profile-row-backend.js";
 import {
   StoragePaths,
   type IStorageBackend,
+  type ListEntry,
   type ListObjectsOptions,
   type ListResult,
   type PutObjectOptions,
@@ -79,6 +80,21 @@ export class CompositeStorageBackend implements IStorageBackend {
     this.othersBackend = opts.others;
     this.isProfileKey = opts.isProfileKey ?? ((key) => classifyPath(key) !== null);
     this.logger = opts.logger;
+  }
+
+  /**
+   * Ask the leg that owns `prefix` for the single-pass listing, or `null` when
+   * that leg can only page.
+   *
+   * Capability is decided per prefix, never at construction: requiring both
+   * legs to implement it would drop the fast path for every namespace as soon
+   * as one leg lacks it, and the rowfs + COS deployment — the one where a page
+   * costs a full row query — is exactly that shape.
+   */
+  async listAllObjects(prefix: string, opts?: { recursive?: boolean }): Promise<ListEntry[] | null> {
+    const leg = this.routePrefix(prefix);
+    if (typeof leg.listAllObjects !== "function") return null;
+    return leg.listAllObjects(prefix, opts);
   }
 
   /**

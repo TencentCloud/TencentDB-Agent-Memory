@@ -330,6 +330,9 @@ describe("L2 scene summary length cap across extractor, sidecar, and RowFS (#208
       vi.spyOn(localBackend, "listObjects").mockImplementation((prefix, opts) =>
         origListObjects(prefix, { ...opts, maxKeys: 1 }),
       );
+      // Hide the single-pass fast path so this test keeps exercising recursive
+      // + nextMarker pagination instead of silently taking listAllObjects().
+      Object.defineProperty(localBackend, "listAllObjects", { value: undefined, configurable: true });
       const storage = new StorageAdapter(localBackend);
       await storage.writeFile("scene_blocks/a-first.md", topRaw.replace("Top-level Q1", "Page 1 scene"));
       await storage.writeFile("scene_blocks/q1.md", topRaw);

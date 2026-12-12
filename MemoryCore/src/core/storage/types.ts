@@ -158,6 +158,35 @@ export interface IStorageBackend {
   listObjects(prefix: string, opts?: ListObjectsOptions): Promise<ListResult>;
 
   /**
+   * List every object matching `prefix` in a single pass, unpaginated.
+   *
+   * `listObjects` has no cursor to resume from on a local filesystem: it
+   * re-collects the whole subtree on every page, so paging N keys costs
+   * O(pages × N) `readdir`/`stat` calls. Callers that want the whole set use
+   * this hook instead and pay one traversal.
+   *
+   * Returns `null` when the requested namespace can only be paged — callers
+   * then fall back to the marker loop on `listObjects`. An empty array means
+   * "no matches", never "unsupported".
+   *
+   * `LocalStorageBackend` and `ProfileRowStorageBackend` implement it (one
+   * walk and one row query). COS omits it: a listing is capped at 1000 keys
+   * server-side. Wrappers (`ScopedStorageBackend`, `CompositeStorageBackend`)
+   * always implement it because capability is decided per prefix, not per
+   * backend: they answer `null` for a prefix whose leg can only page.
+   *
+   * The result is fully materialised, so callers must tolerate holding the
+   * whole match set in memory; this hook is for callers that need every key,
+   * not a substitute for paged reads.
+   *
+   * Entries are returned sorted by key, matching `pageEntries` order.
+   *
+   * @param prefix Key prefix, e.g. "scene_blocks/"
+   * @param opts   Recursion only — pagination is meaningless for a full list
+   */
+  listAllObjects?(prefix: string, opts?: { recursive?: boolean }): Promise<ListEntry[] | null>;
+
+  /**
    * Delete a single object.
    * Does not throw if the object does not exist (idempotent).
    */
