@@ -8,6 +8,14 @@
 import type { ListEntry, ListObjectsOptions, ListResult } from "./types.js";
 
 /**
+ * Key order shared by `pageEntries` and single-pass listings, so a full list
+ * and a paged list visit the same keys in the same order.
+ */
+export function sortByKey(entries: ListEntry[]): ListEntry[] {
+  return entries.slice().sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+}
+
+/**
  * Sort `all` by key and cut the page addressed by `opts`.
  *
  * The marker is the last key of the previous page and is resumed *strictly
@@ -16,7 +24,7 @@ import type { ListEntry, ListObjectsOptions, ListResult } from "./types.js";
  */
 export function pageEntries(all: ListEntry[], opts?: ListObjectsOptions): ListResult {
   const maxKeys = opts?.maxKeys ?? 100;
-  const sorted = all.slice().sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  const sorted = sortByKey(all);
 
   const marker = opts?.marker;
   const found = marker ? sorted.findIndex((e) => e.key > marker) : 0;
