@@ -19,10 +19,9 @@ import { sliceL2Batch } from "./l2-batch.js";
 import { MemoryPipelineManager } from "./pipeline-manager.js";
 import type { L2Runner } from "./pipeline-manager.js";
 import { SessionFilter } from "./session-filter.js";
-import { extractL1Memories } from "../core/record/l1-extractor.js";
+import { extractL1Memories, type L1InputMessage } from "../core/record/l1-extractor.js";
 import { latestTimestamp } from "../core/record/l1-writer.js";
 import { readConversationMessagesGroupedBySessionId } from "../core/conversation/l0-recorder.js";
-import type { ConversationMessage } from "../core/conversation/l0-recorder.js";
 import { CheckpointManager } from "./checkpoint.js";
 import type { PipelineSessionState } from "./checkpoint.js";
 import { createStoreBundle } from "../core/store/factory.js";
@@ -448,7 +447,7 @@ export function createL1Runner(opts: {
       // the oldest L1_BATCH_PROCESS (= N) for actual processing and use the
       // remaining rows merely as a *signal* to detect backlog. See file-level
       // comment on L1_BATCH_PROCESS / L1_BATCH_QUERY for rationale.
-      type FlatMessage = ConversationMessage & { sessionId: string; teamId?: string; taskId?: string; userId: string; agentId: string; recordedAtMs: number };
+      type FlatMessage = L1InputMessage & { sessionId: string; teamId?: string; taskId?: string; userId: string; agentId: string; recordedAtMs: number };
       let flat: FlatMessage[] = [];
       let queriedCount = 0;
 
@@ -461,7 +460,7 @@ export function createL1Runner(opts: {
           for (const m of g.messages) {
             flat.push({
               id: m.id,
-              role: m.role as "user" | "assistant",
+              role: m.role,
               content: m.content,
               timestamp: m.timestamp,
               sessionId: g.sessionId,
@@ -495,7 +494,7 @@ export function createL1Runner(opts: {
           for (const m of g.messages) {
             flat.push({
               id: m.id,
-              role: m.role as "user" | "assistant",
+              role: m.role,
               content: m.content,
               timestamp: m.timestamp,
               sessionId: g.sessionId,
@@ -544,7 +543,7 @@ export function createL1Runner(opts: {
       const processed = flat.slice(0, sliceEnd);
 
       // ── Step 3: re-group sliced messages by isolation tuple + sessionId (chronological within each group) ──
-      const groupMap = new Map<string, { sessionId: string; teamId?: string; taskId?: string; userId: string; agentId: string; messages: ConversationMessage[] }>();
+      const groupMap = new Map<string, { sessionId: string; teamId?: string; taskId?: string; userId: string; agentId: string; messages: L1InputMessage[] }>();
       let maxRecordedAtMs = 0;
       for (const m of processed) {
         if (m.recordedAtMs > maxRecordedAtMs) maxRecordedAtMs = m.recordedAtMs;
@@ -556,7 +555,7 @@ export function createL1Runner(opts: {
         }
         g.messages.push({ id: m.id, role: m.role, content: m.content, timestamp: m.timestamp });
       }
-      const groups: Array<{ sessionId: string; teamId?: string; taskId?: string; userId: string; agentId: string; messages: ConversationMessage[] }> = [];
+      const groups: Array<{ sessionId: string; teamId?: string; taskId?: string; userId: string; agentId: string; messages: L1InputMessage[] }> = [];
       for (const group of groupMap.values()) {
         groups.push(group);
       }
