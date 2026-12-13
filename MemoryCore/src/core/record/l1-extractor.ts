@@ -44,6 +44,9 @@ import {
 
 const TAG = "[memory-tdai][l1-extractor]";
 
+/** Persisted L0 rows may carry non-conversation roles at runtime. */
+export type L1InputMessage = Omit<ConversationMessage, "role"> & { role: string };
+
 // ============================
 // Types
 // ============================
@@ -83,7 +86,7 @@ export interface L1ExtractionResult {
 /**
  * Run the full L1 extraction pipeline on conversation messages.
  *
- * @param messages - Filtered conversation messages (from L0 or directly from hook)
+ * @param messages - L0 or hook messages; only user/assistant turns are eligible
  * @param sessionKey - The session key
  * @param baseDir - Base data directory (~/.openclaw/memory-tdai/)
  * @param config - OpenClaw config (for LLM access)
@@ -91,7 +94,7 @@ export interface L1ExtractionResult {
  * @param logger - Optional logger
  */
 export async function extractL1Memories(params: {
-  messages: ConversationMessage[];
+  messages: L1InputMessage[];
   sessionKey: string;
   sessionId?: string;
   taskId?: string;
@@ -158,10 +161,13 @@ export async function extractL1Memories(params: {
 
   const l1StartMs = Date.now();
 
-  // Quality gate: filter messages through L1 extraction rules (length, symbols,
-  // prompt injection, etc.) before sending to the LLM. L0 deliberately captures
-  // everything; the strict filtering happens here at L1 stage.
-  const qualifiedMessages = messages.filter((m) => shouldExtractL1(m.content));
+  // Apply the role gate before slicing the LLM's context windows. Stored or
+  // imported tool events must not occupy either window, even if their text passes
+  // the quality filter. Keep the L0 records and its checkpoint processing intact.
+  const qualifiedMessages = messages.filter(
+    (m): m is ConversationMessage =>
+      (m.role === "user" || m.role === "assistant") && shouldExtractL1(m.content),
+  );
   if (qualifiedMessages.length < messages.length) {
     logger?.debug?.(
       `${TAG} L1 quality filter: ${messages.length} → ${qualifiedMessages.length} messages ` +
