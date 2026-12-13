@@ -70,6 +70,21 @@ const CC_INTERNAL_PROMPT_PATTERNS: RegExp[] = [
   //     只应剥除自身、保留用户后续输入。
 ];
 
+/**
+ * CC 以 role=user 发送的事件块：后台任务通知、本地 slash 命令和 `!` shell 命令的
+ * 回显与输出。整块剥除；一条 user 消息只剩这些时，这一轮没有用户提问
+ * （见 hasClaudeCodeTurnNotification）。
+ */
+const CC_TURN_NOTIFICATION_TAGS = [
+  // CC 后台任务 / 子 agent 完成通知
+  "task-notification",
+  // CC 本地 slash 命令的回显与输出
+  "local-command-caveat", "local-command-stdout", "local-command-stderr",
+  "command-name", "command-message", "command-args",
+  // CC `!` 前缀 shell 命令及其输出
+  "bash-input", "bash-stdout", "bash-stderr",
+];
+
 /** CC / CodeBuddy 塞进 user role 的非用户输入块，整块剥除。只识别完整标签名。 */
 const HARNESS_WRAPPER_TAGS = [
   // session-init 表单回填
@@ -84,13 +99,7 @@ const HARNESS_WRAPPER_TAGS = [
   "persisted-output", "persisted_output",
   // tool 回执伪 wrapper
   "tool_use_error", "tool-use-error", "tool_result", "tool-result",
-  // CC 后台任务 / 子 agent 完成通知
-  "task-notification",
-  // CC 本地 slash 命令的回显与输出
-  "local-command-caveat", "local-command-stdout", "local-command-stderr",
-  "command-name", "command-message", "command-args",
-  // CC `!` 前缀 shell 命令及其输出
-  "bash-input", "bash-stdout", "bash-stderr",
+  ...CC_TURN_NOTIFICATION_TAGS,
   // The proxy may prepend L1 recall inside a user-role message. It is
   // context for the model, not text typed by the user.
   "tdai_recalled_l1_memories",
@@ -223,4 +232,13 @@ export function extractUserQueryText(raw: string): string {
 export function extractUserQueryTextFromBlocks(blocks: string[]): string {
   const kept = blocks.filter((block) => !CC_HARNESS_BLOCK_PATTERNS.some((re) => re.test(block)));
   return extractUserQueryText(kept.join("\n"));
+}
+
+/**
+ * text block 的外层是否有 CC 通知或本地命令块。与剥除同样先匹配外层块，
+ * 所以 system-reminder 等块里引用的通知不算。
+ */
+export function hasClaudeCodeTurnNotification(blocks: string[]): boolean {
+  return blocks.some((block) => Array.from(block.matchAll(USER_QUERY_OR_HARNESS_BLOCK))
+    .some((m) => !!m[1] && CC_TURN_NOTIFICATION_TAGS.includes(m[1].toLowerCase())));
 }

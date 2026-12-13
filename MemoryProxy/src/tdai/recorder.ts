@@ -1,6 +1,10 @@
 import type { TdaiClient } from "./client.js";
 import type { TdaiIdentity, TdaiMessage } from "./types.js";
-import { extractUserQueryText, extractUserQueryTextFromBlocks } from "../common/user-query-extractor.js";
+import {
+  extractUserQueryText,
+  extractUserQueryTextFromBlocks,
+  hasClaudeCodeTurnNotification,
+} from "../common/user-query-extractor.js";
 
 /**
  * 从最后一条 user 消息中抽取「真正的用户提问」，写入 L0。
@@ -24,8 +28,13 @@ export function extractLatestUserMessage(messages: unknown[]): TdaiMessage | nul
     if (msg?.role !== "user") continue;
     // 只取真实 user_query，避免把 harness 上下文写进 L0。按 block 传入：CC 会把
     // 续聊摘要和用户下一句合并在同一条消息里，join 后就分不开了。
-    const content = extractUserQueryTextFromBlocks(extractContentBlocks(msg.content));
+    const blocks = extractContentBlocks(msg.content);
+    const content = extractUserQueryTextFromBlocks(blocks);
     if (content.trim()) return { role: "user", content };
+    // 只有 CC 通知 / 本地命令的一轮由 CC 发起，没有用户提问。再往前找会把上一轮的
+    // 提问和这次的回复配成一对写进 L0。带 tool_result 的消息仍属于当前轮的工具
+    // 循环，即使夹着通知也照常往前找。
+    if (!hasToolResult(msg.content) && hasClaudeCodeTurnNotification(blocks)) return null;
   }
   return null;
 }
@@ -50,4 +59,9 @@ function extractContentBlocks(content: unknown): string[] {
     }).filter(Boolean);
   }
   return [];
+}
+
+function hasToolResult(content: unknown): boolean {
+  return Array.isArray(content) && content.some((part) =>
+    !!part && typeof part === "object" && (part as Record<string, unknown>).type === "tool_result");
 }
