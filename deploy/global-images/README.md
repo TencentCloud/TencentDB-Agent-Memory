@@ -45,6 +45,16 @@ cd TencentDB-Agent-Memory/deploy/global-images
 > 想跳过交互、直接读 `.env` 也可以：手动 `cp .env.example .env` 并填好 LLM 后，
 > 运行 `./start-all.sh` 一路回车确认即可（默认值就是 `.env` 里的值）。
 
+### 仅在本机访问（可选）
+
+在 `.env` 中设置 `MEMORY_LOCAL_ONLY=true`，再运行 `./start-all.sh`。Core、Panel、Knowledge 和
+Proxy 的四个宿主机端口都会绑定到 `127.0.0.1`，例如 `-p 127.0.0.1:8096:8096`。
+单独启动各组件时也会应用这个设置。容器之间仍通过原有 Docker 网络通信。
+
+不设置或设为 `false` 时，脚本沿用 Docker 默认的端口发布行为。空值和其他值会在启动前报错。
+若宿主机上的 Agent 需要使用 Knowledge 工具，请将 `KNOWLEDGE_PUBLIC_BASE_URL` 设为
+`http://127.0.0.1:8424/v3`，端口与 `KNOWLEDGE_PORT` 保持一致。
+
 ### MongoDB 存储后端（试验特性，可选）
 
 默认存储仍是 **sqlite**（零依赖，数据落容器卷）。MongoDB 数据面是**试验特性**，
@@ -231,14 +241,13 @@ export ANTHROPIC_API_KEY=any-string-if-auth-disabled
 # 使用 openai 协议的客户端类似：OPENAI_BASE_URL=http://localhost:8096/v1
 ```
 
-Panel UI "客户端接入地址" 卡片会自动拼上宿主机的 LAN IP + `PROXY_PORT`（例如
-`http://192.168.1.100:8096/codebuddy/default`），别人的电脑复制过去就能直接连过来。
-由 `MEMORY_HUB_PROXY_PUBLIC_URL`（未设时脚本用 `hostname -I` / macOS `ipconfig getifaddr en0`
-自动探测，探不到才回落 `localhost`）注入到 memory-hub 里的 `metadata-instances.json.proxy_endpoint`。
-Panel 后端 → Kernel 的转发不受此变量影响（始终走 `REMOTE_INSTANCE_URL` → memory-core:8420）。
-自动探测的地址不对时（多网卡 / 公网域名 / 反代前置），在 `.env` 显式设
-`MEMORY_HUB_PROXY_PUBLIC_URL=http://<真值>:8096`。想让 UI 卡片走老行为（回落到
-gateway_endpoint）就把 `MEMORY_HUB_PROXY_PUBLIC_URL` 显式设为空字符串。
+Panel UI “客户端接入地址”卡片优先使用 `MEMORY_HUB_PROXY_PUBLIC_URL`。显式设为空字符串时，
+卡片回落到 `gateway_endpoint`。未设置时，脚本根据 `PROXY_PORT` 和以下地址生成 `proxy_endpoint`。
+
+- `MEMORY_LOCAL_ONLY=true` 时使用 `127.0.0.1`，例如 `http://127.0.0.1:8096`。
+- 其他情况下自动探测宿主机 LAN IP，探测失败时使用 `localhost`。
+
+Panel 后端始终通过 `REMOTE_INSTANCE_URL` 访问 `memory-core:8420`。
 
 `proxy` 默认关闭 `auth` / `sessionInit` / `costGuard`（这些依赖内部服务），只做纯转发 + `tdai-memory` 上下文注入（injector 名称，非容器名）。要开启完整流水线，需要另行配置 —— 参见 `context_proxy/config.example.yaml`。
 

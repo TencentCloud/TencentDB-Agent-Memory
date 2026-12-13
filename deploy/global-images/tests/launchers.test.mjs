@@ -11,7 +11,10 @@ const dockerStub = [
   '#!/usr/bin/env bash',
   '[[ "$1" == run ]] || exit 0',
   'while (( $# )); do',
-  '  if [[ "$1" == -e ]]; then',
+  '  if [[ "$1" == -p ]]; then',
+  '    shift',
+  '    printf "%s\\n" "$1" >> "$CAPTURE_PATH.ports"',
+  '  elif [[ "$1" == -e ]]; then',
   '    shift',
   '    if [[ "$1" == *=* ]]; then',
   '      printf "%s\\n" "$1"',
@@ -25,7 +28,7 @@ const dockerStub = [
 ].join('\n');
 
 function launch(t, launcher, settings, expectedStatus = 42) {
-  const dir = mkdtempSync(join(tmpdir(), 'global-images-analytics-'));
+  const dir = mkdtempSync(join(tmpdir(), 'global-images-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const envFile = join(dir, '.env');
   const capturePath = join(dir, 'docker-env');
@@ -47,7 +50,6 @@ function launch(t, launcher, settings, expectedStatus = 42) {
     PROXY_UPSTREAM_MODEL: 'test-model',
     KNOWLEDGE_PUBLIC_BASE_URL: 'http://knowledge:8424/v3',
     KNOWLEDGE_SERVICE_KEY: 'test-service-key',
-    MEMORY_HUB_PROXY_PUBLIC_URL: 'http://proxy:8096',
     MEMORY_CORE_CONFIG_DIR: dir,
     PROXY_CONFIG_DIR: dir,
   };
@@ -56,14 +58,65 @@ function launch(t, launcher, settings, expectedStatus = 42) {
     .join('\n');
   writeFileSync(envFile, envContents);
   writeFileSync(join(dir, 'docker'), dockerStub, { mode: 0o755 });
+  writeFileSync(join(dir, 'hostname'), '#!/usr/bin/env bash\necho 192.0.2.10\n', { mode: 0o755 });
   const result = spawnSync('bash', [join(launchers, launcher)], {
     encoding: 'utf8',
     env: { PATH: dir + ':' + process.env.PATH, ENV_FILE: envFile, CAPTURE_PATH: capturePath },
   });
   assert.equal(result.status, expectedStatus, result.stdout + result.stderr);
   if (expectedStatus !== 42) return { stderr: result.stderr };
-  return { env: readFileSync(capturePath, 'utf8'), dir };
+  const ports = readFileSync(capturePath + '.ports', 'utf8').trim().split('\n');
+  return { env: readFileSync(capturePath, 'utf8'), ports, dir };
 }
+
+test('the default and explicit false keep Docker port publishing and LAN discovery', (t) => {
+  for (const config of [{}, { MEMORY_LOCAL_ONLY: 'false' }]) {
+    const core = launch(t, 'start-memory-core.sh', config);
+    const hub = launch(t, 'start-memory-hub.sh', config);
+    const proxy = launch(t, 'start-proxy.sh', config);
+    assert.deepEqual(core.ports, ['8420:8420']);
+    assert.deepEqual(hub.ports, ['8125:8125', '8424:8424']);
+    assert.deepEqual(proxy.ports, ['8096:8096']);
+    assert.match(hub.env, /^REMOTE_INSTANCE_PROXY_URL=http:\/\/192\.0\.2\.10:8096$/m);
+  }
+});
+
+test('local-only publishes all four custom host ports on loopback and advertises the proxy there', (t) => {
+  const config = {
+    MEMORY_LOCAL_ONLY: 'true',
+    MEMORY_CORE_PORT: '18420',
+    PANEL_PORT: '18125',
+    KNOWLEDGE_PORT: '18424',
+    PROXY_PORT: '18096',
+  };
+  const core = launch(t, 'start-memory-core.sh', config);
+  const hub = launch(t, 'start-memory-hub.sh', config);
+  const proxy = launch(t, 'start-proxy.sh', config);
+  assert.deepEqual(core.ports, ['127.0.0.1:18420:8420']);
+  assert.deepEqual(hub.ports, ['127.0.0.1:18125:8125', '127.0.0.1:18424:8424']);
+  assert.deepEqual(proxy.ports, ['127.0.0.1:18096:8096']);
+  assert.match(hub.env, /^REMOTE_INSTANCE_PROXY_URL=http:\/\/127\.0\.0\.1:18096$/m);
+  assert.match(hub.env, /^REMOTE_INSTANCE_URL=http:\/\/memory-core:8420$/m);
+});
+
+test('local-only respects an explicit proxy URL, including an empty value', (t) => {
+  for (const url of ['https://proxy.test', '']) {
+    const hub = launch(t, 'start-memory-hub.sh', {
+      MEMORY_LOCAL_ONLY: 'true',
+      MEMORY_HUB_PROXY_PUBLIC_URL: url,
+    });
+    assert.ok(hub.env.includes('REMOTE_INSTANCE_PROXY_URL=' + url + '\n'));
+  }
+});
+
+test('a malformed local-only setting fails before starting a container', (t) => {
+  for (const launcher of ['start-memory-core.sh', 'start-memory-hub.sh', 'start-proxy.sh']) {
+    for (const value of ['ture', '']) {
+      const { stderr } = launch(t, launcher, { MEMORY_LOCAL_ONLY: value }, 1);
+      assert.match(stderr, /MEMORY_LOCAL_ONLY/);
+    }
+  }
+});
 
 const settings = {
   ANALYTICS_CLICKHOUSE_ENABLED: 'true',
