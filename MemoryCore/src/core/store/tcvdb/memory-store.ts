@@ -8,7 +8,7 @@
  * - Filter expressions for scalar field queries
  * - Time fields stored as uint64 epoch ms (ISO ↔ epoch conversion internal)
  *
- * All methods are fault-tolerant: return empty/false on error, never throw.
+ * Most operations are fault-tolerant; profile sync propagates version conflicts.
  */
 
 import type { MemoryRecord } from "../../record/l1-writer.js";
@@ -86,6 +86,8 @@ export interface TcvdbMemoryStoreConfig {
 }
 
 const TAG = "[memory-tdai][tcvdb]";
+
+class ProfileSyncConflictError extends Error {}
 
 /** Base collection suffixes (prefixed with database name at construction time). */
 const L1_COLLECTION_SUFFIX = "l1_memories";
@@ -1645,10 +1647,11 @@ export class TcvdbMemoryStore implements IMemoryStore {
         }
 
         if ((record.baselineVersion ?? 0) !== currentVersion) {
-          this.logger?.warn(
-            `${TAG} [profiles-sync] Conflict for ${record.filename}: remote version advanced from ${record.baselineVersion ?? 0} to ${currentVersion}, skipping sync`,
+          // No upserts have run yet. Reject the whole batch so the caller can
+          // refresh its baseline instead of committing a partial scene merge.
+          throw new ProfileSyncConflictError(
+            `${TAG} profile optimistic-lock conflict id=${record.id} baseline=${record.baselineVersion ?? 0} current=${currentVersion}`,
           );
-          continue;
         }
 
         upserts.push({
@@ -1672,6 +1675,7 @@ export class TcvdbMemoryStore implements IMemoryStore {
         await this.client.upsert(this.profilesCollection, upserts);
       }
     } catch (err) {
+      if (err instanceof ProfileSyncConflictError) throw err;
       this.logger?.warn(`${TAG} [profiles-sync] FAILED: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
