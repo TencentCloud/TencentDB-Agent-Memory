@@ -1275,35 +1275,29 @@ export class VectorStore implements IMemoryStore {
 
         // Sync FTS5 (delete + re-insert to handle updates).
         // user_id / agent_id mirrored into FTS so post-recall isolation
-        // filtering doesn't require a join.
+        // filtering doesn't require a join. An enabled index must commit
+        // with the metadata and vector, or the entire write is rolled back.
         if (this.ftsAvailable) {
-          try {
-            this.stmtL1FtsDelete.run(recordId);
-            this.stmtL1FtsInsert.run(
-              tokenizeForFts(record.content), // content — segmented for indexing
-              record.content,                 // content_original — raw for display
-              recordId,
-              record.type,
-              record.priority,
-              record.scene_name,
-              record.sessionKey,
-              record.sessionId || DEFAULT_ISOLATION_ID,
-              (record as MemoryRecord & { teamId?: string }).teamId || DEFAULT_ISOLATION_ID,
-              record.taskId || "",
-              (record as MemoryRecord & { userId?: string }).userId || DEFAULT_ISOLATION_ID,
-              (record as MemoryRecord & { agentId?: string }).agentId || DEFAULT_ISOLATION_ID,
-              record.version ?? 0,
-              tsStr,
-              tsStart,
-              tsEnd,
-              JSON.stringify(record.metadata),
-            );
-          } catch (ftsErr) {
-            // FTS write failure is non-fatal — log and continue
-            this.logger?.warn(
-              `${TAG} [L1-upsert] FTS write failed (non-fatal) id=${recordId}: ${ftsErr instanceof Error ? ftsErr.message : String(ftsErr)}`,
-            );
-          }
+          this.stmtL1FtsDelete.run(recordId);
+          this.stmtL1FtsInsert.run(
+            tokenizeForFts(record.content), // content — segmented for indexing
+            record.content,                 // content_original — raw for display
+            recordId,
+            record.type,
+            record.priority,
+            record.scene_name,
+            record.sessionKey,
+            record.sessionId || DEFAULT_ISOLATION_ID,
+            (record as MemoryRecord & { teamId?: string }).teamId || DEFAULT_ISOLATION_ID,
+            record.taskId || "",
+            (record as MemoryRecord & { userId?: string }).userId || DEFAULT_ISOLATION_ID,
+            (record as MemoryRecord & { agentId?: string }).agentId || DEFAULT_ISOLATION_ID,
+            record.version ?? 0,
+            tsStr,
+            tsStart,
+            tsEnd,
+            JSON.stringify(record.metadata),
+          );
         }
 
         this.db.exec("COMMIT");
@@ -1460,7 +1454,7 @@ export class VectorStore implements IMemoryStore {
         const deleted = (result as any)?.changes > 0;
         if (this.vecTablesReady) this.stmtDeleteVec!.run(recordId);
         if (this.ftsAvailable) {
-          try { this.stmtL1FtsDelete.run(recordId); } catch { /* non-fatal */ }
+          this.stmtL1FtsDelete.run(recordId);
         }
         this.db.exec("COMMIT");
         return deleted;
@@ -1498,7 +1492,7 @@ export class VectorStore implements IMemoryStore {
           this.stmtDeleteMeta.run(id);
           if (this.vecTablesReady) this.stmtDeleteVec!.run(id);
           if (this.ftsAvailable) {
-            try { this.stmtL1FtsDelete.run(id); } catch { /* non-fatal */ }
+            this.stmtL1FtsDelete.run(id);
           }
         }
         this.db.exec("COMMIT");
