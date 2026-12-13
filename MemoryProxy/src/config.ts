@@ -140,6 +140,7 @@ export const DEFAULT_CONFIG: ProxyConfig = {
   sessionInit: {
     enabled: false,
     maxRetries: 3,
+    locale: "zh",
     injectAgentContext: true,
     injectTaskContext: true,
     defaultTaskId: "default",
@@ -546,6 +547,8 @@ export function buildConfig(
   sessionInit: {
     enabled: yaml.sessionInit?.enabled ?? DEFAULT_CONFIG.sessionInit.enabled,
     maxRetries: yaml.sessionInit?.maxRetries ?? DEFAULT_CONFIG.sessionInit.maxRetries,
+    // 表单文案语言：仅 "en" 切英文，其余（含缺省/非法值）一律回退 zh 默认行为。
+    locale: yaml.sessionInit?.locale === "en" ? "en" : "zh",
     injectAgentContext: yaml.sessionInit?.injectAgentContext ?? DEFAULT_CONFIG.sessionInit.injectAgentContext,
     injectTaskContext: yaml.sessionInit?.injectTaskContext ?? DEFAULT_CONFIG.sessionInit.injectTaskContext,
     defaultTaskId: typeof yaml.sessionInit?.defaultTaskId === "string"

@@ -210,6 +210,15 @@ export interface SessionInitConfig {
   /** Max retries before degrading (bypass session init on next request). */
   maxRetries: number;
   /**
+   * Language for user-facing session-init form text (currently applied to
+   * the dsh `ask_user_question` form only).
+   *
+   * - `"zh"` (default): Chinese labels, unchanged legacy behavior.
+   * - `"en"`: English labels. Answer parsing accepts both languages, so
+   *   in-flight sessions started under the other locale keep working.
+   */
+  locale?: "zh" | "en";
+  /**
    * Whether to append the `[Agent]` section of the `<session_context>` block
    * (agent id / name / description / prompt) to the system prompt on every
    * request after session init completes.
@@ -1094,6 +1103,8 @@ export interface RawYamlConfig {
   sessionInit?: {
     enabled?: boolean;
     maxRetries?: number;
+    /** 表单文案语言（仅 dsh 表单生效）："en" 为英文，其余回退 zh（见 SessionInitConfig.locale）。 */
+    locale?: string;
     injectAgentContext?: boolean;
     injectTaskContext?: boolean;
     defaultTaskId?: string;
