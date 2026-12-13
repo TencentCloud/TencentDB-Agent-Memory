@@ -77,4 +77,23 @@ describe("gateway config ${VAR:-default} expansion", () => {
     expect(langfuse.publicKey).toBe("pk-default");
     expect(langfuse.secretKey).toBe("sk-bare");
   });
+
+  // Only whole-string placeholders are expanded. A composite string must stay
+  // literal; the default must not run across the first "}" into the next one.
+  it.each([
+    ["set", "https://example.org"],
+    ["empty", ""],
+  ])("leaves a composite of two placeholders untouched when the variable is %s", (_label, hostValue) => {
+    const raw = "${TDAI_TEST_HOST:-http://localhost}:${TDAI_TEST_PORT:-3000}";
+    const cfg = path.join(dir, "tdai-gateway.yaml");
+    writeFileSync(
+      cfg,
+      ["observability:", "  langfuse:", `    host: "${raw}"`, ""].join("\n"),
+    );
+    vi.stubEnv("TDAI_GATEWAY_CONFIG", cfg);
+    vi.stubEnv("TDAI_TEST_HOST", hostValue);
+    vi.stubEnv("TDAI_TEST_PORT", "");
+
+    expect(loadGatewayConfig().observability.langfuse.host).toBe(raw);
+  });
 });

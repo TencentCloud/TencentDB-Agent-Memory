@@ -1210,7 +1210,9 @@ function resolveCorsOrigins(serverConfig: Record<string, unknown>): string[] {
  */
 function expandEnvVars(value: unknown): unknown {
   if (typeof value === "string") {
-    const m = value.match(/^\$\{(\w+)(?::-(.*))?\}$/);
+    // The default may not contain braces, so "${A:-x}:${B:-y}" is not read as
+    // one placeholder and stays literal like any other composite string.
+    const m = value.match(/^\$\{(\w+)(?::-([^{}]*))?\}$/);
     if (m) {
       const envValue = process.env[m[1]!];
       if (m[2] !== undefined) {
