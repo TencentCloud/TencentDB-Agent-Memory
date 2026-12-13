@@ -14,12 +14,12 @@
  * 不含任何 Claude Code 逻辑（不解析 JSON tool_result）。
  */
 
-import type { SessionInitData, TeamOption } from "../types.js";
+import { DEFAULT_TASK_LABEL, type SessionInitData, type TeamOption } from "../types.js";
 import { SKIP_LABEL, PATH_SEP, ASSET_CONFIRM_YES, ASSET_CONFIRM_NO } from "./form.js";
 // dsh 表单 en locale 的选项 label（见 session/dsh/form.ts）。asset_confirm 的
 // 答案匹配必须双语兼容：进行中的会话可能是在 zh 表单下开始、用 en label
 // （或反过来）作答——只认一种语言会让选择识别失败、表单循环重试。
-import { ASSET_CONFIRM_YES_EN, ASSET_CONFIRM_NO_EN } from "../dsh/form.js";
+import { ASSET_CONFIRM_YES_EN, ASSET_CONFIRM_NO_EN, DEFAULT_TASK_LABEL_EN } from "../dsh/form.js";
 
 // ── Markers ────────────────────────────────────────────────────────────────────
 
@@ -278,6 +278,15 @@ function matchTaskInTeam(text: string, team: TeamOption): string | undefined {
   const exactName = team.tasks.find((t) => t.task_name === trimmed);
   if (exactName) return exactName.task_id;
 
+  // dsh en locale 把虚拟 default 任务渲染为英文 label（见 dsh/form.ts），其
+  // task_name 仍是注入时的 zh sentinel，exactName 匹配不到。这里双语都认：
+  // 命中的是虚拟任务 → 返回 defaultTaskId（"跳过 task 但保留 agent" 契约，
+  // 与 zh 路径一致），而不是 BYPASS。
+  if (trimmed === DEFAULT_TASK_LABEL || trimmed.includes(DEFAULT_TASK_LABEL_EN)) {
+    const def = team.tasks.find((t) => t.isDefault);
+    if (def) return def.task_id;
+  }
+
   const suffixMatch = trimmed.match(/\((\w{8})\)$/);
   if (suffixMatch) {
     const exactSuffix = team.tasks.find((t) => t.task_id.slice(-8) === suffixMatch[1]);
@@ -417,7 +426,8 @@ export function extractTaskOnly(
   const trimmed = content.trim();
   if (!trimmed) return null;
   // 先尝试匹配真实/虚拟 task 条目（虚拟条目由 fetchTeamsAndAgents 头部注入,
-  // label="暂时跳过"命中后返回的是 defaultTaskId，符合"跳过 task 但保
+  // label="暂时跳过"，en locale 为 "Skip for now"，matchTaskInTeam 双语兼容），
+  // 命中后返回的是 defaultTaskId，符合"跳过 task 但保
   // 留 agent"契约，不当作 BYPASS）。未命中再看是否 SKIP_LABEL 精确文本 → BYPASS。
   // SKIP_RE 自由文本兜底已删（见文件顶部说明）。
   const matched = matchTaskInTeam(trimmed, team);

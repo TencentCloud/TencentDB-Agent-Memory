@@ -41,7 +41,9 @@
  *   - dsh 源码 `packages/interaction/tool-ask-user/src/index.ts`
  */
 
-import type { TeamOption } from "../types.js";
+import { DEFAULT_TASK_LABEL, DEFAULT_TASK_LABEL_EN, type TeamOption } from "../types.js";
+
+export { DEFAULT_TASK_LABEL_EN };
 // dsh (deepseek-harness) 的 ask_user_question UI 无 options 数量上限
 // (源码 packages/interaction/tool-ask-user/src/index.ts + UI QuestionComposer.tsx
 // 都直接 map 渲染,无截断)。因此 dsh form **不分页**,team/agent/task 全量塞。
@@ -127,6 +129,7 @@ interface DshFormStrings {
   assetConfirmTitle: string;
   skipLabel: string;
   moreLabel: string;
+  defaultTaskLabel: string;
   assetYes: string;
   assetNo: string;
   assetYesDesc: string;
@@ -146,6 +149,7 @@ const STR_ZH: DshFormStrings = {
   assetConfirmTitle: ASSET_CONFIRM_FORM_TITLE,
   skipLabel: SKIP_LABEL,
   moreLabel: MORE_LABEL,
+  defaultTaskLabel: DEFAULT_TASK_LABEL,
   assetYes: ASSET_CONFIRM_YES,
   assetNo: ASSET_CONFIRM_NO,
   assetYesDesc: "选择 Team / Agent / Task,注入团队上下文",
@@ -165,6 +169,7 @@ const STR_EN: DshFormStrings = {
   assetConfirmTitle: "Session setup — associate team assets?",
   skipLabel: "Do not associate (skip injection, continue directly)",
   moreLabel: "More →",
+  defaultTaskLabel: DEFAULT_TASK_LABEL_EN,
   assetYes: ASSET_CONFIRM_YES_EN,
   assetNo: ASSET_CONFIRM_NO_EN,
   assetYesDesc: "Select a team / agent / task and inject team context",
@@ -326,11 +331,13 @@ function buildAskUserQuestionArgs(data: FormData): { questions: DshAskQuestion[]
 
   if (stage === "task_select") {
     // dsh 无 options 数量上限,全量渲染,不分页。
-    // team.tasks[0] 是虚拟 default 任务("暂时跳过"),源头 unshift 一次,
+    // team.tasks[0] 是虚拟 default 任务(zh label "暂时跳过",en 见下),源头 unshift 一次,
     // 不分页就不会像旧版每页都出现在开头(踩坑文档 §6 坑 #9)。
     const taskOpts: DshAskQuestionOption[] = team.tasks.map((t) => ({
+      // isDefault 虚拟任务的 task_name 是源头注入的 zh label(DEFAULT_TASK_LABEL),
+      // en locale 下必须换成英文展示文案,否则英文表单里混着中文选项。
       label: t.isDefault
-        ? t.task_name
+        ? s.defaultTaskLabel
         : `${t.task_name} (${t.task_id.slice(-8)})`,
       description: "",
     }));
