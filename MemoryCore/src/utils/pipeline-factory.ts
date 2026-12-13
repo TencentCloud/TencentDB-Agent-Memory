@@ -19,7 +19,7 @@ import { sliceL2Batch } from "./l2-batch.js";
 import { MemoryPipelineManager } from "./pipeline-manager.js";
 import type { L2Runner } from "./pipeline-manager.js";
 import { SessionFilter } from "./session-filter.js";
-import { extractL1Memories } from "../core/record/l1-extractor.js";
+import { prepareL1Extraction } from "../core/record/l1-extractor.js";
 import { latestTimestamp } from "../core/record/l1-writer.js";
 import { readConversationMessagesGroupedBySessionId } from "../core/conversation/l0-recorder.js";
 import type { ConversationMessage } from "../core/conversation/l0-recorder.js";
@@ -610,12 +610,19 @@ export function createL1Runner(opts: {
       }));
       const l1Prompts = await resolveMemoryPrompts(vectorStore, l1PromptTargets);
 
+      // Groups can interleave in cursor order. Prepare the bounded slice first
+      // so a later LLM failure neither advances past its rows nor causes
+      // already-persisted earlier groups to be written again on retry.
+      const preparedGroups: Array<{
+        group: (typeof groups)[number];
+        extraction: Awaited<ReturnType<typeof prepareL1Extraction>>;
+      }> = [];
       for (const group of groups) {
         logger.debug?.(
           `${TAG} [l1] Group sessionId=${group.sessionId || "(empty)"}: ${group.messages.length} messages`,
         );
 
-        const l1Result = await extractL1Memories({
+        const extraction = await prepareL1Extraction({
           messages: group.messages,
           sessionKey,
           sessionId: group.sessionId,
@@ -647,6 +654,17 @@ export function createL1Runner(opts: {
           storage,
         });
 
+        if (!extraction.success) {
+          throw new Error(`L1 extraction failed for sessionId=${group.sessionId || "(empty)"}`);
+        }
+        if (extraction.lastSceneName) {
+          lastSceneName = extraction.lastSceneName;
+        }
+        preparedGroups.push({ group, extraction });
+      }
+
+      for (const { group, extraction } of preparedGroups) {
+        const l1Result = await extraction.persist();
         totalExtracted += l1Result.extractedCount;
         totalStored += l1Result.storedCount;
         if (l1Result.storedCount > 0) {
@@ -660,9 +678,6 @@ export function createL1Runner(opts: {
             agentId: group.agentId,
             sessionId: group.sessionId,
           }));
-        }
-        if (l1Result.lastSceneName) {
-          lastSceneName = l1Result.lastSceneName;
         }
       }
 
