@@ -275,6 +275,22 @@ aliases:
 
 ## Troubleshooting
 
+### Gateway status in Hermes
+
+After initialization, `system_prompt_block()` reports `DEGRADED` if a Gateway
+health check fails, a conversation capture goes unconfirmed, or recall fails
+entirely. `unavailable_reason()` also exposes the reason without probing the
+Gateway. A normal background startup is still pending until it finishes.
+Hermes builds that supply a notice callback can also show a warning when
+degradation begins, even if the system prompt is cached.
+
+Check **Unconfirmed captures** after recovery. This count includes skipped
+turns, exceptions and missing or unsuccessful v3 acknowledgements since the
+provider was initialized. A timed-out write may have reached storage. The
+provider keeps this count in memory and does not replay those turns.
+
+### Common issues
+
 - **"memory-tencentdb Gateway not available"** on startup: either
   `MEMORY_TENCENTDB_GATEWAY_CMD` is unset *and* auto-discovery did not find
   `src/gateway/server.ts` *and* nothing is listening on `8420`, or the
