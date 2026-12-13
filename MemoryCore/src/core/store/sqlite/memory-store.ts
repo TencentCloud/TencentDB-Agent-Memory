@@ -1557,18 +1557,13 @@ export class VectorStore implements IMemoryStore {
         // l1_fts is a standalone FTS5 table that searchL1Fts reads directly,
         // so its rows must go too or expired memories stay keyword-recallable.
         // Runs before the l1_records delete, which the subquery depends on.
+        // A failure here rolls back the whole pass: once l1_records is gone the
+        // orphaned FTS rows could never be found again on a later pass.
         if (this.ftsAvailable) {
-          try {
-            this.db.prepare(
-              "DELETE FROM l1_fts WHERE record_id IN " +
-              "(SELECT record_id FROM l1_records WHERE updated_time != '' AND updated_time < ?)",
-            ).run(cutoffIso);
-          } catch (ftsErr) {
-            // Non-fatal, like the per-record FTS deletes in deleteL1/deleteL1Batch.
-            this.logger?.warn(
-              `${TAG} [L1-deleteExpired] FTS cleanup failed (non-fatal): ${ftsErr instanceof Error ? ftsErr.message : String(ftsErr)}`,
-            );
-          }
+          this.db.prepare(
+            "DELETE FROM l1_fts WHERE record_id IN " +
+            "(SELECT record_id FROM l1_records WHERE updated_time != '' AND updated_time < ?)",
+          ).run(cutoffIso);
         }
         if (this.vecTablesReady) {
           this.db.prepare(
@@ -2050,18 +2045,13 @@ export class VectorStore implements IMemoryStore {
 
       this.db.exec("BEGIN");
       try {
-        // Same as deleteL1Expired: searchL0Fts reads l0_fts directly.
+        // Same as deleteL1Expired: searchL0Fts reads l0_fts directly, and a
+        // failure rolls back the whole pass so a retry can still find the rows.
         if (this.ftsAvailable) {
-          try {
-            this.db.prepare(
-              "DELETE FROM l0_fts WHERE record_id IN " +
-              "(SELECT record_id FROM l0_conversations WHERE recorded_at != '' AND recorded_at < ?)",
-            ).run(cutoffIso);
-          } catch (ftsErr) {
-            this.logger?.warn(
-              `${TAG} [L0-deleteExpired] FTS cleanup failed (non-fatal): ${ftsErr instanceof Error ? ftsErr.message : String(ftsErr)}`,
-            );
-          }
+          this.db.prepare(
+            "DELETE FROM l0_fts WHERE record_id IN " +
+            "(SELECT record_id FROM l0_conversations WHERE recorded_at != '' AND recorded_at < ?)",
+          ).run(cutoffIso);
         }
         if (this.vecTablesReady) {
           this.db.prepare(

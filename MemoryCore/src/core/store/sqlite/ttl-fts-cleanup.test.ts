@@ -4,7 +4,7 @@
  * `l0_fts` directly, so leaving those rows behind keeps expired memories
  * (with their full original text) recallable after retention removed them.
  */
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -92,6 +92,52 @@ describe("SQLite TTL cleanup keeps FTS in sync", () => {
     const ids = store.searchL0Fts(q!, 10).map((r) => r.record_id);
     expect(ids).not.toContain("old-l0");
     expect(ids.sort()).toEqual(["new-l0-0", "new-l0-1", "new-l0-2", "new-l0-3"]);
+  });
+
+  // If the FTS delete fails, the whole TTL pass must roll back. Committing the
+  // main-table delete alone would orphan the FTS rows for good, since the next
+  // pass finds their IDs through the main table.
+  function failFtsDeletes(table: string) {
+    const db = (store as unknown as { db: { prepare: (sql: string) => unknown } }).db;
+    const realPrepare = db.prepare.bind(db);
+    return vi.spyOn(db, "prepare").mockImplementation((sql: string) => {
+      if (sql.startsWith(`DELETE FROM ${table}`)) throw new Error("simulated FTS failure");
+      return realPrepare(sql);
+    });
+  }
+
+  it("deleteL1Expired rolls back on FTS failure and a retry cleans up fully", () => {
+    store.upsertL1(l1("old-1", "User home address is Elmstreet twelve", OLD), undefined);
+    for (let i = 0; i < 4; i++) {
+      store.upsertL1(l1(`new-${i}`, `User likes Elmstreet bakery number ${i}`, NEW), undefined);
+    }
+    const q = buildFtsQuery("Elmstreet")!;
+
+    const spy = failFtsDeletes("l1_fts");
+    expect(store.deleteL1Expired(CUTOFF)).toBe(0);
+    spy.mockRestore();
+    expect(store.countL1()).toBe(5);
+
+    expect(store.deleteL1Expired(CUTOFF)).toBe(1);
+    expect(store.countL1()).toBe(4);
+    expect(store.searchL1Fts(q, 10).map((r) => r.record_id)).not.toContain("old-1");
+  });
+
+  it("deleteL0Expired rolls back on FTS failure and a retry cleans up fully", () => {
+    store.upsertL0(l0("old-l0", "my locker code is Quokka seven", OLD), undefined);
+    for (let i = 0; i < 4; i++) {
+      store.upsertL0(l0(`new-l0-${i}`, `Quokka photo number ${i}`, NEW), undefined);
+    }
+    const q = buildFtsQuery("Quokka")!;
+
+    const spy = failFtsDeletes("l0_fts");
+    expect(store.deleteL0Expired(CUTOFF)).toBe(0);
+    spy.mockRestore();
+    expect(store.countL0()).toBe(5);
+
+    expect(store.deleteL0Expired(CUTOFF)).toBe(1);
+    expect(store.countL0()).toBe(4);
+    expect(store.searchL0Fts(q, 10).map((r) => r.record_id)).not.toContain("old-l0");
   });
 
   it("leaves FTS untouched when the 80% safety guard blocks the delete", () => {
