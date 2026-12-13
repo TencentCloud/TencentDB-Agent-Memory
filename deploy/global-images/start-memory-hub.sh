@@ -32,7 +32,7 @@ ensure_knowledge_service_key
 # Panel UI "客户端接入地址"卡片显示的 base URL（供 CodeBuddy / ClaudeCode 拷贝使用）。
 # 开源本地部署 core 和 proxy 分开跑，客户端要接的是 proxy，不是 core/gateway。
 #
-# 默认按下面顺序探测宿主机对外可达地址：
+# 仅本机模式使用回环地址，其余情况按下面顺序探测宿主机对外可达地址：
 #   1) Linux 上 `hostname -I` 首个非 127 的 IPv4（LAN IP）
 #   2) macOS 上常见网卡（en0 / en1）的 IPv4
 #   3) 前两步都失败 → localhost（仅同机使用，跨机需要用户显式设 MEMORY_HUB_PROXY_PUBLIC_URL）
@@ -63,10 +63,9 @@ detect_host_ip() {
 }
 
 if [[ -z "${MEMORY_HUB_PROXY_PUBLIC_URL+x}" ]]; then
-  # 未设 → 用探测出的 IP + PROXY_PORT 拼默认值
-  _host_ip=$(detect_host_ip)
+  _host_ip="${PUBLISH_HOST:-$(detect_host_ip)}"
   MEMORY_HUB_PROXY_PUBLIC_URL="http://${_host_ip}:${PROXY_PORT:-8096}"
-  info "自动探测宿主机地址: MEMORY_HUB_PROXY_PUBLIC_URL=$MEMORY_HUB_PROXY_PUBLIC_URL"
+  info "Panel 客户端接入地址: MEMORY_HUB_PROXY_PUBLIC_URL=$MEMORY_HUB_PROXY_PUBLIC_URL"
   info "  (如需覆盖，在 .env 里显式设 MEMORY_HUB_PROXY_PUBLIC_URL=http://<your-ip>:${PROXY_PORT:-8096})"
 fi
 
@@ -94,8 +93,8 @@ $DOCKER run -d --name "$CONTAINER" \
   --network "$NETWORK" \
   --network-alias memory-hub \
   --add-host=host.docker.internal:host-gateway \
-  -p "${PANEL_PORT}:8125" \
-  -p "${KNOWLEDGE_PORT}:8424" \
+  -p "${PUBLISH_PREFIX}${PANEL_PORT}:8125" \
+  -p "${PUBLISH_PREFIX}${KNOWLEDGE_PORT}:8424" \
   -v "${PANEL_VOLUME}:/data/knowledge" \
   -e PANEL_PORT=8125 \
   -e PANEL_FEATURE_ANALYTICS_ENABLED="${PANEL_FEATURE_ANALYTICS_ENABLED:-false}" \
