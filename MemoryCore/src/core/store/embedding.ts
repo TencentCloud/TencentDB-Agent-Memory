@@ -575,8 +575,10 @@ export class OpenAIEmbeddingService implements EmbeddingService {
             throw new Error("Embedding API returned unexpected format: missing 'data' array");
           }
 
-          // Sort by index to ensure correct order, then sanitize+normalize for consistency with local provider
           const sorted = [...json.data].sort((a, b) => a.index - b.index);
+          if (sorted.length !== texts.length || sorted.some((item, index) => item.index !== index)) {
+            throw new Error(`Embedding API returned invalid response indexes for ${texts.length} inputs`);
+          }
           return sorted.map((d) => sanitizeAndNormalize(d.embedding));
         } finally {
           clearTimeout(timeoutId);
