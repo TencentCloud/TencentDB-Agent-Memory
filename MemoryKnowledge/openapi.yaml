@@ -3,17 +3,18 @@ info:
   title: Knowledge Service API
   description: |
     Standalone knowledge service for Code-Graph + LLM-Wiki.
-    Provides 28 endpoints for managing and querying code repositories
-    and wiki knowledge bases.
+    Covers Wiki, Code-Graph, tool discovery and execution, internal LLM
+    bindings and automatic synchronization. Paths are relative to /v3.
 
-    ## Multi-tenancy (001)
+    ## Request headers
 
-    Every endpoint requires the tenant identity `service_id` in the
-    **`x-tdai-service-id` request header** (`^[A-Za-z0-9_-]+$`, missing/malformed → 400).
-    This is the same value the kernel uses for store/VDB routing, so tenant identity is
-    unified end-to-end. All lookups are scoped by `service_id`; an id-only endpoint
-    targeting another tenant's resource returns 404. `service_id` is never a request-body
-    field and is not echoed in responses.
+    For tenant-scoped operations, supply `x-tdai-service-id` as a header,
+    not a body field. The service rejects a missing or invalid tenant ID
+    with HTTP 400. Resource lookups outside the tenant return HTTP 404.
+
+    The security requirements below describe deployments with
+    `KNOWLEDGE_SERVICE_KEY` set. When it is empty, the service skips Bearer
+    authentication. Tenant header requirements are independent of this setting.
 
     ## Asset ID Model
 
@@ -28,7 +29,7 @@ info:
 
     All responses use `ApiResponseEnvelope`:
     - `code: 0` means success; non-zero means business error
-    - `data` contains the payload on success, `null` on error
+    - `data` contains the result or error details when available
     - `message` provides human-readable status
 
   version: "1.0.0"
@@ -39,19 +40,27 @@ servers:
   - url: http://localhost:8421/v3
     description: Local development server
 
+security:
+  - ServiceKey: []
+
 tags:
   - name: LLM-Wiki
     description: Wiki knowledge base management and querying.
   - name: Code-Graph
     description: Code repository indexing and structured code queries.
+  - name: Tools
+  - name: Internal LLM Binding
+  - name: Auto-Sync
 
 paths:
   # ═══════════════════════════════════════════════
-  # LLM-Wiki (15 endpoints)
+  # LLM-Wiki
   # ═══════════════════════════════════════════════
 
   /wiki/create:
     post:
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
       tags: [LLM-Wiki]
       summary: Create wiki metadata + directory shell
       description: |
@@ -93,6 +102,9 @@ paths:
 
   /wiki/get:
     post:
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
       tags: [LLM-Wiki]
       summary: Get wiki metadata by ID
       operationId: getWiki
@@ -121,6 +133,9 @@ paths:
 
   /wiki/list:
     post:
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
       tags: [LLM-Wiki]
       summary: List wikis for a team
       operationId: listWiki
@@ -145,8 +160,64 @@ paths:
         default:
           $ref: '#/components/responses/ErrorResponse'
 
+  /wiki/update-meta:
+    post:
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
+      tags: [LLM-Wiki]
+      summary: Update a wiki name or summary
+      operationId: updateWikiMeta
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WikiUpdateMetaRequest'
+      responses:
+        '200':
+          description: Updated wiki
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponseEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/WikiDetail'
+        default:
+          $ref: '#/components/responses/ErrorResponse'
+
+  /wiki/formats:
+    post:
+      tags: [LLM-Wiki]
+      summary: List file formats and current upload limits
+      operationId: listWikiFormats
+      responses:
+        '200':
+          description: Supported formats
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponseEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        required: [items]
+                        properties:
+                          items:
+                            type: array
+                            items:
+                              $ref: '#/components/schemas/WikiFileFormat'
+        default:
+          $ref: '#/components/responses/ErrorResponse'
+
   /wiki/ingest:
     post:
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
       tags: [LLM-Wiki]
       summary: Trigger LLM ingest (async)
       description: |
@@ -183,6 +254,8 @@ paths:
 
   /wiki/delete:
     post:
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
       tags: [LLM-Wiki]
       summary: Batch delete wikis
       description: |
@@ -214,6 +287,9 @@ paths:
 
   /wiki/raw/ls:
     post:
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
       tags: [LLM-Wiki]
       summary: List raw source files
       operationId: rawLsWiki
@@ -233,6 +309,9 @@ paths:
 
   /wiki/raw/read:
     post:
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
       tags: [LLM-Wiki]
       summary: Batch read raw source files
       operationId: rawReadWiki
@@ -254,6 +333,8 @@ paths:
 
   /wiki/raw/write:
     post:
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
       tags: [LLM-Wiki]
       summary: Batch write raw source files
       operationId: rawWriteWiki
@@ -277,6 +358,8 @@ paths:
 
   /wiki/raw/rm:
     post:
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
       tags: [LLM-Wiki]
       summary: Batch delete raw source files + cascade
       operationId: rawRmWiki
@@ -300,6 +383,9 @@ paths:
 
   /wiki/page/ls:
     post:
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
       tags: [LLM-Wiki]
       summary: List wiki pages (processed)
       operationId: pageLsWiki
@@ -319,6 +405,9 @@ paths:
 
   /wiki/page/read:
     post:
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
       tags: [LLM-Wiki]
       summary: Batch read wiki pages
       operationId: pageReadWiki
@@ -340,6 +429,8 @@ paths:
 
   /wiki/page/write:
     post:
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
       tags: [LLM-Wiki]
       summary: Batch write wiki pages (auto-injects locked:true)
       operationId: pageWriteWiki
@@ -365,6 +456,8 @@ paths:
 
   /wiki/page/rm:
     post:
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
       tags: [LLM-Wiki]
       summary: Batch delete wiki pages + cascade
       operationId: pageRmWiki
@@ -388,6 +481,9 @@ paths:
 
   /wiki/graph:
     post:
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
       tags: [LLM-Wiki]
       summary: Get wiki knowledge graph (nodes, edges, communities)
       operationId: graphWiki
@@ -407,6 +503,9 @@ paths:
 
   /wiki/search:
     post:
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
       tags: [LLM-Wiki]
       summary: Search wiki pages (BM25 full-text)
       operationId: searchWiki
@@ -427,11 +526,13 @@ paths:
           $ref: '#/components/responses/ErrorResponse'
 
   # ═══════════════════════════════════════════════
-  # Code-Graph (13 endpoints)
+  # Code-Graph
   # ═══════════════════════════════════════════════
 
   /code-graph/create:
     post:
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
       tags: [Code-Graph]
       summary: Register repo + async clone & index
       description: |
@@ -464,6 +565,9 @@ paths:
 
   /code-graph/list:
     post:
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
       tags: [Code-Graph]
       summary: List code graphs for a team
       operationId: listCodeGraph
@@ -490,6 +594,9 @@ paths:
 
   /code-graph/get:
     post:
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
       tags: [Code-Graph]
       summary: Get code graph metadata by ID
       operationId: getCodeGraph
@@ -516,8 +623,89 @@ paths:
         default:
           $ref: '#/components/responses/ErrorResponse'
 
+  /code-graph/update-meta:
+    post:
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
+      tags: [Code-Graph]
+      summary: Update a repository name or summary
+      operationId: updateCodeGraphMeta
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CodeGraphUpdateMetaRequest'
+      responses:
+        '200':
+          description: Updated code graph
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponseEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/CodeGraphDetail'
+        default:
+          $ref: '#/components/responses/ErrorResponse'
+
+  /code-graph/build:
+    post:
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
+      tags: [Code-Graph]
+      summary: Rebuild the index from the existing local directory without fetching
+      operationId: buildCodeGraph
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CodeGraphSyncRequest'
+      responses:
+        '202':
+          description: Build queued
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponseEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        required: [code_graph_id, status]
+                        properties:
+                          code_graph_id: { type: string }
+                          status: { type: string }
+        '400':
+          description: Invalid request or missing or empty code directory
+        '404':
+          description: Code graph not found
+        '409':
+          description: Indexing is already pending or in progress
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponseEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        required: [status, step]
+                        properties:
+                          status: { type: string, enum: [pending, processing] }
+                          step: { type: string, nullable: true }
+        default:
+          $ref: '#/components/responses/ErrorResponse'
+
   /code-graph/sync:
     post:
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
       tags: [Code-Graph]
       summary: Re-sync (git fetch + re-index)
       operationId: syncCodeGraph
@@ -537,6 +725,8 @@ paths:
 
   /code-graph/delete:
     post:
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
       tags: [Code-Graph]
       summary: Batch delete code graphs
       description: |
@@ -568,6 +758,8 @@ paths:
 
   /code-graph/search:
     post:
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
       tags: [Code-Graph]
       summary: Search symbols/files by keyword
       operationId: searchCodeGraph
@@ -594,6 +786,8 @@ paths:
 
   /code-graph/explore:
     post:
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
       tags: [Code-Graph]
       summary: Explore files matching query
       operationId: exploreCodeGraph
@@ -611,6 +805,8 @@ paths:
 
   /code-graph/callers:
     post:
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
       tags: [Code-Graph]
       summary: Find callers of a symbol
       operationId: callersCodeGraph
@@ -628,6 +824,8 @@ paths:
 
   /code-graph/callees:
     post:
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
       tags: [Code-Graph]
       summary: Find callees of a symbol
       operationId: calleesCodeGraph
@@ -645,6 +843,8 @@ paths:
 
   /code-graph/impact:
     post:
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
       tags: [Code-Graph]
       summary: Analyze impact of changing a symbol
       operationId: impactCodeGraph
@@ -662,6 +862,8 @@ paths:
 
   /code-graph/node:
     post:
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
       tags: [Code-Graph]
       summary: Get detailed info about a symbol node
       operationId: nodeCodeGraph
@@ -679,6 +881,8 @@ paths:
 
   /code-graph/status:
     post:
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
       tags: [Code-Graph]
       summary: Get indexing status
       operationId: statusCodeGraph
@@ -696,6 +900,8 @@ paths:
 
   /code-graph/files:
     post:
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
       tags: [Code-Graph]
       summary: List files in code graph
       operationId: filesCodeGraph
@@ -711,17 +917,236 @@ paths:
         default:
           $ref: '#/components/responses/ErrorResponse'
 
+  /tools/list:
+    post:
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
+      tags: [Tools]
+      summary: Discover tools for a wiki or code graph
+      operationId: listKnowledgeTools
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ToolListRequest'
+      responses:
+        '200':
+          description: Resource metadata and available tools
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponseEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/ToolListData'
+        default:
+          $ref: '#/components/responses/ErrorResponse'
+
+  /tools/call:
+    post:
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
+      tags: [Tools]
+      summary: Run a tool returned by /tools/list
+      operationId: callKnowledgeTool
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ToolCallRequest'
+      responses:
+        '200':
+          description: Tool result
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponseEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        description: Resource metadata, structured Wiki output or a code query result with text and isError.
+        '403':
+          description: Unknown tool for this resource type
+        '500':
+          description: Code query execution failed (code 0 with data.isError true)
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponseEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/CodeGraphQueryResponse'
+        '503':
+          description: Code graph instance not loaded
+        default:
+          $ref: '#/components/responses/ErrorResponse'
+
+  /internal/llm-binding/set:
+    post:
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
+      tags: [Internal LLM Binding]
+      summary: Create or replace the tenant LLM binding
+      operationId: setLlmBinding
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LlmBindingRequest'
+      responses:
+        '200':
+          description: Saved binding without the API key
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponseEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        required: [service_id, mode, enabled, updated_at]
+                        properties:
+                          service_id: { type: string }
+                          mode: { type: string, enum: [proxy, byo] }
+                          enabled: { type: boolean }
+                          updated_at: { type: string, format: date-time }
+        default:
+          $ref: '#/components/responses/ErrorResponse'
+
+  /internal/llm-binding/status:
+    post:
+      parameters:
+        - $ref: '#/components/parameters/ServiceIdHeader'
+      tags: [Internal LLM Binding]
+      summary: Check the tenant LLM binding
+      operationId: getLlmBindingStatus
+      responses:
+        '200':
+          description: Unbound tenants have a null mode and enabled set to false
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponseEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        required: [bound, mode, enabled]
+                        properties:
+                          bound: { type: boolean }
+                          mode: { type: string, nullable: true, enum: [proxy, byo, null] }
+                          enabled: { type: boolean }
+        default:
+          $ref: '#/components/responses/ErrorResponse'
+
+  /internal/llm-binding/list:
+    post:
+      tags: [Internal LLM Binding]
+      summary: List bindings across tenants
+      operationId: listLlmBindings
+      responses:
+        '200':
+          description: Binding summaries without API keys
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponseEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        required: [items]
+                        properties:
+                          items:
+                            type: array
+                            items:
+                              type: object
+                              required: [service_id, mode, proxy_base_url, base_url, has_api_key, enabled]
+                              properties:
+                                service_id: { type: string }
+                                mode: { type: string, enum: [proxy, byo] }
+                                proxy_base_url: { type: string, nullable: true }
+                                base_url: { type: string, nullable: true }
+                                has_api_key: { type: boolean }
+                                enabled: { type: boolean }
+        default:
+          $ref: '#/components/responses/ErrorResponse'
+
+  /auto-sync/status:
+    get:
+      security: []
+      tags: [Auto-Sync]
+      summary: Inspect the scheduler and its configuration
+      operationId: getAutoSyncStatus
+      responses:
+        '200':
+          description: Scheduler status
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponseEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/AutoSyncStatus'
+        default:
+          $ref: '#/components/responses/ErrorResponse'
+
+  /auto-sync/trigger:
+    post:
+      tags: [Auto-Sync]
+      summary: Request an asynchronous scan
+      operationId: triggerAutoSync
+      responses:
+        '200':
+          description: When disabled the scheduler returns triggered=false and a reason
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponseEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        required: [triggered]
+                        properties:
+                          triggered: { type: boolean }
+                          reason: { type: string, description: Present when auto-sync is disabled. }
+        default:
+          $ref: '#/components/responses/ErrorResponse'
+
 components:
+  securitySchemes:
+    ServiceKey:
+      type: http
+      scheme: bearer
+      description: Required on protected operations when KNOWLEDGE_SERVICE_KEY is configured.
   parameters:
     ServiceIdHeader:
       name: x-tdai-service-id
       in: header
       required: true
       description: >-
-        Tenant identity `service_id` (001 multi-tenancy). Required on every endpoint;
-        same value the kernel uses for store/VDB routing. Missing/malformed → 400.
+        Tenant identity `service_id` used for kernel routing. Missing or malformed values return HTTP 400.
       schema:
         type: string
+        maxLength: 200
         pattern: "^[A-Za-z0-9_-]+$"
 
   responses:
@@ -829,6 +1254,28 @@ components:
             source_url:
               type: string
               description: 外部来源根地址（形如 <站点>/spaces/<spaceKey> 或 <站点>/p/<docId>）。
+
+    WikiUpdateMetaRequest:
+      type: object
+      required: [wiki_id]
+      anyOf:
+        - required: [name]
+        - required: [summary]
+      properties:
+        wiki_id: { type: string }
+        name: { type: string, minLength: 1 }
+        summary: { type: string, nullable: true, description: Send null to clear the summary. }
+
+    WikiFileFormat:
+      type: object
+      required: [ext, sizeTier, preview, converter, maxBytes]
+      properties:
+        ext: { type: string, example: md }
+        sizeTier: { type: string, enum: [text, binary] }
+        preview: { type: string, enum: [native, client, converted, markdown] }
+        converter: { type: string, enum: [officeparser, passthrough, none] }
+        maxBytes: { type: integer }
+        note: { type: string }
 
     WikiGetRequest:
       type: object
@@ -1109,11 +1556,24 @@ components:
         code_graph_id:
           type: string
 
+    CodeGraphUpdateMetaRequest:
+      type: object
+      required: [code_graph_id]
+      anyOf:
+        - required: [repo_name]
+        - required: [summary]
+      properties:
+        code_graph_id: { type: string }
+        repo_name: { type: string, minLength: 1 }
+        summary: { type: string, nullable: true, description: Send null to clear the summary. }
+
     CodeGraphSyncRequest:
       type: object
       required: [code_graph_id]
       properties:
         code_graph_id:
+          type: string
+        user_id:
           type: string
 
     CodeGraphDeleteRequest:
@@ -1268,3 +1728,84 @@ components:
                 type: string
               reason:
                 type: string
+
+    ToolListRequest:
+      type: object
+      required: [knowledge_id]
+      properties:
+        knowledge_id: { type: string, description: Wiki or code graph ID. }
+
+    ToolListData:
+      type: object
+      required: [knowledge_id, type, name, summary, status, tools]
+      properties:
+        knowledge_id: { type: string }
+        type: { type: string, enum: [wiki, code-graph] }
+        name: { type: string }
+        summary: { type: string, nullable: true }
+        status: { type: string }
+        tools:
+          type: array
+          items:
+            type: object
+            required: [name, description, params]
+            properties:
+              name: { type: string }
+              description: { type: string }
+              params:
+                type: object
+                additionalProperties:
+                  type: object
+                  required: [type]
+                  properties:
+                    type: { type: string, enum: [string, integer, boolean, array] }
+                    required: { type: boolean }
+                    description: { type: string }
+                    enum: { type: array, items: { type: string } }
+                    default: {}
+
+    ToolCallRequest:
+      type: object
+      required: [knowledge_id, tool_name, params]
+      properties:
+        knowledge_id: { type: string }
+        tool_name: { type: string, description: Name returned by /tools/list. }
+        params:
+          type: object
+          description: Arguments for the selected tool. Use an empty object for a tool with no arguments.
+
+    LlmBindingRequest:
+      type: object
+      required: [mode]
+      properties:
+        mode: { type: string, enum: [proxy, byo] }
+        proxy_base_url: { type: string, minLength: 1 }
+        base_url: { type: string, minLength: 1 }
+        api_key:
+          type: string
+          writeOnly: true
+          description: Required for the first binding. Omit on update to retain the existing key.
+        enabled: { type: boolean }
+      oneOf:
+        - required: [proxy_base_url]
+          properties:
+            mode: { type: string, enum: [proxy] }
+        - required: [base_url]
+          properties:
+            mode: { type: string, enum: [byo] }
+
+    AutoSyncStatus:
+      type: object
+      required: [running, activeSyncs, queueLength, scanning, config]
+      properties:
+        running: { type: boolean }
+        activeSyncs: { type: integer }
+        queueLength: { type: integer }
+        scanning: { type: boolean }
+        config:
+          type: object
+          required: [enabled, scanIntervalMs, maxConcurrentSyncs]
+          properties:
+            enabled: { type: boolean }
+            scanIntervalMs: { type: integer }
+            maxConcurrentSyncs: { type: integer }
