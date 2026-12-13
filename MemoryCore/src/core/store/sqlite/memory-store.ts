@@ -223,6 +223,16 @@ export interface L0FtsSearchResult {
 // VectorStore class
 // ============================
 
+/**
+ * Column list surfaced by every L1 read. Shared by the prepared statements in
+ * `initStatements()` and by the primary-key lookup in `queryL1Records()` so the
+ * row shape returned by both paths stays identical.
+ */
+const L1_QUERY_COLS = `record_id, content, type, priority, scene_name, session_key, session_id,
+      team_id, task_id, user_id, agent_id, version,
+      timestamp_str, timestamp_start, timestamp_end,
+      created_time, updated_time, metadata_json`;
+
 export class VectorStore implements IMemoryStore {
   private db: DatabaseSync;
   private readonly dimensions: number;
@@ -261,6 +271,8 @@ export class VectorStore implements IMemoryStore {
   private stmtQueryBySessionKeySince!: StatementSync;
   private stmtQueryAll!: StatementSync;
   private stmtQueryAllSince!: StatementSync;
+  /** Primary-key lookup used when {@link L1QueryFilter.recordIds} is supplied. */
+  private stmtQueryById!: StatementSync;
 
   // Prepared statements — L0 (initialized in init())
   private stmtL0UpsertMeta!: StatementSync;
@@ -1058,10 +1070,7 @@ export class VectorStore implements IMemoryStore {
     // L1 query statements (for l1-reader)
     // user_id / agent_id surfaced in every L1 read so callers (router /
     // candidate-pool / l1-reader) can enforce isolation downstream.
-    const l1QueryCols = `record_id, content, type, priority, scene_name, session_key, session_id,
-      team_id, task_id, user_id, agent_id, version,
-      timestamp_str, timestamp_start, timestamp_end,
-      created_time, updated_time, metadata_json`;
+    const l1QueryCols = L1_QUERY_COLS;
 
     this.stmtQueryBySessionId = this.db.prepare(`
       SELECT ${l1QueryCols} FROM l1_records
@@ -1096,6 +1105,11 @@ export class VectorStore implements IMemoryStore {
       SELECT ${l1QueryCols} FROM l1_records
       WHERE updated_time > ?
       ORDER BY updated_time ASC
+    `);
+
+    this.stmtQueryById = this.db.prepare(`
+      SELECT ${l1QueryCols} FROM l1_records
+      WHERE record_id = ?
     `);
 
     this.stmtL1QueryMigrationCursor = this.db.prepare(`
@@ -1639,7 +1653,13 @@ export class VectorStore implements IMemoryStore {
   }
 
   /**
-   * Query L1 records with optional session and time filters.
+   * Query L1 records with optional primary-key, session and time filters.
+   *
+   * `recordIds` maps to the same semantics as the MongoDB backend
+   * (`_id: { $in: ... }`) and the TCVDB backend (`documentIds`): an empty array
+   * means "no primary-key filter". When supplied, the lookup is served by the
+   * `record_id` primary key instead of falling through to the session/time
+   * statements below (which would otherwise return the oldest row in the table).
    *
    * Uses the composite index `idx_l1_session_updated(session_id, updated_time)`
    * for efficient filtering. All timestamps are compared as UTC ISO 8601 strings.
@@ -1652,12 +1672,24 @@ export class VectorStore implements IMemoryStore {
       return [];
     }
     try {
-      const { sessionKey, sessionId, taskId, updatedAfter } = filter ?? {};
+      const { sessionKey, sessionId, taskId, updatedAfter, recordIds } = filter ?? {};
 
       let raw: Record<string, unknown>[];
 
-      // Priority: sessionId > sessionKey (sessionId is more specific)
-      if (sessionId && updatedAfter) {
+      // Priority: recordIds (primary key) > sessionId > sessionKey (sessionId is more specific).
+      if (recordIds && recordIds.length > 0) {
+        // Primary-key lookup, deduplicated to match `$in` / `documentIds`.
+        raw = Array.from(new Set(recordIds)).flatMap(
+          (id) => this.stmtQueryById.all(id) as Record<string, unknown>[],
+        );
+        // Residual predicates are applied in memory, mirroring the bounded
+        // statement matrix used by the session/time branches below.
+        if (sessionId !== undefined) raw = raw.filter((r) => r.session_id === sessionId);
+        if (sessionKey !== undefined) raw = raw.filter((r) => r.session_key === sessionKey);
+        if (updatedAfter !== undefined) {
+          raw = raw.filter((r) => String(r.updated_time) > updatedAfter);
+        }
+      } else if (sessionId && updatedAfter) {
         raw = this.stmtQueryBySessionIdSince.all(sessionId, updatedAfter) as Record<string, unknown>[];
       } else if (sessionId) {
         raw = this.stmtQueryBySessionId.all(sessionId) as Record<string, unknown>[];
@@ -1692,7 +1724,7 @@ export class VectorStore implements IMemoryStore {
       if (taskId !== undefined) rows = rows.filter((r) => r.task_id === taskId);
 
       this.logger?.info(
-        `${TAG} [L1-query] filter={sessionKey=${sessionKey ?? "(all)"}, sessionId=${sessionId ?? "(all)"}, teamId=${filter?.teamId ?? "(all)"}, userId=${filter?.userId ?? "(all)"}, agentId=${filter?.agentId ?? "(all)"}, taskId=${taskId ?? "(all)"}, updatedAfter=${updatedAfter ?? "(none)"}}, ` +
+        `${TAG} [L1-query] filter={sessionKey=${sessionKey ?? "(all)"}, sessionId=${sessionId ?? "(all)"}, recordIds=${recordIds && recordIds.length > 0 ? `${recordIds.length} id(s)` : "(none)"}, teamId=${filter?.teamId ?? "(all)"}, userId=${filter?.userId ?? "(all)"}, agentId=${filter?.agentId ?? "(all)"}, taskId=${taskId ?? "(all)"}, updatedAfter=${updatedAfter ?? "(none)"}}, ` +
         `returned ${rows.length} record(s)`,
       );
       return rows;
