@@ -40,6 +40,9 @@ jobs:
         run: |
           npm run build --prefix MemoryPanel/web
           npm test --prefix MemoryPanel/web -- --maxWorkers=2 --minWorkers=1
+      - name: Install the verified CLI for the guide command test
+        if: hashFiles('adapters/antigravity/plugin.json') != ''
+        run: python3 adapters/antigravity/test/ci-agy.py
       - name: Verify optional downloads in the guide and both Docker contexts
         if: hashFiles('adapters/antigravity/plugin.json') != ''
         env:
