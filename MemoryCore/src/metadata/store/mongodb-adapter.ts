@@ -113,6 +113,7 @@ export interface MongoMetadataStoreOptions {
 }
 
 export class MongoMetadataStore implements IMetadataStore {
+  get nativeSessions() { return this; }
   private readonly client: MongoClient;
   private readonly db: Db;
   private readonly useTransactions: boolean;
@@ -210,7 +211,11 @@ export class MongoMetadataStore implements IMetadataStore {
     return row?.value ?? null;
   }
 
-  async replaceNativeState(key: string, expected: string, value: string, expireAtMs?: number): Promise<boolean> {
+  async replaceNativeState(key: string, expected: string, value: string | null, expireAtMs?: number): Promise<boolean> {
+    if (value === null) {
+      const result = await this.col<{ _id: string; value: string }>("meta_native_state").deleteOne({ _id: key, value: expected });
+      return result.deletedCount === 1;
+    }
     const result = await this.col<{ _id: string; value: string; updated_at_ms: number; expire_at?: Date | null }>("meta_native_state")
       .updateOne({ _id: key, value: expected }, {
         $set: { value, updated_at_ms: Date.now(), expire_at: expireAtMs === undefined ? null : new Date(expireAtMs) },
@@ -1240,6 +1245,11 @@ export class MongoMetadataStore implements IMetadataStore {
     };
     await this.col("meta_assets").insertOne({ ...asset });
     return asset;
+  }
+
+  async getAssetsByIds(ids: string[]): Promise<AssetEntity[]> {
+    if (!ids.length) return [];
+    return this.col<AssetEntity>("meta_assets").find({ asset_id: { $in: ids } } as Document, PROJECT_NO_ID).toArray();
   }
 
   async getAssetById(assetId: string): Promise<AssetEntity | null> {

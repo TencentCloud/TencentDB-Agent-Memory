@@ -1168,6 +1168,9 @@ export class TdaiGateway {
         };
       }
 
+      v2Deps.nativeReceiptRetentionDays = this.config.nativeReceiptRetentionDays;
+      v2Deps.isNativeSkillAvailable = () => this.config.deployMode !== "service" ||
+        this.ensureSkillSharedQueue() instanceof RedisSkillAgentTaskQueue;
       v2Deps.appendNativeSkill = (body, auth, requestId) =>
         appendSkillConversation(body, auth, requestId, skillDeps);
       v2Deps.flushNativeSkill = (body, auth, requestId) =>

@@ -291,6 +291,8 @@ export interface GatewayConfig {
    * yaml: deployMode: service
    */
   deployMode: DeployMode;
+  /** Committed receipts only. No expiration unless an operator opts in. */
+  nativeReceiptRetentionDays?: number;
   server: {
     port: number;
     host: string;
@@ -1015,7 +1017,10 @@ export function loadGatewayConfig(overrides?: GatewayConfigOverrides): GatewayCo
     maxRetries: num(offloadConfig, "maxRetries") ?? 3,
   };
 
+  const retention = Number(process.env.TDAI_NATIVE_RECEIPT_RETENTION_DAYS);
   const base: GatewayConfig = {
+    nativeReceiptRetentionDays: Number.isSafeInteger(retention) && retention > 0 &&
+      Number.isFinite(new Date(Date.now() + retention * 86_400_000).getTime()) ? retention : undefined,
     deployMode,
     stateBackend,
     instanceId,

@@ -1,15 +1,32 @@
 name: Antigravity server contracts
 on:
-  pull_request:
-    branches: [feat/server_team]
+  workflow_dispatch:
+  push:
     paths:
       - '.github/workflows/antigravity-server.yml'
-      - 'MemoryCore/**'
-      - 'MemoryPanel/src/**'
+      - 'MemoryCore/src/gateway/**'
+      - 'MemoryCore/src/metadata/**'
+      - 'MemoryCore/src/core/skill/conversation-add/**'
+      - 'MemoryCore/src/core/store/embedding.ts'
+      - 'MemoryCore/src/core/tools/**'
+      - 'MemoryCore/scripts/**/antigravity-*.mjs'
+      - 'MemoryCore/scripts/test-antigravity-*'
+      - 'MemoryPanel/src/panel/**'
       - 'MemoryPanel/tests/panel/antigravity.test.ts'
       - 'MemoryKnowledge/src/store/wiki-service.ts'
-  push:
-    branches: [codex/antigravity-backend]
+  pull_request:
+    paths:
+      - '.github/workflows/antigravity-server.yml'
+      - 'MemoryCore/src/gateway/**'
+      - 'MemoryCore/src/metadata/**'
+      - 'MemoryCore/src/core/skill/conversation-add/**'
+      - 'MemoryCore/src/core/store/embedding.ts'
+      - 'MemoryCore/src/core/tools/**'
+      - 'MemoryCore/scripts/**/antigravity-*.mjs'
+      - 'MemoryCore/scripts/test-antigravity-*'
+      - 'MemoryPanel/src/panel/**'
+      - 'MemoryPanel/tests/panel/antigravity.test.ts'
+      - 'MemoryKnowledge/src/store/wiki-service.ts'
 permissions:
   contents: read
 jobs:
@@ -22,9 +39,17 @@ jobs:
         with:
           node-version: '24'
       - run: npm install --prefix MemoryCore --legacy-peer-deps --ignore-scripts --registry=https://registry.npmjs.org --replace-registry-host=always
-      # The mirror embeds /npm/ in its tarball URLs. Preserve the locked versions and integrity hashes.
-      - run: sed -i 's#https://mirrors.tencent.com/npm/#https://registry.npmjs.org/#g' MemoryPanel/package-lock.json
-      - run: npm ci --prefix MemoryPanel --registry=https://registry.npmjs.org --replace-registry-host=always
+      - name: Install locked Panel dependencies from the public registry
+        working-directory: MemoryPanel
+        run: |
+          deps=$(mktemp -d)
+          cp package.json "$deps/"
+          # Preserve package versions and integrity. The private mirror adds a path prefix.
+          jq '(.packages[] | select(.resolved? | type == "string") | .resolved) |=
+              sub("^https://mirrors[.]tencent[.]com/npm/"; "https://registry.npmjs.org/")' package-lock.json > "$deps/package-lock.json"
+          npm ci --prefix "$deps" --registry=https://registry.npmjs.org
+          mv "$deps/node_modules" .
+      - run: npm test --prefix MemoryCore -- --maxWorkers=2
       - run: npm run build --prefix MemoryPanel
       - run: npm test --prefix MemoryPanel -- --maxWorkers=2 --minWorkers=1
       - run: node --import tsx --test scripts/test-antigravity-context.mjs
@@ -35,3 +60,12 @@ jobs:
         working-directory: MemoryCore
       - run: node MemoryCore/scripts/test-antigravity-http.mjs
       - run: node MemoryCore/scripts/test-antigravity-http.mjs --mongo
+      - name: Exercise the plugin against both real services when installed together
+        if: hashFiles('adapters/antigravity/plugin.json') != ''
+        env:
+          TDAI_TEST_CANDIDATE_DIR: ${{ runner.temp }}/candidate
+        run: |
+          python3 adapters/antigravity/package.py dist
+          python3 -m zipfile -e dist/tdam-*.zip "$TDAI_TEST_CANDIDATE_DIR"
+          node adapters/antigravity/test/smoke.mjs --fixture
+          node adapters/antigravity/test/smoke.mjs --mongo

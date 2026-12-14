@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { InstanceRegistry } from '../../src/panel/config/instance-registry.js';
-import { registerChatMemoryRoutes } from '../../src/panel/http/routes/chat-memory.js';
+import { registerNativeAgentRoutes } from '../../src/panel/http/routes/native-agent.js';
 import { FetchKernelHttpAdapter } from '../../src/panel/kernel/adapters/fetch-kernel-http-adapter.js';
 import { FetchMetaKernelAdapter } from '../../src/panel/kernel/adapters/fetch-meta-kernel-adapter.js';
 import { FetchSkillKernelAdapter } from '../../src/panel/kernel/adapters/fetch-skill-kernel-adapter.js';
@@ -12,7 +12,7 @@ const entry = {
   instance_id: 'one', name: 'instance', gateway_endpoint: 'https://core.test', api_key: 'gateway-secret',
 };
 const target = { team_id: 'team', agent_id: 'own', session_id: 'agy-00000000-1234-4567-8567-000000000001' };
-const binding = { ...target, protocol_version: 1, capabilities: ['context', 'capture/append'] };
+const binding = { ...target, user_id: "alice", protocol_version: 1, capabilities: ['context', 'capture/append'] };
 const response = (data: unknown, code = 0, message = 'ok', status = code || 200) =>
   Response.json({ code, data, message }, { status });
 
@@ -21,7 +21,7 @@ function panel(factory?: PanelDeps["knowledgeClientFactory"]) {
   const log = vi.fn();
   const kernelHttp = new FetchKernelHttpAdapter({ info: log, warn: log } as never);
   const app = new Hono();
-  registerChatMemoryRoutes(app, {
+  registerNativeAgentRoutes(app, {
     instanceRegistry: new InstanceRegistry([entry]),
     kernelHttp,
     metaKernel: new FetchMetaKernelAdapter(kernelHttp, 1000),
@@ -33,9 +33,13 @@ function panel(factory?: PanelDeps["knowledgeClientFactory"]) {
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
     const path = new URL(url).pathname;
     const data = JSON.parse(init.body as string);
-    if (path === '/v3/meta/auth/verify') {
-      const key = data.user_key;
-      return response({ valid: key !== 'expired', user: { user_id: key === 'bob-key' ? 'bob' : 'alice' } });
+    // No preflight to /meta/auth/verify. Emulate the native Core caller check.
+    expect(path).not.toBe('/v3/meta/auth/verify');
+    const key = new Headers(init.headers).get('x-tdai-user-key');
+    if (path.startsWith('/v3/native/')) {
+      if (key === 'expired') return response(null, 401, 'INVALID_USER');
+      if (data.user_id && data.user_id !== (key === 'bob-key' ? 'bob' : 'alice'))
+        return response(null, 403, 'NATIVE_IDENTITY_MISMATCH');
     }
     return upstream(path, data, new Headers(init.headers));
   });
@@ -57,7 +61,7 @@ describe('Antigravity native boundaries', () => {
     upstream.mockImplementation(() => response({ items: [], asset_page: { items: [], total: 0 } }));
     const result = await request('context', { phase: 'turn', include_assets: true, read_timeout_ms: 1200, query: 'glacier' });
     expect(result.status).toBe(200);
-    expect(upstream.mock.lastCall![1]).toMatchObject({ user_id: 'alice', include_assets: true, read_timeout_ms: 1200 });
+    expect(upstream.mock.lastCall![1]).toMatchObject({ include_assets: true, read_timeout_ms: 1200 });
     expect((await request('context', { include_assets: true, user_id: 'bob' })).status).toBe(403);
     expect(upstream).toHaveBeenCalledTimes(1);
     await request('context', { phase: 'turn' });
@@ -71,7 +75,7 @@ describe('Antigravity native boundaries', () => {
       const res = await request('binding/resolve', {}, key);
       expect(await res.json()).toMatchObject({ code: 0, data: { ...binding, user_id: 'alice' } });
       const [, body, headers] = upstream.mock.lastCall!;
-      expect(body.user_id).toBe('alice');
+      expect(body.user_id).toBeUndefined();
       expect(headers.get('X-Tdai-User-Key')).toBe(key);
       expect(headers.get('X-Tdai-Service-Id')).toBe('one');
     }
@@ -185,4 +189,15 @@ describe('Antigravity native boundaries', () => {
     expect(calls[0][1]).toEqual({ knowledge_id: 'wiki-1', tool_name: 'read_page', params: { refs: ['guide.md'] } });
     expect(calls[0][2].get('X-Tdai-Service-Id')).toBe('one');
   });
+});
+
+it('forwards a single batch without a user lookup or logging content', async () => {
+  const { request, upstream, log } = panel();
+  upstream.mockImplementation(() => response({ results: [] }));
+  const events = [{ step: 1, role: 'user', content: 'batch-secret', fragment: 0 }];
+  await request('capture/append', { events, channel: 'chat' });
+  expect(upstream).toHaveBeenCalledTimes(1);
+  expect(upstream.mock.lastCall![1]).toMatchObject({ events, channel: 'chat' });
+  expect(JSON.stringify(log.mock.calls)).not.toContain('batch-secret');
+  expect((await request('capture/status')).status).toBe(404);
 });

@@ -4,7 +4,6 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { once } from 'node:events';
-import { DatabaseSync } from 'node:sqlite';
 import { mkdtemp, mkdir, readFile, readdir, writeFile, rm, rmdir } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { createInterface } from 'node:readline';
@@ -12,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
+import { seedL1 } from './fixtures/antigravity-l1.mjs';
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 
@@ -236,7 +236,7 @@ export async function withNativeTestbed({ startKnowledge, verify, testLlm, recov
     assert.ok(Array.isArray((await native('assets/query', { ...unbound, operation: 'assets.list' })).items));
     await assert.rejects(native('binding/check', target()), /404 BINDING_NOT_FOUND/);
     await assert.rejects(native('binding/check', unbound, other.default_user_key), /403 TARGET_NOT_WRITABLE/);
-    await assert.rejects(native('assets/query', { ...unbound, operation: 'conversation.query' }), /400 INVALID_BINDING/);
+    await assert.rejects(native('assets/query', { ...unbound, operation: 'conversation.query' }), /400 UNSUPPORTED_ASSET_OPERATION/);
     await assert.rejects(native('capture/append', { ...unbound, event: events[0] }), /400 INVALID_BINDING/);
     const binding = await native('binding/resolve', target());
     assert.equal((await native('binding/check', target())).session_id, target().session_id);
@@ -368,20 +368,7 @@ export async function withNativeTestbed({ startKnowledge, verify, testLlm, recov
     await call(core, '/v3/scenario/write', other.default_user_key, {
       ...sharedScope, path: 'cobalt.md', content: 'Borrowed cobalt scenario',
     }, true);
-    const databases = (await readdir(dataDir, { recursive: true })).filter((p) => p.endsWith('vectors.db'));
-    let seeded = 0;
-    for (const path of databases) {
-      const db = new DatabaseSync(join(dataDir, path));
-      try {
-        if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='l1_fts'").get()) continue;
-        db.prepare(
-          'INSERT INTO l1_fts(content,content_original,record_id,type,session_id,team_id,user_id,agent_id) VALUES(?,?,?,?,?,?,?,?)',
-        ).run('cobalt', 'Borrowed cobalt fact', randomUUID(), 'fact', sharedScope.session_id,
-          team.team_id, other.user_id, source.agent_id);
-        seeded++;
-      } finally { db.close(); }
-    }
-    assert.ok(seeded);
+    const facts = [{ ...sharedScope, content: 'Borrowed cobalt fact' }];
     // A caller can also name its own fixed asset. That must not widen a
     // task-scoped query. Exercise both search handlers through the real Panel.
     const own = current.items.find((item) => item.asset_type === 'chat_memory');
@@ -394,23 +381,11 @@ export async function withNativeTestbed({ startKnowledge, verify, testLlm, recov
       tasks.push(task_id);
       const taskTarget = { ...target(), task_id, session_id: 'agy-' + randomUUID() };
       await native('binding/resolve', taskTarget);
-      await native('capture/append', {
-        ...taskTarget, event: { ...events[0], content: 'mandarin ' + title },
-      });
+      const content = 'mandarin ' + title;
+      await native('capture/append', { ...taskTarget, event: { ...events[0], content } });
+      facts.push({ ...taskTarget, user_id: user.user_id, content });
     }
-    for (const path of databases) {
-      const db = new DatabaseSync(join(dataDir, path));
-      try {
-        if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='l1_fts'").get()) continue;
-        const insert = db.prepare(
-          'INSERT INTO l1_fts(content,content_original,record_id,type,session_id,team_id,user_id,agent_id,task_id) VALUES(?,?,?,?,?,?,?,?,?)',
-        );
-        for (const [index, task] of tasks.entries()) {
-          insert.run('mandarin', index ? 'mandarin second' : 'mandarin first', randomUUID(), 'fact',
-            'agy-' + randomUUID(), team.team_id, user.user_id, agent.agent_id, task);
-        }
-      } finally { db.close(); }
-    }
+    await seedL1(dataDir, facts);
     for (const operation of ['memory.find', 'chat.find']) {
       const search = (extra) => native('assets/query', { ...unbound, operation, query: 'mandarin', ...extra });
       const results = (r) => (r.items ?? r.messages).map((row) => row.content).sort();
@@ -440,24 +415,27 @@ export async function withNativeTestbed({ startKnowledge, verify, testLlm, recov
       assert.doesNotMatch(JSON.stringify(revoked), /Borrowed cobalt|cobalt\.md/);
     }
     console.log('PASS shared L1/L2/L3 automatic recall, explicit read, denied source write and revoked reads');
-    const history = await native('assets/query', { ...target(), operation: 'conversation.query' });
+    const history = await query();
     assert.deepEqual(
       history.messages.map((m) => m.id),
       [first.record_id],
     );
     // Simulate a lost client acknowledgement after the real server committed the next event.
-    await send(events[1]);
-    const previous = await native('capture/status', { ...target(), event: events[1] });
+    const previous = await send(events[1]);
     const retried = await send(events[1]);
-    assert.equal(previous.status, 'confirmed');
+    assert.equal(previous.duplicate, false);
     assert.equal(retried.duplicate, true);
     assert.equal(retried.replay, true);
     assert.equal(retried.record_id, previous.record_id);
     assert.equal((await send(events[0])).record_id, first.record_id);
-    assert.equal(
-      (await native('capture/status', { ...target(), event: events[0] })).record_id,
-      first.record_id,
-    );
+    assert.ok(binding.capabilities.includes('capture/batch'));
+    const batch = { ...target(), events };
+    const { results } = await native('capture/append', batch);
+    assert.deepEqual(results.map(r => [r.code, r.data.duplicate, r.data.record_id]),
+      [[0, true, first.record_id], [0, true, previous.record_id]]);
+    await assert.rejects(native('capture/append', { ...batch, event: events[0] }), /400 INVALID_CAPTURE_BATCH/);
+    await assert.rejects(native('capture/append', { ...batch, events: Array(101).fill(events[0]) }), /400 INVALID_CAPTURE_EVENT/);
+    await assert.rejects(native('capture/append', { ...batch, user_id: other.user_id }), /403 NATIVE_IDENTITY_MISMATCH/);
     await send({ ...events[1], step: events[1].step + 10 });
     await assert.rejects(send({ ...events[0], content: 'changed' }), /EVENT_CONFLICT/);
     await assert.rejects(
@@ -498,7 +476,7 @@ export async function withNativeTestbed({ startKnowledge, verify, testLlm, recov
       enqueued: children.enqueued,
     });
     console.log(
-      'PASS five Panel HTTP contracts including archived Skill buffer with',
+      'PASS Panel HTTP contracts including archived Skill buffer with',
       mongo ? 'MongoDB' : 'SQLite',
       'metadata, duplicate ID, conflict and denied writer',
     );
@@ -524,8 +502,7 @@ export async function withNativeTestbed({ startKnowledge, verify, testLlm, recov
 async function checkRecovery({ coreChild, startCore, work, core, key, native, user, scope }) {
   const target = { ...scope, session_id: 'agy-' + randomUUID() };
   const append = (body) => native('capture/append', { ...target, ...body });
-  const status = (body) => native('capture/status', { ...target, ...body });
-  const query = async () => (await native('assets/query', { ...target, operation: 'conversation.query' })).messages;
+  const query = async () => (await call(core, '/v3/conversation/query', key, { ...target, user_id: user.user_id }, true)).messages;
   const event = (step, content) => ({ step, fragment: 0, role: 'user', content });
   await native('binding/resolve', target);
   const first = { channel: 'chat', event: event(0, 'confirmed prefix') };
@@ -537,8 +514,7 @@ async function checkRecovery({ coreChild, startCore, work, core, key, native, us
     if (r.status === 'rejected') assert.match(r.reason.message, /409 IN_PROGRESS/);
     else assert.equal(r.value.record_id, original.record_id);
   }
-  assert.equal((await status({ ...first, channel: 'skill' })).status, 'missing');
-  await assert.rejects(status({ ...first, channel: 'unknown' }), /400 INVALID_CAPTURE_CHANNEL/);
+  await assert.rejects(append({ ...first, channel: 'unknown' }), /400 INVALID_CAPTURE_CHANNEL/);
 
   const positions = ['claimed', 'written', 'committed'];
   const requests = ['chat', 'skill'].flatMap((channel) =>
@@ -580,9 +556,8 @@ async function checkRecovery({ coreChild, startCore, work, core, key, native, us
   assert.equal(replay.duplicate, true);
   assert.equal(replay.record_id, original.record_id);
   for (const { point, body } of requests) {
-    const receipt = await status(body);
-    assert.equal(receipt.status, point === 'committed' ? 'confirmed' : 'in_progress');
-    if (body.channel === 'skill') assert.equal(receipt.record_id, undefined);
+    if (point === 'committed') assert.equal((await append(body)).duplicate, true);
+    else await assert.rejects(append(body), /409 IN_PROGRESS/);
     await assert.rejects(append({ ...body, event: { ...body.event, content: 'changed' } }), /409 EVENT_CONFLICT/);
   }
   for (const { point, body } of requests) {
@@ -599,7 +574,6 @@ async function checkRecovery({ coreChild, startCore, work, core, key, native, us
     const again = await append(body);
     assert.equal(again.duplicate, true);
     assert.deepEqual(again.result, saved.result);
-    assert.equal((await status(body)).status, 'confirmed');
   }
   const after = await query();
   assert.deepEqual(contents(after), ['chat claimed', 'chat committed', 'chat written', 'chat written', 'confirmed prefix']);

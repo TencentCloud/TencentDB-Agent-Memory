@@ -15,8 +15,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { nativeCapture, nativeMemorySource, nativeVisibleAsset } from "./antigravity.js";
-import { buildChatMemoryAssetId } from "../metadata/utils/chat-memory-asset.js";
+import { createNativeRoutes, authenticateNative } from "./native-agent.js";
 import type { QueryBudget } from "../core/tools/l1-candidate-recall.js";
 import type http from "node:http";
 import { classifyError } from "./error-handler.js";
@@ -153,14 +152,9 @@ function collectV3Missing(
 }
 
 /** /v3 强 isolation 覆盖的 L0–L3 子路径（去掉前缀后的 path）。 */
+const nativeRoutes = createNativeRoutes();
 const V3_ALLOWED_SUBPATHS = new Set<string>([
-  "/native/antigravity/binding/check",
-  "/native/antigravity/binding/resolve",
-  "/native/antigravity/capture/append",
-  "/native/antigravity/capture/status",
-  "/native/antigravity/context",
-  "/native/antigravity/assets/query",
-  "/native/antigravity/skill/flush",
+  ...Object.keys(nativeRoutes).map(path => path.slice(V3_PREFIX.length)),
   "/conversation/add",
   "/conversation/query",
   "/conversation/search",
@@ -230,7 +224,8 @@ async function recordAudit(
 // ============================
 
 export interface V2RouterDeps {
-  nativeUserKey?: string;
+  isNativeSkillAvailable?: () => boolean;
+  nativeReceiptRetentionDays?: number;
   appendNativeSkill?: V2RouterDeps["flushNativeSkill"];
   flushNativeSkill?: (body: unknown, auth: V2AuthContext, requestId: string) => Promise<ApiResponseEnvelope>;
   /** Get the default IMemoryStore (standalone fallback). */
@@ -412,7 +407,7 @@ async function resolveStorageForRequest(
 // Route table
 // ============================
 
-type RouteHandler = (
+export type RouteHandler = (
   body: unknown,
   auth: V2AuthContext,
   requestId: string,
@@ -445,13 +440,7 @@ const DATAPLANE_HANDLERS: Record<string, RouteHandler> = {
 };
 
 const routeTable: Record<string, RouteHandler> = {
-  "/v3/native/antigravity/binding/check": nativeHandler("probe"),
-  "/v3/native/antigravity/binding/resolve": nativeHandler("bind"),
-  "/v3/native/antigravity/capture/append": nativeHandler("append"),
-  "/v3/native/antigravity/capture/status": nativeHandler("status"),
-  "/v3/native/antigravity/skill/flush": nativeHandler("flush"),
-  "/v3/native/antigravity/assets/query": nativeHandler("assets"),
-  "/v3/native/antigravity/context": nativeHandler("context"),
+  ...nativeRoutes,
   // L0–L3 数据面：历史读写接口保留 /v2 与 /v3 双入口；count 仅按 sdk-v3.yaml 暴露 /v3。
   ...Object.fromEntries(
     Object.entries(DATAPLANE_HANDLERS).flatMap(([sub, h]) => {
@@ -593,7 +582,7 @@ export async function handleV2Route(
     };
 
     const bodyStart = Date.now();
-    const body = method === "GET"
+    let body = method === "GET"
       ? Object.fromEntries(new URL(req.url ?? pathname, "http://localhost").searchParams.entries())
       : await parseJsonBody(req);
     perfMark("parseJsonBody", `dur=${Date.now() - bodyStart}ms len=${req.headers["content-length"] ?? "?"}`);
@@ -610,6 +599,14 @@ export async function handleV2Route(
     // /v3 走严格校验：必须同时提供 team_id + agent_id + user_id + session_id，
     // 缺任意一个直接 422，且不走 legacyCompatMode 退化。
     const headers = (req.headers ?? {}) as Record<string, string | string[] | undefined>;
+    if (Object.hasOwn(nativeRoutes, pathname)) {
+      const verified = await authenticateNative(body, headers["x-tdai-user-key"], auth, requestId, resolvedDeps);
+      if (verified.error) {
+        sendJson(res, verified.error.code, verified.error);
+        return true;
+      }
+      body = verified.body;
+    }
     const isoLegacyCompat = isV3 ? false : (deps.isolationConfig?.legacyCompatMode ?? false);
     const isoResolved = resolveIsolation(body as Record<string, unknown> | undefined, headers, {
       legacyCompatMode: isoLegacyCompat,
@@ -643,7 +640,6 @@ export async function handleV2Route(
         ? { enforce: true, legacyCompatMode: false, legacyPlaceholder: resolvedDeps.isolationConfig?.legacyPlaceholder ?? "" }
         : resolvedDeps.isolationConfig,
       requestIsolation: isoResolved.ctx,
-      nativeUserKey: typeof headers["x-tdai-user-key"] === "string" ? headers["x-tdai-user-key"] : undefined,
       // resolveIsolation always returns { ok: true } — missing fields are filled with defaults.
       // requestIsolationMissing is only set when the caller explicitly needs to reject incomplete
       // isolation (e.g. /v3 strict mode), which is handled separately above via collectV3Missing.
@@ -681,191 +677,6 @@ export async function handleV2Route(
 // ============================
 // L0 Conversation Handlers
 // ============================
-
-async function optionalNativeRead<T>(read: Promise<T>, timeoutMs: number): Promise<T | null> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<null>((resolve) => {
-    timer = setTimeout(() => resolve(null), timeoutMs);
-  });
-  try {
-    return await Promise.race([read, timeout]);
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-function nativeHandler(operation: "probe" | "bind" | "append" | "status" | "context" | "assets" | "flush"): RouteHandler {
-  return async (body, auth, requestId, deps) => {
-    const metadata = await deps.getMetadataService?.(auth.serviceId);
-    if (!metadata) return errorEnvelope(503, "Metadata unavailable", requestId);
-    const input = (body ?? {}) as Record<string, unknown>;
-    // Only asset reads that do not address a conversation may omit a session.
-    const stateless = operation === "assets" && input.session_id === undefined && input.operation !== "conversation.query";
-    const access = stateless ? "probe" :
-      operation === "context" || operation === "assets" || operation === "flush" ? "check" : operation;
-    const outcome = await nativeCapture(access,
-      body, deps.nativeUserKey ?? "", auth.serviceId, requestId, metadata, async (event) => {
-      if (input.channel === "skill") {
-        const id = [input.session_id, event.step, event.fragment].join(":");
-        const messages = event.role === "tool_pair" ? [
-          { role: "tool_call", tool_name: event.tool_name, tool_call_id: id, content: event.content },
-          { role: "tool_result", tool_name: event.tool_name, tool_call_id: id, content: event.result },
-        ] : [{ role: event.role, content: event.content }];
-        const saved = await deps.appendNativeSkill?.({ ...input, space_id: auth.serviceId, messages }, auth, requestId);
-        if (saved?.code !== 0 || !saved.data) throw new Error("Skill append unconfirmed");
-        return saved.data as Record<string, unknown>;
-      }
-      const result = await handleConversationAdd({
-        ...(body as Record<string, unknown>), messages: [{ role: event.role, content: event.content }],
-      }, auth, requestId, deps);
-      const data = result.data as { accepted_ids?: string[] } | undefined;
-      if (result.code !== 0 || data?.accepted_ids?.length !== 1) throw new Error("Native L0 write unconfirmed");
-      return data.accepted_ids[0];
-    });
-    if (outcome.code !== 0) return outcome;
-    if (operation === "flush") {
-      if (!deps.flushNativeSkill) return errorEnvelope(503, "SKILL_UNAVAILABLE", requestId);
-      if (input.reason !== undefined && (typeof input.reason !== "string" || input.reason.length > 2000)) {
-        return errorEnvelope(400, "INVALID_FLUSH_REASON", requestId);
-      }
-      const result = await deps.flushNativeSkill({
-        space_id: auth.serviceId, user_id: input.user_id, team_id: input.team_id,
-        agent_id: input.agent_id, session_id: input.session_id, task_id: input.task_id, reason: input.reason,
-      }, auth, requestId);
-      if (result.code === 0) return result;
-      return errorEnvelope(result.code === 50301 ? 503 : 502, "SKILL_ARCHIVE_FAILED", requestId);
-    }
-    const readAssetPage = async (limit: number, offset: number) => {
-      const page = await metadata.listAgentFixedAssetsWithDetail({
-        agent_id: input.agent_id as string, apply_visibility_filter: true, touch_usage: false, limit, offset,
-      });
-      return { items: page.items, total: page.total, limit, offset };
-    };
-    if (operation === "assets") {
-      const { operation: action, limit = 20, offset = 0 } = input;
-      if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 100 ||
-          typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) {
-        return errorEnvelope(400, "INVALID_PAGINATION", requestId);
-      }
-      let source = deps;
-      let asset;
-      if (input.asset_id !== undefined) {
-        asset = typeof input.asset_id === "string" && await nativeVisibleAsset(metadata, input.agent_id as string, input.asset_id);
-        if (!asset) return errorEnvelope(403, "ASSET_NOT_BOUND", requestId);
-        if (action === "asset.inspect") return successEnvelope({ asset_id: asset.asset_id, asset_type: asset.asset_type }, requestId);
-        if (asset.asset_type !== "chat_memory") return errorEnvelope(400, "EXPECTED_CHAT_MEMORY", requestId);
-        const scope = await nativeMemorySource(metadata, input.agent_id as string, input.team_id as string, asset.asset_id, asset);
-        if (!scope) return errorEnvelope(403, "ASSET_NOT_BOUND", requestId);
-        // Naming the agent's own fixed asset must not widen a task-scoped search.
-        // Only borrowed memory belongs to a different task namespace.
-        if (scope.agentId !== input.agent_id) {
-          source = { ...deps, requestIsolation: { ...scope, sessionId: deps.requestIsolation!.sessionId } };
-        }
-      }
-      if (action === "memory.find") return handleAtomicSearch({ query: input.query, limit }, auth, requestId, source);
-      if (action === "chat.find") return handleConversationSearch({ query: input.query, limit }, auth, requestId, source);
-      if (action === "scene.read") {
-        if (typeof input.path !== "string" || !/^[\p{L}\p{N}_./-]+$/u.test(input.path) ||
-            input.path.split("/").some(part => !part || part === ".." || part === ".")) return errorEnvelope(400, "INVALID_PATH", requestId);
-        return handleScenarioRead({ path: input.path }, auth, requestId, source);
-      }
-      if (action === "conversation.query") {
-        return handleConversationQuery({ session_id: input.session_id, limit, offset }, auth, requestId, deps);
-      }
-      if (action !== "assets.list") return errorEnvelope(400, "UNSUPPORTED_ASSET_OPERATION", requestId);
-      return successEnvelope(await readAssetPage(limit, offset), requestId);
-    }
-    if (operation !== "context") return outcome;
-    if (input.phase !== undefined && input.phase !== "turn" && input.phase !== "startup") {
-      return errorEnvelope(400, "INVALID_CONTEXT_PHASE", requestId);
-    }
-
-    const startup = input.phase === "startup";
-    const cap = startup ? 5000 : 3500;
-    const requested = input.read_timeout_ms;
-    if (requested !== undefined && (typeof requested !== "number" || !Number.isSafeInteger(requested) || requested < 1)) {
-      return errorEnvelope(400, "INVALID_READ_TIMEOUT", requestId);
-    }
-    const timeoutMs = Math.min(cap, typeof requested === "number" ? requested : startup ? 2000 : 1400);
-    const deadline = performance.now() + timeoutMs;
-    const remaining = () => Math.max(0, Math.floor(deadline - performance.now()));
-    // Allow a completed FTS query to be serialized before the outer deadline.
-    // All partitions of this single query can reuse the same embedding.
-    const controller = new AbortController();
-    const budget: QueryBudget = { signal: controller.signal };
-    const timer = setTimeout(() => controller.abort(), Math.max(1, timeoutMs - Math.min(150, timeoutMs / 4)));
-    const agentId = input.agent_id as string;
-    const teamId = input.team_id as string;
-    const self = buildChatMemoryAssetId(teamId, agentId);
-
-    async function readContext(source: V2RouterDeps): Promise<ApiResponseEnvelope> {
-      if (!startup) {
-        return handleAtomicSearch({ query: input.query, limit: 4 }, auth, requestId, source, budget);
-      }
-      const [profile, scenarios] = await Promise.all([
-        handleCoreRead({}, auth, requestId, source), handleScenarioLs({}, auth, requestId, source),
-      ]);
-      if (profile.code !== 0) return profile;
-      if (scenarios.code !== 0) return scenarios;
-      return successEnvelope({ profile: profile.data, scenarios: scenarios.data }, requestId);
-    }
-
-    const catalog = input.include_assets === true
-      ? optionalNativeRead(readAssetPage(100, 0), remaining()) : Promise.resolve(null);
-    async function sharedIds(): Promise<string[]> {
-      // Prefer a complete catalog, otherwise filter in storage so hundreds of
-      // unrelated Skills cannot crowd shared memory out of automatic recall.
-      const first = await catalog;
-      const ids = new Set<string>();
-      for (let offset = 0; remaining() > 0; offset += 100) {
-        const page = first && first.total <= first.limit ? first :
-          await metadata!.listAgentFixedAssetsWithDetail({
-            agent_id: agentId, asset_types: ["chat_memory"], apply_visibility_filter: true,
-            touch_usage: false, limit: 100, offset,
-          });
-        for (const row of page.items) {
-          if (row.asset_type === "chat_memory" && row.asset_id !== self) ids.add(row.asset_id);
-          if (ids.size === 2) break;
-        }
-        if (ids.size === 2 || offset + 100 >= page.total) break;
-      }
-      return [...ids];
-    }
-    async function sharedContext() {
-      const ids = await optionalNativeRead(sharedIds(), remaining());
-      if (!ids || !remaining()) return [];
-      const sources = await Promise.all(ids.map((assetId) => optionalNativeRead((async () => {
-        const scope = await nativeMemorySource(metadata!, agentId, teamId, assetId);
-        if (!scope || scope.agentId === agentId || !remaining()) return null;
-        // The caller's task scopes its own memory only, just as in explicit asset reads.
-        const source = { ...deps, requestIsolation: { ...scope, sessionId: deps.requestIsolation!.sessionId } };
-        const response = await readContext(source);
-        if (response.code !== 0) return null;
-        return { asset_id: assetId, agent_id: scope.agentId, ...(response.data as object) };
-      })(), remaining())));
-      return sources.filter((source) => source !== null);
-    }
-    try {
-      const [context, assetPage, shared] = await Promise.all([
-        optionalNativeRead(readContext(deps), remaining()), catalog, sharedContext(),
-      ]);
-      if (context && context.code !== 0) return context;
-      if (!context && !assetPage && !shared.length) return errorEnvelope(503, "CONTEXT_UNAVAILABLE", requestId);
-      return successEnvelope({
-        ...(context?.data as object),
-        ...(input.include_assets === true ? { asset_page: assetPage } : {}),
-        ...(shared.length ? { shared } : {}),
-        ...(context ? {} : { context_unavailable: true }),
-        ...(budget.signal.aborted && !startup ? { search_degraded: true } : {}),
-      }, requestId);
-    } finally {
-      clearTimeout(timer);
-      controller.abort();
-    }
-  };
-}
 
 async function handleConversationAdd(body: unknown, auth: V2AuthContext, requestId: string, deps: V2RouterDeps): Promise<ApiResponseEnvelope> {
   const parsed = conversationAddRequestSchema.safeParse(body);

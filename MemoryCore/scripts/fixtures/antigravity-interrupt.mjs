@@ -24,7 +24,7 @@ Store.prototype.insertNativeState = async function (key, value) {
   return inserted;
 };
 Store.prototype.replaceNativeState = async function (key, expected, value) {
-  const committing = JSON.parse(value).status === 'committed';
+  const committing = JSON.parse(value)?.status === 'committed';
   if (committing) await pause('written');
   const changed = await replaceNativeState.call(this, key, expected, value);
   if (committing && changed) await pause('committed');

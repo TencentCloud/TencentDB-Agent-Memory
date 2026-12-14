@@ -259,8 +259,8 @@ export const DEFAULT_METADATA_QUOTA_LIMITS: MetadataQuotaLimits = {
 };
 
 export class MetadataService {
-  get nativeState(): Pick<IMetadataStore, "insertNativeState" | "readNativeState" | "replaceNativeState"> {
-    return this.store;
+  get nativeState() {
+    return this.store.nativeSessions;
   }
 
   async canCaptureNativeSession(userId: string, teamId: string, agentId: string, taskId?: string): Promise<boolean> {
@@ -1673,9 +1673,10 @@ export class MetadataService {
       : undefined;
     const bindingPage = await this.store.listAgentFixedAssets(params.agent_id, pagination, { assetTypes });
     const items: AgentAssetView[] = [];
-
+    const assets = await this.store.getAssetsByIds(bindingPage.items.map(b => b.asset_id));
+    const byId = new Map(assets.map(asset => [asset.asset_id, asset]));
     for (const b of bindingPage.items) {
-      const asset = await this.getAssetById(b.asset_id);
+      const asset = byId.get(b.asset_id);
       if (!asset) continue;
 
       if (FILTERED_STATUSES.includes(asset.status)) continue;

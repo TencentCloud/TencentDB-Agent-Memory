@@ -73,11 +73,15 @@ export class DuplicateUserKeyError extends Error {
   }
 }
 
-export interface IMetadataStore {
-  /** Per-instance native session bindings and ingestion receipts. */
+/** Atomic claims for durable session bindings and capture receipts. */
+export interface NativeSessionStore {
   insertNativeState(key: string, value: string): MaybePromise<boolean>;
   readNativeState(key: string): MaybePromise<string | null>;
-  replaceNativeState(key: string, expected: string, value: string, expireAtMs?: number): MaybePromise<boolean>;
+  replaceNativeState(key: string, expected: string, value: string | null, expireAtMs?: number): MaybePromise<boolean>;
+}
+
+export interface IMetadataStore {
+  readonly nativeSessions?: NativeSessionStore;
   /** 初始化存储（建表/建索引/建连接）。幂等。 */
   init(): MaybePromise<void>;
   /** 关闭存储连接。 */
@@ -164,6 +168,7 @@ export interface IMetadataStore {
 
   // ── Asset ──（仅主表；详情表留在 control 面板）
   createAsset(input: CreateAssetInput): MaybePromise<AssetEntity>;
+  getAssetsByIds(assetIds: string[]): MaybePromise<AssetEntity[]>;
   getAssetById(assetId: string): MaybePromise<AssetEntity | null>;
   updateAsset(assetId: string, patch: Partial<AssetEntity>): MaybePromise<AssetEntity | null>;
   deleteAssets(assetIds: string[]): MaybePromise<BatchDeleteResult>;

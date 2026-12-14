@@ -103,6 +103,7 @@ function isStorePkCollision(err: unknown): boolean {
 type Row = Record<string, SQLInputValue>;
 
 export class SqliteMetadataStore implements IMetadataStore {
+  get nativeSessions() { return this; }
   private db!: DatabaseSync;
   private readonly dbPath: string;
   private initialized = false;
@@ -131,7 +132,10 @@ export class SqliteMetadataStore implements IMetadataStore {
     return row ? String(row.value) : null;
   }
 
-  replaceNativeState(key: string, expected: string, value: string, expireAtMs?: number): boolean {
+  replaceNativeState(key: string, expected: string, value: string | null, expireAtMs?: number): boolean {
+    if (value === null) {
+      return this.db.prepare("DELETE FROM meta_native_state WHERE key = ? AND value = ?").run(key, expected).changes === 1;
+    }
     return this.db.prepare("UPDATE meta_native_state SET value = ?, updated_at_ms = ?, expire_at_ms = ? WHERE key = ? AND value = ?")
       .run(value, Date.now(), expireAtMs ?? null, key, expected).changes === 1;
   }
@@ -146,11 +150,7 @@ export class SqliteMetadataStore implements IMetadataStore {
     this.db.exec("PRAGMA busy_timeout = 5000");
     this.db.exec("PRAGMA foreign_keys = ON");
     this.withImmediateTx(() => {
-      this.db.exec("CREATE TABLE IF NOT EXISTS meta_native_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
-      const columns = this.db.prepare("PRAGMA table_info(meta_native_state)").all().map((row) => row.name);
-      for (const column of ["created_at_ms", "updated_at_ms", "expire_at_ms"]) {
-        if (!columns.includes(column)) this.db.exec(`ALTER TABLE meta_native_state ADD COLUMN ${column} INTEGER`);
-      }
+      this.db.exec("CREATE TABLE IF NOT EXISTS meta_native_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, expire_at_ms INTEGER)");
       this.db.exec("CREATE INDEX IF NOT EXISTS idx_native_expiry ON meta_native_state(expire_at_ms) WHERE expire_at_ms IS NOT NULL");
     });
     this.createSchema();
@@ -1466,6 +1466,13 @@ export class SqliteMetadataStore implements IMetadataStore {
       input.metadata_json ?? "{}",
     );
     return this.getAssetById(assetId)!;
+  }
+
+  getAssetsByIds(ids: string[]): AssetEntity[] {
+    if (!ids.length) return [];
+    const placeholders = ids.map(() => "?").join(",");
+    return this.all("SELECT * FROM meta_assets WHERE asset_id IN (" + placeholders + ")", ...ids)
+      .map(row => this.mapAsset(row)!);
   }
 
   getAssetById(assetId: string): AssetEntity | null {

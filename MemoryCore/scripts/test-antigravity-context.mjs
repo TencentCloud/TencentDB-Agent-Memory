@@ -19,6 +19,7 @@ function fixture() {
     owner_user_id: 'friend',
   };
   const metadata = {
+    configParams: { getEffectiveParam: async () => '1', isAssetTypeEnabledForUser: async () => true },
     verifyAuth: async () => ({ user_id: 'owner', status: 'active' }),
     canCaptureNativeSession: async () => true,
     nativeState: { readNativeState: async () => JSON.stringify(['team', 'self', null]) },
@@ -169,7 +170,7 @@ test('an unexpected storage failure is not reported as a revoked binding', async
 test('large catalog discovers shared memory independently of Skills and rechecks current access', async () => {
   const { read, metadata, asset } = fixture();
   metadata.listAgentFixedAssetsWithDetail = async ({ asset_types, offset }) => {
-    if (!asset_types) return { items: [], total: 501 };
+    if (asset_types?.length !== 1) return { items: [], total: 501 };
     assert.deepEqual(asset_types, ['chat_memory']);
     return { items: offset === 100 ? [asset] : [], total: 101 };
   };
