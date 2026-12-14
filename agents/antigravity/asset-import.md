@@ -45,7 +45,7 @@ node src/manage.mjs import --workspace "PROJECT" --panel https://panel.example.o
 
 ## 从仓库运行
 
-维护脚本时，可在完整仓库根目录使用统一导入器。同样需要支持内置 SQLite 的 Node.js 22.16 或更高版本。统一入口使用复数 `--sessions`，分发包使用单数 `--session`。
+维护脚本时，可在完整仓库根目录使用统一导入器。需要 Node.js 22.16 或更高版本。若状态目录中已有旧版 `confirmed.sqlite`，按需读取旧进度时还需要内置 SQLite。统一入口使用复数 `--sessions`，分发包使用单数 `--session`。
 
 ```sh
 node agents/asset-import.ts --source antigravity --workspace "PROJECT" --sessions UUID --extract memory --dry-run

@@ -6,7 +6,7 @@ Use `tdam` to recall project decisions and search conversations, Skills and team
 
 ## Connect through Panel
 
-1. Ask your administrator for a trusted HTTPS Panel, a team and an Agent you own. Use Node.js 22.16 or later with SQLite enabled, such as Node.js 24, and install `agy`. Check both with `node --version` and `agy --version`.
+1. Ask your administrator for a trusted HTTPS Panel, a team and an Agent you own. Use Node.js 22.16 or later and install `agy`. Only upgrades with a legacy `confirmed.sqlite` file require SQLite support. Check both with `node --version` and `agy --version`.
 2. Open **Getting Started → Quick Setup → Antigravity** in Panel. Download the ZIP or request it from your administrator. Extract it outside the project and run all commands from the folder containing `plugin.json`.
 3. Choose **Workspace** for a single project or **User** for your account. Run the generated `install` command. For a workspace, replace `"PROJECT"` in every command with the quoted absolute project path. Use only one scope per project.
 4. From **API Key**, get your personal user key. Set `TDAI_USER_KEY` in the terminal that will launch Antigravity. Keep it out of commands, prompts and project files. The ZIP includes platform-specific instructions in `README.md`. Desktop processes launched from the Start menu or Dock may miss temporary variables. Fully quit the host, then launch its executable from the configured terminal.
