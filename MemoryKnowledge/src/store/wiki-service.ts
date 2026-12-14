@@ -12,7 +12,7 @@
  *   lib 层 cascadeDeleteWikiPagesWithRefs 做引用级联。
  */
 
-import { join, resolve, normalize, dirname, sep } from "node:path";
+import { join, resolve, normalize, dirname } from "node:path";
 import {
   rmSync,
   mkdirSync,
@@ -1255,14 +1255,13 @@ export class WikiService {
     ref: string,
     opts: { allowMissing?: boolean } = {},
   ): string | null {
-    if (!ref || ref.includes("..") || ref.startsWith("/") || ref.includes("\\") ||
-        (sep === "\\" && (ref.includes(":") || ref.split("/").some(part => !part || /[. ]$/.test(part))))) return null;
+    if (!ref || ref.includes("..") || ref.startsWith("/")) return null;
     const cleanRef = ref.replace(/^wiki\//, "");
     if (cleanRef.includes("..")) return null;
 
     // resolve 成绝对路径，避免 projectPath 是相对路径时比较失败。
     const wikiDir = resolve(projectPath, "wiki");
-    const wikiDirSep = wikiDir.endsWith(sep) ? wikiDir : wikiDir + sep;
+    const wikiDirSep = wikiDir.endsWith("/") ? wikiDir : wikiDir + "/";
 
     // 先按原样尝试，再尝试补 .md 扩展。
     const candidates = cleanRef.endsWith(".md") ? [cleanRef] : [cleanRef + ".md", cleanRef];
@@ -1287,15 +1286,14 @@ export class WikiService {
   /** 把 wiki/.../page.md 绝对路径转换回 ref（如 "concepts/redis"）。 */
   private absToPageRef(projectPath: string, abs: string): string {
     const wikiDir = resolve(projectPath, "wiki");
-    const prefix = wikiDir.endsWith(sep) ? wikiDir : wikiDir + sep;
+    const prefix = wikiDir.endsWith("/") ? wikiDir : wikiDir + "/";
     if (!abs.startsWith(prefix)) return abs;
-    return abs.slice(prefix.length).split(sep).join("/").replace(/\.md$/, "");
+    return abs.slice(prefix.length).replace(/\.md$/, "");
   }
 
   private isForbiddenPageRef(ref: string): boolean {
     const cleanRef = ref.replace(/^wiki\//, "").replace(/\.md$/, "");
-    const key = sep === "\\" ? cleanRef.toLowerCase() : cleanRef;
-    return PAGE_FORBIDDEN_REFS.has(key) || PAGE_FORBIDDEN_REFS.has(`wiki/${key}`);
+    return PAGE_FORBIDDEN_REFS.has(cleanRef) || PAGE_FORBIDDEN_REFS.has(`wiki/${cleanRef}`);
   }
 
   private scanPagesRecursive(

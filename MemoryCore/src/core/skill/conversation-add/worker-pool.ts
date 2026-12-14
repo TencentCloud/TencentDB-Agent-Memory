@@ -21,7 +21,6 @@
 import {
   LEGACY_INSTANCE_ID,
   parseAgentTuple,
-  serializeAgentTuple,
   type AgentTuple,
   type ISkillAgentTaskQueue,
 } from "./agent-task-queue.js";
@@ -69,8 +68,12 @@ export interface SkillWorkerPoolOptions extends SkillWorkerResolvers {
   now?: () => number;
 
   /**
-   * 池内按完整五元组共用短暂退避，避免一次失败让所有 worker 重复解析资源。
-   * 默认 200ms，不替代跨进程的 extract-lock。
+   * 2026-08-03 crash-recovery §4.4: 本 loop 处理某个 agent 失败后 (抢锁失败 /
+   * resolver 抛错 / consumeAgent 抛错), 短时间内 dequeue 到同 agent 直接跳过,
+   * 避免 pool 在 peek 语义下热循环。默认 200ms。
+   *
+   * 抑制表存在本 loop 进程内 (per-workerLoop Map, 不跨 loop 共享 —— 不同 loop 的
+   * 独立抑制状态是天然错峰)。
    */
   suppressAgentTtlMs?: number;
 
@@ -89,7 +92,6 @@ export class SkillWorkerPool {
   private closed = false;
   private started = false;
   private loopPromises: Promise<void>[] = [];
-  private readonly cooldowns = new Map<string, { until: number; reported: boolean; contended: boolean }>();
   private selfHealTimer: ReturnType<typeof setInterval> | undefined;
 
   constructor(opts: SkillWorkerPoolOptions) {
@@ -250,7 +252,27 @@ export class SkillWorkerPool {
     const blockMs = this.opts.brpopBlockMs ?? 5000;
     const suppressTtl = this.opts.suppressAgentTtlMs ?? 200;
 
+    // 2026-08-03 crash-recovery §4.4: per-workerLoop 短抑制表, 防 peek 语义下的
+    // hot-loop (抢锁失败 / resolver 抛错时 agent 仍在队头, 本 loop 200ms 内不再抢它)。
+    // 别的 loop 有独立抑制状态, 天然错峰。
+    const suppress = new Map<string, number>();
     const now = () => this.opts.now?.() ?? Date.now();
+    const isSuppressed = (a: AgentTuple): boolean => {
+      const key = `${a.instance_id}|${a.space_id}|${a.user_id}|${a.team_id}|${a.agent_id}`;
+      const until = suppress.get(key);
+      if (until === undefined) return false;
+      if (until <= now()) { suppress.delete(key); return false; }
+      return true;
+    };
+    const suppressAgent = (a: AgentTuple): void => {
+      const key = `${a.instance_id}|${a.space_id}|${a.user_id}|${a.team_id}|${a.agent_id}`;
+      suppress.set(key, now() + suppressTtl);
+      // 惰性清理: 每 100 条清一次过期
+      if (suppress.size > 100) {
+        const t = now();
+        for (const [k, v] of suppress) if (v <= t) suppress.delete(k);
+      }
+    };
 
     while (!this.closed) {
       let agent: AgentTuple | null = null;
@@ -266,6 +288,19 @@ export class SkillWorkerPool {
         continue;
       }
       if (!agent) continue;
+
+      // 短抑制: 本 loop 刚失败过这个 agent, 短时间内跳过。别的 loop 抑制状态独立,
+      // 会拿到别的 agent, 天然让位。
+      if (isSuppressed(agent)) {
+        obsLogger.info("skill.worker.suppressed_skip", {
+          worker_id: workerId,
+          instance_id: agent.instance_id,
+          agent_id: agent.agent_id,
+        });
+        // 短睡防止本 loop 空转紧跟着又 peek 到自己刚抑制的 agent
+        await sleep(Math.min(20, suppressTtl));
+        continue;
+      }
 
       // Legacy 4 段兜底: instance_id === "__legacy__". 升级过渡期偶尔会有,
       // 见到直接丢弃 + error log, 不尝试消费 (说明版本错乱)。
@@ -296,46 +331,18 @@ export class SkillWorkerPool {
         continue;
       }
 
-      // peek 会把同一个未完成的 agent 交给多条 loop。先短暂占位，再解析资源。
-      // 占位有时限，单个 resolver 挂起不会阻止后续重试。
-      const key = serializeAgentTuple(agent);
-      const t = now();
-      const previous = this.cooldowns.get(key);
-      // Downgraded RPOP has already removed the item. It must reach the worker's
-      // normal consume/requeue path, even during a local cooldown.
-      if (previous && previous.until > t && this.opts.queue.getPeekStrategy() !== "rpop_lpush_downgrade") {
-        // 同一退避窗口只记一次，避免同步写日志阻塞网关读请求。
-        if (!previous.reported) {
-          previous.reported = true;
-          obsLogger.info("skill.worker.suppressed_skip", {
-            worker_id: workerId, instance_id: agent.instance_id, agent_id: agent.agent_id,
-          });
-        }
-        await sleep(Math.min(20, previous.until - t));
-        continue;
-      }
-      if (this.cooldowns.size > 100) {
-        for (const [k, v] of this.cooldowns) if (v.until <= t) this.cooldowns.delete(k);
-      }
-      const attempt = { until: t + suppressTtl, reported: false, contended: false };
-      this.cooldowns.set(key, attempt);
       try {
-        const result = await this.consumeAgent(agent, workerId, () => { attempt.contended = true; });
-        if (result.lockContended) {
-          // An owner that already finished may have removed this attempt during sleep.
-          attempt.until = now() + suppressTtl;
-        } else {
-          // Only clear a newer attempt if it actually lost the lock. Never erase
-          // a newer resolver failure or an independent active owner's guard.
-          const current = this.cooldowns.get(key);
-          if (current === attempt || current?.contended) this.cooldowns.delete(key);
-        }
+        const result = await this.consumeAgent(agent, workerId);
+        // consumeAgent 只抛未处理错误, lock contention 是 result.lockContended=true。
+        // 抢锁失败也进抑制, 让别的 loop 拿别的 agent。
+        if (result?.lockContended) suppressAgent(agent);
       } catch (err) {
         this.logger.error(
           `【P2】[skill-worker-pool] ${workerId} consumeAgent error: ${(err as Error).message}`,
         );
-        attempt.contended = false;
-        attempt.until = now() + suppressTtl;
+        // consumeAgent 抛出 (通常是 resolver 抛错) → 抑制该 agent 一段时间,
+        // 让本 loop 拿别的 agent。抑制过期后如果问题没解决还会再试。
+        suppressAgent(agent);
       }
     }
   }
@@ -350,7 +357,6 @@ export class SkillWorkerPool {
   private async consumeAgent(
     agent: AgentTuple,
     workerId: string,
-    onLockContention: () => void,
   ): Promise<{ lockContended?: boolean }> {
     const instanceId = agent.instance_id;
     const [buffer, extractor, sink] = await Promise.all([
@@ -371,7 +377,6 @@ export class SkillWorkerPool {
       extractLockRenewIntervalMs: this.opts.extractLockRenewIntervalMs,
       tasksMutexLockTtlMs: this.opts.tasksMutexLockTtlMs,
       tasksMutexWaitDeadlineMs: this.opts.tasksMutexWaitDeadlineMs,
-      onLockContention,
       lockContentionSleepMs: this.opts.lockContentionSleepMs,
       lockContentionSleepJitterMs: this.opts.lockContentionSleepJitterMs,
       tasksPerRound: this.opts.tasksPerRound,

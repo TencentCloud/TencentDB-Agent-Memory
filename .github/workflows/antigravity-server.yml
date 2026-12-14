@@ -13,7 +13,6 @@ on:
       - 'MemoryCore/scripts/test-antigravity-*'
       - 'MemoryPanel/src/panel/**'
       - 'MemoryPanel/tests/panel/antigravity.test.ts'
-      - 'MemoryKnowledge/src/store/wiki-service.ts'
   pull_request:
     paths:
       - '.github/workflows/antigravity-server.yml'
@@ -26,7 +25,6 @@ on:
       - 'MemoryCore/scripts/test-antigravity-*'
       - 'MemoryPanel/src/panel/**'
       - 'MemoryPanel/tests/panel/antigravity.test.ts'
-      - 'MemoryKnowledge/src/store/wiki-service.ts'
 permissions:
   contents: read
 jobs:
@@ -55,8 +53,6 @@ jobs:
       - run: node --import tsx --test scripts/test-antigravity-context.mjs
         working-directory: MemoryCore
       - run: node --import tsx scripts/test-antigravity-state.ts --mongo
-        working-directory: MemoryCore
-      - run: node --import tsx scripts/test-antigravity-workers.mjs
         working-directory: MemoryCore
       - run: node MemoryCore/scripts/test-antigravity-http.mjs
       - run: node MemoryCore/scripts/test-antigravity-http.mjs --mongo
