@@ -11,7 +11,7 @@
 - Windows PowerShell 可运行 `$env:TDAI_USER_KEY = [Net.NetworkCredential]::new('', (Read-Host -AsSecureString TDAI_USER_KEY)).Password`，在隐藏输入提示中粘贴密钥。检查托盘进程也已退出，用 `& "C:\实际路径\应用.exe"` 启动，路径换成对应程序的完整路径。
 - macOS 用 ⌘Q 退出，在 zsh 运行 `read -rs TDAI_USER_KEY`，粘贴密钥并回车，再运行 `export TDAI_USER_KEY`。在 Finder 中右键应用并选择「显示包内容」，把 `Contents/MacOS` 下的主程序拖进这个终端并回车。
 
-每次重新启动桌面宿主都要确保它能继承变量。终端的 `doctor` 只验证当前命令的环境。安装完成后在宿主中新建会话，调用插件的 `status` 工具确认授权。若诊断提示缺少 SQLite 或 Map.groupBy，请检查宿主 PATH 中的 `node`，使用启用 SQLite 的 Node.js 22.16+ 并重启。
+每次重新启动桌面宿主都要确保它能继承变量。终端的 `doctor` 只验证当前命令的环境。安装完成后在宿主中新建会话，调用插件的 `status` 工具确认授权。若诊断提示缺少 Map.groupBy，请检查宿主 PATH 中的 `node`，使用 Node.js 22.16+ 并重启。
 
 进入解压目录，替换面板地址、实例 ID、团队 ID 及本人拥有的 Agent ID。
 
@@ -32,7 +32,7 @@ Hook 和 MCP 只读取各自安装范围的档案。卸载保留的项目档案�
 
 可在 setup 中设置 `--startup-timeout-ms 3000` 和 `--turn-timeout-ms 2000`。默认值分别为 3000 和 2000 毫秒，允许范围为 250–7000 和 250–4500。用 status 查看当前设置。这是插件进程的等待上限。宿主启动进程和退出另有开销。向量检索超时仍可使用已完成的全文检索。启动和逐轮召回包含最多两个当前有权读取的共享记忆来源，显示资产 ID。
 
-Stop 从已确认的完整记录后继续读取。status 和 doctor 的 `isolated` 列出无法识别的记录位置和原因。后续正常记录可以继续归档。保留原日志，在日志或解析器修复后，用下方 sync 命令按所需通道重新扫描。请勿手改步骤编号或把元数据拼入用户消息。
+Stop 按日志来源和通道续传，长消息可以从上次未完成的分片继续。status 和 doctor 的 `isolated` 列出无法识别的记录位置和原因。后续正常记录可以继续归档。保留原日志，在日志或解析器修复后，用下方 sync 命令按所需通道重新扫描。请勿手改步骤编号或把元数据拼入用户消息。
 
 ## 检查接入结果
 
@@ -57,6 +57,6 @@ node src/manage.mjs flush --session UUID
 
 插件采用至少一次投递。已提交的事件重放时返回原结果。如果数据写入后、去重记录提交前发生崩溃，租约到期后重试可能导致重复。
 
-从新包执行 `node src/manage.mjs upgrade` 升级。本地 SQLite 升级到版本 4 并启用 WAL。升级前请关闭宿主并备份整个状态目录。回退至只支持版本 1、2 或 3 的旧包时，关闭宿主，保留新状态的副本，恢复配套旧备份并从旧包执行相同命令。用原始日志核对备份后的待同步项。随后复查 doctor。运行 `node src/manage.mjs uninstall` 卸载托管插件，档案与进度保留在 `~/.tdam/antigravity` 或 `TDAI_AGY_STATE_DIR`。重装后可继续同步。环境中的密钥需另行清理。
+从新包执行 `node src/manage.mjs upgrade` 升级。升级前请关闭宿主并备份整个状态目录。每个会话的同步进度保存在 `sessions/<uuid>.json`，新安装无需 SQLite。若目录内有旧版 `confirmed.sqlite`，请使用支持 SQLite 的 Node.js，插件会按需只读继承绑定、待同步项、进度及采集边界，保留旧库，跳过逐条回执。没有可验证的游标或接收回执时进程退出，可能造成重发。遇到 `INVALID_SESSION_STATE` 时，从可信备份恢复对应文件，核对目标后再重试。回退至使用 SQLite 的旧包时，关闭宿主，保留新状态的副本，恢复配套旧备份并从旧包执行相同命令。用原始日志核对备份后的待同步项。随后复查 doctor。运行 `node src/manage.mjs uninstall` 卸载托管插件，档案与进度保留在 `~/.tdam/antigravity` 或 `TDAI_AGY_STATE_DIR`。重装后可继续同步。环境中的密钥需另行清理。
 
 工作区级插件支持从项目子目录启动。请只打开属于同一个项目的目录，跨项目或嵌套仓库的混合会话会跳过采集。已注入的同一段记忆不会在相邻轮次反复显示。若管理员停用团队记忆或某类资产，请让管理员核对设置。更换 Agent 或任务后请新开会话。

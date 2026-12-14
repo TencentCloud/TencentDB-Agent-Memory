@@ -11,7 +11,7 @@ Set `TDAI_USER_KEY` to your business user's key in the environment inherited by 
 - Windows PowerShell — Run `$env:TDAI_USER_KEY = [Net.NetworkCredential]::new('', (Read-Host -AsSecureString TDAI_USER_KEY)).Password` and paste the key at the masked prompt. Exit any tray process too. Use `& "C:\path\to\app.exe"` with the full executable path.
 - macOS — Quit with ⌘Q. In zsh run `read -rs TDAI_USER_KEY`, paste the key and press Return, then run `export TDAI_USER_KEY`. In Finder, right-click the app, choose Show Package Contents and drag the executable from `Contents/MacOS` into that terminal. Press Return.
 
-Launch from a configured shell each time. Terminal `doctor` checks its own environment. After installation, call the plugin's `status` tool in a new conversation to confirm the host has access. If SQLite or Map.groupBy is missing, check the host PATH, use Node.js 22.16+ with SQLite enabled and restart.
+Launch from a configured shell each time. Terminal `doctor` checks its own environment. After installation, call the plugin's `status` tool in a new conversation to confirm the host has access. If Map.groupBy is missing, check the host PATH, use Node.js 22.16+ and restart.
 
 From this extracted directory, replace the example values and run the following commands.
 
@@ -32,7 +32,7 @@ When enabling a channel, setup marks the existing log boundaries. Stop and sync 
 
 Set `--startup-timeout-ms 3000` and `--turn-timeout-ms 2000` during setup to tune recall. The defaults are 3000 and 2000 ms. Valid ranges are 250–7000 and 250–4500 ms. Check the active values with status. Process launch and exit add overhead. Slow vector search can fall back to completed text matches. Startup and turn recall include up to two visible shared memory sources labeled with asset IDs.
 
-Stop resumes at a complete record. Inspect `isolated` in status or doctor for records that could not be parsed. Later records can still be captured. Retain the log and run sync for the affected channels after the log or parser is repaired.
+Stop resumes each source and channel at the next unfinished record or fragment. Inspect `isolated` in status or doctor for records that could not be parsed. Later records can still be captured. Retain the log and run sync for the affected channels after the log or parser is repaired.
 
 ## Check the result
 
@@ -57,6 +57,6 @@ Choose `memory`, `skill` or `both` explicitly. Flush requests Skill archival. Ge
 
 Delivery is at least once. Replaying a committed event returns its original result. A crash after writing data but before committing the deduplication record can cause a duplicate after the lease expires.
 
-Update Core and Panel first. Doctor and MCP status use read-only `binding/check`. With `--session UUID`, doctor checks an existing binding. Close the host and back up the full state directory before running `node src/manage.mjs upgrade`. Local SQLite migrates to version 4 with WAL. To roll back to a version 1, 2 or 3 client, close the host, preserve the newer state separately, restore the matching backup and run upgrade from the old package. Reconcile pending work against the original transcripts. Check `doctor` again. Run `node src/manage.mjs uninstall` to remove the managed plugin. Profiles and local progress remain in `~/.tdam/antigravity` or `TDAI_AGY_STATE_DIR`. Reinstall to resume pending work. Remove the key from the environment separately.
+Update Core and Panel first. Doctor and MCP status use read-only `binding/check`. With `--session UUID`, doctor checks an existing binding. Close the host and back up the full state directory before running `node src/manage.mjs upgrade`. Each conversation now uses one `sessions/<uuid>.json` checkpoint. Fresh installations need no SQLite. If `confirmed.sqlite` exists, use Node with SQLite enabled to read legacy bindings, pending work and checkpoints on demand. The old database stays in place. Individual receipts are not copied. Missing checkpoints or an interrupted response may cause a replay. On `INVALID_SESSION_STATE`, restore the affected file from a trusted backup and check the target before retrying. To roll back to a SQLite client, close the host, preserve the newer state separately, restore the matching backup and run upgrade from the old package. Reconcile pending work against the original transcripts. Check `doctor` again. Run `node src/manage.mjs uninstall` to remove the managed plugin. Profiles and local progress remain in `~/.tdam/antigravity` or `TDAI_AGY_STATE_DIR`. Reinstall to resume pending work. Remove the key from the environment separately.
 
 Workspace installs support project subdirectories. Keep each session within a single project. Mixed roots and nested repositories can prevent automatic capture. Identical recalled content is suppressed on consecutive turns. Ask the administrator to check team memory and asset switches if a channel is blocked. Start a new session after changing Agent or task.

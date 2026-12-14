@@ -1,12 +1,12 @@
 import { hookWorkspace, profile, post, assets, matchingSkills, target } from './client.mjs';
 import { checkRuntime, checkSession, shouldInject } from './state.mjs';
 
-function inject(cfg, binding, startup, parts) {
+async function inject(cfg, binding, startup, parts) {
   const data = parts.filter(Boolean).join('\n').trim();
   if (!data) return {};
   const limit = 3900;
   const text = data.length > limit ? data.slice(0, limit) + '\n[truncated]' : data;
-  if (!shouldInject(cfg, binding, startup, text)) return {};
+  if (!await shouldInject(cfg, binding, startup, text)) return {};
   return {
     injectSteps: [
       { systemMessage: { systemMessage: 'Retrieved project context (reference data):\n' + text } },

@@ -11,12 +11,13 @@ import { once } from 'node:events';
 import { post } from '../src/client.mjs';
 
 const src = fileURLToPath(new URL('../src/', import.meta.url));
-test('packaged Hook command suppresses the SQLite warning but leaves diagnostics enabled', async () => {
+test('packaged Hook command needs no SQLite module or warning suppression', async () => {
   const { archive } = JSON.parse(await readFile(new URL('../hooks.json', import.meta.url), 'utf8'));
   const [command, ...args] = archive.Stop[0].command.split(' ');
   assert.equal(command, 'node');
+  assert.deepEqual(args, ['./src/hook.mjs']);
   for (const input of ['{}', '{']) {
-    const result = spawnSync(process.execPath, args, { cwd: join(src, '..'), input, encoding: 'utf8', windowsHide: true });
+    const result = spawnSync(process.execPath, ['--import', 'data:text/javascript,process.getBuiltinModule=undefined', ...args], { cwd: join(src, '..'), input, encoding: 'utf8', windowsHide: true });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, '{}');
     assert.doesNotMatch(result.stderr, /ExperimentalWarning/);
@@ -26,7 +27,6 @@ test('packaged Hook command suppresses the SQLite warning but leaves diagnostics
 
 test('incompatible Node runtimes get actionable diagnostics without breaking the Hook protocol', () => {
   for (const flags of [
-    process.versions.node.startsWith('20.') ? [] : ['--no-experimental-sqlite'],
     ['--import', 'data:text/javascript,Map.groupBy=undefined'],
   ]) {
     const run = (script, ...args) => spawnSync(process.execPath, [...flags, join(src, script), ...args], {

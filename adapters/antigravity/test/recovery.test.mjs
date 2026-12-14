@@ -9,7 +9,10 @@ import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { digest } from '../src/state.mjs';
+import { digest, withSession } from '../src/state.mjs';
+
+const jsonFile = (state, id) => join(state, 'sessions', id + '.json');
+const loadState = async (state, id) => JSON.parse(await readFile(jsonFile(state, id), 'utf8'));
 
 const src = fileURLToPath(new URL('../src/', import.meta.url));
 const input = (step) =>
@@ -169,7 +172,7 @@ test('exiting before and after remote commit keeps the pointer until a confirmed
 });
 
 test('an old Panel cannot capture, rotated keys resume but other accounts and targets cannot', async (t) => {
-  const { rows, faults, log, hook, call, requests, state } = await fixture(t);
+  const { rows, faults, log, hook, call, requests, state, id } = await fixture(t);
   await writeFile(log, input(0));
   for (const result of [
     '<html>private-key</html>',
@@ -198,7 +201,7 @@ test('an old Panel cannot capture, rotated keys resume but other accounts and ta
   assert.equal(rotated.summary.confirmed, 1);
   assert.equal(rotated.summary.skipped, 1);
   assert.equal(requests.filter((r) => r.action === 'capture/append').length, 2);
-  const onDisk = await readFile(join(state, 'confirmed.sqlite'));
+  const onDisk = await readFile(jsonFile(state, id));
   assert.ok(!onDisk.includes('private body') && !onDisk.includes('private-key'));
 });
 
@@ -267,32 +270,24 @@ test('turn reads memory and visible skills together, pages past filtered rows an
   assert.equal(requests.length, 0);
 });
 
-test('a legacy confirmed key survives additive migration, partial JSONL and background continuation', async (t) => {
-  const { rows, requests, log, hook, call, state, env, id } = await fixture(t);
-  await mkdir(state);
-  const legacy = new DatabaseSync(join(state, 'confirmed.sqlite'));
-  legacy.exec('CREATE TABLE confirmed (key TEXT PRIMARY KEY)');
-  const binding = { session_id: 'agy-' + id, team_id: 'team', agent_id: 'agent' };
-  const event = { step: 0, fragment: 0, role: 'user', content: 'private body' };
-  const hash = digest(env.TDAI_PANEL_URL, 'service', env.TDAI_USER_KEY, binding, 'chat', event);
-  legacy.prepare('INSERT INTO confirmed VALUES (?)').run(hash);
-  legacy.close();
+test('partial JSONL and background continuation retain a pending cursor without a receipt cache', async (t) => {
+  const { rows, requests, log, hook, call } = await fixture(t);
   await writeFile(log, input(0) + input(1).trim());
   await hook().done;
-  assert.equal(rows.size, 0);
+  assert.equal(rows.size, 1);
   assert.equal((await call(['status'])).pending.length, 1);
   await appendFile(log, '\n');
   await hook({ fullyIdle: false, continuationActive: true }).done;
-  assert.equal(rows.size, 1);
+  assert.equal(rows.size, 2);
   assert.equal((await call(['status'])).pending.length, 1);
   await hook({ fullyIdle: true, continuationActive: true }).done;
-  assert.equal(requests.filter((r) => r.action === 'capture/append').length, 1);
+  assert.equal(requests.filter((r) => r.action === 'capture/append').length, 2);
   assert.deepEqual((await call(['status'])).pending, []);
   await appendFile(log, '{"invalid":"private body"}\n');
   const failed = await call(['import', '--all'], {}, 1);
   assert.match(failed.errors[0].message, /unknown transcript format/);
   assert.equal(failed.summary.skipped, 2);
-  assert.equal(rows.size, 1);
+  assert.equal(rows.size, 2);
 });
 
 test('permission failures and mismatched receipts cannot advance a local acknowledgment', async (t) => {
@@ -389,7 +384,7 @@ test('IDE Stop isolates unreadable input and archives later rows, repaired input
 
 test('Stop seeks past 24 MiB, keeps separate channel cursors and resets on rewrite or rotation', async (t) => {
   const { rename, stat } = await import('node:fs/promises');
-  const { state, log, hook, requests, rows } = await fixture(t);
+  const { state, log, hook, requests, rows, id } = await fixture(t);
   const both = () => hook({}, { TDAI_AGY_CAPTURE_SKILL: 'true' }).done;
   const filler =
     JSON.stringify({ type: 'SYSTEM_MESSAGE', source: 'SYSTEM', content: 'x'.repeat(1024) }) + '\r\n';
@@ -397,28 +392,17 @@ test('Stop seeks past 24 MiB, keeps separate channel cursors and resets on rewri
   assert.doesNotMatch((await both()).err, /\[tdam\]/);
   const size = (await stat(log)).size;
   assert.ok(size >= 24 * 1024 * 1024);
-  const db = new DatabaseSync(join(state, 'confirmed.sqlite'));
-  try {
-    const offsets = () =>
-      db
-        .prepare('SELECT offset FROM offsets ORDER BY offset')
-        .all()
-        .map((r) => r.offset);
-    const first = size - Buffer.byteLength(input(1).trim());
-    assert.deepEqual(offsets(), [first, first]);
-    // A sentinel: re-reading the prefix would send step zero again.
-    db.exec('DELETE FROM confirmed');
-    await appendFile(log, '\n');
-    await hook().done;
-    assert.deepEqual(offsets(), [first, size + 1]);
-    await both();
-    assert.deepEqual(offsets(), [size + 1, size + 1]);
-    assert.equal(requests.filter((r) => r.data.event?.step === 0).length, 2);
-    // The line completed while the Skill channel was off.
-    assert.equal(rows.size, 3);
-  } finally {
-    db.close();
-  }
+  const offsets = async () => Object.values((await loadState(state, id)).cursors).map(r => r.offset).sort((a,b) => a-b);
+  const first = size - Buffer.byteLength(input(1).trim());
+  assert.deepEqual(await offsets(), [first, first]);
+  await appendFile(log, '\n');
+  await hook().done;
+  assert.deepEqual(await offsets(), [first, size + 1]);
+  await both();
+  assert.deepEqual(await offsets(), [size + 1, size + 1]);
+  assert.equal(requests.filter((r) => r.data.event?.step === 0).length, 2);
+  // The line completed while the Skill channel was off.
+  assert.equal(rows.size, 3);
   await writeFile(log, input(2));
   await both();
   assert.equal(rows.size, 5);
@@ -536,69 +520,32 @@ test('configured recall survives a slow context, limits paging and renders autho
   await call(['setup', '--turn-timeout-ms', '99999'], env, 1);
 });
 
-test('upgrading a 24,000-message dual-channel confirmation cache needs no uploads or repeated replay', async (t) => {
-  const { state, log, hook, requests, env, id } = await fixture(t);
-  const binding = { session_id: 'agy-' + id, team_id: env.TDAI_TEAM_ID, agent_id: env.TDAI_AGENT_ID };
-  await mkdir(state, { recursive: true });
-  const db = new DatabaseSync(join(state, 'confirmed.sqlite'));
-  try {
-    db.exec('CREATE TABLE confirmed (key TEXT PRIMARY KEY); BEGIN');
-    const mark = db.prepare('INSERT INTO confirmed(key) VALUES (?)');
-    let chunk = '';
-    for (let step = 0; step < 24000; step++) {
-      const content = 'step ' + step + ' ' + 'x'.repeat(960);
-      chunk +=
-        JSON.stringify({
-          status: 'DONE',
-          step_index: step,
-          type: 'PLANNER_RESPONSE',
-          source: 'MODEL',
-          content,
-        }) + '\n';
-      const event = { step, fragment: 0, role: 'assistant', content };
-      for (const channel of ['chat', 'skill'])
-        mark.run(digest('v1', env.TDAI_PANEL_URL, env.TDAI_SERVICE_ID, binding, channel, event));
-      if (step % 1000 === 999) {
-        await appendFile(log, chunk);
-        chunk = '';
-      }
-    }
-    db.exec('COMMIT');
-  } finally {
-    db.close();
-  }
-  const times = [];
-  for (let i = 0; i < 3; i++) {
-    const start = performance.now();
-    const stop = await hook({}, { TDAI_AGY_CAPTURE_SKILL: 'true' }).done;
-    times.push(Math.round(performance.now() - start));
-    assert.equal(stop.code, 0, stop.err);
-    assert.doesNotMatch(stop.err, /\[tdam\]/);
-  }
-  assert.equal(requests.filter((r) => r.action === 'capture/append').length, 0);
-  console.log('24k messages, 48k local receipts, Stop wall ms', times);
+test('24,000 messages leave one small JSON checkpoint and a warm Stop sends nothing', async (t) => {
+  const { state, log, hook, call, id, faults } = await fixture(t);
+  const batches = batchServer(faults, id);
+  await writeFile(log, Array.from({ length: 24000 }, (_, i) => input(i)).join(''));
+  assert.equal((await call(['sync', '--session', id])).summary.confirmed, 24000);
+  assert.equal(batches.length, 240);
+  await hook().done;
+  assert.equal(batches.length, 240);
+  const data = await readFile(jsonFile(state, id), 'utf8');
+  assert.ok(data.length < 2048);
+  assert.doesNotMatch(data, /confirmed|private body|private-key/);
+  await assert.rejects(access(join(state, 'confirmed.sqlite')), { code: 'ENOENT' });
 });
 
-test('turn uses its verified caller while another connection holds the local writer lock', async (t) => {
-  const { state, requests, hook } = await fixture(t);
+test('warm recall uses the verified caller while a capture owns the session', async (t) => {
+  const { state, requests, hook, id } = await fixture(t);
   await hook({ hookEventName: 'SessionStart' }).done;
   requests.length = 0;
-  const db = new DatabaseSync(join(state, 'confirmed.sqlite'));
-  try {
-    const mode = db.prepare('PRAGMA journal_mode').get().journal_mode;
-    const version = db.prepare('PRAGMA user_version').get().user_version;
-    db.exec('BEGIN EXCLUSIVE');
+  await withSession({ directory: state }, id, async () => {
     const turn = await hook({ hookEventName: 'PreInvocation', invocationNum: 0, lastUserInput: 'ice' }).done;
-    assert.equal(requests[0]?.action, 'context', JSON.stringify({ mode, version, err: turn.err }));
+    assert.equal(requests[0]?.action, 'context', turn.err);
     assert.equal(requests[0].data.user_id, 'owner');
-    assert.equal(mode, 'wal');
-    assert.equal(version, 4);
-  } finally {
-    db.close();
-  }
+  });
 });
 
-test('v1 upgrade keeps pending work and the warm turn cannot modify local state', async (t) => {
+test('v1 upgrade keeps pending work and leaves the legacy database untouched', async (t) => {
   const { state, hook, id, call, requests } = await fixture(t);
   await mkdir(state);
   const path = join(state, 'confirmed.sqlite');
@@ -610,6 +557,7 @@ test('v1 upgrade keeps pending work and the warm turn cannot modify local state'
   await hook({ hookEventName: 'SessionStart' }).done;
   assert.equal((await call(['status'])).pending[0].step, 5);
   const watch = new DatabaseSync(path, { readOnly: true });
+  assert.equal(watch.prepare('PRAGMA user_version').get().user_version, 1);
   try {
     const version = () => watch.prepare('PRAGMA data_version').get().data_version;
     const before = version();
@@ -762,12 +710,10 @@ test('partial tail is visible in sync summary and status until completion', asyn
 
 test('v2 pending positions survive upgrade and only a full replay with that event clears them', async (t) => {
   const { call, hook, state, id, log, other } = await fixture(t);
-  await hook({ hookEventName: 'SessionStart' }).done;
+  await mkdir(state);
   const db = new DatabaseSync(join(state, 'confirmed.sqlite'));
   try {
-    db.exec('DROP TABLE pending; DROP TABLE skill_observations; ' +
-      'ALTER TABLE bindings DROP COLUMN startup_digest; ALTER TABLE bindings DROP COLUMN turn_digest; ' +
-      'CREATE TABLE pending (session TEXT, channel TEXT, attempt TEXT NOT NULL, ' +
+    db.exec('CREATE TABLE pending (session TEXT, channel TEXT, attempt TEXT NOT NULL, ' +
       'step INTEGER, fragment INTEGER, trace_id TEXT, PRIMARY KEY (session, channel)); PRAGMA user_version=2');
     db.prepare('INSERT INTO pending VALUES (?,?,?,?,?,?)').run(id, 'chat', 'v2', 1, 0, 'old');
   } finally {
@@ -892,18 +838,20 @@ test('workspace ownership accepts subdirectories but rejects unrelated mounts, j
 test('checkSession and recovery queries use the scoped directory even after module initialization', async (t) => {
   const { env, id, state } = await fixture(t);
   const script = [
-    "import { checkSession, openState, pending, isolated } from './state.mjs';",
+    "import { checkSession, withSession, pending, isolated } from './state.mjs';",
     "import { profile, target } from './client.mjs';",
     "const directory = process.env.HOME + '/scoped';",
     "const cfg = await profile(undefined, { env: { ...process.env, TDAI_AGY_STATE_DIR: directory } });",
     "const ref = target(cfg, process.argv[1]);",
     "await checkSession(cfg, ref);",
     "const resume = await checkSession(cfg, ref, { resume: true });",
-    "const db = openState({ directory });",
-    "db.exec(\"INSERT INTO pending(session,channel,source,attempt) VALUES ('s','chat','file','a');\" +",
-    "        \"INSERT INTO isolated VALUES ('file','s','chat',0,0,'issue')\");",
-    "db.close();",
-    "console.log(JSON.stringify([resume, pending('s', directory).length, isolated('s', directory).length]));",
+    "const id = process.argv[1];",
+    "await withSession(cfg, id, (state, save) => {",
+    "  state.pending['chat:file'] = {session:id, channel:'chat'};",
+    "  state.isolated['file:0'] = {session:id, channel:'chat', offset:0, message:'issue'};",
+    "  save();",
+    "});",
+    "console.log(JSON.stringify([resume, pending(id, directory).length, isolated(id, directory).length]));",
   ].join('\n');
   const proc = spawn(process.execPath, ['--input-type=module', '-e', script, id], {
     env, cwd: src, windowsHide: true,
@@ -1007,4 +955,78 @@ test('Stop caps capture at 100 events and batches are bounded by count and encod
   assert.deepEqual(batches.flat(), Array.from({ length: 201 }, (_, i) => i));
   for (const { data } of requests.filter(r => r.data.events))
     assert.ok(Buffer.byteLength(JSON.stringify(data.events)) <= 256 * 1024);
+});
+
+test('Stop resumes within a 101-fragment message without resending the first 100', async (t) => {
+  const { log, hook, id, faults, call, requests } = await fixture(t);
+  batchServer(faults, id);
+  await writeFile(log, input(5).replace('private body', 'x'.repeat(4096 * 100 + 1)));
+  await hook().done;
+  assert.equal((await call(['status'])).pending[0].fragment, 100);
+  await hook().done;
+  assert.deepEqual((await call(['status'])).pending, []);
+  const fragments = requests.filter(r => r.data.channel).flatMap(r => r.data.events ?? [r.data.event]).map(e => e.fragment);
+  assert.deepEqual(fragments, Array.from({ length: 101 }, (_, i) => i));
+});
+
+test('damaged JSON cannot reset the binding or upload anything', async (t) => {
+  const { state, id, log, hook, requests } = await fixture(t);
+  await writeFile(log, input(0));
+  await hook().done;
+  const original = await loadState(state, id);
+  requests.length = 0;
+  for (const bad of ['{"private body"', JSON.stringify({ ...original, target: null })]) {
+    await writeFile(jsonFile(state, id), bad);
+    assert.match((await hook().done).err, /INVALID_SESSION_STATE/);
+    assert.equal(requests.length, 0);
+    assert.equal(await readFile(jsonFile(state, id), 'utf8'), bad);
+  }
+});
+
+test('fresh capture and replay work with SQLite disabled', async (t) => {
+  const { state, id, hook, log, requests } = await fixture(t);
+  const env = { NODE_OPTIONS: '--no-experimental-sqlite' };
+  await writeFile(log, input(0));
+  for (let i = 0; i < 2; i++) {
+    const result = await hook({}, env).done;
+    assert.equal(result.code, 0, result.err);
+    assert.doesNotMatch(result.err, /\[tdam\]/);
+  }
+  assert.equal(requests.filter(r => r.data.event).length, 1);
+  assert.equal(Object.values((await loadState(state, id)).cursors)[0].offset, Buffer.byteLength(input(0)));
+});
+
+test('v4 migration preserves target, verified offset and disabled Skill ranges without a receipt table', async (t) => {
+  const { state, env, id, hook, log, requests, call } = await fixture(t);
+  const { stat } = await import('node:fs/promises');
+  const { createHash } = await import('node:crypto');
+  await writeFile(log, input(0));
+  const file = await realpath(log);
+  const info = await stat(file);
+  const binding = { session_id: 'agy-' + id, team_id: 'team', agent_id: 'agent' };
+  const target = [env.TDAI_PANEL_URL, 'service', binding];
+  const identity = digest(info.dev, info.ino, info.birthtimeMs);
+  const witness = createHash('sha256').update(input(0)).digest('hex');
+  await mkdir(state);
+  const old = new DatabaseSync(join(state, 'confirmed.sqlite'));
+  try {
+    old.exec('PRAGMA user_version=4; CREATE TABLE bindings(session,target,actor);' +
+      'CREATE TABLE offsets(source,identity,offset,witness,size,modified);' +
+      'CREATE TABLE skill_observations(source,identity,size,gaps)');
+    old.prepare('INSERT INTO bindings VALUES (?,?,?)').run(binding.session_id, digest(...target), digest('user', 'owner'));
+    old.prepare('INSERT INTO offsets VALUES (?,?,?,?,?,?)').run(
+      digest('jsonl-1', file, ...target, 'chat'), identity, info.size, witness, info.size, info.mtimeMs);
+    old.prepare('INSERT INTO skill_observations VALUES (?,?,?,?)').run(
+      digest(file, ...target), identity, info.size, JSON.stringify([[0, info.size]]));
+  } finally {
+    old.close();
+  }
+  await appendFile(log, input(1));
+  assert.match((await hook({}, { TDAI_AGENT_ID: 'other' }).done).err, /BINDING_CONFLICT/);
+  assert.equal(requests.length, 0);
+  assert.doesNotMatch((await hook({}, { TDAI_AGY_CAPTURE_SKILL: 'true' }).done).err, /\[tdam\]/);
+  const sync = await call(['sync', '--session', id, '--extract', 'both']);
+  assert.equal(sync.summary.skipped, 3);
+  assert.deepEqual(requests.filter(r => r.data.event).map(r => r.data.event.step), [1, 1]);
+  assert.equal(Object.keys((await loadState(state, id)).cursors).length, 2);
 });

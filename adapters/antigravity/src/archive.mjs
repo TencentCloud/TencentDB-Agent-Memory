@@ -1,8 +1,9 @@
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { open, readFile, realpath, readdir } from 'node:fs/promises';
-import { post, requestFailure, target, uuid, withRetries } from './client.mjs';
-import { authorize, digest, openState, startCapture } from './state.mjs';
+import { post, requestFailure, stateDir, target, uuid, withRetries } from './client.mjs';
+import { authorize, digest, readSession, startCapture, withSession } from './state.mjs';
+import { restoreSource } from './legacy.mjs';
 import { createHash } from 'node:crypto';
 import { transcriptFrames } from './transcript.mjs';
 
@@ -136,185 +137,138 @@ async function exclusions(file, stat, policy, id, path, channel, offset) {
   return [...limit.ranges, ...blocked];
 }
 
-// Group local receipt lookups into short read transactions. Opening one SQLite
-// snapshot per message can exhaust the first Stop after upgrading a long log.
-// No file or network I/O runs while a read transaction is held.
-async function* checkedFrames(frames, cursors, cfg, binding, db) {
-  const seen = db?.prepare('SELECT 1 FROM confirmed WHERE key=?');
-  let group = [];
-  function check() {
-    db?.exec('BEGIN');
-    try {
-      for (const frame of group) {
-        frame.checks = new Map();
-        for (const cursor of cursors) {
-          if (frame.end <= cursor.offset) continue;
-          const { channel } = cursor.stream;
-          const checks = [];
-          for (const event of frame.events ?? []) {
-            if (event.role === 'tool_pair' && channel === 'chat') continue;
-            const key = digest('v1', cfg?.panel, cfg?.service, binding, channel, event);
-            const confirmed = seen?.get(key);
-            const legacy =
-              !confirmed && seen?.get(digest(cfg.panel, cfg.service, cfg.key, binding, channel, event));
-            checks.push({ event, key, confirmed, legacy });
-          }
-          frame.checks.set(channel, checks);
-        }
-      }
-    } finally {
-      db?.exec('COMMIT');
-    }
-  }
-  for await (const frame of frames) {
-    group.push(frame);
-    if (group.length < 128 && frame.end - group[0].start < 256 * 1024) continue;
-    check();
-    yield* group;
-    group = [];
-  }
-  if (group.length) {
-    check();
-    yield* group;
-  }
-}
-
-// Legacy, environment-only installs have no setup command to mark transitions.
-// An observed Stop with Skill off must not be replayed by a later Skill Stop.
-function environmentSkillGaps(db, source, identity, size, enabled, sync) {
-  if (sync) {
-    const row = db.prepare('SELECT * FROM skill_observations WHERE source=?').get(source);
+// Older, environment-only installs have no setup command to mark transitions.
+function environmentSkillGaps(state, source, identity, size, enabled, retry) {
+  const row = state.observations[source];
+  if (retry) {
     if (!row) return [];
     if (row.identity !== identity || row.size > size)
       throw Error('CAPTURE_BOUNDARY_CHANGED: review the log before explicit import');
-    return JSON.parse(row.gaps);
+    return row.gaps;
   }
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const row = db.prepare('SELECT * FROM skill_observations WHERE source=?').get(source);
-    const same = row?.identity === identity && row.size <= size;
-    const ranges = same ? JSON.parse(row.gaps) : [];
-    const from = same ? row.size : 0;
-    if (!enabled && from < size) {
-      if (ranges.at(-1)?.[1] === from) ranges.at(-1)[1] = size;
-      else ranges.push([from, size]);
-    }
-    db.prepare('INSERT OR REPLACE INTO skill_observations VALUES (?,?,?,?)')
-      .run(source, identity, size, JSON.stringify(ranges));
-    db.exec('COMMIT');
-    return ranges;
-  } catch (error) {
-    db.exec('ROLLBACK');
-    throw error;
-  }
+  const same = row?.identity === identity && row.size <= size;
+  const gaps = same ? row.gaps : [];
+  const from = same ? row.size : 0;
+  if (!enabled && from < size) addRange(gaps, from, size);
+  state.observations[source] = { identity, size, gaps };
+  return gaps;
 }
 
-async function scanFile(path, streams, { id, cfg, db, observations, retry, history, binding, errors, send, flush, unavailable }) {
+function addRange(ranges, start, end) {
+  if (ranges.at(-1)?.[1] === start) ranges.at(-1)[1] = end;
+  else ranges.push([start, end]);
+}
+
+async function scanFile(path, streams, { id, cfg, state, persist, retry, history, binding, errors, send, flush, unavailable }) {
   const file = await open(path, 'r');
   try {
     const stat = await file.stat();
     const identity = digest(stat.dev, stat.ino, stat.birthtimeMs);
     const progress = {};
-    const envGaps = observations && !history && !cfg.capturePolicy && (!retry || streams.some(s => s.channel === 'skill'))
-      ? environmentSkillGaps(observations, digest(path, cfg.panel, cfg.service, binding), identity, stat.size, cfg.skill, retry)
-      : [];
+    let envGaps = [];
+    if (state && !history && !cfg.capturePolicy && (!retry || streams.some(s => s.channel === 'skill'))) {
+      const key = digest(path, cfg.panel, cfg.service, binding);
+      if (!state.observations[key]) restoreSource(cfg.directory ?? stateDir, state, null, key);
+      envGaps = environmentSkillGaps(state, key, identity, stat.size, cfg.skill, retry);
+      if (!retry) persist();
+    }
     const cursors = [];
     for (const stream of streams) {
       const source = digest('jsonl-1', path, cfg?.panel, cfg?.service, binding, stream.channel);
-      // Explicit sync/import rescans to reconcile copies, repaired records and
-      // historical counts. Only Stop seeks past a verified prefix.
-      const last = !retry && !unavailable && db?.prepare('SELECT * FROM offsets WHERE source=?').get(source);
-      let offset = 0;
-      if (
-        last &&
-        last.identity === identity &&
-        last.size <= stat.size &&
-        last.offset <= stat.size &&
-        (last.size < stat.size || last.modified === stat.mtimeMs) &&
-        last.witness === (await witness(file, last.offset))
-      )
-        offset = last.offset;
+      if (persist && !state.cursors[source]) restoreSource(cfg.directory ?? stateDir, state, source);
+      const last = persist && state.cursors[source];
+      const valid = last && last.identity === identity && last.size <= stat.size &&
+        last.offset <= stat.size && (last.size < stat.size || last.modified === stat.mtimeMs) &&
+        last.witness === await witness(file, last.offset);
+      const prefix = valid ? last.offset : 0;
+      // Explicit scans count all eligible events, including previously skipped
+      // ranges. Stop seeks directly to the first unfinished frame.
+      const offset = retry ? 0 : prefix;
       const gaps = history || !cfg ? [] : await exclusions(file, stat, cfg.capturePolicy, id, path, stream.channel, offset);
       if (stream.channel === 'skill') gaps.push(...envGaps);
-      cursors.push({ stream, source, offset, saved: offset, from: offset, issues: [], gaps });
+      const excluded = valid ? last.excluded ?? [] : [];
+      cursors.push({ stream, source, offset, prefix, next: valid ? last.nextFragment ?? 0 : 0,
+        legacyPrefix: valid ? last.legacyPrefix : undefined,
+        gaps, excluded, skipped: retry ? [] : [...excluded], issues: false });
     }
-    // A disabled prefix is never eligible for a normal Stop. Start at the
-    // first byte after it only if that point ends a complete JSONL line.
-    for (const cursor of cursors) {
-      const prefix = cursor.gaps.find(([a]) => a === 0)?.[1];
-      if (!Number.isFinite(prefix) || prefix <= cursor.offset) continue;
+    // A whole disabled prefix can be skipped without parsing it. A cut
+    // through a UTF-8 line still needs the frame overlap check below.
+    if (!retry) for (const cursor of cursors) {
+      const end = cursor.gaps.find(([a]) => a === 0)?.[1];
+      if (!Number.isFinite(end) || end <= cursor.offset) continue;
       const last = Buffer.alloc(1);
-      await file.read(last, 0, 1, prefix - 1);
-      if (last[0] === 10) cursor.offset = prefix;
+      await file.read(last, 0, 1, end - 1);
+      if (last[0] === 10) {
+        addRange(cursor.skipped, cursor.offset, end);
+        cursor.offset = end;
+      }
     }
-    const start = Math.min(...cursors.map((c) => c.offset));
-    async function save() {
-      if (!db || unavailable) return;
+    const start = Math.min(...cursors.map(c => c.offset));
+    async function checkpoint() {
+      if (!persist || unavailable) return;
       for (const cursor of cursors) {
         const { stream, source } = cursor;
-        // A batch may straddle a checkpoint. Never seek past an unconfirmed
-        // event, even if it is just one fragment of a larger transcript frame.
-        const offset = Math.min(cursor.offset, stream.queue[0]?.start ?? Infinity);
-        if (offset === cursor.saved) continue;
-        const anchor = await witness(file, offset);
-        // An older Stop cannot overwrite the cursor owned by a newer attempt.
-        db.prepare(
-          'INSERT OR REPLACE INTO offsets(source,identity,offset,witness,size,modified) ' +
-            'SELECT ?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM pending WHERE attempt=?)',
-        ).run(source, identity, offset, anchor, stat.size, stat.mtimeMs, stream.marker.attempt);
-        cursor.saved = offset;
+        // A queue can span many rows, and one row can span many requests.
+        // Resume from the first unacknowledged fragment, including after a 100-event Stop.
+        const first = stream.queue[0] ?? stream.paused;
+        const offset = Math.min(cursor.offset, first?.start ?? Infinity);
+        const nextFragment = first?.start === offset ? first.event.fragment :
+          offset === cursor.prefix ? cursor.next : 0;
+        // An interrupted rescan of an unchanged prefix must not rewind Stop.
+        if (offset < cursor.prefix) continue;
+        state.cursors[source] = { identity, offset, nextFragment, witness: await witness(file, offset),
+          size: stat.size, modified: stat.mtimeMs, legacyPrefix: retry ? undefined : cursor.legacyPrefix,
+          excluded: cursor.skipped.filter(([a]) => a < offset).map(([a, b]) => [a, Math.min(b, offset)]) };
       }
+      persist();
     }
     let frames = 0;
     try {
       const records = transcriptFrames(path, progress, { file, start, end: stat.size, signal: cfg?.signal });
-      for await (const frame of checkedFrames(records, cursors, cfg, binding, db)) {
+      for await (const frame of records) {
         cfg?.signal?.throwIfAborted();
         for (const cursor of cursors) {
           const { stream, source } = cursor;
           if (frame.end <= cursor.offset || (stream.blocked && !retry)) continue;
-          if (cursor.gaps.some(([begin, end]) => frame.start < end && frame.end > begin)) {
-            if (!stream.blocked) cursor.offset = frame.end;
+          const overlaps = ([begin, end]) => frame.start < end && frame.end > begin;
+          const covered = frame.end <= cursor.prefix && !cursor.excluded.some(overlaps) &&
+            !state?.isolated[source + ':' + frame.start];
+          if (cursor.gaps.some(overlaps)) {
+            if (!stream.blocked) {
+              if (!covered) addRange(cursor.skipped, frame.start, frame.end);
+              cursor.offset = frame.end;
+            }
             continue;
           }
           if (frame.issue && (!frame.toolOnly || stream.channel === 'skill')) {
-            const issue = {
-              id,
-              channel: stream.channel,
-              offset: frame.start,
-              step: frame.step,
-              message: frame.issue,
-            };
-            errors.push(issue);
-            cursor.issues.push(issue);
-            // Persist only the position and a fixed reason. A repaired record
-            // remains recoverable via sync even after newer rows are archived.
-            db?.prepare('INSERT OR REPLACE INTO isolated VALUES (?,?,?,?,?,?)').run(
-              source,
-              id,
-              stream.channel,
-              frame.start,
-              frame.step ?? null,
-              frame.issue,
-            );
+            const issue = { session: id, channel: stream.channel, offset: frame.start,
+              step: frame.step ?? null, message: frame.issue };
+            errors.push({ id, channel: stream.channel, offset: frame.start, step: frame.step, message: frame.issue });
+            cursor.issues = true;
+            if (persist) state.isolated[source + ':' + frame.start] = issue;
           }
-          for (const item of frame.checks.get(stream.channel)) await send(stream, item, frame.start);
+          for (const event of frame.events ?? []) {
+            if (event.role === 'tool_pair' && stream.channel === 'chat') continue;
+            // Old offsets certified the eligible prefix but did not distinguish
+            // consent gaps. Sync just rechecked those gaps. Import opts into them.
+            const migrated = !history && frame.end <= cursor.legacyPrefix && !state?.isolated[source + ':' + frame.start];
+            const done = covered || migrated || (frame.start === cursor.prefix && event.fragment < cursor.next);
+            await send(stream, event, done, frame.start);
+          }
           if (!stream.blocked) cursor.offset = frame.end;
         }
-        if (!retry && streams.every((s) => s.blocked)) break;
-        // Bound rework during the first pass over a large, pre-upgrade log.
-        if (++frames % 512 === 0) await save();
+        if (!retry && streams.every(s => s.blocked)) break;
+        if (++frames % 512 === 0) await checkpoint();
       }
       for (const stream of streams) await flush(stream);
     } finally {
-      await save();
+      await checkpoint();
     }
-    for (const { stream, source, from, issues } of cursors) {
+    for (const { stream, source, issues } of cursors) {
       if (progress.incomplete) stream.incomplete = true;
-      if (db && !from && !issues.length && !stream.blocked && !progress.incomplete) {
-        db.prepare(
-          'DELETE FROM isolated WHERE source=? AND EXISTS (SELECT 1 FROM pending WHERE attempt=?)',
-        ).run(source, stream.marker.attempt);
+      if (persist && !start && !issues && !stream.blocked && !progress.incomplete) {
+        for (const key of Object.keys(state.isolated))
+          if (key.startsWith(source + ':')) delete state.isolated[key];
       }
     }
   } finally {
@@ -333,26 +287,26 @@ export async function archive(cfg, id, files, mode, { dry = false, retry = false
       throw Error('Invalid capture boundaries');
     cfg.capturePolicy = policy;
   }
-  // A sync preview must apply the same observed gaps without creating a DB,
-  // migrating existing files or updating cursors. An explicit import opts in.
-  const observations = dry && (history || !cfg || cfg.capturePolicy)
-    ? null : openState({ directory: cfg.directory, readOnly: dry });
-  const db = dry ? null : observations;
-  try {
+  if (dry) {
+    const state = !history && cfg && !cfg.capturePolicy ? readSession(cfg.directory, id) : null;
+    return run(state);
+  }
+  return withSession(cfg, id, run);
+
+  async function run(state, persist) {
     const binding = cfg && target(cfg, id);
-    const attempt = db && startCapture(db, cfg, binding, id, channels, paths, history);
+    const attempt = persist && startCapture(state, persist, cfg, binding, id, channels, paths, history);
     const positions = channels.map(() => new Map());
     const complete = channels.map(() => true);
     let unavailable;
-    if (db) {
+    if (persist) {
       try {
-        await authorize(db, cfg, binding, retry);
+        await authorize(state, persist, cfg, binding, retry);
       } catch (err) {
         attempt.reject(err);
         unavailable = err;
       }
     }
-    const ack = db?.prepare('INSERT OR IGNORE INTO confirmed(key) VALUES (?)');
     let budget = retry ? Infinity : 100;
     function fail(stream, err, event) {
       if (stream.blocked) return;
@@ -390,7 +344,6 @@ export async function archive(cfg, id, files, mode, { dry = false, retry = false
               !(channel === 'chat' ? receipt.record_id : receipt.result)
             )
               throw Object.assign(Error('Unconfirmed ' + channel + ' receipt'), { permanent: true });
-            ack.run(queue[0].key);
             queue.shift();
             if (receipt.duplicate) counts.skipped++;
             else counts.confirmed++;
@@ -402,7 +355,8 @@ export async function archive(cfg, id, files, mode, { dry = false, retry = false
         fail(stream, err, queue[0]?.event);
       }
     }
-    async function send(stream, { event, key, confirmed, legacy }, start) {
+    async function send(stream, event, done, start) {
+      const key = digest(event);
       const { channel, positions, marker } = stream;
       const event_id = ['agy-' + id, event.step, event.fragment].join(':');
       if (positions.has(event_id)) {
@@ -412,12 +366,7 @@ export async function archive(cfg, id, files, mode, { dry = false, retry = false
       positions.set(event_id, key);
       counts[channel]++;
       if (dry) return;
-      if (confirmed) {
-        counts.skipped++;
-        return;
-      }
-      if (legacy) {
-        if (!unavailable) ack.run(key);
+      if (done) {
         counts.skipped++;
         return;
       }
@@ -426,6 +375,7 @@ export async function archive(cfg, id, files, mode, { dry = false, retry = false
       if (!budget) {
         await flush(stream);
         if (stream.blocked) return;
+        stream.paused = { start, event };
         marker.position(event);
         stream.blocked = true;
         return;
@@ -434,7 +384,7 @@ export async function archive(cfg, id, files, mode, { dry = false, retry = false
       if (stream.bytes + bytes + 1 > 256 * 1024) await flush(stream);
       if (stream.blocked) return;
       budget--;
-      stream.queue.push({ start, event, key, event_id });
+      stream.queue.push({ start, event, event_id });
       stream.bytes += bytes;
       if (!cfg.batch || stream.queue.length >= 100) await flush(stream);
     }
@@ -443,7 +393,7 @@ export async function archive(cfg, id, files, mode, { dry = false, retry = false
         channel, marker: attempt?.markers[index]?.[i], positions: positions[i], queue: [], bytes: 0,
       }));
       try {
-        await scanFile(path, streams, { id, cfg, db, observations, retry, history, binding, errors, send, flush, unavailable });
+        await scanFile(path, streams, { id, cfg, state, persist, retry, history, binding, errors, send, flush, unavailable });
       } catch (err) {
         for (const stream of streams) fail(stream, err);
       }
@@ -455,16 +405,15 @@ export async function archive(cfg, id, files, mode, { dry = false, retry = false
     }
     // v1/v2 markers have no source. Only reconcile them after a complete,
     // successful explicit scan which found their pending event.
-    if (retry && db) {
+    if (retry && persist) {
       for (const [i, channel] of channels.entries()) {
         if (!complete[i]) continue;
-        const old = db.prepare("SELECT * FROM pending WHERE session=? AND channel=? AND source=''").get(id, channel);
+        const old = state.pending[channel + ':'];
         if (old && (old.step === null || positions[i].has(['agy-' + id, old.step, old.fragment].join(':'))))
-          db.prepare('DELETE FROM pending WHERE attempt=?').run(old.attempt);
+          delete state.pending[channel + ':'];
       }
     }
+    persist?.();
     return { counts, errors, incomplete: complete.some((ok) => !ok) };
-  } finally {
-    observations?.close();
   }
 }

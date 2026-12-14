@@ -145,7 +145,7 @@ test('native session writes and replays use the same scoped target and state as 
   assert.equal(calls.length, 0);
   assert.equal(existsSync(state), false);
   assert.equal((await run()).summary.confirmed, 2);
-  assert.equal(existsSync(join(state, 'confirmed.sqlite')), true);
+  assert.equal(existsSync(join(state, 'sessions', id + '.json')), true);
   assert.equal((await run()).summary.skipped, 2);
   assert.ok(calls.length >= 3);
   for (const call of calls) assert.deepEqual(call, ['team', 'agent', 'task', 'test-override']);
