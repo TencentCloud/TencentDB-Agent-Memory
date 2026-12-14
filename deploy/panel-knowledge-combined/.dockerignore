@@ -9,7 +9,6 @@
 panel/config/metadata-instances.json
 panel/config/*.yaml
 panel/config/*.yml
-panel/web/public/downloads/tdam-*.zip
 panel/.env
 panel/.env.*
 knowledge/.env

@@ -403,11 +403,9 @@ Open [http://localhost:8125](http://localhost:8125).
 
 ## Native Google Antigravity integration
 
-1. Back up metadata and conversation storage. Upgrade MemoryCore, then the MemoryPanel backend to native protocol 1. Preserve existing bindings and deduplication records. Deploy the panel with its plugin download. Wiki and CodeGraph also need MemoryKnowledge.
-2. Install Node.js 24 and `agy`. In the panel guide, choose Antigravity, the instance, team and an Agent you own. Download and extract `tdam-0.2.0.zip`. Set the business user's `TDAI_USER_KEY` in the environment of both the shell and the host. Keep the key local. Use HTTPS or loopback HTTP for local tests.
-3. Run the guide's `install`, `setup` and `doctor` commands from the extracted directory. Verify protocol 1. Restart the host and give it a project convention in a new conversation. Check the raw message with `chat_find`. After server extraction, use `mem_find` in a different conversation.
+Back up the data, then upgrade MemoryCore and the MemoryPanel backend to native protocol 1. To offer a download, run `python3 adapters/antigravity/package.py --update-panel` from the full repository before building the web UI. Wiki and CodeGraph also require MemoryKnowledge.
 
-Recall and conversation capture are enabled by default. Skill capture is opt-in and may include file contents. Re-enabling capture skips history recorded while it was off. Preview an explicit import to include older records. Back up local profiles and state before running `upgrade`. See [commands, import preview, permissions and rollback](./agents/antigravity/README.md).
+Users need Node.js 22.16 or later and `agy`. In Panel, go to **Getting Started → Quick Setup → Antigravity** and follow the [setup guide](./agents/antigravity/README.md). Use HTTPS for remote access. Check that sending questions and visible replies to the team service is permitted before enabling capture.
 
 ## Using Proxy with Agents
 

@@ -13,10 +13,6 @@ Team Memory Control 的 Web 管理界面，对接同仓库的无状态 Control �
 
 ## 本地开发
 
-请在完整仓库中安装前端依赖，并确保能运行 Python 3.9+（Windows 默认 `python`，其他系统默认 `python3`，也可以用 `PYTHON` 指定解释器路径）。打包脚本仅依赖标准库。
-
-启动 `npm run dev` 或执行 `npm run build` 时，Vite 根据 `adapters/antigravity/plugin.json` 中的版本和当前源码生成 `public/downloads/tdam-<版本>.zip`。修改插件后重启开发服务器或重新构建。生成的 ZIP 由 Git 忽略，生产构建会将它复制到 `dist/downloads/`。
-
 先从仓库根目录启动 Control：
 
 ```bash
@@ -80,3 +76,15 @@ API 对接以仓库 `docs/api/` 下的公开契约为准；未列入公开契约
 | `npm run preview` | 预览构建产物 |
 | `npm run lint:check` | 检查 ESLint |
 | `npm run format:check` | 检查格式 |
+
+## Antigravity 插件下载
+
+普通前端开发和构建只需要 Node.js 环境。在需要提供下载的发行版中，先从仓库根目录运行独立打包命令。需要 Python 3.9 或更高版本，Windows 上可将 `python3` 换成 `python`。
+
+```sh
+python3 adapters/antigravity/package.py --update-panel
+python3 adapters/antigravity/package.py dist --check-panel
+npm run build --prefix MemoryPanel/web
+```
+
+默认从当前 Git 提交生成 `public/downloads/tdam.json` 和 `tdam-<版本>.zip`。本地试用尚未提交的插件时可以运行 `python3 adapters/antigravity/package.py --worktree --update-panel`。生成文件由 Git 忽略。Vite 将静态文件复制到 `dist/downloads/`，两种 Docker 前端构建沿用同一目录结构。缺少下载文件时，界面提示联系管理员，已安装的用户仍可查看配置和导入步骤。

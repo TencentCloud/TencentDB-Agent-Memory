@@ -6,13 +6,69 @@ import { useAgents, useTeams } from '@/services';
 import { tasksApi, type BackendTask } from '@/lib/teamApi';
 import { useAuthStore } from '@/stores/auth';
 import { CopyButton } from './CopyButton';
-import { version } from '../../../../../adapters/antigravity/plugin.json';
 
 const cli = 'node src/manage.mjs';
-const bundle = `tdam-${version}.zip`;
+const downloads = `${import.meta.env.BASE_URL}downloads/`;
 // Only interpolate simple IDs into commands shared between PowerShell and POSIX shells.
 const safeId = /^[a-zA-Z0-9_][a-zA-Z0-9_.:-]*$/;
 const conversationId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+async function releaseVersion() {
+  const manifest = await fetch(`${downloads}tdam.json`, { cache: 'no-cache' });
+  if (!manifest.ok) return null;
+  const { version, bytes } = await manifest.json();
+  if (
+    typeof version !== 'string' ||
+    !/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?$/.test(version) ||
+    !Number.isSafeInteger(bytes) ||
+    bytes <= 0
+  )
+    return null;
+  // A missing asset can return the SPA fallback with a successful status.
+  const zip = await fetch(`${downloads}tdam-${version}.zip`, { method: 'HEAD', cache: 'no-cache' });
+  const size = zip.headers.get('content-length');
+  if (
+    !zip.ok ||
+    zip.headers.get('content-type')?.includes('text/html') ||
+    (size && +size !== bytes)
+  ) {
+    return null;
+  }
+  return version;
+}
+
+function Download() {
+  const { t } = useTranslation();
+  const [version, setVersion] = useState<string | null>();
+  useEffect(() => {
+    let active = true;
+    releaseVersion()
+      .catch(() => null)
+      .then((value) => {
+        if (active) setVersion(value);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+  return (
+    <div className="guide-package-download">
+      <div>
+        <b>Antigravity · tdam {version}</b>
+        <small>{t('guide.agy.requirements')}</small>
+      </div>
+      {version ? (
+        <a href={`${downloads}tdam-${version}.zip`} download>
+          {t('guide.agy.download')} (ZIP)
+        </a>
+      ) : (
+        <small role="status">
+          {t(version === null ? 'guide.agy.unavailable' : 'guide.prepare.reading')}
+        </small>
+      )}
+    </div>
+  );
+}
 
 function Command({ value }: { value: string }) {
   const { t } = useTranslation();
@@ -24,7 +80,14 @@ function Command({ value }: { value: string }) {
   );
 }
 
-function TaskSetup({ team, setup, scope }: { team: string; setup: string; scope: string }) {
+type GuideTarget = { scope: string; history: boolean };
+
+function TaskSetup({
+  team,
+  target,
+  scope,
+  history,
+}: GuideTarget & { team: string; target: string }) {
   const { t } = useTranslation();
   const [tasks, setTasks] = useState<BackendTask[]>([]);
   const [failed, setFailed] = useState(false);
@@ -44,6 +107,7 @@ function TaskSetup({ team, setup, scope }: { team: string; setup: string; scope:
     };
   }, [team]);
   const task = tasks.find((row) => row.task_id === selected)?.task_id;
+  const destination = task ? `${target} --task ${task}` : target;
   return (
     <>
       <div className="guide-prepare-row">
@@ -64,9 +128,11 @@ function TaskSetup({ team, setup, scope }: { team: string; setup: string; scope:
         <small className="guide-mode-notice" role="alert">
           {t('guide.agy.invalidId')}
         </small>
+      ) : history ? (
+        <History key={scope + destination} scope={scope} destination={destination} />
       ) : (
         <>
-          <Command value={task ? `${setup} --task ${task}` : setup} />
+          <Command value={`${cli} setup${scope} ${destination}`} />
           <Command value={`${cli} doctor${scope}`} />
           <Command value={`${cli} status${scope}`} />
         </>
@@ -75,7 +141,7 @@ function TaskSetup({ team, setup, scope }: { team: string; setup: string; scope:
   );
 }
 
-function Target({ scope }: { scope: string }) {
+function Target({ scope, history }: GuideTarget) {
   const { t } = useTranslation();
   const auth = useAuthStore((s) => s.auth);
   const user = auth?.user_id;
@@ -84,8 +150,16 @@ function Target({ scope }: { scope: string }) {
   const team = activeTeam?.team_id || '';
   const { agents, loading } = useAgents(team);
   const own = agents.filter((a) => user && a.owner_user_id === user && a.team_id === team);
-  const [selected, setSelected] = useState('');
-  const agent = own.find((a) => a.agent_id === selected)?.agent_id || '';
+  const [selected, setSelected] = useState<{
+    user?: string;
+    team: string;
+    instance: string;
+    agent: string;
+  }>();
+  const agent =
+    selected && selected.user === user && selected.team === team && selected.instance === instance
+      ? own.find((a) => a.agent_id === selected.agent)?.agent_id || ''
+      : '';
   const { origin, hostname, protocol } = window.location;
   const secure =
     protocol === 'https:' ||
@@ -108,7 +182,7 @@ function Target({ scope }: { scope: string }) {
             {t('guide.agy.agent')}
             <select
               value={agent}
-              onChange={(e) => setSelected(e.target.value)}
+              onChange={(e) => setSelected({ user, team, instance, agent: e.target.value })}
               disabled={!own.length}
             >
               <option value="">
@@ -148,37 +222,37 @@ function Target({ scope }: { scope: string }) {
           </small>
         )}
       </div>
-      <p>{t('guide.agy.capture')}</p>
+      {!history && <p>{t('guide.agy.capture')}</p>}
       {secure && valid && (
         <>
           <TaskSetup
             key={JSON.stringify([instance, user, team, agent])}
             team={team}
             scope={scope}
-            setup={`${cli} setup${scope} --panel ${origin} --service ${instance} --team ${team} --agent ${agent}`}
+            history={history}
+            target={`--panel ${origin} --service ${instance} --team ${team} --agent ${agent}`}
           />
-          <div className="guide-verify">
-            <h3>{t('guide.agy.verify')}</h3>
-            <p className="guide-verify-desc">{t('guide.agy.check')}</p>
-            <p className="guide-verify-desc">{t('guide.agy.trouble')}</p>
-          </div>
+          {!history && (
+            <div className="guide-verify">
+              <h3>{t('guide.agy.verify')}</h3>
+              <p className="guide-verify-desc">{t('guide.agy.check')}</p>
+              <p className="guide-verify-desc">{t('guide.agy.trouble')}</p>
+            </div>
+          )}
         </>
       )}
     </>
   );
 }
 
-function History({ scope }: { scope: string }) {
+function History({ scope, destination }: { scope: string; destination: string }) {
   const { t } = useTranslation();
   const [mode, setMode] = useState('memory');
   const [session, setSession] = useState('');
   const valid = conversationId.test(session);
-  const selector = valid ? session : 'UUID';
-  const command = `${cli} import${scope} --session ${selector} --extract ${mode}`;
+  const command = `${cli} import${scope} ${destination} --session ${session} --extract ${mode}`;
   return (
     <>
-      <h3>{t('guide.agy.import')}</h3>
-      <p>{t('guide.agy.importHint')}</p>
       <div className="guide-prepare-row">
         <label>
           {t('guide.agy.session')}
@@ -204,16 +278,14 @@ function History({ scope }: { scope: string }) {
         </p>
       )}
       {mode !== 'memory' && <p className="guide-mode-notice">{t('guide.agy.skill')}</p>}
-      <p>{t('guide.agy.dryRun')}</p>
-      <Command value={`${command} --dry-run`} />
-      <p>{t('guide.agy.write')}</p>
-      <Command value={command} />
-      <details>
-        <summary>{t('guide.agy.repo')}</summary>
-        <Command
-          value={`tsx agents/asset-import.ts --source antigravity${scope} --sessions ${selector} --extract ${mode} --dry-run`}
-        />
-      </details>
+      {valid && (
+        <>
+          <p>{t('guide.agy.dryRun')}</p>
+          <Command value={`${command} --dry-run`} />
+          <p>{t('guide.agy.write')}</p>
+          <Command value={command} />
+        </>
+      )}
     </>
   );
 }
@@ -224,16 +296,12 @@ export function AntigravityGuide({ step }: { step: 'download' | 'ide' | 'history
   const scope = workspace ? ' --workspace "PROJECT"' : '';
   return (
     <div className="guide-history guide-antigravity">
-      {step === 'download' && (
-        <div className="guide-package-download">
-          <div>
-            <b>Antigravity · tdam 0.2.0</b>
-            <small>{t('guide.agy.requirements')}</small>
-          </div>
-          <a href={`${import.meta.env.BASE_URL}downloads/${bundle}`} download>
-            {t('guide.agy.download')} (ZIP)
-          </a>
-        </div>
+      {step === 'download' && <Download />}
+      {step === 'history' && (
+        <>
+          <h3>{t('guide.agy.import')}</h3>
+          <p>{t('guide.agy.importHint')}</p>
+        </>
       )}
       <div className="guide-prepare-row">
         <b>{t('guide.agy.scope')}</b>
@@ -259,8 +327,7 @@ export function AntigravityGuide({ step }: { step: 'download' | 'ide' | 'history
           <p className="guide-run-hint">{t('guide.agy.upgrade')}</p>
         </>
       )}
-      {step === 'ide' && <Target scope={scope} />}
-      {step === 'history' && <History scope={scope} />}
+      {step !== 'download' && <Target scope={scope} history={step === 'history'} />}
     </div>
   );
 }

@@ -12,7 +12,6 @@
 #
 # 默认源码均在本仓库根下：
 #   memory-tencentdb/
-#   ├── adapters/antigravity/            # Panel download sources
 #   ├── MemoryPanel/                         # panel 后端 + web 前端
 #   ├── MemoryKnowledge/                     # knowledge service
 #   └── deploy/panel-knowledge-combined/     # 本配方
@@ -40,7 +39,6 @@ err() { echo "[build-combined] error: $*" >&2; exit 1; }
   || err "MemoryPanel 不在 ${TMC_DIR}（设 TMC_DIR=<path> 指定）"
 [[ -f "$KNOWLEDGE_DIR/package.json" ]] \
   || err "MemoryKnowledge 不在 ${KNOWLEDGE_DIR}（设 KNOWLEDGE_DIR=<path> 指定）"
-[[ -f "$REPO_ROOT/adapters/antigravity/package.py" ]] || err "Missing Antigravity packaging sources"
 [[ -f "$SCRIPT_DIR/Dockerfile" ]] || err "Dockerfile 不在 $SCRIPT_DIR"
 [[ -f "$SCRIPT_DIR/start-combined.sh" ]] || err "start-combined.sh 不在 $SCRIPT_DIR"
 
@@ -65,7 +63,6 @@ rsync -a --delete \
   --exclude .git \
   --exclude node_modules \
   --exclude web/node_modules \
-  --exclude '/web/public/downloads/tdam-*.zip' \
   --exclude dist \
   --exclude build \
   --exclude coverage \
@@ -86,15 +83,6 @@ rsync -a --delete \
   --exclude pnpm-workspace.yaml \
   --exclude vitest.config.ts \
   "$TMC_DIR"/ "$CTX_DIR/panel"/
-
-# Copy the runtime and packager separately. Panel excludes Markdown, but both
-# plugin READMEs are part of the reproducible download.
-mkdir -p "$CTX_DIR/adapters/antigravity"
-rsync -a --delete --delete-excluded \
-  --include='/package.py' --include='/plugin.json' --include='/hooks.json' \
-  --include='/mcp_config.json' --include='/logo.svg' --include='/README.md' --include='/README_CN.md' \
-  --include='/src/**/' --include='/src/**/*.mjs' --include='/src/' --include='/src/*.mjs' \
-  --exclude='*' "$REPO_ROOT/adapters/antigravity/" "$CTX_DIR/adapters/antigravity/"
 
 # rsync knowledge（builder stage 编译需要 src/ + package*.json + tsconfig.json + tsdown.config.ts，
 # runtime 需要包根的 openapi.yaml（Swagger UI）。排除文档、测试、.claude、docker 配置等）

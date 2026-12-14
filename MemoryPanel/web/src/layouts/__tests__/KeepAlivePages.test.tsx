@@ -9,7 +9,7 @@
  *   5. usePageActive() 能准确反映可见性（后台轮询据此暂停）。
  */
 import { useEffect, useState } from 'react';
-import { createMemoryRouter, RouterProvider, useLocation, useNavigate } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { render, screen, act } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { KeepAlivePages } from '@/layouts/KeepAlivePages';
@@ -71,21 +71,18 @@ function TestShell() {
 }
 
 function renderShell(initialPath = '/wiki') {
-  const router = createMemoryRouter(
-    [
-      {
-        path: '/',
-        element: <TestShell />,
-        children: [
-          { path: 'wiki', element: <ProbePage label="wiki" /> },
-          { path: 'code', element: <ProbePage label="code" /> },
-          { path: 'guide', element: <div>guide content</div> },
-        ],
-      },
-    ],
-    { initialEntries: [initialPath] },
+  // These routes have no loaders. Keep navigation in jsdom without a Node Request.
+  return render(
+    <MemoryRouter initialEntries={[initialPath]}>
+      <Routes>
+        <Route path="/" element={<TestShell />}>
+          <Route path="wiki" element={<ProbePage label="wiki" />} />
+          <Route path="code" element={<ProbePage label="code" />} />
+          <Route path="guide" element={<div>guide content</div>} />
+        </Route>
+      </Routes>
+    </MemoryRouter>,
   );
-  return render(<RouterProvider router={router} />);
 }
 
 /** 取某一页对应的 <main> 帧。 */

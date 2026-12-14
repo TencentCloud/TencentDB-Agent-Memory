@@ -5,5 +5,6 @@ dist/
 # src 下源码统一用 .ts/.tsx，禁止提交 tsc 误生成的同名编译产物
 src/**/*.js
 
-# Generated from adapters/antigravity for dev and production builds.
+# Optional downloads staged by the release packager.
 /public/downloads/tdam-*.zip
+/public/downloads/tdam.json

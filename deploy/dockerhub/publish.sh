@@ -233,7 +233,12 @@ build_memory_hub() {
   [[ -f "$ctx/knowledge/openapi.yaml" ]] \
     || die "context 缺少 knowledge/openapi.yaml —— Swagger UI 运行时需要它"
 
-  scan "$ctx" panel knowledge adapters/antigravity Dockerfile start-combined.sh
+  # Package the release into the staged Panel directory, keeping the checkout clean.
+  local packager="$REPO_ROOT/adapters/antigravity/package.py"
+  if [[ -f "$packager" ]]; then
+    python3 "$packager" --worktree --update-panel --panel-dir "$ctx/panel/web/public/downloads"
+  fi
+  scan "$ctx" panel knowledge Dockerfile start-combined.sh
 
   if [[ "$DRY_RUN" == "1" ]]; then
     ok "DRY_RUN=1 → context 就绪在 ${ctx}，跳过 build/push"

@@ -56,14 +56,15 @@ docker/
 
 - Docker（建议启用 BuildKit）
 - Node 引擎要求与仓库一致：`>=22`（见根 `package.json`）
-- 从 **TencentDB-Agent-Memory 根目录** 执行构建。默认 web 界面在镜像内用 `adapters/antigravity/` 源码生成插件下载包。
+- 在 **MemoryPanel/** 目录执行构建，该目录是 Docker 构建上下文。
+- 如需附带 Antigravity 下载包，先在项目根目录[准备静态下载文件](../web/README.md#antigravity-插件下载)。
 
 ```bash
-# 在仓库根目录
+# 在 MemoryPanel 目录
 docker build \
   --build-arg PANEL_UI=web \
   -t team-memory-control:local \
-  -f MemoryPanel/docker/local/Dockerfile.local .
+  -f docker/local/Dockerfile.local .
 
 docker run -d --name tmc-control \
   -p 8123:8123 \
@@ -72,7 +73,7 @@ docker run -d --name tmc-control \
   -e KNOWLEDGE_SERVICE_URL=http://host.docker.internal:8421 \
   -e KNOWLEDGE_AUTH_TOKEN=<ks-token> \
   -e KNOWLEDGE_LLM_PROXY_BASE_URL=http://host.docker.internal:8096 \
-  -v "$(pwd)/MemoryPanel/config/metadata-instances.json:/app/config/metadata-instances.json:ro" \
+  -v "$(pwd)/config/metadata-instances.json:/app/config/metadata-instances.json:ro" \
   team-memory-control:local
 ```
 
@@ -89,7 +90,7 @@ docker build \
   --build-arg PANEL_UI=web \
   --build-arg WEB_UI=0 \
   -t team-memory-control:local-no-ui \
-  -f MemoryPanel/docker/local/Dockerfile.local .
+  -f docker/local/Dockerfile.local .
 ```
 
 镜像会生成占位 `dist/index.html`，**Control 后端与 `/health`、`/api/*` 完全可用**，仅静态面板页面不可访问（前端路由返回占位提示）。需要面板 UI 时请用默认 `WEB_UI=1` 并确保能拉到内部依赖。
@@ -122,7 +123,7 @@ BuildKit 会优先使用 `<dockerfile>.dockerignore`（而非仓库根 `.dockeri
 - `.env`、`data/`、`*.db` — 禁止把密钥与本地数据打进镜像
 - `docs/`、测试报告等 — 缩小构建上下文
 
-**安全提示**　构建上下文已排除 `MemoryPanel/config/*.json`。请在运行时以只读方式挂载实例配置文件。
+**安全提示**　构建上下文已排除 `config/*.json`。请在运行时以只读方式挂载实例配置文件。
 
 ---
 

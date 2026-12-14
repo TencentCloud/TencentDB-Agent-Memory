@@ -1,13 +1,13 @@
 /// <reference types="vitest/jsdom" />
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { copyFile, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { unzipSync } from 'fflate';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import i18n from '@/i18n';
@@ -55,7 +55,25 @@ const click = (name: RegExp) => fireEvent.click(screen.getByRole('button', { nam
 const cli = 'node src/manage.mjs';
 const uuid = '00000000-1234-4567-8567-000000000001';
 
+function serveRelease({ version = '1.2.3', bytes = 1234 } = {}) {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url, options) => {
+      if (url === '/downloads/tdam.json') return Response.json({ version, bytes });
+      if (url === `/downloads/tdam-${version}.zip` && options?.method === 'HEAD') {
+        return new Response(null, { headers: { 'content-length': String(bytes) } });
+      }
+      throw Error('Unexpected URL');
+    }),
+  );
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
 beforeEach(async () => {
+  serveRelease();
   await i18n.changeLanguage('en-US');
   mock.user = 'alice';
   mock.team = 'team-a';
@@ -72,11 +90,12 @@ describe('Antigravity guide', () => {
   it('offers a dedicated package, generates shell-safe commands for an owned Agent and previews before import', async () => {
     const { container } = render(page);
     click(/Antigravity/);
-    expect(screen.getByRole('link', { name: /ZIP/ })).toHaveAttribute(
+    expect(await screen.findByRole('link', { name: /ZIP/ })).toHaveAttribute(
       'href',
-      '/downloads/tdam-0.2.0.zip',
+      '/downloads/tdam-1.2.3.zip',
     );
-    expect(screen.getByText(/Node.js 24/)).toHaveTextContent('protocol 1');
+    expect(screen.getByText(/tdam 1.2.3/)).toBeInTheDocument();
+    expect(screen.getByText(/Node.js 22.16/)).toHaveTextContent('protocol 1');
     expect(screen.getByText(`${cli} install`)).toBeInTheDocument();
     click(/^Workspace$/);
     const scope = ' --workspace "PROJECT"';
@@ -85,7 +104,8 @@ describe('Antigravity guide', () => {
     expect(screen.queryByText(/Beta|Other team/)).toBeNull();
     expect(screen.queryByText(/manage.mjs setup/)).toBeNull();
     fireEvent.change(screen.getByRole('combobox'), { target: { value: 'agent-a' } });
-    const setup = `${cli} setup${scope} --panel ${location.origin} --service my-instance --team team-a --agent agent-a`;
+    const destination = `--panel ${location.origin} --service my-instance --team team-a --agent agent-a`;
+    const setup = `${cli} setup${scope} ${destination}`;
     const command = screen.getByText(setup);
     fireEvent.click(command.parentElement!.querySelector('button')!);
     await waitFor(() => expect(mock.copy).toHaveBeenCalledWith(setup));
@@ -98,18 +118,50 @@ describe('Antigravity guide', () => {
     fireEvent.change(screen.getByRole('textbox'), { target: { value: 'a && bad' } });
     expect(screen.getByRole('alert')).toBeInTheDocument();
     expect(container).not.toHaveTextContent('a && bad');
+    expect(screen.queryByText(/manage.mjs import/)).toBeNull();
     fireEvent.change(screen.getByRole('textbox'), { target: { value: uuid } });
     expect(
-      screen.getByText(`${cli} import${scope} --session ${uuid} --extract memory --dry-run`),
+      screen.getByText(
+        `${cli} import${scope} ${destination} --session ${uuid} --extract memory --dry-run`,
+      ),
     ).toBeInTheDocument();
-    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'skill' } });
-    const commandBase = `${cli} import${scope} --session ${uuid} --extract skill`;
+    fireEvent.change(screen.getByRole('combobox', { name: /Channel/ }), {
+      target: { value: 'skill' },
+    });
+    const commandBase = `${cli} import${scope} ${destination} --session ${uuid} --extract skill`;
     expect(screen.getByText(commandBase)).toBeInTheDocument();
     expect(screen.getByText(commandBase + ' --dry-run')).toBeInTheDocument();
-    expect(container).toHaveTextContent(
-      `--source antigravity${scope} --sessions ${uuid} --extract skill --dry-run`,
-    );
+    expect(container).toHaveTextContent('TDAI_*');
+    click(/^User$/);
+    expect(screen.getByRole('textbox')).toHaveValue('');
+    expect(screen.queryByText(/manage.mjs import/)).toBeNull();
   });
+
+  it.each(['absent', 'unsafe version', 'missing ZIP', 'stale ZIP'])(
+    'hides a broken download (%s)',
+    async (kind) => {
+      const fallback = new Response('<html>', { headers: { 'content-type': 'text/html' } });
+      vi.mocked(fetch)
+        .mockResolvedValueOnce(
+          kind === 'absent'
+            ? fallback
+            : Response.json({
+                version: kind === 'unsafe version' ? '../bad' : '1.2.3',
+                bytes: 1234,
+              }),
+        )
+        .mockResolvedValueOnce(
+          kind === 'stale ZIP'
+            ? new Response(null, { headers: { 'content-length': '100' } })
+            : fallback,
+        );
+      render(page);
+      click(/Antigravity/);
+      expect(await screen.findByText(/Plugin download unavailable/)).toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: /ZIP/ })).toBeNull();
+      expect(fetch).toHaveBeenCalledTimes(kind.endsWith('ZIP') ? 2 : 1);
+    },
+  );
 
   it('offers only current-team tasks, validates IDs and clears the choice when changing Agents', async () => {
     const { container } = render(page);
@@ -129,6 +181,14 @@ describe('Antigravity guide', () => {
     expect(screen.queryByText(/manage.mjs setup/)).toBeNull();
     fireEvent.change(task, { target: { value: 'task-1' } });
     expect(screen.getByText(/manage.mjs setup/)).toHaveTextContent('--task task-1');
+    click(/Preview and import/);
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: uuid } });
+    const imports = screen.getAllByText(/manage.mjs import/);
+    expect(imports).toHaveLength(2);
+    for (const cmd of imports) expect(cmd).toHaveTextContent('--agent agent-a --task task-1');
+    fireEvent.change(task, { target: { value: '' } });
+    expect(screen.queryByText(/manage.mjs import/)).toBeNull();
+    click(/Choose an Agent/);
     fireEvent.change(agent, { target: { value: '' } });
     mock.listTasks.mockRejectedValueOnce(new Error('offline'));
     fireEvent.change(agent, { target: { value: 'agent-a' } });
@@ -166,6 +226,11 @@ describe('Antigravity guide', () => {
     click(/预演后按通道导入/);
     expect(container).toHaveTextContent('导入 Antigravity 历史会话');
     expect(container).not.toHaveTextContent('guide.agy.');
+    expect(screen.queryByRole('textbox')).toBeNull();
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'agent-b' } });
+    await screen.findByRole('option', { name: /Release/ });
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: uuid } });
+    expect(screen.getByText(/--dry-run/)).toHaveTextContent('--agent agent-b');
   });
 
   it('keeps the existing proxy configurations separate, including Pi default-only routing', async () => {
@@ -271,11 +336,28 @@ it.skipIf(!candidate)(
       );
       await mkdir(dirname(log), { recursive: true });
       await mkdir(project);
-      await copyFile('../../adapters/antigravity/test/fixtures/desktop-stop/transcript.jsonl', log);
+      const transcript = [
+        {
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          content: '<USER_REQUEST>\nQuestion\n</USER_REQUEST>',
+        },
+        { source: 'MODEL', type: 'PLANNER_RESPONSE', content: 'Answer' },
+      ];
+      await writeFile(
+        log,
+        [...transcript, ...transcript]
+          .map((row, step_index) => JSON.stringify({ ...row, step_index, status: 'DONE' }))
+          .join('\n') + '\n',
+      );
+      const manifest = JSON.parse(await readFile('public/downloads/tdam.json', 'utf8'));
+      serveRelease(manifest);
       render(page);
       fireEvent.click(await screen.findByRole('button', { name: /Antigravity/ }));
-      const href = screen.getByRole('link', { name: /ZIP/ }).getAttribute('href')!;
-      const files = unzipSync(await readFile(join('public', href)));
+      const href = (await screen.findByRole('link', { name: /ZIP/ })).getAttribute('href')!;
+      const archive = await readFile(join('public', href));
+      expect(archive.length).toBe(manifest.bytes);
+      const files = unzipSync(archive);
       for (const [path, contents] of Object.entries(files)) {
         const actual = await readFile(join(candidate!, path));
         expect(actual.equals(contents), path).toBe(true);
@@ -299,18 +381,35 @@ it.skipIf(!candidate)(
         return JSON.parse(result);
       };
       click(/^Workspace$/);
-      expect((await run(/^node .* install /)).version).toBe('0.2.0');
+      expect((await run(/^node .* install /)).version).toBe(manifest.version);
       click(/Choose an Agent/);
       fireEvent.change(screen.getByRole('combobox'), { target: { value: 'agent-a' } });
       await screen.findByRole('option', { name: /Release/ });
-      fireEvent.change(screen.getByRole('combobox', { name: /Task/ }), { target: { value: 'task-1' } });
+      fireEvent.change(screen.getByRole('combobox', { name: /Task/ }), {
+        target: { value: 'task-1' },
+      });
       await run(/^node .* setup /);
       expect((await run(/^node .* doctor /)).protocol).toBe(1);
       expect(diagnostics).toEqual([undefined]);
-      expect(await run(/^node .* status /)).toMatchObject({ installed: true, agent: 'agent-a', task: 'task-1' });
+      expect(await run(/^node .* status /)).toMatchObject({
+        installed: true,
+        agent: 'agent-a',
+        task: 'task-1',
+      });
       click(/Preview and import/);
       fireEvent.change(screen.getByRole('textbox'), { target: { value: uuid } });
-      expect((await run(/^node .* --dry-run$/)).sessions[0].chat).toBe(4);
+      const preview = await run(/^node .* --dry-run$/);
+      expect(preview.sessions[0].chat).toBe(4);
+      expect(preview.target).toMatchObject({
+        panel: location.origin,
+        service: 'my-instance',
+        team: 'team-a',
+        agent: 'agent-a',
+        task: 'task-1',
+      });
+      env.TDAI_AGENT_ID = 'alternate';
+      await expect(run(/^node .* --extract memory$/)).rejects.toThrow(/TARGET_MISMATCH/);
+      delete env.TDAI_AGENT_ID;
       expect(events).toHaveLength(0);
       expect((await run(/^node .* --extract memory$/)).sessions[0].confirmed).toBe(4);
       expect((await run(/^node .* --extract memory$/)).sessions[0].skipped).toBe(4);

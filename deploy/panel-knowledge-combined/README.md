@@ -262,7 +262,6 @@ reasoning 模型对大文件可能需要超过 20 分钟：
 
 ```text
 memory-tencentdb/
-├── adapters/antigravity/                # 构建 web 时生成插件下载包
 ├── MemoryPanel/                         # Panel 后端 + web 前端
 ├── MemoryKnowledge/                     # Knowledge Service
 └── deploy/panel-knowledge-combined/     # 本配方
@@ -338,3 +337,7 @@ docker pull agentmemory/memory-hub:beta
 | `PUSH` | `1` | `0` = 本地 `--load` 单架构 |
 | `ALSO_BETA` | `1` | `1` = 额外推浮动 `:beta` |
 | `ALSO_LATEST` | `0` | `1` = 额外推 `:latest` |
+
+## 可选的 Antigravity 下载包
+
+如需在面板提供插件，请先在项目根目录[准备静态下载文件](../../MemoryPanel/web/README.md#antigravity-插件下载)，再运行 `build.sh`。使用自定义 `TMC_DIR` 时，请将下载清单和 ZIP 一起放入该目录的 `web/public/downloads/`。

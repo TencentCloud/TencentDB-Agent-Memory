@@ -3,42 +3,28 @@
 #   —— 尤其是 node_modules（better-sqlite3 原生二进制按宿主机平台编译，入镜像会崩，
 #      镜像内会重新 npm install 重编），以及 data/（含真实用户 SQLite 数据）。
 
-# Context is the monorepo root. Only send Panel and the plugin build inputs.
-**
-!MemoryPanel/
-!MemoryPanel/**
-!adapters/antigravity/package.py
-!adapters/antigravity/plugin.json
-!adapters/antigravity/hooks.json
-!adapters/antigravity/mcp_config.json
-!adapters/antigravity/logo.svg
-!adapters/antigravity/README.md
-!adapters/antigravity/README_CN.md
-!adapters/antigravity/src/**/*.mjs
-MemoryPanel/web/public/downloads/tdam-*.zip
-
 # 依赖（镜像内重新安装）
 **/node_modules
-MemoryPanel/.pnpm-store/
+.pnpm-store/
 
 # 构建产物（镜像内重新构建）
 **/dist
 **/build
 **/*.js.map
 **/*.tsbuildinfo
-MemoryPanel/frontend/src/**/*.js
-MemoryPanel/frontend/src/**/*.js.map
+frontend/src/**/*.js
+frontend/src/**/*.js.map
 
 # 环境与本地数据（禁止入镜像）
 # ⚠️ config/*.json 含真实 kernel api_key（bearer token），必须通过运行时挂载或
 #    K8s Secret 注入，绝不能打进镜像。运行时映射示例：
 #      -v /path/to/metadata-instances.json:/app/config/metadata-instances.json:ro
-MemoryPanel/.env
-MemoryPanel/.env.*
-MemoryPanel/config/*.json
-MemoryPanel/config/*.yaml
-MemoryPanel/config/*.yml
-MemoryPanel/data/
+.env
+.env.*
+config/*.json
+config/*.yaml
+config/*.yml
+data/
 **/*.db
 **/*.db-shm
 **/*.db-wal
@@ -47,34 +33,34 @@ MemoryPanel/data/
 # 日志 / 覆盖率 / e2e 输出
 **/logs
 **/*.log
-MemoryPanel/coverage/
-MemoryPanel/frontend/test-results/
-MemoryPanel/frontend/playwright-report/
+coverage/
+frontend/test-results/
+frontend/playwright-report/
 
 # 版本控制与工具元数据
-MemoryPanel/.git
-MemoryPanel/.gitignore
-MemoryPanel/.idea/
-MemoryPanel/.vscode/
-MemoryPanel/.iwiki
-MemoryPanel/.codebuddy
+.git
+.gitignore
+.idea/
+.vscode/
+.iwiki
+.codebuddy
 
 # OS / 编辑器杂项
-MemoryPanel/.DS_Store
-MemoryPanel/Thumbs.db
+.DS_Store
+Thumbs.db
 *.swp
 *.swo
 *~
 
 # 临时目录
-MemoryPanel/tmp/
-MemoryPanel/.tmp/
+tmp/
+.tmp/
 
 # 文档不参与运行（可选，进一步瘦身上下文）
-MemoryPanel/docs/
+docs/
 
 # 测试脚本不参与 runtime（shell 里硬编码内部路径 `/root/git.woa.com/cloud_nosql/tdai`，
 # 打进镜像会泄漏内部 GitLab 域名与部署习惯）
-MemoryPanel/tests/
+tests/
 **/*.e2e.sh
-MemoryPanel/e2e-*.sh
+e2e-*.sh

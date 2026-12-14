@@ -3,8 +3,10 @@
 把三件套镜像构建并推送到 Docker Hub 的
 [`agentmemory`](https://hub.docker.com/u/agentmemory) namespace。
 
-`publish.sh` 是自包含的：只依赖各组件自己的 Dockerfile、
+`publish.sh` 使用各组件自己的 Dockerfile、
 `deploy/panel-knowledge-combined/build.sh` 和 `MemoryPanel/scripts/secret-scan.sh`。
+发布 `memory-hub` 时，若仓库包含 `adapters/antigravity/package.py`，还需要 Python 3.9 或更高版本。
+脚本将当前工作树中的插件打包到临时构建目录，面板即可提供 ZIP 下载。发布前请确认工作树与待发版本一致。
 
 ## 组件与镜像名
 

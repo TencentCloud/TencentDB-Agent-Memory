@@ -13,10 +13,9 @@
 
 ### Google Antigravity 原生插件
 
-- 面板新增 [tdam 0.2.0 安装与历史导入指南](./agents/antigravity/README_CN.md)。支持按工作区配置、跨会话召回和四类资产的只读 MCP 查询。Skill 采集需单独开启。
-- Hook 与 MCP 按安装范围选择档案。停用期间的对话和工具输出只在显式历史导入时补采。导入默认只选择对话。状态库升级到版本 3，按来源保留待同步记录，升级前请备份。
-- 先升级 Core 与 Panel 后端至协议 1。在线采集和历史导入共用会话绑定及去重记录。写入已落库但去重记录尚未提交时，超时重试可能产生重复。详见[验收记录](./agents/antigravity/acceptance.zh-CN.md)。
-- [English guide](./agents/antigravity/README.md) covers native setup, history preview, upgrades, permissions and rollback.
+- [普通用户指南](./agents/antigravity/user-guide.zh-CN.md)介绍如何在面板安装 `tdam`、选择 Agent 和任务、跨会话查找记忆。默认保存可见对话，Skill 采集需单独开启。
+- 历史导入可先预演并核对目标。面板生成的命令会阻止写入与选择不符的目标。插件独立打包，普通前端开发和构建无需 Python。详见[验收记录](./agents/antigravity/acceptance.zh-CN.md)。
+- [English guide](./agents/antigravity/README.md) covers native setup, data sharing, history preview and destination checks.
 
 ## [2.0.4] — 2026-11-18
 
