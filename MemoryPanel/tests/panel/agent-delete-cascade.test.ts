@@ -196,17 +196,17 @@ describe('POST /api/v1/agent/delete-cascade', () => {
     expect(paths.lastIndexOf('/v3/skill/delete')).toBeLessThan(paths.indexOf('/v3/meta/agent/archive'));
   });
 
-  it('continues past an empty filtered page when skill/list total still reports remaining skills', async () => {
+  it('continues past consecutive empty filtered pages until total skills are collected', async () => {
     // Regression: skill/list applies the status filter per page. A page can come back
-    // empty while `total` still counts matching skills on later pages (same case the
-    // knowledge fetchAllMetaListItems helper already handles). Breaking on the first
-    // empty batch silently leaked the agent's active skills behind the archive.
+    // empty while `total` still counts matching skills on later pages. Comparing the
+    // physical offset with total (offset < total) bails out on the second empty page
+    // (100 < 1 is false) and archives the agent with its active skill still attached.
     state.skills.set('skl-1', { skill_id: 'skl-1', version: 1, owner_agent_id: 'agt-1' });
     state.skillListOverride = (reqOffset) => {
-      if (reqOffset === 0) {
+      if (reqOffset === 0 || reqOffset === 100) {
         return { code: 0, message: 'ok', data: { items: [], total: 1 } };
       }
-      if (reqOffset === 100) {
+      if (reqOffset === 200) {
         return {
           code: 0,
           message: 'ok',
@@ -222,6 +222,22 @@ describe('POST /api/v1/agent/delete-cascade', () => {
     expect(state.skills.size).toBe(0);
     expect(state.agentStatus).toBe('archived');
     expect(state.calls.some((c) => c.path === '/v3/skill/delete')).toBe(true);
+  });
+
+  it('fails closed with a retryable error on persistently empty pages instead of scanning forever', async () => {
+    // If total keeps reporting a matching skill but every page is empty, the list is
+    // inconsistent (possibly an upstream read fault). Cap consecutive empty pages,
+    // return a retryable error, and leave the agent active so no skill is orphaned.
+    state.skillListOverride = () => ({ code: 0, message: 'ok', data: { items: [], total: 1 } });
+
+    const res = await deleteCascade();
+    expect(res.status).toBe(503);
+    expect(res.body.message).toBe('SKILL_LIST_INCOMPLETE');
+    expect(res.body.data).toMatchObject({ collected: 0, total: 1 });
+    expect(state.agentStatus).toBe('active');
+    expect(state.calls.some((c) => c.path === '/v3/meta/agent/archive')).toBe(false);
+    const listCalls = state.calls.filter((c) => c.path === '/v3/skill/list').length;
+    expect(listCalls).toBeLessThanOrEqual(10);
   });
 
   it('aborts with 500 SKILL_DELETE_FAILED and keeps agent active if skill/delete fails', async () => {

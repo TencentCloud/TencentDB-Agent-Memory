@@ -41,6 +41,8 @@ import {
 const SKILL_LIST_PAGE = 100;
 /** 与 MemoryCore/src/gateway/skill-handlers.ts 未启用 SkillCore 时的 404 文案对齐。 */
 const SKILL_MODULE_DISABLED_MESSAGE = 'Skill module not enabled';
+/** 连续空页上限：status 过滤按页生效时中间页可能整页为空，但不能无限翻页。 */
+const MAX_CONSECUTIVE_EMPTY_PAGES = 10;
 
 interface AgentRaw {
   agent_id: string;
@@ -66,6 +68,7 @@ async function listAgentSkills(
 ): Promise<{ ok: true; items: SkillRow[] } | { ok: false; envelope: MetaEnvelope<unknown> }> {
   const all: SkillRow[] = [];
   let offset = 0;
+  let emptyPages = 0;
   for (;;) {
     const env = await deps.skillKernel.invoke(
       'list',
@@ -87,18 +90,32 @@ async function listAgentSkills(
     }
     const batch = extractListItems<SkillRow>(env);
     all.push(...batch);
-    const total = (env.data as { total?: number } | null)?.total ?? all.length;
-    if (batch.length === 0) {
-      // status 过滤按页生效：中间页可能整页为空，但 total 仍统计后面页的
-      // active skill（与 fetchAllMetaListItems 同一语义）。遇到空页就 break
-      // 会把这些 skill 留在已归档 agent 名下，形成永远清不掉的脏数据。
-      if (typeof total === 'number' && offset < total) {
-        offset += SKILL_LIST_PAGE;
-        continue;
-      }
-      break;
-    }
+    // total 是内核明确返回的匹配总数；缺省时退回已收集数量，避免误判为不完整。
+    const declaredTotal = (env.data as { total?: number } | null)?.total;
+    const total = declaredTotal ?? all.length;
     if (all.length >= total) break;
+    // 用「已收集数量」而非物理 offset 对比 total：status 过滤按页生效时，
+    // 中间页可能整页为空而后面页仍有 active skill。物理 offset 与匹配总数
+    // 不同量纲（offset 0/100/200 vs total 1），用 offset < total 会在第二个
+    // 空页提前退出，把仍属于该 agent 的 skill 留在归档名下。
+    if (batch.length === 0) {
+      emptyPages += 1;
+      // 连续空页达上限仍取不全：无法确认结果完整，fail-closed 让调用方重试，
+      // 同时保持 agent active，避免带着未清理的 skill 归档；也不无限翻页。
+      if (emptyPages >= MAX_CONSECUTIVE_EMPTY_PAGES) {
+        return {
+          ok: false,
+          envelope: {
+            code: 503,
+            message: 'SKILL_LIST_INCOMPLETE',
+            request_id: ctx.reqId ?? '',
+            data: { collected: all.length, total, empty_pages: emptyPages },
+          },
+        };
+      }
+    } else {
+      emptyPages = 0;
+    }
     offset += SKILL_LIST_PAGE;
   }
   return { ok: true, items: all };
