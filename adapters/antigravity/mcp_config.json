@@ -1,0 +1,1 @@
+{"mcpServers":{"mem":{"command":"node","args":["${PLUGIN_ROOT}/src/mcp.mjs"]}}}

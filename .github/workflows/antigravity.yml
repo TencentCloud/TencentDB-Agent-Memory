@@ -1,0 +1,170 @@
+name: Antigravity archive
+on:
+  push:
+    branches: [codex/antigravity-plugin, codex/antigravity-delivery]
+  pull_request:
+    branches: [feat/server_team]
+    paths:
+      - '.github/workflows/antigravity.yml'
+      - 'adapters/antigravity/**'
+      - 'agents/asset-import.ts'
+      - 'agents/antigravity/**'
+      - 'MemoryProxy/src/supported-agents.ts'
+      - 'MemoryKnowledge/src/store/wiki-service.ts'
+      - 'MemoryCore/**'
+      - 'MemoryPanel/**'
+      - 'deploy/panel-knowledge-combined/**'
+      - 'deploy/dockerhub/publish.sh'
+permissions:
+  contents: read
+jobs:
+  # The three reviews share a base. Candidate packaging can run before the
+  # server and the Panel guide land. Require both on the combined branch.
+  components:
+    runs-on: ubuntu-latest
+    outputs:
+      server: ${{ steps.detect.outputs.server }}
+      guide: ${{ steps.detect.outputs.guide }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: detect
+        run: |
+          set -eu
+          server=false
+          guide=false
+          if test -f MemoryCore/src/gateway/antigravity.ts; then server=true; fi
+          if test -f MemoryPanel/web/src/pages/GuidePage/AntigravityGuide.tsx; then guide=true; fi
+          echo "server=$server" >> "$GITHUB_OUTPUT"
+          echo "guide=$guide" >> "$GITHUB_OUTPUT"
+          if test "$GITHUB_REF_NAME" = codex/antigravity-delivery; then
+            test "$server" = true && test "$guide" = true || exit 1
+          fi
+  archive:
+    needs: components
+    if: needs.components.outputs.server == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Verify diagnostics on Node 20 without built-in SQLite
+        run: node --test --test-name-pattern="incompatible Node" adapters/antigravity/test/candidate.test.mjs
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm install --prefix MemoryCore --legacy-peer-deps --ignore-scripts --registry=https://registry.npmjs.org --replace-registry-host=always
+      # The mirror embeds /npm/ in its tarball URLs. Preserve the locked versions and integrity hashes.
+      - run: sed -i 's#https://mirrors.tencent.com/npm/#https://registry.npmjs.org/#g' MemoryPanel/package-lock.json
+      - run: npm ci --prefix MemoryPanel --replace-registry-host=always
+      - run: npm run build --prefix MemoryPanel
+      - run: npm test --prefix MemoryPanel -- --maxWorkers=2 --minWorkers=1
+      - run: node --test adapters/antigravity/test/transcript.test.mjs
+      - run: node --import tsx --test scripts/test-antigravity-context.mjs
+        working-directory: MemoryCore
+      - run: node --import tsx scripts/test-antigravity-state.ts --mongo
+        working-directory: MemoryCore
+      - name: Verify Skill worker contention and recovery
+        run: node --import tsx scripts/test-antigravity-workers.mjs
+        working-directory: MemoryCore
+      # smoke.mjs reuses the HTTP testbed without the Core crash/restart scenarios.
+      - name: Verify HTTP replay after Core restart with SQLite
+        run: node MemoryCore/scripts/test-antigravity-http.mjs
+      - name: Verify HTTP replay after Core restart with MongoDB
+        run: node MemoryCore/scripts/test-antigravity-http.mjs --mongo
+      - name: Extract plugin from the tested commit
+        run: |
+          python3 adapters/antigravity/package.py dist
+          python3 -m zipfile -e dist/tdam-*.zip candidate
+      - run: node adapters/antigravity/test/smoke.mjs --fixture
+        env:
+          TDAI_TEST_CANDIDATE_DIR: ${{ github.workspace }}/candidate
+      - run: node adapters/antigravity/test/smoke.mjs --mongo
+
+  candidate:
+    needs: components
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify clean source distribution
+        shell: bash
+        run: |
+          test -z "$(git ls-files 'MemoryPanel/web/public/downloads/tdam-*.zip')"
+          python adapters/antigravity/test/packaging.py
+      - name: Build Panel from a clean checkout
+        if: runner.os == 'Linux' && needs.components.outputs.guide == 'true'
+        run: |
+          sed -i 's#https://mirrors.tencent.com/npm/#https://registry.npmjs.org/#g' MemoryPanel/web/package-lock.json
+          npm ci --prefix MemoryPanel/web --registry=https://registry.npmjs.org --replace-registry-host=always
+          npm run build --prefix MemoryPanel/web
+      - name: Generate the Panel download for distribution tests
+        if: runner.os != 'Linux' || needs.components.outputs.guide != 'true'
+        run: python adapters/antigravity/package.py --worktree --update-panel
+      - name: Compare Panel download with independent Git build
+        run: python adapters/antigravity/package.py dist --check-panel
+      - run: node --test --test-concurrency=1 adapters/antigravity/test/transcript.test.mjs adapters/antigravity/test/candidate.test.mjs adapters/antigravity/test/importer.test.mjs adapters/antigravity/test/recovery.test.mjs
+      - run: python adapters/antigravity/test/ci-agy.py
+      - run: node --test adapters/antigravity/test/distribution.test.mjs
+      - name: Verify Panel commands against the extracted ZIP
+        if: runner.os == 'Linux' && needs.components.outputs.guide == 'true'
+        env:
+          TDAI_TEST_CANDIDATE_DIR: ${{ github.workspace }}/candidate
+        run: |
+          cmp dist/tdam-*.zip MemoryPanel/web/dist/downloads/tdam-*.zip
+          python -m zipfile -e dist/tdam-*.zip candidate
+          npm test --prefix MemoryPanel/web -- --maxWorkers=2 --minWorkers=1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tdam-${{ runner.os }}-${{ github.sha }}
+          path: dist/tdam-*.zip
+
+  docker-downloads:
+    needs: components
+    if: needs.components.outputs.guide == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare both Docker UI builds with the source commit
+        run: |
+          set -euo pipefail
+          python3 adapters/antigravity/package.py dist
+          sed -i 's#https://mirrors.tencent.com/npm/#https://registry.npmjs.org/#g' MemoryPanel/web/package-lock.json
+          # Neither image may depend on a developer's existing ZIP.
+          test -z "$(find MemoryPanel/web/public/downloads -name 'tdam-*.zip')"
+          ctx="$RUNNER_TEMP/memory-hub"
+          PREPARE_ONLY=1 CTX_DIR="$ctx" bash deploy/panel-knowledge-combined/build.sh
+          docker build --target ui-builder --build-arg APT_MIRROR=deb.debian.org \
+            -t tdam-panel-ui -f MemoryPanel/docker/local/Dockerfile.local .
+          docker build --target panel-ui-builder -t tdam-hub-ui "$ctx"
+          for image in tdam-panel-ui tdam-hub-ui; do
+            docker run --rm --network none "$image" sh -c 'cat dist/downloads/tdam-*.zip' | cmp - dist/tdam-*.zip
+          done
+
+  verify-archives:
+    needs: candidate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tdam-*-${{ github.sha }}
+          path: packages
+      - name: Compare the three candidate ZIPs
+        shell: bash
+        run: |
+          set -euo pipefail
+          packages=(packages/*/tdam-*.zip)
+          test "${#packages[@]}" -eq 3
+          sha256sum "${packages[@]}" | tee checksums.txt
+          test "$(cut -d ' ' -f 1 checksums.txt | sort -u | wc -l)" -eq 1
