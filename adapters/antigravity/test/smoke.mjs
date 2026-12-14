@@ -9,7 +9,12 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { transcriptMessages } from '../src/transcript.mjs';
 
-import { withNativeTestbed } from '../../../MemoryCore/scripts/test-antigravity-http.mjs';
+// The standalone plugin has no Core dependency. Only this opt-in system test starts real services.
+const backend = new URL('../../../MemoryCore/scripts/test-antigravity-http.mjs', import.meta.url);
+if (!(await import('node:fs')).existsSync(backend)) {
+  throw Error('Integration test requires the native Core and Panel testbed. Run the plugin *.test.mjs suites independently.');
+}
+const { withNativeTestbed } = await import(backend.href);
 
 const modelRecall = process.argv.includes('--model-recall');
 if (process.argv.includes('--hook-perf') && !process.argv.includes('--day2'))
@@ -174,8 +179,8 @@ await withNativeTestbed({
             'expected reply missing or repeated',
           );
         for (const event of expected) {
-          const receipt = await native('capture/status', { ...target(), event });
-          assert.equal(receipt.status, 'confirmed');
+          const receipt = await native('capture/append', { ...target(), event });
+          assert.equal(receipt.duplicate, true);
           const message = saved.messages.find((m) => m.id === receipt.record_id);
           assert.ok(message);
           assert.equal(signature(message), signature(event));
@@ -288,8 +293,8 @@ await withNativeTestbed({
         prompts,
       );
       for (const event of snapshot) {
-        const receipt = await native('capture/status', { ...target(), event });
-        assert.equal(receipt.status, 'confirmed');
+        const receipt = await native('capture/append', { ...target(), event });
+        assert.equal(receipt.duplicate, true);
         assert.ok(saved.messages.some((m) => m.id === receipt.record_id));
       }
       assert.ok(enqueued.has('agy-' + session), 'missing per-session Core L1 enqueue');
@@ -310,6 +315,7 @@ await withNativeTestbed({
         name: 'two-session-recall',
       });
       await verifyModelRecall({
+        queryHistory: scope => call(core, '/v3/conversation/query', key, { ...scope, user_id: user.user_id }, true),
         work,
         repo,
         native,

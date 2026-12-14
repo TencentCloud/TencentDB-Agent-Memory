@@ -94,7 +94,9 @@ test('CLI overrides and env files stay local to the native import, including on 
       '--dry-run', ...(fail ? ['--sessions', 'invalid'] : [])], { env, cwd: home, encoding: 'utf8' });
     assert.doesNotMatch(r.stderr + r.stdout, /ENV_CHANGED|prior-key|override-key/);
     assert.equal(r.status, fail ? 1 : 0, r.stderr);
-    if (!fail) assert.deepEqual(JSON.parse(r.stdout).target, { service: 'one', team: 'team', agent: 'agent' });
+    if (!fail) assert.deepEqual(JSON.parse(r.stdout).target, {
+      panel: env.PANEL_URL, service: 'one', team: 'team', agent: 'agent',
+    });
   }
 });
 
@@ -137,7 +139,9 @@ test('native session writes and replays use the same scoped target and state as 
     return JSON.parse(stdout);
   };
   const preview = await run('--dry-run');
-  assert.deepEqual(preview.target, { service: 'instance', team: 'team', agent: 'agent', task: 'task' });
+  assert.deepEqual(preview.target, {
+    panel: env.TDAI_PANEL_URL, service: 'instance', team: 'team', agent: 'agent', task: 'task',
+  });
   assert.equal(calls.length, 0);
   assert.equal(existsSync(state), false);
   assert.equal((await run()).summary.confirmed, 2);
@@ -280,6 +284,13 @@ test('project discovery selects its own profile; only explicit Skill import uplo
   const submit = (...args) => run(entry, '--sessions', id, ...args);
   await assert.rejects(submit(), /Missing Panel profile/);
   await setup('project', '--workspace', project);
+  const child = join(project, 'packages/sub');
+  mkdirSync(child, { recursive: true });
+  assert.equal((await submit('--dry-run', '--workspace', child)).target.agent, 'project');
+  env.TDAI_AGENT_ID = 'unexpected';
+  assert.equal((await submit('--dry-run')).target.agent, 'unexpected');
+  await assert.rejects(submit(), /TARGET_MISMATCH/);
+  delete env.TDAI_AGENT_ID;
   const preview = await submit('--dry-run');
   assert.equal(preview.target.agent, 'project');
   assert.equal(preview.summary.scanned, 2);

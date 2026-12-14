@@ -10,7 +10,7 @@ const run = promisify(execFile);
 
 // Uses two distinct native agy sessions. Both end before the host model runs.
 // An independent local inference server performs Core's normal background L1 extraction.
-export async function verifyModelRecall({ work, repo, hookEnv, native, target, otherTarget }) {
+export async function verifyModelRecall({ queryHistory, work, repo, hookEnv, native, target, otherTarget }) {
   const workspace = join(work, '跨会话 recall');
   const home = join(work, 'recall-home');
   const src = process.env.TDAI_TEST_CANDIDATE_DIR || join(repo, 'adapters/antigravity');
@@ -68,7 +68,7 @@ console.log(JSON.stringify(response));`,
     '请记住本项目的长期约定：项目主题色统一使用冰川蓝（glacier blue），所有后续界面改动都应遵守。',
   );
   const firstBinding = { ...target, session_id: 'agy-' + first };
-  const history = await native('assets/query', { ...firstBinding, operation: 'conversation.query' });
+  const history = await queryHistory(firstBinding);
   assert.equal(history.messages.length, 1);
   assert.equal(history.messages[0].role, 'user');
   assert.match(history.messages[0].content, /glacier blue/);

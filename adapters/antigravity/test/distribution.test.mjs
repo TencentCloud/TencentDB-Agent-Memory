@@ -1,4 +1,4 @@
-// Exercise the actual Panel download. Node.js 24, Python 3 and agy must be on PATH.
+// Exercise the actual Panel download. Node.js 22.16+, Python 3 and agy must be on PATH.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';

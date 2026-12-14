@@ -16,6 +16,7 @@ source.add_argument("--worktree", action="store_true")
 panel = parser.add_mutually_exclusive_group()
 panel.add_argument("--update-panel", action="store_true", help="refresh the Panel download")
 panel.add_argument("--check-panel", action="store_true", help="fail on a stale Panel download")
+parser.add_argument("--panel-dir", type=Path, help="override the Panel downloads directory for staging")
 args = parser.parse_args()
 if not args.output and not args.update_panel:
     parser.error("provide an output directory or use --update-panel")
@@ -61,16 +62,22 @@ with ZipFile(buffer, "w") as archive:
 data = buffer.getvalue()
 digest = hashlib.sha256(data).hexdigest()
 label = commit[:12] if commit else "worktree-" + digest[:12]
-download = repo / "MemoryPanel/web/public/downloads" / f"tdam-{version}.zip"
+downloads = args.panel_dir or repo / "MemoryPanel/web/public/downloads"
+download = downloads / f"tdam-{version}.zip"
+manifest = downloads / "tdam.json"
+descriptor = json.dumps({"version": version, "bytes": len(data), "sha256": digest}).encode()
 path = download
 if args.output:
     args.output.mkdir(parents=True, exist_ok=True)
     path = args.output / f"tdam-{version}-{label}.zip"
     path.write_bytes(data)
 if args.update_panel:
-    download.parent.mkdir(parents=True, exist_ok=True)
-    if not download.is_file() or data != download.read_bytes():
-        download.write_bytes(data)
-if args.check_panel and (not download.is_file() or data != download.read_bytes()):
-    raise SystemExit("Panel ZIP missing or different from the selected source. Rebuild the Panel and check for uncommitted changes.")
+    downloads.mkdir(parents=True, exist_ok=True)
+    for file, payload in ((download, data), (manifest, descriptor)):
+        if not file.is_file() or file.read_bytes() != payload:
+            file.write_bytes(payload)
+if args.check_panel:
+    for file, payload in ((download, data), (manifest, descriptor)):
+        if not file.is_file() or file.read_bytes() != payload:
+            raise SystemExit(f"Panel ZIP or manifest is missing or stale ({file.name}). Run package.py --update-panel first.")
 print(json.dumps({"file": str(path.resolve()), "commit": commit, "version": version, "sha256": digest}))

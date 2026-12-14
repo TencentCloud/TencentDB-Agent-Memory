@@ -4,7 +4,6 @@ import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { join, dirname, basename } from 'node:path';
 import { mkdir, writeFile, readFile, copyFile, readdir } from 'node:fs/promises';
-import { DatabaseSync } from 'node:sqlite';
 const run = promisify(execFile);
 
 export async function dayTwo({
@@ -211,21 +210,10 @@ export async function dayTwo({
     content: 'Use glacier blue.',
   });
   // Supply the previous session's extracted L1 to the offline test (the smoke gateway has no model).
-  const dbs = await readdir(join(work, 'data'), { recursive: true });
-  let seeded = 0;
-  for (const file of dbs.filter((f) => f.endsWith('vectors.db'))) {
-    const db = new DatabaseSync(join(work, 'data', file));
-    try {
-      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='l1_fts'").get()) continue;
-      db.prepare(
-        'INSERT INTO l1_fts(content,content_original,record_id,type,session_id,team_id,user_id,agent_id) VALUES(?,?,?,?,?,?,?,?)',
-      ).run('glacier blue', 'Use glacier blue.', randomUUID(), 'fact', firstSession, team, user, agent);
-      seeded++;
-    } finally {
-      db.close();
-    }
-  }
-  assert.ok(seeded);
+  const { seedL1 } = await import('../../../MemoryCore/scripts/fixtures/antigravity-l1.mjs');
+  await seedL1(dataDir, [{
+    content: 'Use glacier blue.', session_id: firstSession, team_id: team, user_id: user, agent_id: agent,
+  }]);
   const fresh = { ...event, conversationId: randomUUID() };
   const bound = { team_id: team, agent_id: agent, session_id: 'agy-' + fresh.conversationId };
   await native('binding/resolve', bound);

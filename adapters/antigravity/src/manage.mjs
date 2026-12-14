@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { cp, mkdir, mkdtemp, readFile, rename, rm, writeFile, lstat, realpath } from 'node:fs/promises';
 import { existsSync, realpathSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { profile, profilePath, post, readBudgets, readTarget, target, uuid } from './client.mjs';
+import { panelEndpoint, policyPath, profile, profilePath, post, readBudgets, readTarget, target, uuid } from './client.mjs';
 import { logs, archive, capturePolicy } from './archive.mjs';
 import { checkRuntime, checkSession, isolated, pending } from './state.mjs';
 
@@ -102,7 +102,21 @@ export async function importHistory(cfg, { session, all, extract, dry = false, s
     if (row.incomplete) summary.incomplete = (summary.incomplete ?? 0) + 1;
   }
   if (!dry) summary.pending = summary.scanned - summary.confirmed - summary.skipped;
-  return { dry_run: dry, sessions, summary, errors };
+  const target = cfg && { panel: cfg.panel, service: cfg.service, team: cfg.team, agent: cfg.agent, task: cfg.task };
+  return { dry_run: dry, target, sessions, summary, errors };
+}
+
+function importTargetError(cfg, expected) {
+  const keys = ['panel', 'service', 'team', 'agent', 'task'];
+  if (!keys.some((key) => expected[key] !== undefined)) {
+    if (cfg?.overrides.length && !expected['dry-run'])
+      return 'TARGET_MISMATCH: environment overrides saved profile. Check --dry-run and confirm --panel --service --team --agent [--task]';
+    return;
+  }
+  if (!expected.panel || !expected.service || !expected.team || !expected.agent)
+    throw Error('Expected target requires --panel --service --team --agent [--task]');
+  if (!cfg || keys.some((key) => cfg[key] !== (key === 'panel' ? panelEndpoint(expected.panel) : expected[key])))
+    return 'TARGET_MISMATCH: check saved profile and TDAI_* environment variables before importing';
 }
 
 export async function manage(argv) {
@@ -139,7 +153,7 @@ export async function manage(argv) {
       service: v.service || process.env.TDAI_SERVICE_ID,
       team: v.team || process.env.TDAI_TEAM_ID,
       agent: v.agent || process.env.TDAI_AGENT_ID,
-      task: v.task || process.env.TDAI_TASK_ID,
+      task: v.task || (!(v.panel && v.service && v.team && v.agent) ? process.env.TDAI_TASK_ID : undefined),
       ...readBudgets(v['startup-timeout-ms'], v['turn-timeout-ms']),
       recall: !v['no-recall'],
       capture: !v['no-capture'],
@@ -147,33 +161,40 @@ export async function manage(argv) {
     };
     if (!config.panel || !config.service || !config.team || !config.agent)
       throw Error('setup requires panel, service, team and agent');
-    const url = new URL(config.panel);
-    if (
-      url.username ||
-      url.password ||
-      url.search ||
-      url.hash ||
-      !(
-        url.protocol === 'https:' ||
-        (url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))
-      )
-    )
-      throw Error('Invalid Panel endpoint');
+    config.panel = panelEndpoint(config.panel);
     const file = profilePath(workspace);
     await mkdir(dirname(file), { mode: 0o700, recursive: true });
     const previous = await readFile(file, 'utf8').then(JSON.parse).catch((err) => {
       if (err.code !== 'ENOENT') throw err;
       return {};
     });
-    config.capturePolicy = await capturePolicy(previous, config);
+    // Keep log boundaries off the recall path. Publish a new immutable revision
+    // first, then atomically switch profiles. Inline policies migrate on setup.
+    const old = previous.policyId && policyPath(file, previous.policyId);
+    if (old) previous.capturePolicy = JSON.parse(await readFile(old, 'utf8'));
+    config.policyId = randomUUID();
+    const policy = await capturePolicy(previous, config);
+    await writeFile(policyPath(file, config.policyId), JSON.stringify(policy), { mode: 0o600, flag: 'wx' });
     const staged = file + '.' + randomUUID();
     await writeFile(staged, JSON.stringify(config), { mode: 0o600, flag: 'wx' });
     await rename(staged, file);
+    if (old) await rm(old, { force: true });
     return { profile: file, recall: config.recall, capture: config.capture, skill: config.skill };
   }
   if (['import', 'sync'].includes(command)) {
     const dry = !!v['dry-run'];
-    return importHistory(dry ? null : await profile(workspace), { ...v, dry, sync: command === 'sync' });
+    const cfg = await profile(workspace, { local: dry }).catch((err) => {
+      if (dry && err.message === 'Missing Panel profile or TDAI_USER_KEY') return null;
+      throw err;
+    });
+    const mismatch = importTargetError(cfg, v);
+    if (mismatch && !dry) throw Error(mismatch);
+    const result = await importHistory(cfg, { ...v, dry, sync: command === 'sync' });
+    if (mismatch) {
+      result.errors.push({ message: mismatch });
+      result.summary.errors++;
+    }
+    return result;
   }
   const cfg = await profile(workspace, { local: command === 'status' || command === 'doctor' });
   if (command === 'status')
@@ -188,15 +209,15 @@ export async function manage(argv) {
       recall: cfg.recall,
       capture: cfg.capture,
       skill: cfg.skill,
-      pending: pending(v.session),
-      isolated: isolated(v.session),
+      pending: pending(v.session, cfg.directory),
+      isolated: isolated(v.session, cfg.directory),
     };
   if (command === 'doctor') {
     const validation = spawnSync('agy', ['plugin', 'validate', dest, '--strict'], {
       encoding: 'utf8',
       windowsHide: true,
     });
-    const report = { pending: pending(v.session), isolated: isolated(v.session) };
+    const report = { pending: pending(v.session, cfg.directory), isolated: isolated(v.session, cfg.directory) };
     try {
       if (validation.status !== 0) throw Error('Installed plugin validation failed');
       report.version = JSON.parse(await readFile(join(dest, 'plugin.json'))).version;

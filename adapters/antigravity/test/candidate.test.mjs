@@ -11,6 +11,19 @@ import { once } from 'node:events';
 import { post } from '../src/client.mjs';
 
 const src = fileURLToPath(new URL('../src/', import.meta.url));
+test('packaged Hook command suppresses the SQLite warning but leaves diagnostics enabled', async () => {
+  const { archive } = JSON.parse(await readFile(new URL('../hooks.json', import.meta.url), 'utf8'));
+  const [command, ...args] = archive.Stop[0].command.split(' ');
+  assert.equal(command, 'node');
+  for (const input of ['{}', '{']) {
+    const result = spawnSync(process.execPath, args, { cwd: join(src, '..'), input, encoding: 'utf8', windowsHide: true });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, '{}');
+    assert.doesNotMatch(result.stderr, /ExperimentalWarning/);
+    if (input === '{') assert.match(result.stderr, /Invalid JSON/);
+  }
+});
+
 test('incompatible Node runtimes get actionable diagnostics without breaking the Hook protocol', () => {
   for (const flags of [
     process.versions.node.startsWith('20.') ? [] : ['--no-experimental-sqlite'],
@@ -22,7 +35,7 @@ test('incompatible Node runtimes get actionable diagnostics without breaking the
     const hook = run('hook.mjs');
     const cli = run('manage.mjs', 'doctor');
     for (const result of [hook, cli]) {
-      assert.match(result.stderr, /Node\.js 24/);
+      assert.match(result.stderr, /Node\.js 22\.16/);
       assert.ok(result.stderr.includes(process.version));
       assert.doesNotMatch(result.stderr, /ERR_UNKNOWN_BUILTIN_MODULE|at ModuleLoader/);
     }

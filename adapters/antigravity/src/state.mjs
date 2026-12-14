@@ -3,13 +3,13 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { post, stateDir } from './client.mjs';
 
-const file = join(stateDir, 'confirmed.sqlite');
+const stateFile = (directory = stateDir) => join(directory, 'confirmed.sqlite');
 // Static node:sqlite imports fail before the Hook can return an empty response.
 export function checkRuntime() {
   const DatabaseSync = process.getBuiltinModule?.('node:sqlite')?.DatabaseSync;
   if (typeof DatabaseSync !== 'function' || typeof Map.groupBy !== 'function') {
     throw Error(
-      `Node.js ${process.version} lacks node:sqlite or Map.groupBy. Use Node.js 24 with SQLite enabled on the host PATH and restart Antigravity.`,
+      `Node.js ${process.version} lacks node:sqlite or Map.groupBy. Use Node.js 22.16+ with SQLite enabled on the host PATH and restart Antigravity.`,
     );
   }
   return DatabaseSync;
@@ -22,14 +22,15 @@ export function digest(...values) {
 // Only writers migrate a legacy file. Once migrated, a turn can verify its
 // caller on a read-only connection without queuing behind a Stop transaction.
 export function openState({ readOnly = false, directory = stateDir } = {}) {
+  if (readOnly && !existsSync(stateFile(directory))) return null;
   const DatabaseSync = checkRuntime();
   if (!readOnly) mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const db = new DatabaseSync(join(directory, 'confirmed.sqlite'), { readOnly });
+  const db = new DatabaseSync(stateFile(directory), { readOnly });
   try {
     db.exec(readOnly ? 'PRAGMA busy_timeout=150' : 'PRAGMA busy_timeout=3000');
     const { user_version } = db.prepare('PRAGMA user_version').get();
-    if (user_version > 3) throw Error('Local state needs a newer plugin');
-    if (user_version === 3) return db;
+    if (user_version > 4) throw Error('Local state needs a newer plugin');
+    if (user_version === 4) return db;
     if (readOnly) {
       db.close();
       return null;
@@ -49,7 +50,7 @@ export function openState({ readOnly = false, directory = stateDir } = {}) {
     }
     db.exec('BEGIN IMMEDIATE');
     const version = db.prepare('PRAGMA user_version').get().user_version;
-    if (version > 3) throw Error('Local state needs a newer plugin');
+    if (version > 4) throw Error('Local state needs a newer plugin');
     if (version < 2)
       db.exec(`
         CREATE TABLE IF NOT EXISTS confirmed (key TEXT PRIMARY KEY);
@@ -84,7 +85,12 @@ export function openState({ readOnly = false, directory = stateDir } = {}) {
         CREATE TABLE skill_observations (
           source TEXT PRIMARY KEY, identity TEXT NOT NULL, size INTEGER NOT NULL, gaps TEXT NOT NULL
         );
-        PRAGMA user_version=3;
+      `);
+    if (version < 4)
+      db.exec(`
+        ALTER TABLE bindings ADD COLUMN startup_digest TEXT;
+        ALTER TABLE bindings ADD COLUMN turn_digest TEXT;
+        PRAGMA user_version=4;
       `);
     db.exec('COMMIT');
     return db;
@@ -94,9 +100,9 @@ export function openState({ readOnly = false, directory = stateDir } = {}) {
   }
 }
 
-export function pending(session) {
-  if (!existsSync(file)) return [];
-  const db = openState();
+export function pending(session, directory) {
+  if (!existsSync(stateFile(directory))) return [];
+  const db = openState({ directory });
   try {
     return db
       .prepare(
@@ -111,20 +117,27 @@ export function pending(session) {
 
 // Mark a channel *before* any I/O to the server. A hard exit leaves a replayable
 // pointer. An older concurrent Stop cannot clear a newer attempt's marker.
-function track(db, id, channel, source) {
+function track(db, id, channel, source, history) {
   const attempt = randomUUID();
+  // An explicit import may include events outside the automatic capture window.
+  // A Stop or sync cannot retire that marker by skipping the private prefix.
+  const prior = history && db.prepare(
+    'SELECT * FROM pending WHERE session=? AND channel=? AND source=?',
+  ).get(id, channel, source);
   db.prepare(
     `INSERT INTO pending(session,channel,source,attempt) VALUES (?,?,?,?)
     ON CONFLICT(session,channel,source) DO UPDATE SET attempt=excluded.attempt`,
-  ).run(id, channel, source, attempt);
+  ).run(id, channel, history ? 'import:' + source : source, attempt);
   const update = db.prepare('UPDATE pending SET step=?,fragment=?,trace_id=? WHERE attempt=?');
   return {
     attempt,
     position(event, err) {
       update.run(event?.step ?? null, event?.fragment ?? null, err?.trace_id ?? null, attempt);
     },
-    complete() {
+    complete(positions) {
       db.prepare('DELETE FROM pending WHERE attempt=?').run(attempt);
+      if (prior && (prior.step === null || positions.has(['agy-' + id, prior.step, prior.fragment].join(':'))))
+        db.prepare('DELETE FROM pending WHERE attempt=?').run(prior.attempt);
     },
   };
 }
@@ -132,15 +145,28 @@ function track(db, id, channel, source) {
 function pinTarget(db, cfg, binding, reserve) {
   const target = digest(cfg.panel, cfg.service, binding);
   const session = binding.session_id;
-  if (reserve) db.prepare('INSERT OR IGNORE INTO bindings(session,target) VALUES (?,?)').run(session, target);
+  const created = reserve && db.prepare('INSERT OR IGNORE INTO bindings(session,target) VALUES (?,?)')
+    .run(session, target).changes;
   const pinned = db.prepare('SELECT target FROM bindings WHERE session=?').get(session);
   if (pinned && pinned.target !== target) throw Error('BINDING_CONFLICT: restore the original profile');
+  return created;
 }
 
-export function startCapture(db, cfg, binding, id, channels, paths) {
+export function startCapture(db, cfg, binding, id, channels, paths, history) {
   // Keep the original destination even if the server is currently offline.
-  pinTarget(db, cfg, binding, true);
-  return paths.map((path) => channels.map((channel) => track(db, id, channel, digest(path))));
+  const created = pinTarget(db, cfg, binding, true);
+  const markers = paths.map((path) => channels.map((channel) => track(db, id, channel, digest(path), history)));
+  return {
+    markers,
+    reject(err) {
+      // Only a definite rejection of the first resolve releases a reservation.
+      // Preserve earlier attempts, accepted actors and ambiguous transport failures.
+      if (created && err.bindingRejected)
+        db.prepare(`DELETE FROM bindings WHERE session=? AND target=? AND actor IS NULL
+          AND EXISTS (SELECT 1 FROM pending WHERE attempt=?)`)
+          .run(binding.session_id, digest(cfg.panel, cfg.service, binding), markers[0][0].attempt);
+    },
+  };
 }
 
 // The authenticated actor survives key rotation. Older v1 Panels lacking
@@ -161,6 +187,7 @@ export async function authorize(db, cfg, binding, retry = false) {
     .run(actor, binding.session_id, actor, digest('key', cfg.key));
   if (!changes) throw Error('ACCOUNT_CHANGED: restore the original account');
   cfg.userId = response.user_id;
+  cfg.batch = response.capabilities.includes('capture/batch');
   if (cfg.userId) {
     db.prepare(
       `INSERT INTO session_callers(session,user_id,proof) VALUES (?,?,?)
@@ -172,14 +199,14 @@ export async function authorize(db, cfg, binding, retry = false) {
 }
 
 export async function checkSession(cfg, binding, { resume = false } = {}) {
-  if (resume && existsSync(file)) {
-    const db = openState({ readOnly: true });
+  if (resume) {
+    const db = openState({ readOnly: true, directory: cfg.directory });
     if (db) {
       try {
         pinTarget(db, cfg, binding, false);
         const last = db
           .prepare(
-            `SELECT b.actor, c.user_id, c.proof FROM bindings b
+            `SELECT b.actor, b.turn_digest, c.user_id, c.proof FROM bindings b
            LEFT JOIN session_callers c ON b.session=c.session WHERE b.session=?`,
           )
           .get(binding.session_id);
@@ -191,6 +218,7 @@ export async function checkSession(cfg, binding, { resume = false } = {}) {
           last.proof === digest('read', binding.session_id, last.user_id, cfg.key)
         ) {
           cfg.userId = last.user_id;
+          cfg.turnDigest = last.turn_digest;
           return true;
         }
       } finally {
@@ -198,7 +226,7 @@ export async function checkSession(cfg, binding, { resume = false } = {}) {
       }
     }
   }
-  const db = openState();
+  const db = openState({ directory: cfg.directory });
   try {
     await authorize(db, cfg, binding);
     return false;
@@ -207,9 +235,28 @@ export async function checkSession(cfg, binding, { resume = false } = {}) {
   }
 }
 
-export function isolated(session) {
-  if (!existsSync(file)) return [];
-  const db = openState();
+// The host retains injected system messages. Compare the final rendered text
+// only after a fresh read, and avoid a write entirely on identical warm turns.
+export function shouldInject(cfg, binding, startup, text) {
+  const hash = digest(text);
+  if (!startup && cfg.turnDigest === hash) return false;
+  const column = startup ? 'startup_digest' : 'turn_digest';
+  const db = openState({ directory: cfg.directory });
+  try {
+    db.exec('PRAGMA busy_timeout=0');
+    return !!db.prepare(`UPDATE bindings SET ${column}=? WHERE session=? AND ${column} IS NOT ?`)
+      .run(hash, binding.session_id, hash).changes;
+  } catch (error) {
+    if (error.errcode === 5) return true; // A concurrent Stop must not stall recall.
+    throw error;
+  } finally {
+    db.close();
+  }
+}
+
+export function isolated(session, directory) {
+  if (!existsSync(stateFile(directory))) return [];
+  const db = openState({ directory });
   try {
     return db
       .prepare(

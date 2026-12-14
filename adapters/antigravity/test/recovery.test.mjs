@@ -4,11 +4,11 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, appendFile, copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { digest } from '../src/state.mjs';
 
 const src = fileURLToPath(new URL('../src/', import.meta.url));
@@ -137,7 +137,7 @@ test('concurrent Stop and import share IDs, merge two host copies and isolate a 
     { session: id, channel: 'skill', step: 1, fragment: 0, trace_id: 'trace-123' },
   ]);
   delete faults.before;
-  const recovered = await call(['sync', '--session', id, '--extract', 'both']);
+  const recovered = await call(['import', '--session', id, '--extract', 'both']);
   assert.deepEqual(recovered.summary, { scanned: 4, confirmed: 1, skipped: 3, pending: 0, errors: 0 });
   assert.equal(rows.size, 4);
   assert.deepEqual((await call(['status'])).pending, []);
@@ -233,11 +233,12 @@ test('turn reads memory and visible skills together, pages past filtered rows an
   const turn = { hookEventName: 'PreInvocation', invocationNum: 0, lastUserInput: 'glacier' };
   const skill = { asset_type: 'skill', asset_id: 'ice', name: 'glacier' };
   let page = { items: [skill], total: 1 };
+  let generation = 0;
   faults.before = (action, data, res) => {
     if (action === 'binding/resolve') return false;
     const value =
       action === 'context'
-        ? { items: [{ content: 'blue' }], asset_page: page }
+        ? { items: [{ content: 'blue ' + ++generation }], asset_page: page }
         : { items: [skill], total: 101 };
     res.end(JSON.stringify({ code: 0, data: value }));
     return true;
@@ -284,7 +285,7 @@ test('a legacy confirmed key survives additive migration, partial JSONL and back
   await hook({ fullyIdle: false, continuationActive: true }).done;
   assert.equal(rows.size, 1);
   assert.equal((await call(['status'])).pending.length, 1);
-  await hook({ fullyIdle: true }).done;
+  await hook({ fullyIdle: true, continuationActive: true }).done;
   assert.equal(requests.filter((r) => r.action === 'capture/append').length, 1);
   assert.deepEqual((await call(['status'])).pending, []);
   await appendFile(log, '{"invalid":"private body"}\n');
@@ -451,6 +452,12 @@ test('Stop and import share coding tool IDs and never send tool output to Chat',
   await hook({}, { TDAI_AGY_CAPTURE_SKILL: 'true' }).done;
   assert.deepEqual(sent().map(({ channel, event }) => [channel, event.fragment, event.tool_name, event.result]),
     names.map((name, i) => ['skill', i, name, 'output-' + name]));
+  const preview = await call(['sync', '--all', '--extract', 'both', '--dry-run']);
+  assert.equal(preview.summary.scanned, names.length);
+  const synced = await call(['sync', '--all', '--extract', 'both']);
+  assert.equal(synced.summary.scanned, names.length);
+  assert.equal(synced.summary.confirmed, 0);
+  assert.equal(sent().length, names.length);
   const replay = await call(['import', '--all', '--extract', 'both']);
   assert.equal(replay.summary.skipped, names.length);
   assert.equal(replay.summary.confirmed, names.length);
@@ -499,7 +506,7 @@ test('configured recall survives a slow context, limits paging and renders autho
     if (action === 'binding/resolve') return false;
     if (action === 'context') {
       const payload = {
-        items: [{ content: 'x'.repeat(4500) }],
+        items: [{ content: (failPage ? 'y' : 'x').repeat(4500) }],
         shared: [source],
         asset_page: { items: [skill], total: 501 },
       };
@@ -585,7 +592,7 @@ test('turn uses its verified caller while another connection holds the local wri
     assert.equal(requests[0]?.action, 'context', JSON.stringify({ mode, version, err: turn.err }));
     assert.equal(requests[0].data.user_id, 'owner');
     assert.equal(mode, 'wal');
-    assert.equal(version, 3);
+    assert.equal(version, 4);
   } finally {
     db.close();
   }
@@ -677,7 +684,9 @@ test('enabling Skill never backfills earlier tool results or a pair spanning act
   await hook().done;
   await call(['setup', '--skill']);
   await appendFile(log, result(4) + tool(6) + result(6) + input(8));
-  await hook().done;
+  const applied = await hook().done;
+  assert.equal(applied.code, 0, applied.err);
+  assert.doesNotMatch(applied.err, /\[tdam\]/);
   const steps = (channel) => requests.filter(r => r.data.channel === channel).map(r => r.data.event.step);
   assert.deepEqual(steps('chat'), [1, 8]);
   assert.deepEqual(steps('skill'), [6, 8]);
@@ -730,9 +739,9 @@ test('read-only turns heal a failed startup and a lost binding once, never retry
   await hook({ hookEventName: 'SessionStart' }).done;
   offline = false;
   await check(['binding/resolve', 'context']);
-  await check(['context']);
+  await check(['context'], false);
   bound = false;
-  await check(['context', 'binding/resolve', 'context']);
+  await check(['context', 'binding/resolve', 'context'], false);
   missing = true;
   await check(['context', 'binding/resolve', 'context'], false);
   forbidden = true;
@@ -757,6 +766,7 @@ test('v2 pending positions survive upgrade and only a full replay with that even
   const db = new DatabaseSync(join(state, 'confirmed.sqlite'));
   try {
     db.exec('DROP TABLE pending; DROP TABLE skill_observations; ' +
+      'ALTER TABLE bindings DROP COLUMN startup_digest; ALTER TABLE bindings DROP COLUMN turn_digest; ' +
       'CREATE TABLE pending (session TEXT, channel TEXT, attempt TEXT NOT NULL, ' +
       'step INTEGER, fragment INTEGER, trace_id TEXT, PRIMARY KEY (session, channel)); PRAGMA user_version=2');
     db.prepare('INSERT INTO pending VALUES (?,?,?,?,?,?)').run(id, 'chat', 'v2', 1, 0, 'old');
@@ -789,4 +799,208 @@ test('a changed disabled prefix fails closed until the log is explicitly reviewe
   assert.doesNotMatch((await hook().done).err, /CAPTURE_BOUNDARY_CHANGED/);
   assert.equal(rows.size, 3);
   assert.deepEqual((await call(['status'])).pending, []);
+});
+
+test('a Stop and a normal sync cannot retire a denied explicit import outside the capture window', async (t) => {
+  const { call, hook, id, log, faults, requests } = await fixture(t);
+  await writeFile(log, input(0));
+  await call(['setup']);
+  faults.before = (action, _, res) => action === 'capture/append' && res.end(JSON.stringify({
+    code: 4291, message: 'MEMORY_LIMIT_EXCEEDED', data: { retryable: false },
+  }));
+  const denied = await call(['import', '--session', id], {}, 1);
+  assert.match(denied.errors[0].message, /4291 MEMORY_LIMIT_EXCEEDED/);
+  delete faults.before;
+  await appendFile(log, input(1));
+  await hook().done;
+  await call(['sync', '--session', id]);
+  assert.deepEqual(requests.filter(r => r.data.event).map(r => r.data.event.step), [0, 1]);
+  assert.equal((await call(['status'])).pending[0].step, 0);
+  assert.equal((await call(['import', '--session', id])).summary.confirmed, 1);
+  assert.deepEqual((await call(['status'])).pending, []);
+});
+
+test('only a definite first binding denial permits correcting the target', async (t) => {
+  const { hook, log, call, requests, faults, id } = await fixture(t);
+  await writeFile(log, input(0));
+  faults.before = (action, _, res) => action === 'binding/resolve' &&
+    res.writeHead(403).end('{"code":403,"message":"TARGET_NOT_WRITABLE"}');
+  assert.match((await hook({}, { TDAI_AGENT_ID: 'wrong' }).done).err, /TARGET_NOT_WRITABLE/);
+  delete faults.before;
+  assert.equal((await call(['sync', '--all'])).summary.confirmed, 1);
+  assert.deepEqual(requests.filter(r => r.data.event).map(r => r.data.agent_id), ['agent']);
+  assert.match((await hook({}, { TDAI_AGENT_ID: 'wrong' }).done).err, /BINDING_CONFLICT/);
+  const other = randomUUID();
+  const file = log.replace(id, other);
+  await mkdir(dirname(file), { recursive: true });
+  await writeFile(file, input(1));
+  faults.before = (_, __, res) => res.writeHead(503).end('{"code":503}');
+  const event = { conversationId: other, transcriptPath: file };
+  assert.match((await hook(event).done).err, /503/);
+  delete faults.before;
+  assert.match((await hook(event, { TDAI_AGENT_ID: 'wrong' }).done).err, /BINDING_CONFLICT/);
+});
+
+test('history preview reports the effective target and execution checks every expected field before I/O', async (t) => {
+  const { call, child, log, env, requests } = await fixture(t);
+  await writeFile(log, input(0));
+  await call(['setup']);
+  const changed = { TDAI_AGENT_ID: 'second', TDAI_TASK_ID: 'job' };
+  const preview = await call(['import', '--all', '--dry-run'], { ...changed, TDAI_USER_KEY: '' });
+  assert.deepEqual(preview.target, {
+    panel: env.TDAI_PANEL_URL, service: 'service', team: 'team', agent: 'second', task: 'job',
+  });
+  const args = ['import', '--all', '--panel', env.TDAI_PANEL_URL + '/', '--service', 'service',
+    '--team', 'team', '--agent', 'second'];
+  const mismatch = await call([...args, '--dry-run'], changed, 1);
+  assert.deepEqual(mismatch.target, preview.target);
+  assert.match(mismatch.errors[0].message, /TARGET_MISMATCH/);
+  for (const wrong of [['import', '--all'], args, [...args, '--task', 'other']]) {
+    const blocked = await child('manage.mjs', wrong, undefined, changed).done;
+    assert.equal(blocked.code, 1);
+    assert.match(blocked.err, /TARGET_MISMATCH/);
+  }
+  assert.equal(requests.length, 0);
+  const sent = await call([...args, '--task', 'job'], changed);
+  assert.deepEqual(sent.target, preview.target);
+  assert.equal(sent.summary.confirmed, 1);
+  assert.ok(requests.every(r => r.data.agent_id === 'second' && r.data.task_id === 'job'));
+});
+
+test('workspace ownership accepts subdirectories but rejects unrelated mounts, junctions and nested repos', async (t) => {
+  const { env } = await fixture(t);
+  const project = join(env.HOME, 'project');
+  const file = join(project, '.agents/plugins/tdam/src/client.mjs');
+  const nested = join(project, 'packages/sub');
+  const sibling = project + '-other';
+  for (const dir of [dirname(file), nested, sibling]) await mkdir(dir, { recursive: true });
+  await copyFile(join(src, 'client.mjs'), file);
+  const { hookWorkspace } = await import(pathToFileURL(file).href);
+  assert.equal(await hookWorkspace([nested]), project);
+  await assert.rejects(hookWorkspace([project, sibling]), /WORKSPACE_MISMATCH/);
+  const link = join(project, 'link');
+  await symlink(sibling, link, process.platform === 'win32' ? 'junction' : 'dir');
+  await assert.rejects(hookWorkspace([link]), /WORKSPACE_MISMATCH/);
+  await mkdir(join(nested, '.git'));
+  await assert.rejects(hookWorkspace([nested]), /WORKSPACE_MISMATCH/);
+});
+
+test('checkSession and recovery queries use the scoped directory even after module initialization', async (t) => {
+  const { env, id, state } = await fixture(t);
+  const script = [
+    "import { checkSession, openState, pending, isolated } from './state.mjs';",
+    "import { profile, target } from './client.mjs';",
+    "const directory = process.env.HOME + '/scoped';",
+    "const cfg = await profile(undefined, { env: { ...process.env, TDAI_AGY_STATE_DIR: directory } });",
+    "const ref = target(cfg, process.argv[1]);",
+    "await checkSession(cfg, ref);",
+    "const resume = await checkSession(cfg, ref, { resume: true });",
+    "const db = openState({ directory });",
+    "db.exec(\"INSERT INTO pending(session,channel,source,attempt) VALUES ('s','chat','file','a');\" +",
+    "        \"INSERT INTO isolated VALUES ('file','s','chat',0,0,'issue')\");",
+    "db.close();",
+    "console.log(JSON.stringify([resume, pending('s', directory).length, isolated('s', directory).length]));",
+  ].join('\n');
+  const proc = spawn(process.execPath, ['--input-type=module', '-e', script, id], {
+    env, cwd: src, windowsHide: true,
+  });
+  let out = '', err = '';
+  proc.stdout.on('data', data => out += data);
+  proc.stderr.on('data', data => err += data);
+  assert.equal((await once(proc, 'close'))[0], 0, err);
+  assert.deepEqual(JSON.parse(out), [true, 1, 1]);
+  await assert.rejects(access(state), { code: 'ENOENT' });
+});
+
+test('recall avoids cold policy data, rechecks permissions and injects only changed content', async (t) => {
+  const { call, log, hook, id, requests, faults } = await fixture(t);
+  await writeFile(log, input(0));
+  const { profile } = await call(['setup']);
+  const saved = JSON.parse(await readFile(profile, 'utf8'));
+  assert.equal(saved.capturePolicy, undefined);
+  const policy = profile + '.' + saved.policyId + '.policy';
+  assert.ok((await readFile(policy, 'utf8')).includes(id));
+  await rm(policy);
+  let content = 'first';
+  faults.before = (action, _, res) => action === 'context' && res.end(JSON.stringify({
+    code: 0, data: { profile: { content }, items: [{ content }], asset_page: null },
+  }));
+  for (const hookEventName of ['SessionStart', 'PreInvocation']) {
+    const event = { hookEventName, invocationNum: 0, lastUserInput: 'question' };
+    assert.match(JSON.stringify((await hook(event).done).value), /first/);
+    assert.deepEqual((await hook(event).done).value, {});
+  }
+  content = 'updated';
+  assert.match(JSON.stringify((await hook({
+    hookEventName: 'PreInvocation', invocationNum: 0, lastUserInput: 'question',
+  }).done).value), /updated/);
+  assert.equal(requests.filter(r => r.action === 'context').length, 5);
+  await appendFile(log, input(1));
+  assert.match((await hook().done).err, /ENOENT/);
+  assert.ok(!requests.some(r => r.action === 'capture/append'));
+});
+
+function batchServer(faults, id, intercept) {
+  const batches = [];
+  faults.before = (action, body, res) => {
+    const reply = (data) => res.end(JSON.stringify({ code: 0, data }));
+    if (action === 'binding/resolve') return reply({
+      protocol_version: 1, capabilities: ['capture/append', 'capture/batch'], user_id: 'owner',
+    });
+    if (action !== 'capture/append') return;
+    const events = body.events ?? [body.event];
+    batches.push(events.map(e => e.step));
+    const results = [];
+    for (const event of events) {
+      const refusal = intercept?.(event);
+      if (refusal) {
+        results.push(refusal);
+        break;
+      }
+      results.push({ code: 0, data: {
+        event_id: ['agy-' + id, event.step, event.fragment].join(':'),
+        channel: body.channel, duplicate: false, record_id: 'record-' + event.step,
+      } });
+    }
+    return body.events ? reply({ results }) : res.end(JSON.stringify(results[0]));
+  };
+  return batches;
+}
+
+test('batch retries only the unconfirmed suffix and leaves denied entries pending for the next Stop', async (t) => {
+  const { call, hook, id, log, faults } = await fixture(t);
+  await writeFile(log, input(0) + input(1) + input(2) + input(3));
+  const batches = batchServer(faults, id, event => {
+    if (event.step === 1 && batches.length === 1)
+      return { code: 409, message: 'IN_PROGRESS', data: { retryable: true, retry_after_ms: 1 } };
+    if (event.step === 2 && batches.length === 2)
+      return { code: 403, message: 'ASSET_TYPE_DISABLED', data: { retryable: false } };
+  });
+  const denied = await call(['sync', '--session', id], {}, 1);
+  assert.deepEqual(batches, [[0, 1, 2, 3], [1, 2, 3]]);
+  assert.match(denied.errors[0].message, /ASSET_TYPE_DISABLED/);
+  assert.deepEqual(denied.summary, { scanned: 4, confirmed: 2, skipped: 0, pending: 2, errors: 1 });
+  assert.equal((await call(['status'])).pending[0].step, 2);
+  assert.doesNotMatch((await hook().done).err, /\[tdam\]/);
+  assert.deepEqual(batches.at(-1), [2, 3]);
+  assert.deepEqual((await call(['status'])).pending, []);
+});
+
+test('Stop caps capture at 100 events and batches are bounded by count and encoded bytes', async (t) => {
+  const { call, hook, id, log, faults, requests } = await fixture(t);
+  const batches = batchServer(faults, id);
+  const rows = Array.from({ length: 201 }, (_, step) => {
+    const line = input(step);
+    return step < 30 ? line.replace('private body', '冰'.repeat(4000)) : line;
+  });
+  await writeFile(log, rows.join(''));
+  assert.doesNotMatch((await hook().done).err, /\[tdam\]/);
+  assert.deepEqual(batches.flat(), Array.from({ length: 100 }, (_, i) => i));
+  assert.ok(batches.length >= 2);
+  assert.equal((await call(['status'])).pending[0].step, 100);
+  assert.equal((await call(['sync', '--session', id])).summary.confirmed, 101);
+  assert.deepEqual(batches.slice(-2).map(xs => xs.length), [100, 1]);
+  assert.deepEqual(batches.flat(), Array.from({ length: 201 }, (_, i) => i));
+  for (const { data } of requests.filter(r => r.data.events))
+    assert.ok(Buffer.byteLength(JSON.stringify(data.events)) <= 256 * 1024);
 });

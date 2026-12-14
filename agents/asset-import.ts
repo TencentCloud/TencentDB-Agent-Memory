@@ -1391,13 +1391,16 @@ async function importAntigravity(opts: CliOpts, env: NodeJS.ProcessEnv): Promise
   };
   // Discover the target using the same project marker as source selection.
   const cwd = projectCwd(opts);
-  const workspace = opts.workspace || hasNativePlugin(cwd) ? realpathSync(cwd) : undefined;
+  const workspace = nativeWorkspace(cwd) ?? (opts.workspace ? realpathSync(cwd) : undefined);
   const extract = opts.extract ?? 'memory';
   const cfg = await profile(workspace, { local: opts.dryRun, env: scoped }).catch((err: Error) => {
     if (opts.dryRun && err.message === 'Missing Panel profile or TDAI_USER_KEY') return null;
     throw err;
   });
-  const target = cfg && { service: cfg.service, team: cfg.team, agent: cfg.agent, task: cfg.task };
+  const target = cfg && { panel: cfg.panel, service: cfg.service, team: cfg.team, agent: cfg.agent, task: cfg.task };
+  if (!opts.dryRun && cfg?.overrides?.some((key: string) =>
+    !(key === 'team' && opts.teamId) && !(key === 'agent' && opts.agentId)))
+    throw new Error('TARGET_MISMATCH: environment overrides saved profile. Check --dry-run and correct TDAI_* variables');
   let items: ScannedSkill[] = [];
   if (opts.skillsDir) {
     const root = realpathSync(opts.skillsDir);
@@ -2817,7 +2820,7 @@ function detectByCwdMarker(workspace?: string): string | undefined {
 export function resolveSource(source: string, workspace?: string, env = process.env): string {
   const s = (source || 'auto').trim();
   if (s !== 'auto' && Object.hasOwn(ADAPTERS, s)) return s;
-  const installed = hasNativePlugin(projectCwd({ workspace }));
+  const installed = nativeWorkspace(projectCwd({ workspace }));
   if (installed && ADAPTERS.antigravity.detect()) return 'antigravity';
   // 第一级：当前路径（cwd / --workspace）的项目专属 marker 目录
   const byCwd = detectByCwdMarker(workspace);
@@ -2830,8 +2833,11 @@ export function resolveSource(source: string, workspace?: string, env = process.
   return 'openclaw';
 }
 
-function hasNativePlugin(directory: string): boolean {
-  return existsSync(join(directory, '.agents/plugins/tdam/.tdam-install'));
+function nativeWorkspace(directory: string): string | undefined {
+  for (let dir = realpathSync(directory); ; dir = dirname(dir)) {
+    if (existsSync(join(dir, '.agents/plugins/tdam/.tdam-install'))) return dir;
+    if (existsSync(join(dir, '.git')) || dirname(dir) === dir) return undefined;
+  }
 }
 
 function hasAntigravityHistory(): boolean {

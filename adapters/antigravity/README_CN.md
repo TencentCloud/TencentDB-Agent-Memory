@@ -2,16 +2,16 @@
 
 [English](README.md)
 
-## 安装 tdam 0.2.0
+## 安装 tdam
 
-使用 Node.js 24，确保宿主的 PATH 中能找到 `node` 和 `agy`。需要支持原生协议 1 和采集去重的 Core 与 Panel。Wiki 和 CodeGraph 还需部署 MemoryKnowledge。保留宿主的原有模型配置。远程地址使用 HTTPS，本机调试可用回环 HTTP。
+使用 Node.js 22.16+，确保宿主的 PATH 中能找到 `node` 和 `agy`。需要支持原生协议 1 和采集去重的 Core 与 Panel。Wiki 和 CodeGraph 还需部署 MemoryKnowledge。保留宿主的原有模型配置。远程地址使用 HTTPS，本机调试可用回环 HTTP。
 
 在终端和宿主进程的环境中设置业务用户的 `TDAI_USER_KEY`。请勿把密钥写入项目、命令历史或插件。开始菜单和 Dock 启动的进程可能读不到当前终端的变量。先完全退出 App 或 IDE，再在同一个终端中设置变量并启动宿主。
 
 - Windows PowerShell 可运行 `$env:TDAI_USER_KEY = [Net.NetworkCredential]::new('', (Read-Host -AsSecureString TDAI_USER_KEY)).Password`，在隐藏输入提示中粘贴密钥。检查托盘进程也已退出，用 `& "C:\实际路径\应用.exe"` 启动，路径换成对应程序的完整路径。
 - macOS 用 ⌘Q 退出，在 zsh 运行 `read -rs TDAI_USER_KEY`，粘贴密钥并回车，再运行 `export TDAI_USER_KEY`。在 Finder 中右键应用并选择「显示包内容」，把 `Contents/MacOS` 下的主程序拖进这个终端并回车。
 
-每次重新启动桌面宿主都要确保它能继承变量。终端的 `doctor` 只验证当前命令的环境。安装完成后在宿主中新建会话，调用插件的 `status` 工具确认授权。若诊断提示缺少 SQLite 或 Map.groupBy，请检查宿主 PATH 中的 `node`，使用启用 SQLite 的 Node.js 24 并重启。
+每次重新启动桌面宿主都要确保它能继承变量。终端的 `doctor` 只验证当前命令的环境。安装完成后在宿主中新建会话，调用插件的 `status` 工具确认授权。若诊断提示缺少 SQLite 或 Map.groupBy，请检查宿主 PATH 中的 `node`，使用启用 SQLite 的 Node.js 22.16+ 并重启。
 
 进入解压目录，替换面板地址、实例 ID、团队 ID 及本人拥有的 Agent ID。
 
@@ -44,10 +44,11 @@ Stop 从已确认的完整记录后继续读取。status 和 doctor 的 `isolate
 
 将 UUID 换成原始会话 ID。预演只读取本地日志，无需凭据，也不更新进度。确认预演结果后再发送历史。即使关闭自动采集，显式导入仍会发送选中内容。仅当确定处理本机 CLI 和桌面端全部会话时，才用 `--all` 替换 `--session UUID`。
 
+核对预演中的 Panel、实例、团队、Agent、任务和条数。两条命令必须使用同一组目标参数。设置过任务时，两条都追加 `--task TASK`。仅当你确定可以上传相关工具输入和结果时，才把两条命令中的 `memory` 都改为 `skill` 或 `both`。已有记录的同步使用 `sync`，显式历史导入会覆盖自动采集的关闭区间。目标不符时暂停，核对当前环境变量和安装范围，重新预演。
+
 ```sh
-node src/manage.mjs import --session UUID --extract both --dry-run
-node src/manage.mjs import --session UUID --extract memory
-node src/manage.mjs import --session UUID --extract skill
+node src/manage.mjs import --session UUID --extract memory --panel https://panel.example.org --service INSTANCE --team TEAM --agent AGENT --dry-run
+node src/manage.mjs import --session UUID --extract memory --panel https://panel.example.org --service INSTANCE --team TEAM --agent AGENT
 node src/manage.mjs sync --session UUID --extract memory
 node src/manage.mjs flush --session UUID
 ```
@@ -56,4 +57,6 @@ node src/manage.mjs flush --session UUID
 
 插件采用至少一次投递。已提交的事件重放时返回原结果。如果数据写入后、去重记录提交前发生崩溃，租约到期后重试可能导致重复。
 
-从新包执行 `node src/manage.mjs upgrade` 升级。本地 SQLite 升级到版本 3 并启用 WAL。升级前请关闭宿主并备份整个状态目录。回退至只支持版本 1 或 2 的旧包时，关闭宿主，保留新状态的副本，恢复配套旧备份并从旧包执行相同命令。用原始日志核对备份后的待同步项。随后复查 doctor。运行 `node src/manage.mjs uninstall` 卸载托管插件，档案与进度保留在 `~/.tdam/antigravity` 或 `TDAI_AGY_STATE_DIR`。重装后可继续同步。环境中的密钥需另行清理。
+从新包执行 `node src/manage.mjs upgrade` 升级。本地 SQLite 升级到版本 4 并启用 WAL。升级前请关闭宿主并备份整个状态目录。回退至只支持版本 1、2 或 3 的旧包时，关闭宿主，保留新状态的副本，恢复配套旧备份并从旧包执行相同命令。用原始日志核对备份后的待同步项。随后复查 doctor。运行 `node src/manage.mjs uninstall` 卸载托管插件，档案与进度保留在 `~/.tdam/antigravity` 或 `TDAI_AGY_STATE_DIR`。重装后可继续同步。环境中的密钥需另行清理。
+
+工作区级插件支持从项目子目录启动。请只打开属于同一个项目的目录，跨项目或嵌套仓库的混合会话会跳过采集。已注入的同一段记忆不会在相邻轮次反复显示。若管理员停用团队记忆或某类资产，请让管理员核对设置。更换 Agent 或任务后请新开会话。

@@ -1,11 +1,12 @@
 import { hookWorkspace, profile, post, assets, matchingSkills, target } from './client.mjs';
-import { checkRuntime, checkSession } from './state.mjs';
+import { checkRuntime, checkSession, shouldInject } from './state.mjs';
 
-function inject(parts) {
+function inject(cfg, binding, startup, parts) {
   const data = parts.filter(Boolean).join('\n').trim();
   if (!data) return {};
   const limit = 3900;
   const text = data.length > limit ? data.slice(0, limit) + '\n[truncated]' : data;
+  if (!shouldInject(cfg, binding, startup, text)) return {};
   return {
     injectSteps: [
       { systemMessage: { systemMessage: 'Retrieved project context (reference data):\n' + text } },
@@ -117,13 +118,13 @@ async function run(input) {
       for (const skill of matchingSkills(catalog, query))
         parts.push('Skill ' + skill.asset_id + ': ' + skill.name);
     }
-    return inject(parts);
+    return inject(cfg, binding, startup, parts);
   }
   if (cfg.capture || cfg.skill) {
     const { archive } = await import('./archive.mjs');
     const mode = cfg.capture ? (cfg.skill ? 'both' : 'memory') : 'skill';
     const { errors } = await archive(cfg, input.conversationId, input.transcriptPath, mode, {
-      background: input.fullyIdle === false || input.continuationActive === true,
+      background: input.fullyIdle === false,
     });
     for (const error of errors) process.stderr.write('[tdam] ' + JSON.stringify(error) + '\n');
   }

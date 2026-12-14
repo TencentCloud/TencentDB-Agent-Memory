@@ -1,7 +1,7 @@
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import { open, realpath, readdir } from 'node:fs/promises';
-import { post, target, uuid } from './client.mjs';
+import { open, readFile, realpath, readdir } from 'node:fs/promises';
+import { post, requestFailure, target, uuid, withRetries } from './client.mjs';
 import { authorize, digest, openState, startCapture } from './state.mjs';
 import { createHash } from 'node:crypto';
 import { transcriptFrames } from './transcript.mjs';
@@ -67,6 +67,7 @@ export async function capturePolicy(previous, next) {
   const channels = ['capture', 'skill'];
   for (const name of channels) {
     if (!previous[name] && !next[name]) policy[name] ??= { gaps: {}, pause: {} };
+    else policy[name] ??= { gaps: {} };
   }
   const changed = channels.filter((name) => !!previous[name] !== next[name]);
   if (!changed.length) return policy;
@@ -91,7 +92,7 @@ export async function capturePolicy(previous, next) {
     }
   }
   for (const name of changed) {
-    const rule = policy[name] ??= { gaps: {} };
+    const rule = policy[name];
     if (!next[name]) {
       // Preserve everything that was already eligible, including failed sends.
       rule.pause = snapshot;
@@ -180,7 +181,14 @@ async function* checkedFrames(frames, cursors, cfg, binding, db) {
 
 // Legacy, environment-only installs have no setup command to mark transitions.
 // An observed Stop with Skill off must not be replayed by a later Skill Stop.
-function environmentSkillGaps(db, source, identity, size, enabled) {
+function environmentSkillGaps(db, source, identity, size, enabled, sync) {
+  if (sync) {
+    const row = db.prepare('SELECT * FROM skill_observations WHERE source=?').get(source);
+    if (!row) return [];
+    if (row.identity !== identity || row.size > size)
+      throw Error('CAPTURE_BOUNDARY_CHANGED: review the log before explicit import');
+    return JSON.parse(row.gaps);
+  }
   db.exec('BEGIN IMMEDIATE');
   try {
     const row = db.prepare('SELECT * FROM skill_observations WHERE source=?').get(source);
@@ -201,14 +209,14 @@ function environmentSkillGaps(db, source, identity, size, enabled) {
   }
 }
 
-async function scanFile(path, streams, { id, cfg, db, retry, history, binding, errors, send, unavailable }) {
+async function scanFile(path, streams, { id, cfg, db, observations, retry, history, binding, errors, send, flush, unavailable }) {
   const file = await open(path, 'r');
   try {
     const stat = await file.stat();
     const identity = digest(stat.dev, stat.ino, stat.birthtimeMs);
     const progress = {};
-    const envGaps = db && !retry && !cfg.capturePolicy
-      ? environmentSkillGaps(db, digest(path, cfg.panel, cfg.service, binding), identity, stat.size, cfg.skill)
+    const envGaps = observations && !history && !cfg.capturePolicy && (!retry || streams.some(s => s.channel === 'skill'))
+      ? environmentSkillGaps(observations, digest(path, cfg.panel, cfg.service, binding), identity, stat.size, cfg.skill, retry)
       : [];
     const cursors = [];
     for (const stream of streams) {
@@ -226,7 +234,7 @@ async function scanFile(path, streams, { id, cfg, db, retry, history, binding, e
         last.witness === (await witness(file, last.offset))
       )
         offset = last.offset;
-      const gaps = history || !db ? [] : await exclusions(file, stat, cfg.capturePolicy, id, path, stream.channel, offset);
+      const gaps = history || !cfg ? [] : await exclusions(file, stat, cfg.capturePolicy, id, path, stream.channel, offset);
       if (stream.channel === 'skill') gaps.push(...envGaps);
       cursors.push({ stream, source, offset, saved: offset, from: offset, issues: [], gaps });
     }
@@ -243,7 +251,10 @@ async function scanFile(path, streams, { id, cfg, db, retry, history, binding, e
     async function save() {
       if (!db || unavailable) return;
       for (const cursor of cursors) {
-        const { stream, offset, source } = cursor;
+        const { stream, source } = cursor;
+        // A batch may straddle a checkpoint. Never seek past an unconfirmed
+        // event, even if it is just one fragment of a larger transcript frame.
+        const offset = Math.min(cursor.offset, stream.queue[0]?.start ?? Infinity);
         if (offset === cursor.saved) continue;
         const anchor = await witness(file, offset);
         // An older Stop cannot overwrite the cursor owned by a newer attempt.
@@ -287,13 +298,14 @@ async function scanFile(path, streams, { id, cfg, db, retry, history, binding, e
               frame.issue,
             );
           }
-          for (const item of frame.checks.get(stream.channel)) await send(stream, item);
+          for (const item of frame.checks.get(stream.channel)) await send(stream, item, frame.start);
           if (!stream.blocked) cursor.offset = frame.end;
         }
         if (!retry && streams.every((s) => s.blocked)) break;
         // Bound rework during the first pass over a large, pre-upgrade log.
         if (++frames % 512 === 0) await save();
       }
+      for (const stream of streams) await flush(stream);
     } finally {
       await save();
     }
@@ -315,10 +327,20 @@ export async function archive(cfg, id, files, mode, { dry = false, retry = false
   const counts = { chat: 0, skill: 0, confirmed: 0, skipped: 0 };
   const errors = [];
   const channels = mode === 'both' ? ['chat', 'skill'] : [mode === 'memory' ? 'chat' : 'skill'];
-  const db = dry ? null : openState({ directory: cfg.directory });
+  if (!history && cfg?.policyFile && !cfg.capturePolicy) {
+    const policy = JSON.parse(await readFile(cfg.policyFile, 'utf8'));
+    if (!policy?.capture?.gaps || !policy?.skill?.gaps)
+      throw Error('Invalid capture boundaries');
+    cfg.capturePolicy = policy;
+  }
+  // A sync preview must apply the same observed gaps without creating a DB,
+  // migrating existing files or updating cursors. An explicit import opts in.
+  const observations = dry && (history || !cfg || cfg.capturePolicy)
+    ? null : openState({ directory: cfg.directory, readOnly: dry });
+  const db = dry ? null : observations;
   try {
-    const binding = !dry && target(cfg, id);
-    const markers = db ? startCapture(db, cfg, binding, id, channels, paths) : [];
+    const binding = cfg && target(cfg, id);
+    const attempt = db && startCapture(db, cfg, binding, id, channels, paths, history);
     const positions = channels.map(() => new Map());
     const complete = channels.map(() => true);
     let unavailable;
@@ -326,6 +348,7 @@ export async function archive(cfg, id, files, mode, { dry = false, retry = false
       try {
         await authorize(db, cfg, binding, retry);
       } catch (err) {
+        attempt.reject(err);
         unavailable = err;
       }
     }
@@ -344,7 +367,42 @@ export async function archive(cfg, id, files, mode, { dry = false, retry = false
         trace_id: err.trace_id,
       });
     }
-    async function send(stream, { event, key, confirmed, legacy }) {
+    async function flush(stream) {
+      const { queue, channel, marker } = stream;
+      if (stream.blocked || !queue.length) return;
+      try {
+        await withRetries(cfg, retry, async () => {
+          const { event, event_id } = queue[0];
+          marker.position(event);
+          const batch = queue.length > 1;
+          const payload = batch ? { channel, events: queue.map(item => item.event) } : { channel, event, event_id };
+          const data = await post(cfg, binding, 'capture/append', payload);
+          const results = batch ? data?.results : [{ code: 0, data }];
+          if (!Array.isArray(results) || results.length > queue.length)
+            throw Error('Invalid capture batch receipt');
+          for (const result of results) {
+            if (result?.code !== 0) throw requestFailure(cfg, 'capture/append', result);
+            const receipt = result.data;
+            if (
+              receipt?.event_id !== queue[0].event_id ||
+              receipt.channel !== channel ||
+              typeof receipt.duplicate !== 'boolean' ||
+              !(channel === 'chat' ? receipt.record_id : receipt.result)
+            )
+              throw Object.assign(Error('Unconfirmed ' + channel + ' receipt'), { permanent: true });
+            ack.run(queue[0].key);
+            queue.shift();
+            if (receipt.duplicate) counts.skipped++;
+            else counts.confirmed++;
+          }
+          if (queue.length) throw Error('Incomplete capture batch receipt');
+        });
+        stream.bytes = 0;
+      } catch (err) {
+        fail(stream, err, queue[0]?.event);
+      }
+    }
+    async function send(stream, { event, key, confirmed, legacy }, start) {
       const { channel, positions, marker } = stream;
       const event_id = ['agy-' + id, event.step, event.fragment].join(':');
       if (positions.has(event_id)) {
@@ -365,41 +423,34 @@ export async function archive(cfg, id, files, mode, { dry = false, retry = false
       }
       if (stream.blocked) return;
       if (unavailable) return fail(stream, unavailable, event);
-      marker.position(event);
       if (!budget) {
+        await flush(stream);
+        if (stream.blocked) return;
+        marker.position(event);
         stream.blocked = true;
         return;
       }
+      const bytes = cfg.batch ? Buffer.byteLength(JSON.stringify(event)) + 1 : 0;
+      if (stream.bytes + bytes + 1 > 256 * 1024) await flush(stream);
+      if (stream.blocked) return;
       budget--;
-      try {
-        const receipt = await post(cfg, binding, 'capture/append', { event, event_id, channel }, retry);
-        if (
-          receipt?.event_id !== event_id ||
-          receipt.channel !== channel ||
-          typeof receipt.duplicate !== 'boolean' ||
-          !(channel === 'chat' ? receipt.record_id : receipt.result)
-        )
-          throw Error('Unconfirmed ' + channel + ' receipt');
-        ack.run(key);
-        if (receipt.duplicate) counts.skipped++;
-        else counts.confirmed++;
-      } catch (err) {
-        fail(stream, err, event);
-      }
+      stream.queue.push({ start, event, key, event_id });
+      stream.bytes += bytes;
+      if (!cfg.batch || stream.queue.length >= 100) await flush(stream);
     }
     for (const [index, path] of paths.entries()) {
       const streams = channels.map((channel, i) => ({
-        channel, marker: markers[index]?.[i], positions: positions[i],
+        channel, marker: attempt?.markers[index]?.[i], positions: positions[i], queue: [], bytes: 0,
       }));
       try {
-        await scanFile(path, streams, { id, cfg, db, retry, history, binding, errors, send, unavailable });
+        await scanFile(path, streams, { id, cfg, db, observations, retry, history, binding, errors, send, flush, unavailable });
       } catch (err) {
         for (const stream of streams) fail(stream, err);
       }
       for (const [i, stream] of streams.entries()) {
         if (unavailable) fail(stream, unavailable);
         if (stream.blocked || stream.incomplete || background) complete[i] = false;
-        else stream.marker?.complete();
+        else stream.marker?.complete(stream.positions);
       }
     }
     // v1/v2 markers have no source. Only reconcile them after a complete,
@@ -414,6 +465,6 @@ export async function archive(cfg, id, files, mode, { dry = false, retry = false
     }
     return { counts, errors, incomplete: complete.some((ok) => !ok) };
   } finally {
-    db?.close();
+    observations?.close();
   }
 }
