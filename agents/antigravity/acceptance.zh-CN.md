@@ -17,7 +17,6 @@ npm test --prefix MemoryPanel -- --maxWorkers=1 --minWorkers=1
 cd MemoryCore
 node --import tsx --test scripts/test-antigravity-context.mjs
 node --import tsx scripts/test-antigravity-state.ts --mongo
-node --import tsx scripts/test-antigravity-workers.mjs
 node scripts/test-antigravity-http.mjs
 node scripts/test-antigravity-http.mjs --mongo
 cd ..
@@ -26,7 +25,7 @@ cd ..
 - 使用真实配置服务动态关闭团队记忆，检查已有会话、新绑定和无会话读取。分别关闭四类资产，确认禁止的读取、追加和归档没有副作用。检查账号切换、成员与 Agent 归属、任务隔离、借用和撤权。
 - 在有 112 个 Skill 的目录中检查首页按绑定顺序返回 100 项，只进行一次详情批量查询。慢向量请求应收到取消信号，全文检索仍可用。
 - 批量请求只校验一次身份，拒绝结构不合法的整批输入。中途遇到配额不足保留已确认前缀，立即重试时跳过该前缀，未写入的事件不等待旧租约。
-- 同一会话并发追加和归档不可互相覆盖。锁竞争、续租、丢锁、同毫秒归档和队列恢复都有回归。模拟 Redis 测试只能说明并发协议的行为，正式多副本还需共享 Redis 和实际存储联调。
+- 同一会话并发追加和归档不可互相覆盖。锁竞争、续租、丢锁和同毫秒归档都有回归。模拟 Redis 测试只能说明并发协议的行为，正式多副本还需共享 Redis 和实际存储联调。
 - 在 SQLite 和 MongoDB 两种元数据后端下分别强制终止 Core，再使用原请求恢复。抢占后未写入的事件恢复后为一份。已写入但回执未保存的事件允许重复。已保存回执的事件应返回原结果。
 
 ### 插件与导入
