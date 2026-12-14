@@ -1,0 +1,37 @@
+name: Antigravity server contracts
+on:
+  pull_request:
+    branches: [feat/server_team]
+    paths:
+      - '.github/workflows/antigravity-server.yml'
+      - 'MemoryCore/**'
+      - 'MemoryPanel/src/**'
+      - 'MemoryPanel/tests/panel/antigravity.test.ts'
+      - 'MemoryKnowledge/src/store/wiki-service.ts'
+  push:
+    branches: [codex/antigravity-backend]
+permissions:
+  contents: read
+jobs:
+  contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm install --prefix MemoryCore --legacy-peer-deps --ignore-scripts --registry=https://registry.npmjs.org --replace-registry-host=always
+      # The mirror embeds /npm/ in its tarball URLs. Preserve the locked versions and integrity hashes.
+      - run: sed -i 's#https://mirrors.tencent.com/npm/#https://registry.npmjs.org/#g' MemoryPanel/package-lock.json
+      - run: npm ci --prefix MemoryPanel --registry=https://registry.npmjs.org --replace-registry-host=always
+      - run: npm run build --prefix MemoryPanel
+      - run: npm test --prefix MemoryPanel -- --maxWorkers=2 --minWorkers=1
+      - run: node --import tsx --test scripts/test-antigravity-context.mjs
+        working-directory: MemoryCore
+      - run: node --import tsx scripts/test-antigravity-state.ts --mongo
+        working-directory: MemoryCore
+      - run: node --import tsx scripts/test-antigravity-workers.mjs
+        working-directory: MemoryCore
+      - run: node MemoryCore/scripts/test-antigravity-http.mjs
+      - run: node MemoryCore/scripts/test-antigravity-http.mjs --mongo

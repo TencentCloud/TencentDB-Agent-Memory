@@ -13,6 +13,7 @@
  * - Throws on failure; callers decide fallback strategy.
  */
 
+import { setTimeout as sleep } from "node:timers/promises";
 import type { Logger } from "../types.js";
 
 // ============================
@@ -64,6 +65,8 @@ export interface EmbeddingProviderInfo {
 }
 
 export interface EmbeddingCallOptions {
+  /** End all attempts, including retry backoff, when the caller stops waiting. */
+  signal?: AbortSignal;
   /** Override the default timeout for this call (milliseconds). */
   timeoutMs?: number;
 }
@@ -496,13 +499,13 @@ export class OpenAIEmbeddingService implements EmbeddingService {
       const results: Float32Array[] = [];
       for (let i = 0; i < processedTexts.length; i += MAX_BATCH_SIZE) {
         const chunk = processedTexts.slice(i, i + MAX_BATCH_SIZE);
-        const chunkResults = await this._callApi(chunk, options?.timeoutMs);
+        const chunkResults = await this._callApi(chunk, options);
         results.push(...chunkResults);
       }
       return results;
     }
 
-    return this._callApi(processedTexts, options?.timeoutMs);
+    return this._callApi(processedTexts, options);
   }
 
   /**
@@ -517,7 +520,7 @@ export class OpenAIEmbeddingService implements EmbeddingService {
     return text.slice(0, this.maxInputChars);
   }
 
-  private async _callApi(texts: string[], timeoutOverride?: number): Promise<Float32Array[]> {
+  private async _callApi(texts: string[], options?: EmbeddingCallOptions): Promise<Float32Array[]> {
     const body: Record<string, unknown> = {
       input: texts,
       model: this.model,
@@ -544,15 +547,16 @@ export class OpenAIEmbeddingService implements EmbeddingService {
     let lastError: Error | undefined;
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
       try {
+        options?.signal?.throwIfAborted();
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), timeoutOverride ?? this.timeoutMs);
+        const timeoutId = setTimeout(() => controller.abort(), options?.timeoutMs ?? this.timeoutMs);
 
         try {
           const resp = await fetch(fetchUrl, {
             method: "POST",
             headers,
             body: JSON.stringify(body),
-            signal: controller.signal,
+            signal: options?.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal,
           });
 
           if (!resp.ok) {
@@ -582,6 +586,7 @@ export class OpenAIEmbeddingService implements EmbeddingService {
           clearTimeout(timeoutId);
         }
       } catch (err) {
+        options?.signal?.throwIfAborted();
         // Non-retryable errors (4xx client errors) — rethrow immediately
         if (err instanceof EmbeddingApiError && err.isClientError()) {
           throw err;
@@ -591,7 +596,7 @@ export class OpenAIEmbeddingService implements EmbeddingService {
         if (attempt < MAX_RETRIES) {
           // Exponential backoff: 500ms, 1000ms
           const delay = 500 * (attempt + 1);
-          await new Promise((r) => setTimeout(r, delay));
+          await sleep(delay, undefined, { signal: options?.signal });
         }
       }
     }

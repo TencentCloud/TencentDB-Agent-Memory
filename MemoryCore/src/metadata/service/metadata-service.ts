@@ -259,6 +259,20 @@ export const DEFAULT_METADATA_QUOTA_LIMITS: MetadataQuotaLimits = {
 };
 
 export class MetadataService {
+  get nativeState(): Pick<IMetadataStore, "insertNativeState" | "readNativeState" | "replaceNativeState"> {
+    return this.store;
+  }
+
+  async canCaptureNativeSession(userId: string, teamId: string, agentId: string, taskId?: string): Promise<boolean> {
+    const [member, agent, team, task] = await Promise.all([
+      this.store.getTeamMember(teamId, userId), this.store.getAgentById(agentId),
+      this.store.getTeamById(teamId),
+      taskId ? this.store.getTaskById(taskId) : null,
+    ]);
+    return member?.status === "active" && team?.status === "active" && agent?.status === "active"
+      && agent.owner_user_id === userId && agent.team_id === teamId
+      && (!taskId || task?.team_id === teamId);
+  }
   private readonly quota: MetadataQuotaLimits;
   private readonly memorySystemUser?: MemorySystemUserConfig;
   private _configParams?: import("./config-param-service.js").IConfigParamService;
@@ -1637,6 +1651,14 @@ export class MetadataService {
       if (oldest !== undefined) this.ensuredSkillAssets.delete(oldest);
     }
     this.ensuredSkillAssets.set(assetId, true);
+  }
+
+  async getVisibleFixedAsset(agentId: string, assetId: string) {
+    const [agent, asset, fixed] = await Promise.all([
+      this.store.getAgentById(agentId), this.getAssetById(assetId), this.store.getAgentFixedAsset(agentId, assetId),
+    ]);
+    if (!agent || !asset || !fixed || FILTERED_STATUSES.includes(asset.status) || !canBindAsset(agent, asset)) return null;
+    return asset;
   }
 
   async listAgentFixedAssetsWithDetail(

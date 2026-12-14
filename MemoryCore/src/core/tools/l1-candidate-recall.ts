@@ -21,7 +21,14 @@ const RRF_K = 60;
 
 export type L1RecallStrategy = "hybrid" | "embedding" | "fts" | "none";
 
+/** Shared only by searches for the same query and provider within one request. */
+export interface QueryBudget {
+  signal: AbortSignal;
+  embedding?: Promise<Float32Array>;
+}
+
 export interface RecallL1CandidatesParams {
+  budget?: QueryBudget;
   query: string;
   topK: number;
   vectorStore: IMemoryStore;
@@ -81,9 +88,23 @@ export async function recallL1Candidates(
     return { hits: [], strategy: "none" };
   }
 
+  // Return whichever path has already succeeded. Some native stores cannot
+  // cancel an in-flight operation, so waiting for both can lose a valid FTS hit.
+  const signal = params.budget?.signal;
+  const withinBudget = async (read: Promise<L1SearchResult[]>): Promise<L1SearchResult[]> => {
+    if (!signal) return read;
+    if (signal.aborted) return [];
+    let release!: () => void;
+    const timeout = new Promise<L1SearchResult[]>((resolve) => {
+      release = () => resolve([]);
+      signal.addEventListener("abort", release, { once: true });
+    });
+    try { return await Promise.race([read, timeout]); }
+    finally { signal.removeEventListener("abort", release); }
+  };
   const [ftsHits, vecHits] = await Promise.all([
-    recallFts(query, topK, vectorStore, hasFts, filter, logger, tag),
-    recallVector(
+    withinBudget(recallFts(query, topK, vectorStore, hasFts, filter, logger, tag)),
+    withinBudget(recallVector(
       query,
       topK,
       vectorStore,
@@ -93,7 +114,8 @@ export async function recallL1Candidates(
       embeddingTimeoutMs,
       logger,
       tag,
-    ),
+      params.budget,
+    )),
   ]);
 
   const ftsOk = ftsHits.length > 0;
@@ -212,18 +234,24 @@ async function recallVector(
   embeddingTimeoutMs: number | undefined,
   logger: Logger | undefined,
   tag: string,
+  budget?: QueryBudget,
 ): Promise<L1SearchResult[]> {
   if (!hasClientEmbedding(embeddingService) && !(queryEmbedding && queryEmbedding.length > 0)) {
     return [];
   }
   try {
     let vec = queryEmbedding && queryEmbedding.length > 0 ? queryEmbedding : undefined;
-    if (!vec) {
+    if (budget?.signal.aborted) return [];
+    if (!vec && budget) {
+      budget.embedding ??= embeddingService!.embed(query, { signal: budget.signal });
+      vec = await budget.embedding;
+    } else if (!vec) {
       logger?.debug?.(`${tag} [hybrid-vec] Generating query embedding...`);
       vec = embeddingTimeoutMs != null
         ? await embeddingService!.embed(query, { timeoutMs: embeddingTimeoutMs })
         : await embeddingService!.embed(query);
     }
+    if (budget?.signal.aborted) return [];
     if (!vec || vec.length === 0) {
       logger?.debug?.(`${tag} [hybrid-vec] Empty query embedding, skipping vector path`);
       return [];

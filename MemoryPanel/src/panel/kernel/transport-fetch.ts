@@ -138,11 +138,15 @@ export async function executeMetaFetch<T>(
   const log = cfg.logger;
   const startedAt = Date.now();
   const reqId = cfg.requestId ?? randomUUID();
+  const native = path.startsWith('/v3/native/antigravity/');
+  // These calls can contain complete conversation text, tool output, credentials or files.
+  const privateBody = native || path === '/v3/meta/auth/verify' ||
+    path === '/v3/skill/get' || path === '/v3/skill/files/read';
   logRemoteMeta(log, 'request', reqId, {
     path,
     serviceId: cfg.serviceId,
     request_id: reqId,
-    requestBody: serializeForLog(body ?? {}),
+    requestBody: privateBody ? '[redacted]' : serializeForLog(body ?? {}),
   });
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -162,6 +166,14 @@ export async function executeMetaFetch<T>(
       signal: ctrl.signal,
     });
     const env = (await resp.json().catch(() => null)) as RawEnvelope<unknown> | null;
+    // Older gateways can send an HTML 404 for an unregistered route.
+    if ((path === '/v3/native/antigravity/binding/resolve' || path === '/v3/native/antigravity/binding/check') &&
+        resp.status === 404 && env?.message !== 'BINDING_NOT_FOUND') {
+      throw new KernelFetchError(404, 'NATIVE_ROUTE_NOT_FOUND');
+    }
+    if (native && !resp.ok && env?.code === 0) {
+      throw new KernelFetchError(502, 'INVALID_NATIVE_RESPONSE');
+    }
     if (!env || typeof env.code !== 'number') {
       const err = new KernelFetchError(502, `invalid envelope from ${path} (http ${resp.status})`);
       logRemoteMeta(log, 'error', reqId, {
@@ -193,7 +205,7 @@ export async function executeMetaFetch<T>(
           path,
           durationMs: Date.now() - startedAt,
           request_id: envelope.request_id,
-          responseBody: serializeForLog(env.data ?? {}),
+          responseBody: privateBody ? '[redacted]' : serializeForLog(env.data ?? {}),
         });
       }
       return envelope as T;
@@ -214,7 +226,7 @@ export async function executeMetaFetch<T>(
       path,
       durationMs: Date.now() - startedAt,
       request_id: envelope.request_id,
-      responseBody: serializeForLog(env.data ?? {}),
+      responseBody: privateBody ? '[redacted]' : serializeForLog(env.data ?? {}),
     });
     return (env.data ?? {}) as T;
   } catch (err) {
