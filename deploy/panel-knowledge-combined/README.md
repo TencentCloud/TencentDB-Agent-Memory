@@ -262,6 +262,7 @@ reasoning 模型对大文件可能需要超过 20 分钟：
 
 ```text
 memory-tencentdb/
+├── adapters/antigravity/                # 构建 web 时生成插件下载包
 ├── MemoryPanel/                         # Panel 后端 + web 前端
 ├── MemoryKnowledge/                     # Knowledge Service
 └── deploy/panel-knowledge-combined/     # 本配方

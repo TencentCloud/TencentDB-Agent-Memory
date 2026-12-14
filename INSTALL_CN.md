@@ -332,6 +332,14 @@ docker run -d --name tdai-memory-hub \
 
 打开 [http://localhost:8125](http://localhost:8125)。
 
+## 原生接入 Google Antigravity
+
+1. 依次升级 MemoryCore 和 MemoryPanel 后端，确认支持原生协议 1，再发布带下载入口的面板。Wiki 与 CodeGraph 还需要 MemoryKnowledge。升级前备份元数据和对话存储。保留原有会话绑定和去重表。
+2. 安装 Node.js 24 和 `agy`，在面板「使用指南」选择 Antigravity、实例、团队及本人拥有的 Agent，下载并解压 `tdam-0.2.0.zip`。让启动宿主和执行命令的进程都能读取业务用户环境变量 `TDAI_USER_KEY`。密钥留在本机，使用可信 HTTPS 地址，本机调试可用回环 HTTP。
+3. 在解压目录按面板生成的命令运行 `install`、`setup`、`doctor`。确认协议为 1，重启宿主，在新会话中写入一条项目约定。用 `chat_find` 验证原文，等待服务端提炼后在另一会话用 `mem_find` 验证召回。
+
+默认启用召回和对话采集。Skill 素材采集需显式开启，可能包含文件内容。重新启用采集会跳过停用区间。若要补采历史，请先预演 `import`。升级前备份本地档案和状态库，再运行 `upgrade`。详见[命令、导入预演、权限与回滚](./agents/antigravity/README_CN.md)。
+
 ## 通过 Proxy 接入各类 Agent
 
 Proxy 目前支持 8 类 AI Agent 客户端。每个 agent 的**完整接入配置、适配细节、常见问题**

@@ -233,7 +233,7 @@ build_memory_hub() {
   [[ -f "$ctx/knowledge/openapi.yaml" ]] \
     || die "context 缺少 knowledge/openapi.yaml —— Swagger UI 运行时需要它"
 
-  scan "$ctx" panel knowledge Dockerfile start-combined.sh
+  scan "$ctx" panel knowledge adapters/antigravity Dockerfile start-combined.sh
 
   if [[ "$DRY_RUN" == "1" ]]; then
     ok "DRY_RUN=1 → context 就绪在 ${ctx}，跳过 build/push"

@@ -281,6 +281,46 @@
   opacity: 0.9;
 }
 
+.guide-antigravity .guide-prepare {
+  margin: 16px 0;
+}
+
+.guide-antigravity label {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  max-width: 100%;
+}
+
+.guide-antigravity input,
+.guide-antigravity select {
+  max-width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--tea-color-border-primary-default);
+  border-radius: 6px;
+  background: var(--tea-color-bg-primary-default);
+  color: var(--tea-color-text-primary);
+}
+
+.guide-antigravity input {
+  width: 36ch;
+}
+
+.guide-antigravity summary {
+  margin-top: 16px;
+  cursor: pointer;
+  color: var(--tea-color-text-brand-default);
+}
+
+@media (max-width: 620px) {
+  .guide-antigravity .guide-package-download,
+  .guide-antigravity .guide-command {
+    align-items: start;
+    flex-direction: column;
+  }
+}
+
 /* ===== 准备信息区 ===== */
 .guide-prepare {
   display: flex;

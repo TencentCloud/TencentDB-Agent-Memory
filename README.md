@@ -53,6 +53,10 @@ See [**Data Migration Tool (v2 → v3)**](./MemoryCore/scripts/migrate-v2-to-v3/
 
 ## All Agents Share the Same Memory Server
 
+**Native Google Antigravity integration** — Download `tdam 0.2.0` from the panel guide. Hooks recall and archive conversations. MCP tools read Chat Memory, Skills, Wiki and CodeGraph. Antigravity keeps its own model connection. Requires Core and Panel with protocol 1. See [installation, history import and compatibility](./agents/antigravity/README.md).
+
+**Model proxy integrations**
+
 One Proxy, unchanged protocol, zero-code integration — point the Agent's base URL to the Proxy and configure its User Key. Most clients don't require a plugin, hook, or MCP server.
 
 <table>

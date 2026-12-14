@@ -54,6 +54,10 @@ MongoDB 存储后端为**试验特性**（默认关闭），见
 
 ## 所有 Agent 共享同一个 Memory Server
 
+**Google Antigravity 原生接入**　从面板「使用指南」下载 `tdam 0.2.0`。插件通过 Hook 召回和归档会话，通过 MCP 查询 Chat Memory、Skill、Wiki 和 CodeGraph，保留宿主原有的模型连接。需要支持协议 1 的 Core 与 Panel。见[安装、历史导入和兼容性](./agents/antigravity/README_CN.md)。
+
+**模型代理接入**
+
 在客户端按接入指南配置 Proxy 地址和 User Key，即可使用同一套团队记忆服务。常见客户端通过原有模型协议接入，无需另装插件、Hook 或 MCP Server。
 
 <table>

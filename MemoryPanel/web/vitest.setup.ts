@@ -3,8 +3,17 @@
  * （toBeInTheDocument / toHaveAttribute 等），并在每个用例后清理 DOM。
  */
 import '@testing-library/jest-dom/vitest';
+import { transferableAbortController } from 'node:util';
 import { cleanup } from '@testing-library/react';
 import { afterEach, vi } from 'vitest';
+
+// React Router builds a Node Request during navigation. Node 24 rejects jsdom's
+// AbortSignal even when it has the same shape as the native one.
+const controller = transferableAbortController();
+if (!(controller.signal instanceof AbortSignal)) {
+  vi.stubGlobal('AbortController', controller.constructor);
+  vi.stubGlobal('AbortSignal', controller.signal.constructor);
+}
 
 afterEach(() => {
   cleanup();

@@ -13,6 +13,10 @@ Team Memory Control 的 Web 管理界面，对接同仓库的无状态 Control �
 
 ## 本地开发
 
+请在完整仓库中安装前端依赖，并确保能运行 Python 3.9+（Windows 默认 `python`，其他系统默认 `python3`，也可以用 `PYTHON` 指定解释器路径）。打包脚本仅依赖标准库。
+
+启动 `npm run dev` 或执行 `npm run build` 时，Vite 根据 `adapters/antigravity/plugin.json` 中的版本和当前源码生成 `public/downloads/tdam-<版本>.zip`。修改插件后重启开发服务器或重新构建。生成的 ZIP 由 Git 忽略，生产构建会将它复制到 `dist/downloads/`。
+
 先从仓库根目录启动 Control：
 
 ```bash
