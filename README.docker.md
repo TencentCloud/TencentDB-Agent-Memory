@@ -168,7 +168,7 @@ memory:                      # 记忆引擎调参
 | `TDAI_GATEWAY_CONFIG` | — | `/data/config/tdai-gateway.yaml` | 配置文件路径 |
 | `TDAI_LLM_API_KEY` | `llm.apiKey` | — | LLM API Key |
 | `TDAI_LLM_BASE_URL` | `llm.baseUrl` | `https://api.openai.com/v1` | LLM 地址 |
-| `TDAI_LLM_MODEL` | `llm.model` | `gpt-4o` | 模型名 |
+| `TDAI_LLM_MODEL` | `llm.model` | `gpt-6-luna` | 模型名 |
 | `REDIS_HOST` | `redis.host` | `127.0.0.1` | Redis 地址 |
 | `REDIS_PORT` | `redis.port` | `6379` | Redis 端口 |
 | `REDIS_PASSWORD` | `redis.password` | — | Redis 密码 |

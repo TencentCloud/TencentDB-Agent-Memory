@@ -983,7 +983,7 @@ class MemoryTencentdbProvider(MemoryProvider):
             {
                 "key": "llm_model",
                 "description": "LLM model name",
-                "default": "gpt-4o",
+                "default": "gpt-6-luna",
                 "env_var": "MEMORY_TENCENTDB_LLM_MODEL",
             },
         ]
