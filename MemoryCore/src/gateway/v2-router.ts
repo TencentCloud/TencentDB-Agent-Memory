@@ -225,7 +225,6 @@ async function recordAudit(
 
 export interface V2RouterDeps {
   isNativeSkillAvailable?: () => boolean;
-  nativeReceiptRetentionDays?: number;
   appendNativeSkill?: V2RouterDeps["flushNativeSkill"];
   flushNativeSkill?: (body: unknown, auth: V2AuthContext, requestId: string) => Promise<ApiResponseEnvelope>;
   /** Get the default IMemoryStore (standalone fallback). */
@@ -764,14 +763,15 @@ async function handleConversationAdd(body: unknown, auth: V2AuthContext, request
   // is required (keyword-only backends, e.g. Mongo). Otherwise fall back to the
   // per-record upsert loop (sqlite/tcvdb, incl. vector embedding).
   if (store.insertL0Batch && !embedding) {
-    await store.insertL0Batch(acceptedRecords);
+    if (await store.insertL0Batch(acceptedRecords) !== acceptedRecords.length)
+      return errorEnvelope(503, "L0_WRITE_UNCONFIRMED", requestId);
   } else {
     for (const record of acceptedRecords) {
       let emb: Float32Array | undefined;
       if (embedding) {
         try { emb = await embedding.embed(record.messageText); } catch (e) { console.warn(`[v2-router] L0 embedding failed:`, e); }
       }
-      await store.upsertL0(record, emb);
+      if (!await store.upsertL0(record, emb)) return errorEnvelope(503, "L0_WRITE_UNCONFIRMED", requestId);
     }
   }
 

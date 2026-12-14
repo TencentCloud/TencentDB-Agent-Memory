@@ -107,7 +107,6 @@ export class SqliteMetadataStore implements IMetadataStore {
   private db!: DatabaseSync;
   private readonly dbPath: string;
   private initialized = false;
-  private nextNativeSweepMs = 0;
 
   /** @param dbPath 文件路径或 ":memory:"。 */
   constructor(dbPath: string) {
@@ -116,13 +115,6 @@ export class SqliteMetadataStore implements IMetadataStore {
 
   insertNativeState(key: string, value: string): boolean {
     const now = Date.now();
-    // Bounded, indexed cleanup on writes. Never run DDL or cleanup on reads.
-    if (now >= this.nextNativeSweepMs) {
-      const sweep = this.db.prepare(`DELETE FROM meta_native_state WHERE key IN (
-        SELECT key FROM meta_native_state WHERE expire_at_ms <= ? ORDER BY expire_at_ms LIMIT 64
-      )`).run(now);
-      this.nextNativeSweepMs = sweep.changes === 64 ? now : now + 60_000;
-    }
     return this.db.prepare("INSERT INTO meta_native_state (key, value, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?) ON CONFLICT(key) DO NOTHING")
       .run(key, value, now, now).changes === 1;
   }
@@ -130,14 +122,6 @@ export class SqliteMetadataStore implements IMetadataStore {
   readNativeState(key: string): string | null {
     const row = this.db.prepare("SELECT value FROM meta_native_state WHERE key = ?").get(key);
     return row ? String(row.value) : null;
-  }
-
-  replaceNativeState(key: string, expected: string, value: string | null, expireAtMs?: number): boolean {
-    if (value === null) {
-      return this.db.prepare("DELETE FROM meta_native_state WHERE key = ? AND value = ?").run(key, expected).changes === 1;
-    }
-    return this.db.prepare("UPDATE meta_native_state SET value = ?, updated_at_ms = ?, expire_at_ms = ? WHERE key = ? AND value = ?")
-      .run(value, Date.now(), expireAtMs ?? null, key, expected).changes === 1;
   }
 
   init(): void {
@@ -149,10 +133,7 @@ export class SqliteMetadataStore implements IMetadataStore {
     this.db = new DbSync(this.dbPath);
     this.db.exec("PRAGMA busy_timeout = 5000");
     this.db.exec("PRAGMA foreign_keys = ON");
-    this.withImmediateTx(() => {
-      this.db.exec("CREATE TABLE IF NOT EXISTS meta_native_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, expire_at_ms INTEGER)");
-      this.db.exec("CREATE INDEX IF NOT EXISTS idx_native_expiry ON meta_native_state(expire_at_ms) WHERE expire_at_ms IS NOT NULL");
-    });
+    this.db.exec("CREATE TABLE IF NOT EXISTS meta_native_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL)");
     this.createSchema();
     this.initialized = true;
   }

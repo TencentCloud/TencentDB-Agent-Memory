@@ -74,9 +74,7 @@ async function call(url, path, key, body, internal = false) {
       envelope.code === 0 ? 200 : envelope.code >= 400 && envelope.code < 600 ? envelope.code : 502,
     );
   if (envelope.code !== 0) {
-    const error = Error(path + ' ' + envelope.code + ' ' + envelope.message);
-    error.retryAfterMs = envelope.data?.retry_after_ms;
-    throw error;
+    throw Error(path + ' ' + envelope.code + ' ' + envelope.message);
   }
   return envelope.data;
 }
@@ -497,8 +495,7 @@ export async function withNativeTestbed({ startKnowledge, verify, testLlm, recov
   }
 }
 
-// The client submits a transcript one event at a time. Interrupt several requests
-// in a single crash so both channels see the same restart and real 60s lease.
+// Interrupt each channel before append, after append, and after saving its receipt.
 async function checkRecovery({ coreChild, startCore, work, core, key, native, user, scope }) {
   const target = { ...scope, session_id: 'agy-' + randomUUID() };
   const append = (body) => native('capture/append', { ...target, ...body });
@@ -506,22 +503,24 @@ async function checkRecovery({ coreChild, startCore, work, core, key, native, us
   const event = (step, content) => ({ step, fragment: 0, role: 'user', content });
   await native('binding/resolve', target);
   const first = { channel: 'chat', event: event(0, 'confirmed prefix') };
-  const race = await Promise.allSettled(Array.from({ length: 4 }, () => append(first)));
-  const winners = race.filter((r) => r.status === 'fulfilled' && r.value.duplicate === false);
+  const race = await Promise.all(Array.from({ length: 4 }, () => append(first)));
+  const winners = race.filter(r => !r.duplicate);
   assert.equal(winners.length, 1);
-  const original = winners[0].value;
-  for (const r of race) {
-    if (r.status === 'rejected') assert.match(r.reason.message, /409 IN_PROGRESS/);
-    else assert.equal(r.value.record_id, original.record_id);
-  }
+  const original = winners[0];
+  for (const response of race) assert.equal(response.record_id, original.record_id);
+  // Concurrent misses may append multiple rows before the first receipt wins.
+  const prefix = await query();
+  assert.ok(prefix.length >= 1 && prefix.length <= race.length);
+  assert.ok(prefix.some(m => m.id === original.record_id));
+  assert.ok(prefix.every(m => m.content === 'confirmed prefix'));
   await assert.rejects(append({ ...first, channel: 'unknown' }), /400 INVALID_CAPTURE_CHANNEL/);
 
-  const positions = ['claimed', 'written', 'committed'];
+  const positions = ['before', 'written', 'committed'];
   const requests = ['chat', 'skill'].flatMap((channel) =>
     positions.map((point, i) => ({
       point, body: {
         channel,
-        event: channel === 'skill' && point === 'claimed'
+        event: channel === 'skill' && point === 'before'
           ? { ...event(0, 'tool input'), role: 'tool_pair', tool_name: 'lookup', result: 'tool output' }
           : event(i + 1, channel + ' ' + point),
       },
@@ -549,25 +548,15 @@ async function checkRecovery({ coreChild, startCore, work, core, key, native, us
   const readSkill = async (path) => JSON.parse(await readFile(path, 'utf8')).messages;
   const contents = (rows) => rows.map((m) => m.content).sort();
   const before = await query();
-  assert.deepEqual(contents(before), ['chat committed', 'chat written', 'confirmed prefix']);
+  assert.deepEqual(contents(before), ['chat committed', 'chat written', ...contents(prefix)]);
   const buffered = await readSkill(join(skillDir, 'data-current.jsonl'));
   assert.deepEqual(contents(buffered), ['skill committed', 'skill written']);
   const replay = await append(first);
   assert.equal(replay.duplicate, true);
   assert.equal(replay.record_id, original.record_id);
   for (const { point, body } of requests) {
-    if (point === 'committed') assert.equal((await append(body)).duplicate, true);
-    else await assert.rejects(append(body), /409 IN_PROGRESS/);
+    const saved = await append(body);
     await assert.rejects(append({ ...body, event: { ...body.event, content: 'changed' } }), /409 EVENT_CONFLICT/);
-  }
-  for (const { point, body } of requests) {
-    const saved = await append(body).catch(async (error) => {
-      assert.match(error.message, /409 IN_PROGRESS/);
-      const wait = error.retryAfterMs;
-      assert.ok(Number.isInteger(wait) && wait > 0 && wait <= 60_000);
-      await delay(wait + 10);
-      return append(body);
-    });
     assert.equal(saved.duplicate, point === 'committed');
     if (point === 'committed' && body.channel === 'chat')
       assert.equal(saved.record_id, before.find((m) => m.content === body.event.content).id);
@@ -576,7 +565,7 @@ async function checkRecovery({ coreChild, startCore, work, core, key, native, us
     assert.deepEqual(again.result, saved.result);
   }
   const after = await query();
-  assert.deepEqual(contents(after), ['chat claimed', 'chat committed', 'chat written', 'chat written', 'confirmed prefix']);
+  assert.deepEqual(contents(after), ['chat before', 'chat committed', 'chat written', 'chat written', ...contents(prefix)]);
   assert.equal(new Set(after.map((m) => m.id)).size, after.length);
   const archive = await native('skill/flush', target);
   assert.equal(archive.status, 'archived');
@@ -587,8 +576,8 @@ async function checkRecovery({ coreChild, startCore, work, core, key, native, us
   assert.equal(pair[0].tool_call_id, pair[1].tool_call_id);
   assert.equal((await native('skill/flush', target)).status, 'empty');
   console.log('PASS Core SIGKILL + restart, 4 concurrent appends, replay of confirmed prefix');
-  console.log('PASS chat L0 rows before/after retry: claimed 0/1, written 1/2, committed 1/1 (original ID)');
-  console.log('PASS Skill messages before/after retry: claimed pair 0/2, written 1/2, committed 1/1');
+  console.log('PASS chat L0 rows before/after retry: before 0/1, written 1/2, committed 1/1 (original ID)');
+  console.log('PASS Skill messages before/after retry: before pair 0/2, written 1/2, committed 1/1');
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url))

@@ -23,7 +23,7 @@ describe("native agent permissions and capture", () => {
     getVisibleFixedAsset: vi.fn(),
     listAgentFixedAssetsWithDetail: vi.fn(async () => ({ items: [], total: 0 })),
   };
-  const write = vi.fn();
+  const write = vi.fn(async () => true);
   const read = vi.fn(async () => []);
   const skill = vi.fn(async () => ({ code: 0, data: { count: 1 } }));
   const quota = vi.fn(async () => ({ allowed: true }));
@@ -144,6 +144,45 @@ describe("native agent permissions and capture", () => {
     expect(write).toHaveBeenCalledTimes(3);
     expect((await request(append, { events: [event(3), {}] })).code).toBe(400);
     expect(write).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(["single", "batch"])("never acknowledges a failed %s L0 write or counts it", async mode => {
+    const store = deps.getStore()!;
+    const batch = vi.fn(async () => 1).mockResolvedValueOnce(0);
+    if (mode === "batch") store.insertL0Batch = batch;
+    else write.mockResolvedValueOnce(false);
+    const get = vi.spyOn(deps, "getStore").mockReturnValue(store);
+    try {
+      const input = { event: event(8) };
+      expect(await request(append, input)).toMatchObject({ code: 503, data: { retryable: true } });
+      expect(deps.notifyPipeline).not.toHaveBeenCalled();
+      expect(deps.quotaManager!.reportMemoryAdded).not.toHaveBeenCalled();
+      expect(await request(append, input)).toMatchObject({ code: 0, data: { duplicate: false } });
+      expect(await request(append, input)).toMatchObject({ code: 0, data: { duplicate: true } });
+      expect(mode === "batch" ? batch : write).toHaveBeenCalledTimes(2);
+      expect(deps.notifyPipeline).toHaveBeenCalledTimes(1);
+      expect(deps.quotaManager!.reportMemoryAdded).toHaveBeenCalledTimes(1);
+    } finally { get.mockRestore(); }
+  });
+
+  it("reports a receipt failure, then retries immediately without losing the successful batch prefix", async () => {
+    const insert = store.insertNativeState.bind(store);
+    const spy = vi.spyOn(store, "insertNativeState").mockImplementation((key, value) => {
+      if (JSON.parse(value).result?.count === 2) throw new Error("receipt write failed");
+      return insert(key, value);
+    });
+    skill.mockResolvedValueOnce({ code: 0, data: { count: 1 } }).mockResolvedValueOnce({ code: 0, data: { count: 2 } });
+    const input = { channel: "skill", events: [event(1), event(2), event(3)] };
+    const first = await request(append, input);
+    expect(first.data.results).toMatchObject([
+      { code: 0, data: { duplicate: false } }, { code: 503, data: { retryable: true } },
+    ]);
+    spy.mockRestore();
+    const retry = await request(append, input);
+    expect(retry.data.results).toMatchObject([
+      { data: { duplicate: true } }, { data: { duplicate: false } }, { data: { duplicate: false } },
+    ]);
+    expect(skill).toHaveBeenCalledTimes(4);
   });
 
   it("refuses uncoordinated Skill writes, without blocking chat", async () => {

@@ -73,11 +73,10 @@ export class DuplicateUserKeyError extends Error {
   }
 }
 
-/** Atomic claims for durable session bindings and capture receipts. */
+/** Insert-only store for session bindings and successful capture receipts. */
 export interface NativeSessionStore {
   insertNativeState(key: string, value: string): MaybePromise<boolean>;
   readNativeState(key: string): MaybePromise<string | null>;
-  replaceNativeState(key: string, expected: string, value: string | null, expireAtMs?: number): MaybePromise<boolean>;
 }
 
 export interface IMetadataStore {

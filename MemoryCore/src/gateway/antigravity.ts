@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { MetadataError, type MetadataService } from "../metadata/service/metadata-service.js";
 import { errorEnvelope, successEnvelope } from "./v2-router.js";
@@ -16,10 +16,7 @@ const event = z.object({
 });
 export type CaptureMessage = z.infer<typeof event>;
 type Operation = "probe" | "bind" | "append" | "check";
-export const CAPTURE_LEASE_MS = 60_000;
 
-// Throw only for explicit rejections before a write. An unknown outcome must
-// keep its lease so a retry cannot overtake a write still in flight.
 export class NativeRejected extends Error {
   constructor(readonly code: number, message: string) { super(message); }
 }
@@ -28,9 +25,9 @@ function digest(fields: unknown[]): string {
   return createHash("sha256").update(JSON.stringify(fields)).digest("hex");
 }
 
-export async function nativeCapture(operation: Operation, body: unknown, retentionDays: number | undefined,
+export async function nativeCapture(operation: Operation, body: unknown,
   instanceId: string, requestId: string, metadata: MetadataService,
-  append: (message: CaptureMessage) => Promise<string | Record<string, unknown>>, now = Date.now) {
+  append: (message: CaptureMessage) => Promise<string | Record<string, unknown>>) {
   const parsed = (operation === "probe" ? probe : binding).safeParse(body);
   if (!parsed.success) return errorEnvelope(400, "INVALID_BINDING", requestId);
   const { user_id, team_id, agent_id, session_id, task_id } = parsed.data;
@@ -74,44 +71,51 @@ export async function nativeCapture(operation: Operation, body: unknown, retenti
     const eventId = [session_id, msg.step, msg.fragment].join(":");
     const receipt = digest([channel, key, msg.step, msg.fragment]);
     const fingerprint = digest(msg.role === "tool_pair" ? [msg.role, msg.tool_name, msg.content, msg.result] : [msg.role, msg.content]);
-    const claim = JSON.stringify({ fingerprint, status: "in_progress", owner: randomUUID(), expires_at: now() + CAPTURE_LEASE_MS });
-    const busy = (expires: number) => errorEnvelope(409, "IN_PROGRESS", requestId, {
-      retryable: true, retry_after_ms: Math.max(1, expires - now()),
-    });
-    if (!await state.insertNativeState(receipt, claim)) {
-      const raw = await state.readNativeState(receipt);
-      if (raw === null) return errorEnvelope(503, "RECEIPT_UNAVAILABLE", requestId);
-      const invalid = () => errorEnvelope(503, "INVALID_RECEIPT_STATE", requestId);
-      let previous;
-      try { previous = JSON.parse(raw); } catch { return invalid(); }
-      if (typeof previous?.fingerprint !== "string") return invalid();
-      if (fingerprint !== previous.fingerprint) return errorEnvelope(409, "EVENT_CONFLICT", requestId);
-      if (previous.status === "committed") {
-        const { record_id, result } = previous;
-        if (channel === "chat" ? !record_id || typeof record_id !== "string" || result !== record_id :
-            !result || typeof result !== "object" || Array.isArray(result)) return invalid();
-        return successEnvelope({ receipt, event_id: eventId, channel, result, record_id, duplicate: true, replay: true }, requestId);
-      }
-      if (previous.status !== "in_progress" || !Number.isFinite(previous.expires_at)) return invalid();
-      if (previous.expires_at > now()) return busy(previous.expires_at);
-      if (!await state.replaceNativeState(receipt, raw, claim)) return busy(now() + 100);
+    const invalid = () => errorEnvelope(503, "INVALID_RECEIPT_STATE", requestId);
+    const conflict = () => errorEnvelope(409, "EVENT_CONFLICT", requestId);
+    const valid = (value: unknown) => channel === "chat" ? typeof value === "string" && value.length > 0 :
+      value !== null && typeof value === "object" && !Array.isArray(value);
+    function reply(result: string | Record<string, unknown>, duplicate: boolean) {
+      const record_id = typeof result === "string" ? result : undefined;
+      return successEnvelope({ receipt, event_id: eventId, channel, result, record_id, duplicate, replay: duplicate }, requestId);
     }
-    let result: string | Record<string, unknown>;
+
+    async function read(storageKey: string) {
+      const raw = await state.readNativeState(storageKey);
+      if (raw === null) return undefined;
+      try { return JSON.parse(raw); } catch { return null; }
+    }
+
     try {
-      result = await append(msg);
-    } catch (error) {
-      if (error instanceof NativeRejected && await state.replaceNativeState(receipt, claim, null)) {
-        return errorEnvelope(error.code, error.message, requestId, { retryable: error.code === 503 });
+      let storageKey = receipt;
+      let saved = await read(storageKey);
+      // A pre-upgrade claim cannot prove delivery. Leave it intact and
+      // remember the first successful retry without waiting for its deadline.
+      if (saved?.status === "in_progress") {
+        if (typeof saved.fingerprint !== "string") return invalid();
+        if (saved.fingerprint !== fingerprint) return conflict();
+        storageKey = "retry:" + receipt;
+        saved = await read(storageKey);
       }
+      if (saved === undefined) {
+        const result = await append(msg);
+        if (!valid(result)) return invalid();
+        if (await state.insertNativeState(storageKey, JSON.stringify({ fingerprint, result })))
+          return reply(result, false);
+        // Concurrent callers can both append. Only the first receipt wins.
+        saved = await read(storageKey);
+        if (saved === undefined) return errorEnvelope(503, "RECEIPT_UNAVAILABLE", requestId, { retryable: true });
+      }
+      if (typeof saved?.fingerprint !== "string" || !valid(saved.result)) return invalid();
+      if (saved.status !== undefined && (saved.status !== "committed" ||
+          (channel === "chat" && saved.record_id !== saved.result))) return invalid();
+      if (saved.fingerprint !== fingerprint) return conflict();
+      return reply(saved.result, true);
+    } catch (error) {
+      if (error instanceof NativeRejected)
+        return errorEnvelope(error.code, error.message, requestId, { retryable: error.code === 503 });
       return errorEnvelope(503, "CAPTURE_UNCONFIRMED", requestId, { retryable: true });
     }
-    const record_id = typeof result === "string" ? result : undefined;
-    const committed = JSON.stringify({ fingerprint, status: "committed", record_id, result });
-    const expiry = retentionDays ? now() + retentionDays * 86_400_000 : undefined;
-    if (!await state.replaceNativeState(receipt, claim, committed, expiry)) {
-      return errorEnvelope(409, "LEASE_LOST", requestId, { retryable: true });
-    }
-    return successEnvelope({ receipt, event_id: eventId, channel, result, record_id, duplicate: false, replay: false }, requestId);
   }
   if (!batch) return capture(messages[0]);
   // Preserve transcript order. Only the acknowledged prefix may be checkpointed.

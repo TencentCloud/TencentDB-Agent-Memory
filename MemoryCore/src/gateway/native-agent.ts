@@ -72,7 +72,7 @@ function nativeHandler(operation: "probe" | "bind" | "append" | "context" | "ass
     const access = stateless ? "probe" :
       operation === "context" || operation === "assets" || operation === "flush" ? "check" : operation;
     const outcome = await nativeCapture(access,
-      body, deps.nativeReceiptRetentionDays, auth.serviceId, requestId, metadata, async (event) => {
+      body, auth.serviceId, requestId, metadata, async (event) => {
       const { user_id, team_id, agent_id, task_id, session_id } = input;
       const target = { user_id, team_id, agent_id, task_id, session_id };
       if (input.channel === "skill") {
