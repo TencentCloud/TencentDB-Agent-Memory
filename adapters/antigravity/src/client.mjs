@@ -32,7 +32,10 @@ export function installedWorkspace() {
 }
 
 export async function hookWorkspace(paths) {
-  const workspace = installedWorkspace();
+  // Resolve both sides before containment checks. Node can load the plugin
+  // through a Windows short path while the host reports its long name.
+  const installed = installedWorkspace();
+  const workspace = installed && await realpath(installed);
   if (!workspace && (!Array.isArray(paths) || paths.length < 2)) return;
   if (!Array.isArray(paths) || !paths.length) throw Error('WORKSPACE_MISMATCH');
   let first;
