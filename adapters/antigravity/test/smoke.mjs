@@ -2,12 +2,34 @@
 // Starts real, isolated Panel and MemoryCore services. --live runs the installed agy CLI.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
 import { once } from 'node:events';
 import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { transcriptMessages } from '../src/transcript.mjs';
+
+const run = promisify(execFile);
+async function runPlugin(script, input, options) {
+  const result = run(process.execPath, [script], { windowsHide: true, ...options });
+  result.child.stdin.end(input);
+  const { stdout, stderr } = await result;
+  assert.doesNotMatch(stderr, /\[tdam\]/);
+  return stdout;
+}
+
+async function readEvents(path) {
+  return (await readFile(path, 'utf8')).trim().split(/\r?\n/).map(JSON.parse);
+}
+
+async function stageTranscript(home, host, id, source) {
+  const dir = join(home, '.gemini', host, 'brain', id, '.system_generated', 'logs');
+  await mkdir(dir, { recursive: true });
+  const path = join(dir, 'transcript_full.jsonl');
+  await copyFile(source, path);
+  return path;
+}
 
 // The standalone plugin has no Core dependency. Only this opt-in system test starts real services.
 const backend = new URL('../../../MemoryCore/scripts/test-antigravity-http.mjs', import.meta.url);
@@ -45,24 +67,8 @@ await withNativeTestbed({
         return knowledge;
       }
     : undefined,
-  verify: async ({
-    work,
-    repo,
-    core,
-    panel,
-    knowledge,
-    service,
-    gatewayKey,
-    team,
-    agent,
-    user,
-    key,
-    meta,
-    native,
-    call,
-    firstSession,
-    enqueued,
-  }) => {
+  verify: async (services) => {
+    const { work, repo, core, panel, knowledge, service, team, agent, user, key, meta, native, call, enqueued } = services;
     const plugin = process.env.TDAI_TEST_CANDIDATE_DIR || join(repo, 'adapters/antigravity');
     const hook = resolve(plugin, 'src/hook.mjs');
     let session = randomUUID();
@@ -84,7 +90,10 @@ await withNativeTestbed({
     };
     const replay = process.argv.indexOf('--replay');
     const desktop = process.argv.indexOf('--desktop-transcript');
-    const fixture = process.argv.includes('--fixture');
+    // A database selection alone must exercise the plugin, not just start the HTTP testbed.
+    const fixture = process.argv.includes('--fixture') ||
+      (replay < 0 && desktop < 0 && !knowledge && !modelRecall &&
+        !process.argv.includes('--live') && !process.argv.includes('--live-stop'));
     if (replay !== -1 || desktop !== -1 || fixture) {
       let payloads;
       let resumedFixtureId;
@@ -92,47 +101,27 @@ await withNativeTestbed({
         const sample = join(repo, 'adapters/antigravity/test/fixtures/desktop-multitool');
         const home = join(work, 'test-home');
         Object.assign(hookEnv, { HOME: home, USERPROFILE: home });
-        const raw = await readFile(join(sample, 'hooks.jsonl'), 'utf8');
-        payloads = raw
-          .trim()
-          .split(/\r?\n/)
-          .map((line) => JSON.parse(line));
+        payloads = await readEvents(join(sample, 'hooks.jsonl'));
         const conversations = [...new Set(payloads.map((e) => e.conversationId))];
         assert.equal(conversations.length, 2);
         for (const [i, id] of conversations.entries()) {
           const host = i === 0 ? 'antigravity' : 'antigravity-ide';
-          const logs = join(home, '.gemini', host, 'brain', id, '.system_generated', 'logs');
-          await mkdir(logs, { recursive: true });
-          const transcriptPath = join(logs, 'transcript_full.jsonl');
-          await copyFile(join(sample, 'transcript-' + (i + 1) + '.jsonl'), transcriptPath);
+          const transcriptPath = await stageTranscript(home, host, id, join(sample, 'transcript-' + (i + 1) + '.jsonl'));
           for (const event of payloads.filter((e) => e.conversationId === id))
             event.transcriptPath = transcriptPath;
         }
         // Replay the verified App Stop snapshot in a separate, synthetic session.
         resumedFixtureId = randomUUID();
-        const logs = join(
-          home,
-          '.gemini',
-          'antigravity',
-          'brain',
-          resumedFixtureId,
-          '.system_generated',
-          'logs',
+        const transcriptPath = await stageTranscript(
+          home, 'antigravity', resumedFixtureId, join(sample, '..', 'desktop-stop', 'transcript.jsonl'),
         );
-        await mkdir(logs, { recursive: true });
-        const transcriptPath = join(logs, 'transcript_full.jsonl');
-        await copyFile(join(sample, '..', 'desktop-stop', 'transcript.jsonl'), transcriptPath);
         payloads.push({ hookEventName: 'Stop', conversationId: resumedFixtureId, transcriptPath });
       } else if (desktop !== -1) {
         const transcriptPath = resolve(process.argv[desktop + 1]);
         const conversationId = basename(dirname(dirname(dirname(transcriptPath))));
         payloads = [{ hookEventName: 'Stop', conversationId, transcriptPath }];
       } else {
-        const raw = await readFile(process.argv[replay + 1], 'utf8');
-        payloads = raw
-          .trim()
-          .split(/\r?\n/)
-          .map((line) => JSON.parse(line));
+        payloads = await readEvents(process.argv[replay + 1]);
       }
       const groups = Map.groupBy(payloads, (e) => e.conversationId);
       assert.ok(groups.size, 'empty event sample');
@@ -143,27 +132,10 @@ await withNativeTestbed({
         const expected = await Array.fromAsync(transcriptMessages(stop.transcriptPath));
         assert.ok(expected.length);
         for (const payload of [...group, stop]) {
-          const child = spawn(process.execPath, [hook], {
-            env: hookEnv,
-            stdio: ['pipe', 'pipe', 'pipe'],
-            windowsHide: true,
-          });
-          let stderr = '';
-          let stdout = '';
-          child.stderr.on('data', (s) => {
-            stderr += s;
-          });
-          child.stdout.on('data', (s) => {
-            stdout += s;
-          });
-          child.stdin.end(JSON.stringify(payload));
-          const [code] = await once(child, 'close');
-          assert.equal(code, 0);
-          const hookOutput = JSON.parse(stdout);
+          const hookOutput = JSON.parse(await runPlugin(hook, JSON.stringify(payload), { env: hookEnv }));
           if (payload.hookEventName === 'Stop') assert.deepEqual(hookOutput, {});
           else if (hookOutput.injectSteps)
             assert.ok(hookOutput.injectSteps[0].systemMessage.systemMessage.length <= 4000);
-          assert.doesNotMatch(stderr, /\[tdam\]/);
         }
         const saved = await query();
         const signature = (m) => JSON.stringify([m.role, m.content]);
@@ -277,10 +249,7 @@ await withNativeTestbed({
           .sort(),
         [...prompts].sort(),
       );
-      const payloads = (await readFile(join(probeDir, 'events.ndjson'), 'utf8'))
-        .trim()
-        .split(/\r?\n/)
-        .map(JSON.parse);
+      const payloads = await readEvents(join(probeDir, 'events.ndjson'));
       const stops = payloads.filter((e) => e.hookEventName === 'Stop');
       assert.equal(stops.length, prompts.length);
       const stop = stops.at(-1);
@@ -327,20 +296,7 @@ await withNativeTestbed({
     if (knowledge) {
       const { dayTwo } = await import('./day-two.mjs');
       await dayTwo({
-        work,
-        repo,
-        core,
-        knowledge,
-        service,
-        gatewayKey,
-        team: team.team_id,
-        agent: agent.agent_id,
-        user: user.user_id,
-        key,
-        meta,
-        native,
-        hookEnv,
-        firstSession,
+        ...services, runPlugin, hookEnv, team: team.team_id, agent: agent.agent_id, user: user.user_id,
         coreCall: (path, body) => call(core, path, key, body, true),
       });
     }

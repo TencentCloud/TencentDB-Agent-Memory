@@ -2,8 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { execFile, spawnSync } from 'node:child_process';
-import { once } from 'node:events';
-import { createServer } from 'node:http';
+import { listen } from './panel-fixture.mjs';
 import { promisify } from 'node:util';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -12,6 +11,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ADAPTERS, resolveSource } from '../../../agents/asset-import.ts';
 import { DEFAULT_SUPPORTED_AGENTS, isSupportedAgent } from '../../../MemoryProxy/src/supported-agents.ts';
 import { DEFAULT_SUPPORTED_AGENTS_FALLBACK } from '../../../MemoryCore/src/metadata/default-supported-agents.ts';
+
+const entry = fileURLToPath(new URL('../../../agents/asset-import.ts', import.meta.url));
 
 function sandbox(t) {
   const home = mkdtempSync(join(tmpdir(), 'tdam-import-'));
@@ -87,7 +88,6 @@ test('CLI overrides and env files stay local to the native import, including on 
       if (before !== snapshot()) process.stderr.write('ENV_CHANGED');
     });
   `);
-  const entry = fileURLToPath(new URL('../../../agents/asset-import.ts', import.meta.url));
   for (const fail of [false, true]) {
     const r = spawnSync(process.execPath, ['--import', pathToFileURL(probe).href, entry, '--source', 'antigravity',
       '--env-file', config, '--team-id', 'team', '--agent-id', 'agent', '--user-key', 'override-key',
@@ -108,9 +108,7 @@ test('native session writes and replays use the same scoped target and state as 
   cpSync(new URL('./fixtures/desktop-multitool/transcript-1.jsonl', import.meta.url),
     join(logs, 'transcript_full.jsonl'));
   const calls = [];
-  const panel = createServer(async (req, res) => {
-    let raw = '';
-    for await (const chunk of req) raw += chunk;
+  const panel = await listen(t, (req, res, raw) => {
     const body = JSON.parse(raw);
     calls.push([body.team_id, body.agent_id, body.task_id, req.headers['x-tdai-user-key']]);
     const data = req.url.endsWith('/binding/resolve')
@@ -118,19 +116,15 @@ test('native session writes and replays use the same scoped target and state as 
       : { event_id: body.event_id, channel: body.channel, duplicate: false, record_id: body.event_id };
     res.end(JSON.stringify({ code: 0, data }));
   });
-  panel.listen(0, '127.0.0.1');
-  await once(panel, 'listening');
-  t.after(() => panel.close());
   const env = {
     ...process.env, HOME: home, USERPROFILE: home, TDAI_TEAM_ID: 'prior-team', TDAI_AGENT_ID: 'prior-agent',
-    TDAI_PANEL_URL: 'http://127.0.0.1:' + panel.address().port, TDAI_USER_KEY: 'prior-key',
+    TDAI_PANEL_URL: panel, TDAI_USER_KEY: 'prior-key',
     TDAI_SERVICE_ID: 'instance', TDAI_TASK_ID: 'task',
   };
   delete env.TDAI_AGY_STATE_DIR;
   const config = join(home, 'import.env');
   const state = join(home, 'import state');
   writeFileSync(config, 'TDAI_AGY_STATE_DIR=' + state);
-  const entry = fileURLToPath(new URL('../../../agents/asset-import.ts', import.meta.url));
   const run = async (...args) => {
     const { stdout } = await promisify(execFile)(process.execPath, [entry, '--source', 'antigravity',
       '--env-file', config, '--team-id', 'team', '--agent-id', 'agent', '--user-key', 'test-override',
@@ -157,7 +151,6 @@ test('preview distinguishes .agents from native history, detects IDE-only histor
   const env = { ...process.env, HOME: home, USERPROFILE: home, TDAI_AGY_STATE_DIR: state };
   for (const key of Object.keys(env)) if (key.startsWith('TDAI_') && key !== 'TDAI_AGY_STATE_DIR') delete env[key];
   delete env.PANEL_URL;
-  const entry = fileURLToPath(new URL('../../../agents/asset-import.ts', import.meta.url));
   function run(...args) {
     return spawnSync(process.execPath, [entry, '--dry-run', ...args], { cwd: home, env, encoding: 'utf8' });
   }
@@ -212,10 +205,8 @@ test('explicit standalone Skills verify ownership and use skill/create without u
   writeFileSync(join(root, 'test-skill', 'SKILL.md'), '# Test skill');
   writeFileSync(join(root, 'test-skill', 'references', 'guide.md'), 'test reference');
   const calls = [];
-  const server = createServer(async (req, res) => {
-    let text = '';
-    for await (const bytes of req) text += bytes;
-    const data = JSON.parse(text);
+  const panel = await listen(t, (req, res, raw) => {
+    const data = JSON.parse(raw);
     calls.push({ url: req.url, data });
     if (req.url === '/api/v1/meta/auth/verify')
       return res.end(JSON.stringify({ code: 0, data: { user: { user_id: 'alice' } } }));
@@ -225,15 +216,11 @@ test('explicit standalone Skills verify ownership and use skill/create without u
       return res.end(JSON.stringify({ code: calls.length === 3 ? 0 : 42201 }));
     res.writeHead(400).end(JSON.stringify({ code: 400 }));
   });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  t.after(() => server.close());
   const env = {
     ...process.env, HOME: home, USERPROFILE: home, TDAI_AGY_STATE_DIR: join(home, 'state'),
     TDAI_USER_KEY: 'test-key', TDAI_SERVICE_ID: 'service', TDAI_TEAM_ID: 'team', TDAI_AGENT_ID: 'agent',
-    TDAI_PANEL_URL: 'http://127.0.0.1:' + server.address().port,
+    TDAI_PANEL_URL: panel,
   };
-  const entry = fileURLToPath(new URL('../../../agents/asset-import.ts', import.meta.url));
   for (const expected of ['created', 'skipped']) {
     const { stdout } = await promisify(execFile)(process.execPath,
       [entry, '--source', 'antigravity', '--skills-dir', root, '--yes'], { env, cwd: home, windowsHide: true });
@@ -258,9 +245,7 @@ test('project discovery selects its own profile; only explicit Skill import uplo
   cpSync(new URL('./fixtures/desktop-multitool/transcript-1.jsonl', import.meta.url),
     join(dir, 'transcript_full.jsonl'));
   const calls = [];
-  const server = createServer(async (req, res) => {
-    let raw = '';
-    for await (const chunk of req) raw += chunk;
+  const panel = await listen(t, (req, res, raw) => {
     const input = JSON.parse(raw);
     calls.push(input);
     const data = req.url.endsWith('/binding/resolve')
@@ -268,17 +253,13 @@ test('project discovery selects its own profile; only explicit Skill import uplo
       : { channel: input.channel, event_id: input.event_id, record_id: 'chat', result: { ok: true }, duplicate: false };
     res.end(JSON.stringify({ code: 0, data }));
   });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  t.after(() => server.close());
   const env = { ...process.env, HOME: home, USERPROFILE: home };
   for (const key of Object.keys(env)) if (key.startsWith('TDAI_') || key === 'PANEL_URL') delete env[key];
   env.TDAI_USER_KEY = 'local';
-  const entry = fileURLToPath(new URL('../../../agents/asset-import.ts', import.meta.url));
   const manage = fileURLToPath(new URL('../src/manage.mjs', import.meta.url));
   const run = async (...args) => JSON.parse((await promisify(execFile)(process.execPath, args,
     { env, cwd: project, windowsHide: true })).stdout);
-  const setup = (agent, ...args) => run(manage, 'setup', '--panel', 'http://127.0.0.1:' + server.address().port,
+  const setup = (agent, ...args) => run(manage, 'setup', '--panel', panel,
     '--service', 'instance', '--team', 'team', '--agent', agent, ...args);
   await setup('global');
   const submit = (...args) => run(entry, '--sessions', id, ...args);

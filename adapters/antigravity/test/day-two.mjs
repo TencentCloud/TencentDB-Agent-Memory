@@ -21,6 +21,7 @@ export async function dayTwo({
   hookEnv,
   firstSession,
   coreCall,
+  runPlugin,
 }) {
   const src = process.env.TDAI_TEST_CANDIDATE_DIR || join(repo, 'adapters/antigravity');
   const home = join(work, 'home');
@@ -68,29 +69,9 @@ export async function dayTwo({
     hookEventName: 'Stop',
     transcriptPath: log,
   };
-  const pipe = async (script, input, extraEnv = {}) => {
-    const { spawn } = await import('node:child_process');
-    const child = spawn(process.execPath, [join(data, 'src', script)], {
-      cwd: workspace,
-      env: { ...env, ...extraEnv },
-      windowsHide: true,
-    });
-    let out = '',
-      err = '';
-    child.stdout.on('data', (s) => (out += s));
-    child.stderr.on('data', (s) => (err += s));
-    const closed = new Promise((ok, fail) => {
-      child.on('error', fail);
-      child.on('close', (code) => (code ? fail(Error(err)) : ok()));
-    });
-    child.stdin.end(input);
-    await closed;
-    assert.doesNotMatch(err, /\[tdam\]/);
-    return out
-      .trim()
-      .split(/\r?\n/)
-      .filter(Boolean)
-      .map((line) => JSON.parse(line));
+  const pipe = async (script, input) => {
+    const out = await runPlugin(join(data, 'src', script), input, { cwd: workspace, env });
+    return out.trim().split(/\r?\n/).filter(Boolean).map(JSON.parse);
   };
   const importArgs = ['--source', 'antigravity', '--sessions', session, '--workspace', workspace];
   const importer = (...args) =>
@@ -294,8 +275,6 @@ export async function dayTwo({
   console.log('PASS simultaneous Stop, Stop and import. L0 rows:', raced.messages.length);
 
   await cli('uninstall', '--workspace', workspace);
-  if (process.env.TDAI_TEST_EVIDENCE)
-    await writeFile(process.env.TDAI_TEST_EVIDENCE, JSON.stringify(evidence, null, 2));
   if (process.env.TDAI_TEST_HOST_DISCOVERY === 'true') {
     // The CLI writes the tool schemas it discovers before any model response.
     const dir = join(home, '.gemini', 'antigravity-cli', 'mcp', 'tdam_mem');
@@ -329,9 +308,9 @@ export async function dayTwo({
     evidence.hostTools = schemas.map((t) => t.name).sort();
     assert.deepEqual(evidence.hostTools, [...names].sort());
     await cli('uninstall');
-    if (process.env.TDAI_TEST_EVIDENCE)
-      await writeFile(process.env.TDAI_TEST_EVIDENCE, JSON.stringify(evidence, null, 2));
     console.log('PASS actual agy CLI tool catalog:', evidence.hostTools.join(', '));
   }
+  if (process.env.TDAI_TEST_EVIDENCE)
+    await writeFile(process.env.TDAI_TEST_EVIDENCE, JSON.stringify(evidence, null, 2));
   console.log('PASS candidate tools:', names.join(', '));
 }

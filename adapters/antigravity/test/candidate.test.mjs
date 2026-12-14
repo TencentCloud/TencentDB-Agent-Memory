@@ -1,13 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { mkdtemp, mkdir, cp, readFile, rm, access } from 'node:fs/promises';
+import { copyFile, readFile, access } from 'node:fs/promises';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
-import { createServer } from 'node:http';
-import { once } from 'node:events';
+import { fixture, listen } from './panel-fixture.mjs';
 import { post } from '../src/client.mjs';
 
 const src = fileURLToPath(new URL('../src/', import.meta.url));
@@ -64,46 +62,20 @@ test('stdio discovery works before configuration and tool failures stay in the p
   for (const tool of list.result.tools) assert.ok(('mcp__tdam_mem__' + tool.name).length <= 64);
   assert.equal(failed.result.isError, true);
 });
-test('history preview reads the verified log without credentials, network or a cursor', async () => {
-  const home = await mkdtemp(join(tmpdir(), 'tdam-preview-'));
-  try {
-    const id = randomUUID();
-    const dir = join(home, '.gemini', 'antigravity', 'brain', id, '.system_generated', 'logs');
-    await mkdir(dir, { recursive: true });
-    await cp(
-      new URL('./fixtures/desktop-stop/transcript.jsonl', import.meta.url),
-      join(dir, 'transcript_full.jsonl'),
-    );
-    const state = join(home, 'state');
-    const res = spawnSync(
-      process.execPath,
-      [join(src, 'manage.mjs'), 'import', '--session', id, '--dry-run', '--extract', 'both'],
-      {
-        encoding: 'utf8',
-        env: {
-          ...process.env,
-          HOME: home,
-          USERPROFILE: home,
-          TDAI_USER_KEY: '',
-          TDAI_AGY_STATE_DIR: state,
-        },
-      },
-    );
-    assert.equal(res.status, 0, res.stderr);
-    assert.deepEqual(JSON.parse(res.stdout).sessions, [
-      { id, chat: 4, skill: 4, confirmed: 0, skipped: 0 },
-    ]);
-    await assert.rejects(access(state), { code: 'ENOENT' });
-  } finally {
-    await rm(home, { recursive: true, force: true });
-  }
+test('history preview reads the verified log without credentials, network or a cursor', async (t) => {
+  const { id, log, state, requests, call } = await fixture(t);
+  await copyFile(new URL('./fixtures/desktop-stop/transcript.jsonl', import.meta.url), log);
+  const result = await call(['import', '--session', id, '--dry-run', '--extract', 'both'], {
+    TDAI_USER_KEY: '', TDAI_PANEL_URL: '', TDAI_SERVICE_ID: '', TDAI_TEAM_ID: '', TDAI_AGENT_ID: '',
+  });
+  assert.deepEqual(result.sessions, [{ id, chat: 4, skill: 4, confirmed: 0, skipped: 0 }]);
+  assert.equal(requests.length, 0);
+  await assert.rejects(access(state), { code: 'ENOENT' });
 });
 
-test('sync retries a lost response and a leased event with the original payload', async () => {
+test('sync retries a lost response and a leased event with the original payload', async (t) => {
   const attempts = [];
-  const server = createServer(async (request, response) => {
-    let body = '';
-    for await (const data of request) body += data;
+  const panel = await listen(t, (request, response, body) => {
     attempts.push(body);
     if (attempts.length === 1) return request.socket.destroy();
     if (attempts.length === 2) {
@@ -118,75 +90,29 @@ test('sync retries a lost response and a leased event with the original payload'
     }
     response.end(JSON.stringify({ code: 0, data: { duplicate: true, record_id: 'first-write' } }));
   });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  try {
-    const result = await post(
-      { panel: 'http://127.0.0.1:' + server.address().port, key: 'test', service: 'test' },
-      { session_id: 'test' },
-      'capture/append',
-      { event_id: 'test:1:0' },
-      true,
-    );
-    assert.deepEqual(result, { duplicate: true, record_id: 'first-write' });
-    assert.equal(attempts.length, 3);
-    assert.equal(new Set(attempts).size, 1);
-  } finally {
-    await new Promise((resolve) => server.close(resolve));
-  }
+  const result = await post(
+    { panel, key: 'test', service: 'test' }, { session_id: 'test' },
+    'capture/append', { event_id: 'test:1:0' }, true,
+  );
+  assert.deepEqual(result, { duplicate: true, record_id: 'first-write' });
+  assert.equal(attempts.length, 3);
+  assert.equal(new Set(attempts).size, 1);
 });
 
-test('turn recall enforces the injection budget and lets a turn continue when reads fail', async () => {
-  let available = true;
-  const server = createServer((request, response) => {
-    request.resume();
-    if (!available) return response.writeHead(503).end(JSON.stringify({ code: 503 }));
-    if (request.url.endsWith('/binding/resolve')) return response.end(JSON.stringify({
-      code: 0, data: { user_id: 'owner', protocol_version: 1, capabilities: ['capture/append'] },
-    }));
-    const data = request.url.endsWith('/context')
-      ? { items: [{ content: 'x'.repeat(10000) }] }
-      : { items: [], total: 0 };
-    response.end(JSON.stringify({ code: 0, data }));
-  });
-  const state = await mkdtemp(join(tmpdir(), 'tdam-budget-'));
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
+test('turn recall enforces the injection budget and lets a turn continue when reads fail', async (t) => {
+  const { hook, faults } = await fixture(t);
   const turn = async () => {
-    const child = spawn(process.execPath, [join(src, 'hook.mjs')], {
-      windowsHide: true,
-      env: {
-        ...process.env,
-        TDAI_PANEL_URL: 'http://127.0.0.1:' + server.address().port,
-        TDAI_AGY_STATE_DIR: state,
-        TDAI_SERVICE_ID: 'test',
-        TDAI_TEAM_ID: 'test',
-        TDAI_AGENT_ID: 'test',
-        TDAI_USER_KEY: 'test',
-      },
-    });
-    const done = once(child, 'close');
-    let output = '';
-    child.stdout.on('data', (bytes) => (output += bytes));
-    child.stderr.resume();
-    child.stdin.end(
-      JSON.stringify({
-        conversationId: randomUUID(),
-        hookEventName: 'PreInvocation',
-        invocationNum: 0,
-        lastUserInput: 'budget',
-      }),
-    );
-    assert.equal((await done)[0], 0);
-    return JSON.parse(output);
+    const output = await hook({
+      conversationId: randomUUID(), hookEventName: 'PreInvocation', invocationNum: 0, lastUserInput: 'budget',
+    }).done;
+    assert.equal(output.code, 0, output.err);
+    return output.value;
   };
-  try {
-    const text = (await turn()).injectSteps[0].systemMessage.systemMessage;
-    assert.ok(text.endsWith('[truncated]') && text.length <= 4000);
-    available = false;
-    assert.deepEqual(await turn(), {});
-  } finally {
-    await new Promise((resolve) => server.close(resolve));
-    await rm(state, { recursive: true, force: true });
-  }
+  faults.before = (action, _, res) => action === 'context' && res.end(JSON.stringify({
+    code: 0, data: { items: [{ content: 'x'.repeat(10000) }] },
+  }));
+  const text = (await turn()).injectSteps[0].systemMessage.systemMessage;
+  assert.ok(text.endsWith('[truncated]') && text.length <= 4000);
+  faults.before = (_, __, res) => res.writeHead(503).end(JSON.stringify({ code: 503 }));
+  assert.deepEqual(await turn(), {});
 });
