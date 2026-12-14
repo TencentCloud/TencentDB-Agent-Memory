@@ -54,7 +54,7 @@ MongoDB 存储后端为**试验特性**（默认关闭），见
 
 ## 所有 Agent 共享同一个 Memory Server
 
-**Google Antigravity 原生接入**　从面板「使用说明 → 快速接入 → Antigravity」安装 `tdam`。保留原有模型设置，在新对话里找回项目约定、核对历史原文或查询团队资料。[普通用户使用指南](./agents/antigravity/user-guide.zh-CN.md) · [管理员准备](./agents/antigravity/README_CN.md#管理员准备)
+**Google Antigravity 原生接入**　从面板「使用说明 → 快速接入 → Antigravity」安装 `tdam`。保留原有模型设置，在新对话里找回项目约定、核对历史原文或查询团队资料。[接入说明](./agents/antigravity/README_CN.md) · [管理员准备](./agents/antigravity/README_CN.md#管理员准备)
 
 **模型代理接入**
 

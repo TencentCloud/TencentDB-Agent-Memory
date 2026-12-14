@@ -1,6 +1,6 @@
 # Google Antigravity memory plugin
 
-[简体中文使用指南](user-guide.zh-CN.md) · [Tested clients and limitations](acceptance.zh-CN.md)
+[简体中文](README_CN.md) · [Tested clients and limitations](acceptance.zh-CN.md)
 
 Use `tdam` to recall project decisions and search conversations, Skills and team documents while keeping your existing model settings. Start with the local `agy` CLI. The desktop App and standalone IDE still need end-to-end verification. Hosted Remote Agent is outside the supported scope.
 

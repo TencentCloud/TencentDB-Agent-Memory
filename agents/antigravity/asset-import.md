@@ -1,6 +1,6 @@
 # 导入 Antigravity 历史
 
-初次使用请先看[普通用户指南](user-guide.zh-CN.md#导入旧对话)。以下说明适用于定位会话、手动核对命令和恢复中断的导入。[English](README.md#import-history)
+以下说明适用于定位会话、手动核对命令和恢复中断的导入。[English](README.md#import-history)
 
 ## 选择会话与目标
 

@@ -1,6 +1,6 @@
 # Antigravity 原生接入架构
 
-[用户指南](user-guide.zh-CN.md) · [历史导入](asset-import.md) · [验收方法](acceptance.zh-CN.md)
+[接入说明](README_CN.md) · [历史导入](asset-import.md) · [验收方法](acceptance.zh-CN.md)
 
 ## 组件与信任边界
 

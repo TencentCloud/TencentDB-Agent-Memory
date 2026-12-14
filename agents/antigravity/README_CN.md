@@ -1,14 +1,8 @@
 # Google Antigravity 原生插件
 
-**[第一次使用？从普通用户指南开始](user-guide.zh-CN.md)**　跟着面板选择自己的 Agent，用两段对话验证能否找回上次的项目约定。原来的模型设置保持不变。
+在面板「使用说明 → 快速接入 → Antigravity」选择本人拥有的 Agent 和可选任务，按页面提示安装并配置 `tdam`。插件沿用宿主的模型设置。
 
-| 需要做什么 | 从这里开始 |
-| --- | --- |
-| 检查保存和召回 | [用两次对话验证](user-guide.zh-CN.md#用两次对话验证) |
-| 补录旧对话或重试失败的导入 | [选择会话、核对目标和恢复导入](asset-import.md) |
-| 暂停自动保存、升级或卸载 | [管理插件](user-guide.zh-CN.md#暂停升级或卸载) |
-| 排查连接、环境变量或权限问题 | [常见问题](user-guide.zh-CN.md#遇到问题怎么办) |
-| 核对实测范围与已知限制 | [验收记录](acceptance.zh-CN.md) · [架构](architecture.zh-CN.md) |
+[历史导入](asset-import.md) · [架构](architecture.zh-CN.md) · [验收记录](acceptance.zh-CN.md)
 
 ## 管理员准备
 
