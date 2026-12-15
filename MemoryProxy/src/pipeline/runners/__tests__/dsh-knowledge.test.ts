@@ -7,6 +7,7 @@ import { __resetHookCacheRepoForTests } from "../../../db/hookCacheRepo.js";
 import { __resetSessionRepoForTests } from "../../../db/sessionRepo.js";
 import { __resetInjectionPipelineForTests, getInjectionPipeline } from "../../../injection/index.js";
 import { setCoreKnowledgeClient } from "../../../knowledge/core-client.js";
+import { setCoreSkillClient } from "../../../skill/core-client.js";
 import { __resetSessionStoreForTests, getSessionStore } from "../../../session/store.js";
 import { __resetProxyStorageForTests } from "../../../storage/factory.js";
 import { runOpenaiChatPipeline } from "../openai-chat.js";
@@ -15,11 +16,12 @@ const path = "/dsh/default/chat/completions";
 const sessionId = "session-wiki";
 const wiki = { knowledge_id: "wiki-12345678", type: "wiki", name: "Handbook", service_url: "https://wiki.test/v3" };
 
-describe("DSH Wiki access through OpenAI chat completions", () => {
+describe("DSH session handling through OpenAI chat completions", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     initAuth(DEFAULT_CONFIG.auth);
     setCoreKnowledgeClient(null);
+    setCoreSkillClient(null);
     __resetInjectionPipelineForTests();
     __resetSessionStoreForTests();
     __resetSessionRepoForTests();
@@ -27,19 +29,16 @@ describe("DSH Wiki access through OpenAI chat completions", () => {
     __resetProxyStorageForTests();
   });
 
-  it.each([
-    { scenario: "native tools without a form", tools: ["bash"], bound: true, granted: true },
-    { scenario: "PTC", tools: ["run_code"], bound: true, granted: true },
-    { scenario: "interactive", tools: ["bash", "ask_user_question"], bound: true, granted: true },
-    { scenario: "headers without a binding", tools: ["bash"], bound: false, granted: true },
-    { scenario: "bound agent without a Wiki", tools: ["bash"], bound: true, granted: false },
-  ])("$scenario", async ({ tools, bound, granted }) => {
+  async function chat({
+    tools, bound, granted = true, message = "Look up the handbook", stream = false,
+  }: { tools: string[]; bound: boolean; granted?: boolean; message?: string; stream?: boolean }) {
     const config = structuredClone(DEFAULT_CONFIG);
     config.upstream.url = "https://model.test";
     config.sessionInit.enabled = true;
     config.storage.enabled = true;
     config.storage.backend = "memory";
-    config.injection = { enabled: true, injectors: ["knowledge"] };
+    config.injection.enabled = true;
+    config.injection.externalGatewayUrl = "https://proxy.test";
     config.knowledge.enabled = true;
     config.knowledge.serviceToken = "test-service";
     config.extraction.enabled = false;
@@ -75,6 +74,7 @@ describe("DSH Wiki access through OpenAI chat completions", () => {
         const asset = { asset_id: wiki.knowledge_id, asset_type: "llm_wiki", status: "ready" };
         return ok({ items: granted ? [asset] : [] });
       }
+      if (bound && url.endsWith("/skill/listing")) return ok({ mode: "full", listing: "", hits: [] });
       if (url.endsWith("/knowledge/list")) {
         knowledgeRequests.push(body);
         return ok({ items: [wiki] });
@@ -98,15 +98,34 @@ describe("DSH Wiki access through OpenAI chat completions", () => {
         "x-team-id": "team-1", "x-agent-id": "agent-1", "x-task-id": "default",
       },
       body: JSON.stringify({
-        model: "test-model",
-        messages: [{ role: "system", content: "DSH" }, { role: "user", content: "Look up the handbook" }],
+        model: "test-model", stream,
+        messages: [{ role: "system", content: "DSH" }, { role: "user", content: message }],
         tools: tools.map(name => ({ type: "function", function: { name } })),
       }),
     });
 
     expect(response.status).toBe(200);
     expect(unexpected).toEqual([]);
+    return { response, prompts, assetRequests, knowledgeRequests };
+  }
+
+  it.each([
+    { scenario: "native tools without a form", tools: ["bash"], bound: true, granted: true },
+    { scenario: "PTC", tools: ["run_code"], bound: true, granted: true },
+    { scenario: "interactive", tools: ["bash", "ask_user_question"], bound: true, granted: true },
+    { scenario: "PTC without a binding", tools: ["run_code"], bound: false, granted: true },
+    { scenario: "headers without a binding", tools: ["bash"], bound: false, granted: true },
+    { scenario: "bound agent without a Wiki", tools: ["bash"], bound: true, granted: false },
+  ])("$scenario", async ({ tools, bound, granted }) => {
+    const { prompts, assetRequests, knowledgeRequests } = await chat({ tools, bound, granted });
     expect(prompts).toHaveLength(1);
+    if (bound) {
+      expect(prompts[0]).toContain("<skill_tools>");
+      expect(prompts[0]).toContain(`x-conversation-id: ${sessionId}`);
+      expect(prompts[0]).toContain("x-tdai-service-id: default");
+    } else {
+      expect(prompts[0]).toBe("DSH");
+    }
     if (bound && granted) {
       expect(prompts[0]).toContain("<knowledge_tools>");
       expect(prompts[0]).toContain(`<knowledge type="wiki" id="${wiki.knowledge_id}"`);
@@ -119,5 +138,14 @@ describe("DSH Wiki access through OpenAI chat completions", () => {
     expect(assetRequests).toEqual(bound ? [
       expect.objectContaining({ agent_id: "agent-1", userKey: "test-user-key", apply_visibility_filter: true }),
     ] : []);
+  });
+
+  it.each([false, true])("rejects no-form session reset locally (stream=%s)", async stream => {
+    const { response, prompts } = await chat({ tools: ["run_code"], bound: true, message: "mem:session-reset", stream });
+    const text = await response.text();
+    expect(prompts).toEqual([]);
+    expect(response.headers.get("content-type")).toContain(stream ? "text/event-stream" : "application/json");
+    expect(text).toContain("mem:session-reset 不支持 dsh");
+    expect(getSessionStore().get(`dsh:${sessionId}`)?.sessionInfo?.agent_id).toBe("agent-1");
   });
 });

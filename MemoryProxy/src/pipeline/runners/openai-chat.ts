@@ -710,7 +710,7 @@ export async function runOpenaiChatPipeline(
     c, config, body, agentSource, sessionKey, spaceId, userId,
     isAuxiliary, dshHeadless: _dshNoForm, isStream,
     protocol: "openai",
-    enabled: !isAuxiliary && !_dshNoForm && teamMemoryEnabled,
+    enabled: !isAuxiliary && teamMemoryEnabled,
   });
   if (resetResp) return resetResp;
 
@@ -915,6 +915,9 @@ export async function runOpenaiChatPipeline(
       injectedSkipped = true;
     }
   }
+
+  // 无表单请求只能复用已有绑定。未恢复身份时也要跳过静态 Skill 工具提示。
+  if (_dshNoForm && !sessionInfo?.session_id) injectedSkipped = true;
 
   // ── mem:session-reset 完成确认 (via shared stage) ────────────────────────
   if (_resetFlowResult) {
