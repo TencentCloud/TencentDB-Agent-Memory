@@ -405,9 +405,8 @@ export class SkillCore {
       throw new SkillCoreError("SKILL_PATCH_NOT_UNIQUE", `old_string occurs ${occ} times; pass replace_all=true to replace all`);
     }
 
-    const newContent = input.replace_all
-      ? splitJoin(head.content, input.old_string, input.new_string)
-      : head.content.replace(input.old_string, input.new_string);
+    // replace_all only controls how many matches are allowed. Keep $$ and $& literal in both modes.
+    const newContent = splitJoin(head.content, input.old_string, input.new_string);
 
     // re-parse + validate
     const file = this.parseAndValidate(newContent);
