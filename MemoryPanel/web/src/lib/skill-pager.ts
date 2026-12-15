@@ -30,3 +30,15 @@ export function skillPageCount(total: number, pageSize: number = SKILL_PAGE_SIZE
 export function resolveSkillPage(page: { key: string; page: number }, currentKey: string): number {
   return page.key === currentKey ? Math.max(1, Math.trunc(page.page) || 1) : 1;
 }
+
+/**
+ * 上下文变化后同步持久化分页状态为新 key 与第 1 页。
+ *
+ * 否则在 A（第 3 页）→ B → A 不翻页直接切回时，仍停留在状态里的 A 记录会被再次命中。
+ */
+export function syncSkillPagerState(
+  stored: { key: string; page: number },
+  currentKey: string,
+): { key: string; page: number } {
+  return stored.key === currentKey ? stored : { key: currentKey, page: 1 };
+}

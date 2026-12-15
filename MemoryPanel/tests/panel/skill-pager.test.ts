@@ -4,6 +4,7 @@ import {
   resolveSkillPage,
   skillPageCount,
   skillPageOffset,
+  syncSkillPagerState,
 } from '../../web/src/lib/skill-pager';
 
 describe('skillPageOffset', () => {
@@ -57,6 +58,15 @@ describe('resolveSkillPage', () => {
 
   it('never returns a page below 1', () => {
     expect(resolveSkillPage({ key: 'team-a|agent-1', page: 0 }, 'team-a|agent-1')).toBe(1);
+  });
+
+  it('resets stored state across an A (page 3) -> B -> A round trip', () => {
+    let stored = syncSkillPagerState({ key: 'team-a|agent-1', page: 3 }, 'team-a|agent-2');
+    expect(stored).toEqual({ key: 'team-a|agent-2', page: 1 });
+    // Switching back to A without paging on B must stay on page 1 rather than restoring page 3.
+    expect(resolveSkillPage(stored, 'team-a|agent-1')).toBe(1);
+    stored = syncSkillPagerState(stored, 'team-a|agent-1');
+    expect(stored).toEqual({ key: 'team-a|agent-1', page: 1 });
   });
 });
 

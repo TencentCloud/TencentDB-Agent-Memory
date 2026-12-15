@@ -21,6 +21,7 @@ import {
   resolveSkillPage,
   skillPageCount,
   skillPageOffset,
+  syncSkillPagerState,
 } from '@/lib/skill-pager';
 
 export type Tab = 'team' | 'fixed';
@@ -142,6 +143,11 @@ export function useSkillsPanel() {
   const pagerKey = tab === 'fixed' ? `${activeTeamId}|${selectedAgent}` : `${activeTeamId}|${tab}`;
   const currentPage = resolveSkillPage(skillPager, pagerKey);
   const pageCount = skillPageCount(skillsTotal);
+
+  // 上下文切换时把持久分页状态同步为新 key 与第 1 页，防止 A→B→A 切回时恢复旧页码。
+  useEffect(() => {
+    setSkillPager((prev) => syncSkillPagerState(prev, pagerKey));
+  }, [pagerKey]);
 
   // 换页：页码与上下文 key 一起写入，上下文变化时由 resolveSkillPage 回落第 1 页。
   const setSkillPage = useCallback(
