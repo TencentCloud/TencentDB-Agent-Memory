@@ -7,7 +7,7 @@
  */
 
 import { join } from "node:path";
-import { mkdirSync, existsSync, rmSync } from "node:fs";
+import { mkdirSync, existsSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import pLimit from "p-limit";
 import simpleGit from "simple-git";
 
@@ -24,6 +24,7 @@ import {
 import { createWikiSourceManager, type WikiSourceManager } from "./engines/wiki/index.js";
 import { indexProject, openIndex, syncIndex, getStats, closeIndex, type CodeGraphInstance } from "./engines/code/index.js";
 import { SourceFetcherRegistry } from "./source-fetcher/index.js";
+import { checkoutGitHubSubmodules, githubSubmodulesEnabled } from "./source-fetcher/github-submodules.js";
 import { createLogger } from "./logger.js";
 import type { LlmConfig } from "./config.js";
 import { getGlobalLlmConcurrency } from "./config.js";
@@ -63,6 +64,22 @@ async function headCommitIfGit(dir: string): Promise<string | undefined> {
   } catch {
     return undefined;
   }
+}
+
+// 只在服务管理过子模块的工作区执行退出时的清理，不靠用户也可能创建的 .git/modules 判断。
+const SUBMODULE_MARKER = join(".git", "knowledge-submodules");
+
+// 子模块的增删和换址都需要干净的检出。切换目录失败时恢复先前的工作区。
+function replaceCheckout(dir: string, staging: string): void {
+  const previous = `${staging}.previous`;
+  renameSync(dir, previous);
+  try {
+    renameSync(staging, dir);
+  } catch (err) {
+    renameSync(previous, dir);
+    throw err;
+  }
+  rmSync(previous, { recursive: true, force: true });
 }
 
 // ───────────────────────── Module Config ─────────────────────────
@@ -160,6 +177,12 @@ export function createKnowledgeModule(config: KnowledgeModuleConfig): KnowledgeM
         return undefined;
       }
     },
+  };
+
+  const releaseInstance = (codeGraphId: string) => {
+    const inst = instancePool.get(codeGraphId);
+    if (inst) closeIndex(inst);
+    instancePool.delete(codeGraphId);
   };
 
   // Wiki engine manager
@@ -289,7 +312,10 @@ export function createKnowledgeModule(config: KnowledgeModuleConfig): KnowledgeM
     // ★ 私有仓不做增量 sync：GitSourceFetcher.sync() 内部是 `git fetch origin`，
     //   用的是 .git/config 里的 URL —— 而那已被 sanitize 成干净地址，必然 401。
     //   因此外部来源一律全量 clone（每次都带令牌），代价是慢，行为正确。
-    const canIncremental = isExistingRepo && !needsCredential;
+    // git clean 会保留嵌套仓库。启用子模块或从启用切回普通仓库时，全新检出以移除旧路径。
+    const withSubmodules = !needsCredential && githubSubmodulesEnabled(repoUrl);
+    const freshTree = withSubmodules || existsSync(join(dir, SUBMODULE_MARKER));
+    const canIncremental = isExistingRepo && !needsCredential && !freshTree;
     let didIncrementalSync = false;
     let version: string | null = null;
 
@@ -317,15 +343,27 @@ export function createKnowledgeModule(config: KnowledgeModuleConfig): KnowledgeM
 
     if (!didIncrementalSync) {
       // 私有仓重跑：旧目录还在（增量被跳过）→ 先清掉，否则 clone 到非空目录会失败。
-      if (isExistingRepo) {
+      if (isExistingRepo && !freshTree) {
         try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
       }
       mkdirSync(dir, { recursive: true });
       setInternalStatus("cloning");
+      // 在同一文件系统准备新检出，子模块失败时不破坏原工作区。
+      const staging = freshTree && isExistingRepo ? mkdtempSync(`${dir}.checkout-`) : undefined;
+      const checkoutDir = staging ?? dir;
       let res;
       try {
-        res = await fetcher.fetch(effectiveUrl, branch, dir, sshOpts);
+        res = await fetcher.fetch(effectiveUrl, branch, checkoutDir, sshOpts);
+        if (withSubmodules) {
+          writeFileSync(join(checkoutDir, SUBMODULE_MARKER), "");
+          await checkoutGitHubSubmodules(checkoutDir);
+        }
+        if (staging) {
+          releaseInstance(codeGraphId);
+          replaceCheckout(dir, staging);
+        }
       } catch (err) {
+        if (staging) rmSync(staging, { recursive: true, force: true });
         const raw = err instanceof Error ? err.message : String(err);
         // ★ 顺序要紧：先判「分支不存在」，再判认证。
         //
@@ -450,11 +488,7 @@ export function createKnowledgeModule(config: KnowledgeModuleConfig): KnowledgeM
     logger: { info: log.info.bind(log), warn: log.warn.bind(log), error: log.error.bind(log) },
     callbackConfig,
     // 释放 code-graph 内存资源（008 delete 清理）：从 pool 移除并关闭索引句柄。幂等。
-    releaseInstance: (codeGraphId: string) => {
-      const inst = instancePool.get(codeGraphId);
-      if (inst) closeIndex(inst);
-      instancePool.delete(codeGraphId);
-    },
+    releaseInstance,
     credentialStore,
     codeSourceRegistry,
   });
