@@ -572,6 +572,9 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
     );
   }
 
+  const selectedIdRef = useRef<string | null>(selectedId);
+  selectedIdRef.current = selectedId;
+
   async function handleImport({
     agent_id,
     messages,
@@ -584,10 +587,14 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
         tea.notify.warning(t('memory.notify.selectAgent'));
         return;
       }
-      await chatMemoryApi.import({ teamId: activeTeamId, agentId: agent_id, messages });
+      const res = await chatMemoryApi.import({ teamId: activeTeamId, agentId: agent_id, messages });
       tea.notify.success(t('memory.notify.importSuccess', { count: messages.length }));
       setShowImport(false);
-      fetchBlocks();
+      await fetchBlocks();
+      const targetBlockId = res?.block_id ?? `chat_memory-${activeTeamId}-${agent_id}`;
+      if (selectedIdRef.current === targetBlockId) {
+        refreshLayer(targetBlockId);
+      }
     } catch (e: unknown) {
       tea.notify.error((e instanceof Error ? e.message : String(e)) || t('memory.notify.importFailed'));
     }
@@ -620,22 +627,26 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
 
   // 手动刷新当前选中块的当前层：作废窗口总数缓存并自增 nonce，
   // 触发主加载 effect 重新拉取当前层数据、四层计数 effect 强制重拉计数。
-  const refreshLayer = useCallback(() => {
-    if (!selected?.id) return;
-    // 作废当前块的窗口总数缓存（让 windowTotal 回退到全量，等主加载 effect 重新填）
-    setWindowTotals((prev) => {
-      if (!(selected.id in prev)) return prev;
-      const next = { ...prev };
-      delete next[selected.id];
-      return next;
-    });
-    // 刷新时重置时间筛选到「当前时刻 ~ 前一天」：否则 L0/L1 新写入的记忆会因
-    // timeRange.end 停留在页面加载时刻而被过滤掉，表现为「点刷新看不到新数据」。
-    setTimeRange(defaultTimeRange());
-    setRangeTooLarge(false);
-    // 自增 nonce：触发主加载 effect（重新拉当前层数据）与四层计数 effect（强制重拉计数）
-    setRefreshNonce((n) => n + 1);
-  }, [selected?.id]);
+  const refreshLayer = useCallback(
+    (blockIdOverride?: string) => {
+      const targetId = blockIdOverride ?? selected?.id;
+      if (!targetId) return;
+      // 作废当前块的窗口总数缓存（让 windowTotal 回退到全量，等主加载 effect 重新填）
+      setWindowTotals((prev) => {
+        if (!(targetId in prev)) return prev;
+        const next = { ...prev };
+        delete next[targetId];
+        return next;
+      });
+      // 刷新时重置时间筛选到「当前时刻 ~ 前一天」：否则 L0/L1 新写入的记忆会因
+      // timeRange.end 停留在页面加载时刻而被过滤掉，表现为「点刷新看不到新数据」。
+      setTimeRange(defaultTimeRange());
+      setRangeTooLarge(false);
+      // 自增 nonce：触发主加载 effect（重新拉当前层数据）与四层计数 effect（强制重拉计数）
+      setRefreshNonce((n) => n + 1);
+    },
+    [selected?.id],
+  );
 
   return {
     // context
