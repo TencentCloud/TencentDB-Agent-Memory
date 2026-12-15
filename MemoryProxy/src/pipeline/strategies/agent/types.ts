@@ -164,6 +164,7 @@ export const VALID_COMBOS: ReadonlySet<string> = new Set([
   "openai-chat:dsh",
   "openai-chat:opencode",
   "openai-chat:pi",
+  "openai-chat:zcode",
   "openai-chat:unknown",
   "anthropic:claude-code",
   "responses:codex",
