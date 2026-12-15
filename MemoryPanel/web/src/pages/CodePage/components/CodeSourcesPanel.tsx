@@ -6,9 +6,7 @@
 import { useTranslation } from 'react-i18next';
 import { Alert, Button, Card, Copy, Form, Input, Justify, MetricsBoard, Modal, SearchBox, Segment, Select, StatusTip, Table, Text } from 'tea-component';
 import { ChevronRightIcon, CodeIcon, DeleteIcon, RefreshIcon, UsergroupIcon, ViewListIcon, ViewModuleIcon } from 'tea-icons-react';
-import { knowledgeApi } from '@/lib/api/knowledge-api';
 import { isTerminalFailure } from '@/lib/codeGraphPolling';
-import { tea } from '@/lib/tea-bridge';
 import AllocateAssetDialog from '@/components/asset/AllocateAssetDialog';
 import { AssetPageHeader } from '@/components/asset/AssetPageHeader';
 import { formatRepoName, formatShortTime, isSshGitUrl, isValidGitUrl, SSH_SOURCE_ID, type ScopeTab, type StatusFilter, type ViewMode } from '../constants/code-constants';
@@ -20,14 +18,13 @@ import '../styles/code-sources-panel.css';
 
 const { scrollable } = Table.addons;
 
-export default function CodeSourcesPanel() {
+export default function CodeSourcesPanel({ teamId }: { teamId: string | null }) {
   const { t } = useTranslation();
-  const code = useCodeSources();
+  const code = useCodeSources(teamId);
 
   const {
     // context
     activeTeam,
-    activeTeamId,
     currentUser,
     teamAgents,
     // list view
@@ -71,8 +68,7 @@ export default function CodeSourcesPanel() {
     agentFilter,
     setAgentFilter,
     // handlers
-    fetchSources,
-    fetchFixedBindings,
+    handleAllocateCode,
     handleUnbindCode,
     handleRegister,
     handleSync,
@@ -665,11 +661,7 @@ export default function CodeSourcesPanel() {
           team={activeTeam ? { team_id: activeTeam.team_id, name: activeTeam.name } : null}
           onClose={() => setAllocateTarget(null)}
           onAllocate={async (agentId) => {
-            if (!activeTeamId) throw new Error(t('code.notify.selectTeam'));
-            await knowledgeApi.code.allocate(activeTeamId, allocateTarget.cgId, agentId);
-            tea.notify.success(t('code.notify.allocated'));
-            await fetchSources();
-            if (scopeTab === 'fixed') await fetchFixedBindings();
+            await handleAllocateCode(allocateTarget.cgId, agentId);
           }}
         />
       )}

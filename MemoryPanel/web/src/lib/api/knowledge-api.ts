@@ -117,6 +117,7 @@ export interface CodeGraphDetail {
   commit_hash: string | null;
   service_url: string | null;
   summary: string | null;
+  meta_status?: string;
   status: 'pending' | 'processing' | 'ready' | 'failed' | 'missing';
   sync_error: string | null;
   version: string;
@@ -347,6 +348,7 @@ function assetItemToCode(item: KnowledgeAssetItem): CodeGraphDetail {
     commit_hash: item.commit_hash ?? null,
     service_url: null,
     summary: item.summary ?? null,
+    meta_status: item.meta_status,
     status: (item.status as CodeGraphDetail['status']) || 'pending',
     sync_error: item.sync_error ?? null,
     version: '1',
