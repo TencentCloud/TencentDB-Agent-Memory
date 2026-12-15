@@ -21,10 +21,12 @@ def _required(name: str, value: str) -> str:
 
 
 def _ids(values: Iterable[str], name: str) -> List[str]:
-    result = list(dict.fromkeys(values))
+    if isinstance(values, (str, bytes)):
+        raise ParamError(f"{name} must be a non-empty list of non-empty strings")
+    result = list(values)
     if not result or any(not isinstance(item, str) or not item.strip() for item in result):
         raise ParamError(f"{name} must be a non-empty list of non-empty strings")
-    return result
+    return list(dict.fromkeys(result))
 
 
 def _target(team_id: Optional[str], agent_ids: Optional[List[str]]) -> None:
