@@ -104,7 +104,10 @@ export function useWikiSources() {
   const [credConfigured, setCredConfigured] = useState(false);
   const [savingCred, setSavingCred] = useState(false);
   const [fetchingTree, setFetchingTree] = useState(false);
-  const [treeResult, setTreeResult] = useState<WikiSourceListResult | null>(null);
+  // 勾选项属于本次预览。修改下拉框但未重新拉取时，仍按这份列表的策略导入。
+  const [treeResult, setTreeResult] = useState<
+    (WikiSourceListResult & { crawl: WikiCrawlOptions }) | null
+  >(null);
   const [selectedPageIds, setSelectedPageIds] = useState<string[]>([]);
   const [importing, setImporting] = useState(false);
   const [importResult, setImportResult] = useState<WikiSourceImportResult | null>(null);
@@ -129,7 +132,10 @@ export function useWikiSources() {
   };
 
   /** 拉取远端文档树。wikiId 省略 → 用新建流程的 pendingWikiId。 */
-  const fetchWikiTree = async (wikiId?: string, crawl?: WikiCrawlOptions) => {
+  const fetchWikiTree = async (
+    wikiId?: string,
+    crawl: WikiCrawlOptions = { mode: crawlMode, maxDepth: CRAWL_MAX_DEPTH },
+  ) => {
     const target = wikiId ?? pendingWikiId;
     if (!activeTeamId || !formSourceType || !formSourceUrl.trim() || !target) return;
     setFetchingTree(true);
@@ -139,14 +145,15 @@ export function useWikiSources() {
         wikiId: target,
         sourceUrl: formSourceUrl.trim(),
         providerId: formSourceType,
-        ...(crawl ?? (crawlMode ? { crawl: { mode: crawlMode, maxDepth: CRAWL_MAX_DEPTH } } : {})),
+        crawl,
       });
-      setTreeResult(res);
+      setTreeResult({ ...res, crawl });
       // 默认全选非目录节点
       setSelectedPageIds(res.pages.filter((p) => !p.isDir).map((p) => p.externalId));
     } catch (e: unknown) {
       tea.notify.error(e);
       setTreeResult(null);
+      setSelectedPageIds([]);
     } finally {
       setFetchingTree(false);
     }
@@ -164,6 +171,7 @@ export function useWikiSources() {
         sourceUrl: formSourceUrl.trim(),
         providerId: formSourceType,
         pageIds: selectedPageIds,
+        crawl: treeResult?.crawl,
       });
       setImportResult(result);
       setRawRefreshKey((k) => k + 1);
@@ -1053,6 +1061,7 @@ export function useWikiSources() {
         ...(params.source_url ? { source_url: params.source_url } : {}),
         ...(params.provider_id ? { provider_id: params.provider_id } : {}),
         ...(params.page_ids ? { page_ids: params.page_ids } : {}),
+        ...(mode === 'external' && treeResult ? { crawl: treeResult.crawl } : {}),
       });
       if (res.import_result) setImportResult(res.import_result);
 

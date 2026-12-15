@@ -538,7 +538,7 @@ export const zhCN = {
   'wiki.register.sourcePublic': '本地上传',
   'wiki.register.sourceUrl': '来源地址',
   'wiki.register.sourceUrlPlaceholder': '粘贴空间或文档链接（…/spaces/xxx 或 …/p/xxx）',
-  'wiki.register.sourceUrlExtra': 'iWiki 空间地址导入整库，单文档地址只导入该页。',
+  'wiki.register.sourceUrlExtra': '默认情况下，空间地址列出空间内的所有文档，单篇文档地址只列出该页。',
   'wiki.register.fetch': '获取文档列表',
   'wiki.register.fetching': '正在获取…',
   'wiki.register.saveAndFetch': '保存令牌并获取',

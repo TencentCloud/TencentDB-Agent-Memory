@@ -9,7 +9,7 @@
  */
 
 import type { WikiSourceRegistry } from "./registry.js";
-import type { RemotePageContent, SourceContext, WikiSourceProvider } from "./types.js";
+import type { CrawlOptions, RemotePageContent, SourceContext, WikiSourceProvider } from "./types.js";
 import type { RawWriteManyItem, WriteOutcome } from "../store/wiki-service.js";
 
 /**
@@ -85,6 +85,7 @@ export interface ImportParams {
   sourceUrl: string;
   /** 指定导入的页；省略 → 全部非目录节点；空数组 → 不导入。 */
   pageIds?: string[];
+  crawl?: CrawlOptions;
 }
 
 export interface ImportResult {
@@ -98,7 +99,7 @@ export async function runImport(p: ImportParams): Promise<ImportResult> {
   const { provider, ctx } = p.registry.contextFor(p.providerId, p.secret, p.username);
 
   const root = await provider.resolveRoot(ctx, p.sourceUrl);
-  const all = await provider.listPages(ctx, root);
+  const all = await provider.listPages(ctx, root, p.crawl);
 
   const failed: Array<{ id: string; error: string }> = [];
   const warnings: string[] = [];

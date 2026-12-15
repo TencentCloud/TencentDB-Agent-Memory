@@ -32,6 +32,7 @@ import type {
   CodeGraphSyncResult,
   CodeGraphToolResult,
   SourceProviderList,
+  WikiSourceParams,
   WikiSourceListResult,
   WikiSourceImportResult,
   SourceCredentialStatus,
@@ -144,13 +145,7 @@ export class HttpKnowledgeClient implements KnowledgeClientPort {
    * 列远端文档树（resolveRoot + listPages）。
    * 凭据由 KS 按 wiki_id 从凭据表注入，Panel 不接触明文。
    */
-  async wikiSourceList(params: {
-    wikiId: string;
-    sourceUrl: string;
-    providerId: string;
-    crawl?: { mode?: 'tree' | 'links'; maxDepth?: number };
-    actor: { teamId: string; userId: string };
-  }): Promise<WikiSourceListResult> {
+  async wikiSourceList(params: WikiSourceParams): Promise<WikiSourceListResult> {
     return this.request<WikiSourceListResult>('POST', '/v3/wiki-source/list', {
       body: {
         wiki_id: params.wikiId,
@@ -163,18 +158,13 @@ export class HttpKnowledgeClient implements KnowledgeClientPort {
   }
 
   /** 导入远端文档（拉取 + 写盘，不触发 ingest）。pageIds 省略 → 全部非目录节点。 */
-  async wikiSourceImport(params: {
-    wikiId: string;
-    sourceUrl: string;
-    providerId: string;
-    pageIds?: string[];
-    actor: { teamId: string; userId: string };
-  }): Promise<WikiSourceImportResult> {
+  async wikiSourceImport(params: WikiSourceParams & { pageIds?: string[] }): Promise<WikiSourceImportResult> {
     return this.request<WikiSourceImportResult>('POST', '/v3/wiki-source/import', {
       body: {
         wiki_id: params.wikiId,
         source_url: params.sourceUrl,
         provider_id: params.providerId,
+        ...(params.crawl ? { crawl: params.crawl } : {}),
         ...(params.pageIds ? { page_ids: params.pageIds } : {}),
       },
       ...params.actor,
