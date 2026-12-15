@@ -8,6 +8,10 @@
  * 用户输入走与 codebuddy/opencode 相同的 extractUserQueryText —— 对裸字符串
  * 原样返回，对未来可能出现的 wrapper 也能剥离，零回归。
  *
+ * Zcode 是 header-only 客户端（body.tools 无 ask_followup_question）：
+ * session-init 不弹表，身份靠 x-team-id / x-agent-id / x-task-id 请求头预选。
+ * 见 session/preset.ts HEADER_ONLY_AGENTS 与 pipeline/strategies/agent/zcode.ts。
+ *
  * 会话标识沿用通用 header fallback（x-conversation-id / x-session-id 等），
  * 待抓包确认专用 header 后再补 session-key fallback。
  *
