@@ -96,6 +96,14 @@ function findUniquePageByTitle(title: string, pages: readonly WikiPage[]): WikiP
   return match;
 }
 
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
 /**
  * 解析站内链接（含同页 #fragment、显式相对路径、根路径，以及 [[wikilink]]）。
  * 普通 Markdown 链接不做 basename 猜测；[[wikilink]] 路径未命中时仅按唯一标题匹配（与后端 ingest-v2 约定一致）。
@@ -149,7 +157,8 @@ export function resolveWikiLink(
     }
     candidate = base.join('/');
   } else if (isWikiLink) {
-    candidate = pathPart.replace(/^\/+/, '');
+    // react-markdown/normalizeUri 会对中文与空格做百分号编码；按路径段安全解码并保留合法的原始 % 文本。
+    candidate = pathPart.replace(/^\/+/, '').split('/').map(safeDecodeURIComponent).join('/');
   } else {
     try {
       candidate = decodeURIComponent(pathPart.replace(/^\/+/, ''));
@@ -163,8 +172,8 @@ export function resolveWikiLink(
   const byPath = pages.find((item) => pageRef(item) === ref);
   if (byPath) return { ref, fragment, page: byPath };
 
-  if (isWikiLink && !pathPart.includes('/')) {
-    const byTitle = findUniquePageByTitle(pathPart, pages);
+  if (isWikiLink && !candidate.includes('/')) {
+    const byTitle = findUniquePageByTitle(candidate, pages);
     if (byTitle) return { ref: pageRef(byTitle), fragment, page: byTitle };
   }
 
