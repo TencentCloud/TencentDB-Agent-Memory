@@ -48,6 +48,7 @@ export function reconcileTracked(
   tracked: CodeGraphDetail[],
   sources: CodeGraphDetail[],
   currentUserId?: string,
+  skipUnregisteredIds?: ReadonlySet<string>,
 ): CodeGraphDetail[] {
   const readyRegisteredIds = new Set(
     sources
@@ -64,7 +65,8 @@ export function reconcileTracked(
     return (
       s.status === 'ready' &&
       s.meta_status === 'unregistered' &&
-      Boolean(currentUserId && s.owner_user_id === currentUserId)
+      Boolean(currentUserId && s.owner_user_id === currentUserId) &&
+      !skipUnregisteredIds?.has(s.code_graph_id)
     );
   });
   if (resumed.length === 0 && kept.length === tracked.length) return tracked;

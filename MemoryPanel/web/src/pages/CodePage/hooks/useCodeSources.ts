@@ -106,10 +106,31 @@ export function useCodeSources(teamId: string | null) {
   // CodeSourcesPanel 按 teamId 重挂载，单实例生命周期内 teamId 恒定；
   // 卸载（含切换团队）后 aliveRef 置 false，所有在途请求统一停止写回与发新请求。
   const aliveRef = useRef(true);
+  // registerMeta 失败后的冷却窗口（8s）：避免 fetchSources 返回 ready+unregistered
+  // 时立即重新入队触发 poller.start() 紧循环。卸载（含切团队）或切页隐藏时统一清理定时器。
+  const failedMetaIdsRef = useRef<Set<string>>(new Set());
+  const failedMetaTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const pageActiveRef = useRef(pageActive);
+  pageActiveRef.current = pageActive;
+
+  const clearFailedMetaCooldown = useCallback((codeGraphId: string) => {
+    const timer = failedMetaTimersRef.current.get(codeGraphId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      failedMetaTimersRef.current.delete(codeGraphId);
+    }
+    failedMetaIdsRef.current.delete(codeGraphId);
+  }, []);
+
   useEffect(() => {
     aliveRef.current = true;
+    const timers = failedMetaTimersRef.current;
+    const failedIds = failedMetaIdsRef.current;
     return () => {
       aliveRef.current = false;
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+      failedIds.clear();
     };
   }, []);
 
@@ -216,7 +237,7 @@ export function useCodeSources(teamId: string | null) {
       const list = Array.isArray(data) ? data : [];
       setSources(list);
       // 既清理已就绪登记的旧失败快照，也在切回原团队后从服务端恢复进行中或未登记图谱的轮询跟踪。
-      setInFlight((prev) => reconcileTracked(prev, list, currentUser));
+      setInFlight((prev) => reconcileTracked(prev, list, currentUser, failedMetaIdsRef.current));
     } catch (e: unknown) {
       if (!aliveRef.current || seq !== fetchSeqRef.current) return;
       tea.notify.error(e);
@@ -256,6 +277,7 @@ export function useCodeSources(teamId: string | null) {
         isCancelled,
         onReady: async (detail) => {
           if (isCancelled()) return;
+          let registerFailed = false;
           try {
             await knowledgeApi.code.registerMeta(activeTeamId, detail.code_graph_id);
           } catch (e: unknown) {
@@ -264,10 +286,24 @@ export function useCodeSources(teamId: string | null) {
             // （callback S2S 是主力，这里只是兜底，但失败要可见）
             const msg = e instanceof Error ? e.message : String(e);
             if (!/already|exist|409|registered|ok/i.test(msg)) {
+              registerFailed = true;
               tea.notify.error(t('code.notify.metaFailed', { msg }));
             }
           }
           if (isCancelled()) return;
+          if (registerFailed) {
+            const cgId = detail.code_graph_id;
+            clearFailedMetaCooldown(cgId);
+            failedMetaIdsRef.current.add(cgId);
+            const timer = setTimeout(() => {
+              failedMetaTimersRef.current.delete(cgId);
+              failedMetaIdsRef.current.delete(cgId);
+              if (aliveRef.current && pageActiveRef.current) void fetchSources();
+            }, 8000);
+            failedMetaTimersRef.current.set(cgId, timer);
+            return;
+          }
+          clearFailedMetaCooldown(detail.code_graph_id);
           void fetchSources();
         },
       });
@@ -282,7 +318,7 @@ export function useCodeSources(teamId: string | null) {
       cancelled = true;
       poller.stop();
     };
-  }, [hasPollable, activeTeamId, fetchSources, t, pageActive]);
+  }, [hasPollable, activeTeamId, fetchSources, clearFailedMetaCooldown, t, pageActive]);
 
   async function handleUnbindCode(codeGraphId: string) {
     const targetAgentId = agentFilterRef.current;
@@ -486,6 +522,7 @@ export function useCodeSources(teamId: string | null) {
       // 乐观更新：立即从本地列表移除。后端删除是最终一致的，删除刚成功时再拉 teamAssets
       // 可能仍返回该仓库，导致列表不变、需手动刷新页面才消失。这里先本地摘除，
       // fetchSources 仅作兜底对齐。
+      clearFailedMetaCooldown(cgId);
       setSources((prev) => prev.filter((x) => x.code_graph_id !== cgId));
       setInFlight((prev) => prev.filter((x) => x.code_graph_id !== cgId));
       if (selectedCodeAsset?.cgId === cgId) setSelectedCodeAsset(null);

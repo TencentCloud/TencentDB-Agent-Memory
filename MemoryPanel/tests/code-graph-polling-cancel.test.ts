@@ -62,5 +62,13 @@ describe('codeGraphPolling cancellation and resume on team switch (#1942)', () =
       'usr-admin',
     );
     expect(resumed.map((x) => x.code_graph_id)).toEqual(['cg-building', 'cg-ready-own']);
+
+    const skipped = reconcileTracked(
+      [],
+      [processing, unregisteredReadyOwn, unregisteredReadyOther, registeredReady],
+      'usr-admin',
+      new Set(['cg-ready-own']),
+    );
+    expect(skipped.map((x) => x.code_graph_id)).toEqual(['cg-building']);
   });
 });
