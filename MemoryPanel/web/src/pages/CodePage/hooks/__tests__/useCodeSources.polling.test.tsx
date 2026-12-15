@@ -7,6 +7,9 @@ const mocks = vi.hoisted(() => ({
   get: vi.fn(),
   registerMeta: vi.fn(),
   agentFixed: vi.fn(),
+  deleteCode: vi.fn(),
+  confirm: vi.fn(),
+  usePageActive: vi.fn(() => true),
   notifyError: vi.fn(),
   notifyInfo: vi.fn(),
   notifySuccess: vi.fn(),
@@ -27,6 +30,7 @@ vi.mock('@/lib/api/knowledge-api', () => ({
       get: mocks.get,
       registerMeta: mocks.registerMeta,
       agentFixed: mocks.agentFixed,
+      delete: mocks.deleteCode,
     },
   },
 }));
@@ -40,7 +44,7 @@ vi.mock('@/services', () => {
 });
 
 vi.mock('@/lib/page-active', () => ({
-  usePageActive: () => true,
+  usePageActive: () => mocks.usePageActive(),
 }));
 
 vi.mock('@/components/LoginGate', () => ({
@@ -49,6 +53,7 @@ vi.mock('@/components/LoginGate', () => ({
 
 vi.mock('@/lib/tea-bridge', () => ({
   tea: {
+    confirm: mocks.confirm,
     notify: {
       error: mocks.notifyError,
       info: mocks.notifyInfo,
@@ -98,6 +103,9 @@ describe('useCodeSources polling when registerMeta persistently fails', () => {
     mocks.get.mockReset();
     mocks.registerMeta.mockReset();
     mocks.agentFixed.mockReset().mockResolvedValue([]);
+    mocks.deleteCode.mockReset().mockResolvedValue(undefined);
+    mocks.confirm.mockReset().mockResolvedValue(true);
+    mocks.usePageActive.mockReset().mockReturnValue(true);
     mocks.notifyError.mockReset();
     mocks.notifyInfo.mockReset();
     mocks.notifySuccess.mockReset();
@@ -225,5 +233,96 @@ describe('useCodeSources polling when registerMeta persistently fails', () => {
     expect(mocks.notifyError).toHaveBeenCalledTimes(1);
 
     unmount();
+  });
+
+  it('pauses cooldown retry while hidden and resumes registerMeta retry once page becomes active again', async () => {
+    const graph = makeUnregisteredReadyGraph();
+    mocks.teamAssets.mockResolvedValue([graph]);
+    mocks.get.mockResolvedValue({ ...graph });
+    mocks.registerMeta.mockRejectedValue(new Error('meta backend unavailable'));
+
+    const { rerender, unmount } = renderHook(() => useCodeSources('team-alpha'));
+    await flushMicrotasks(8);
+    expect(mocks.teamAssets).toHaveBeenCalledTimes(1);
+    expect(mocks.registerMeta).toHaveBeenCalledTimes(1);
+
+    // User switches to another tab before the 8s cooldown expires
+    mocks.usePageActive.mockReturnValue(false);
+    rerender();
+
+    // Passing the 8s cooldown while hidden must not fire any request
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(16_000);
+    });
+    await flushMicrotasks(6);
+    expect(mocks.teamAssets).toHaveBeenCalledTimes(1);
+    expect(mocks.registerMeta).toHaveBeenCalledTimes(1);
+
+    // Returning to CodePage should resume the deferred retry once
+    mocks.usePageActive.mockReturnValue(true);
+    rerender();
+    await flushMicrotasks(8);
+
+    expect(mocks.teamAssets).toHaveBeenCalledTimes(2);
+    expect(mocks.registerMeta).toHaveBeenCalledTimes(2);
+
+    unmount();
+  });
+
+  it('does not trigger a stale retry after deleting the only pending graph or unmounting while hidden', async () => {
+    const graph = makeUnregisteredReadyGraph();
+    mocks.teamAssets.mockResolvedValue([graph]);
+    mocks.get.mockResolvedValue({ ...graph });
+    mocks.registerMeta.mockRejectedValue(new Error('meta backend unavailable'));
+
+    const { result, rerender, unmount } = renderHook(() => useCodeSources('team-alpha'));
+    await flushMicrotasks(8);
+    expect(mocks.teamAssets).toHaveBeenCalledTimes(1);
+    expect(mocks.registerMeta).toHaveBeenCalledTimes(1);
+
+    // Hide page while cooldown timer is pending -> moves cg-alpha into pendingMetaRetryIdsRef
+    mocks.usePageActive.mockReturnValue(false);
+    rerender();
+
+    // Delete the sole pending graph (mock backend now returns empty list after delete)
+    mocks.teamAssets.mockResolvedValue([]);
+    await act(async () => {
+      await result.current.handleDelete('cg-alpha');
+    });
+    await flushMicrotasks(6);
+    expect(mocks.deleteCode).toHaveBeenCalledWith('cg-alpha');
+    const teamAssetsCallsAfterDelete = mocks.teamAssets.mock.calls.length;
+
+    // Switching back to active must not fire an extra deferred retry fetch
+    mocks.usePageActive.mockReturnValue(true);
+    rerender();
+    await flushMicrotasks(8);
+
+    expect(mocks.teamAssets).toHaveBeenCalledTimes(teamAssetsCallsAfterDelete);
+    expect(mocks.registerMeta).toHaveBeenCalledTimes(1);
+
+    unmount();
+
+    // Also verify switching teams (unmount) while hidden clears pending retries
+    mocks.teamAssets.mockReset().mockResolvedValue([graph]);
+    mocks.registerMeta.mockReset().mockRejectedValue(new Error('meta backend unavailable'));
+    mocks.usePageActive.mockReturnValue(true);
+
+    const alphaHook = renderHook(() => useCodeSources('team-alpha'));
+    await flushMicrotasks(8);
+    expect(mocks.registerMeta).toHaveBeenCalledTimes(1);
+
+    mocks.usePageActive.mockReturnValue(false);
+    alphaHook.rerender();
+    alphaHook.unmount();
+
+    mocks.usePageActive.mockReturnValue(true);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(16_000);
+    });
+    await flushMicrotasks(6);
+
+    expect(mocks.teamAssets).toHaveBeenCalledTimes(1);
+    expect(mocks.registerMeta).toHaveBeenCalledTimes(1);
   });
 });

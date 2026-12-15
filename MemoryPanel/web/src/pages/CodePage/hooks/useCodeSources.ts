@@ -107,9 +107,11 @@ export function useCodeSources(teamId: string | null) {
   // 卸载（含切换团队）后 aliveRef 置 false，所有在途请求统一停止写回与发新请求。
   const aliveRef = useRef(true);
   // registerMeta 失败后的冷却窗口（8s）：避免 fetchSources 返回 ready+unregistered
-  // 时立即重新入队触发 poller.start() 紧循环。卸载（含切团队）或切页隐藏时统一清理定时器。
+  // 时立即重新入队触发 poller.start() 紧循环。切页隐藏时清理定时器并暂存待重试 ID，
+  // 切回前台时恢复一次 fetchSources；卸载（含切团队）或删除图谱时一并清理。
   const failedMetaIdsRef = useRef<Set<string>>(new Set());
   const failedMetaTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const pendingMetaRetryIdsRef = useRef<Set<string>>(new Set());
   const pageActiveRef = useRef(pageActive);
   pageActiveRef.current = pageActive;
 
@@ -120,17 +122,20 @@ export function useCodeSources(teamId: string | null) {
       failedMetaTimersRef.current.delete(codeGraphId);
     }
     failedMetaIdsRef.current.delete(codeGraphId);
+    pendingMetaRetryIdsRef.current.delete(codeGraphId);
   }, []);
 
   useEffect(() => {
     aliveRef.current = true;
     const timers = failedMetaTimersRef.current;
     const failedIds = failedMetaIdsRef.current;
+    const pendingRetryIds = pendingMetaRetryIdsRef.current;
     return () => {
       aliveRef.current = false;
       for (const timer of timers.values()) clearTimeout(timer);
       timers.clear();
       failedIds.clear();
+      pendingRetryIds.clear();
     };
   }, []);
 
@@ -256,6 +261,23 @@ export function useCodeSources(teamId: string | null) {
     void fetchSources();
   }, [activeTeamId, scopeTab, fetchSources]);
 
+  // 切页隐藏时清理挂起的 8s 重试定时器并记入延迟恢复集合；切回前台时触发一次恢复重试。
+  useEffect(() => {
+    if (!pageActive) {
+      for (const [cgId, timer] of failedMetaTimersRef.current) {
+        clearTimeout(timer);
+        pendingMetaRetryIdsRef.current.add(cgId);
+      }
+      failedMetaTimersRef.current.clear();
+      failedMetaIdsRef.current.clear();
+      return;
+    }
+    if (pendingMetaRetryIdsRef.current.size > 0) {
+      pendingMetaRetryIdsRef.current.clear();
+      void fetchSources();
+    }
+  }, [pageActive, fetchSources]);
+
   // inFlight 的 ref 镜像：poll 闭包通过 ref 读取最新值，
   // 避免把 inFlight 放进 effect 依赖——否则每次 setInFlight（即使内容不变、
   // 只是数组引用变了）都会重新触发 effect → 立即 poll → 又 setInFlight → 死循环。
@@ -294,11 +316,20 @@ export function useCodeSources(teamId: string | null) {
           if (registerFailed) {
             const cgId = detail.code_graph_id;
             clearFailedMetaCooldown(cgId);
+            if (!pageActiveRef.current) {
+              pendingMetaRetryIdsRef.current.add(cgId);
+              return;
+            }
             failedMetaIdsRef.current.add(cgId);
             const timer = setTimeout(() => {
               failedMetaTimersRef.current.delete(cgId);
               failedMetaIdsRef.current.delete(cgId);
-              if (aliveRef.current && pageActiveRef.current) void fetchSources();
+              if (!aliveRef.current) return;
+              if (!pageActiveRef.current) {
+                pendingMetaRetryIdsRef.current.add(cgId);
+                return;
+              }
+              void fetchSources();
             }, 8000);
             failedMetaTimersRef.current.set(cgId, timer);
             return;
