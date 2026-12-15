@@ -7,6 +7,7 @@
 import { generateText, streamText } from "ai";
 import { createOpenAI } from "@ai-sdk/openai";
 import type { PluginLogger } from "../types.js";
+import { buildLlmSessionHeaders } from "../../core/llm-headers.js";
 
 const TAG = "[context-offload] [local-llm]";
 
@@ -59,6 +60,9 @@ export async function callLlm(
     baseURL: config.baseUrl,
     apiKey: config.apiKey,
     compatibility: "compatible",
+    // 同 StandaloneLLMRunner：OpenCode 网关缺 x-opencode-session 会 400。
+    // offload 这条链路没有会话 id，用稳定兜底值。
+    headers: buildLlmSessionHeaders(undefined),
   });
 
   try {
