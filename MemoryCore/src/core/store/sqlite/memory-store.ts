@@ -58,7 +58,7 @@ import type {
   AuditEntry,
   AuditQueryFilter,
 } from "../types.js";
-import { DEFAULT_ISOLATION_ID, rowMatchesIsolation } from "../types.js";
+import { buildIsolationWhere, DEFAULT_ISOLATION_ID, rowMatchesIsolation } from "../types.js";
 import { SKILLS_DDL, SKILL_FTS_DDL } from "../../skill/skill-store-ddl.js";
 import type { Logger } from "../../types.js";
 import type {
@@ -82,6 +82,11 @@ export type { L1RecordRow } from "../types.js";
 // ============================
 // Types
 // ============================
+
+type VectorCandidate = {
+  record_id: string;
+  distance: number | null;
+};
 
 export interface VectorSearchResult {
   record_id: string;
@@ -1139,6 +1144,9 @@ export class VectorStore implements IMemoryStore {
    */
   private static readonly ZERO_VEC_BUFFER = 10;
 
+  /** sqlite-vec rejects a KNN query above this window, even for a small table. */
+  private static readonly VEC0_MAX_K = 4096;
+
   /** Default result limit for FTS5 keyword searches. */
   private static readonly FTS_DEFAULT_LIMIT = 20;
 
@@ -1324,6 +1332,55 @@ export class VectorStore implements IMemoryStore {
   }
 
   /**
+   * Callers stop after topK usable hits. Only a full vec0 window that leaves
+   * too few hits after filtering needs a second, scope-first search.
+   */
+  private *vectorCandidates(
+    layer: "L0" | "L1",
+    queryEmbedding: Float32Array,
+    topK: number,
+    filter?: IsolationFilter,
+  ): Generator<VectorCandidate> {
+    if (!Number.isFinite(topK) || topK <= 0) return;
+    const buffered = topK + VectorStore.ZERO_VEC_BUFFER;
+    const k = filter ? Math.min(VectorStore.VEC0_MAX_K, Math.max(topK * 5, buffered)) : buffered;
+    const query = Buffer.from(queryEmbedding.buffer, queryEmbedding.byteOffset, queryEmbedding.byteLength);
+    const knn = layer === "L0" ? this.stmtL0SearchVec! : this.stmtSearchVec!;
+    const rows = knn.all(query, k) as VectorCandidate[];
+    this.logger?.debug?.(`${TAG} [${layer}-search] vec0 returned ${rows.length} candidate(s) for topK=${topK}, k=${k}`);
+    yield* rows;
+
+    if (rows.length < k || !filter) return;
+    const { clause, params } = buildIsolationWhere(filter, "r.");
+    if (!clause) return;
+
+    // A fixed global over-fetch cannot guarantee recall for a small task or
+    // session. Join only embedded records (writes may await embedding), and
+    // rank undefined cosine distances from legacy zero vectors last.
+    const records = layer === "L0" ? "l0_conversations" : "l1_records";
+    const vectors = layer === "L0" ? "l0_vec" : "l1_vec";
+    let scoped: VectorCandidate[];
+    try {
+      scoped = this.db.prepare(`
+        SELECT r.record_id, vec_distance_cosine(v.embedding, ?) AS distance
+        FROM ${records} r JOIN ${vectors} v ON v.record_id = r.record_id
+        WHERE ${clause}
+        ORDER BY distance ASC NULLS LAST
+        LIMIT ?
+      `).all(query, ...params, topK) as VectorCandidate[];
+    } catch (err) {
+      // Keep valid KNN hits if the supplemental query is unavailable.
+      this.logger?.warn(`${TAG} [${layer}-search] scoped retry failed: ${err instanceof Error ? err.message : err}`);
+      return;
+    }
+
+    const seen = new Set(rows.map(row => row.record_id));
+    for (const row of scoped) {
+      if (!seen.has(row.record_id)) yield row;
+    }
+  }
+
+  /**
    * Vector similarity search (cosine distance).
    * Returns top-k results sorted by similarity (highest first).
    *
@@ -1336,34 +1393,9 @@ export class VectorStore implements IMemoryStore {
       return [];
     }
     try {
-      // Over-retrieve to compensate for legacy zero-vector placeholders that
-      // may still exist in the vec0 table.  New zero vectors are no longer
-      // inserted (upsert() skips vec write for zero vectors since v3.x), but
-      // older data may still contain them — they surface as NULL/NaN distance
-      // in KNN results.  A small buffer of 10 is sufficient for remnants.
-      // NOTE: "AND distance IS NOT NULL" is NOT usable because vec0 does not
-      // support that constraint — it causes an empty result set.
-      const ZERO_VEC_BUFFER = 10;
-      const retrieveCount = filter ? Math.max(topK * 5, topK + ZERO_VEC_BUFFER) : topK + ZERO_VEC_BUFFER;
-
-      this.logger?.debug?.(
-        `${TAG} [L1-search] START topK=${topK}, retrieveCount=${retrieveCount}, ` +
-        `queryEmbeddingDims=${queryEmbedding.length}, ` +
-        `queryNorm=${Math.sqrt(Array.from(queryEmbedding).reduce((s, v) => s + v * v, 0)).toFixed(4)}`,
-      );
-
-      const rows = this.stmtSearchVec!.all(
-        Buffer.from(queryEmbedding.buffer),
-        retrieveCount,
-      ) as Array<{ record_id: string; distance: number }>;
-
-      this.logger?.debug?.(`${TAG} [L1-search] vec0 returned ${rows.length} candidate(s)`);
-
-      if (rows.length === 0) return [];
-
       const results: VectorSearchResult[] = [];
-
-      for (const { record_id, distance } of rows) {
+      const limit = Math.trunc(topK);
+      for (const { record_id, distance } of this.vectorCandidates("L1", queryEmbedding, limit, filter)) {
         // sqlite-vec returns null distance for zero vectors (cosine undefined when ‖v‖=0).
         // Skip these — they are placeholder vectors from embedding-service-unavailable fallback.
         if (distance == null || Number.isNaN(distance)) {
@@ -1426,14 +1458,11 @@ export class VectorStore implements IMemoryStore {
           agent_id: meta.agent_id ?? "",
           metadata_json: meta.metadata_json,
         });
+        if (results.length === limit) break;
       }
 
-      // Trim back to the caller's requested topK (we over-fetched above).
-      const trimmed = results.slice(0, topK);
-      this.logger?.info(
-        `${TAG} [L1-search] DONE returning ${trimmed.length} result(s) (from ${results.length} valid, ${rows.length} raw)`,
-      );
-      return trimmed;
+      this.logger?.info(`${TAG} [L1-search] DONE returning ${results.length} result(s)`);
+      return results;
     } catch (err) {
       this.logger?.warn(
         `${TAG} [L1-search] FAILED (non-fatal, returning empty): ${err instanceof Error ? err.message : String(err)}`,
@@ -1868,33 +1897,9 @@ export class VectorStore implements IMemoryStore {
       return [];
     }
     try {
-      // Over-retrieve to compensate for legacy zero-vector placeholders that
-      // may still exist in the vec0 table.  New zero vectors are no longer
-      // inserted (upsertL0() skips vec write for zero vectors since v3.x), but
-      // older data may still contain them — they surface as NULL/NaN distance
-      // in KNN results.
-      // NOTE: "AND distance IS NOT NULL" is NOT usable because vec0 does not
-      // support that constraint — it causes an empty result set.
-      const retrieveCount = filter ? Math.max(topK * 5, topK + VectorStore.ZERO_VEC_BUFFER) : topK + VectorStore.ZERO_VEC_BUFFER;
-
-      this.logger?.debug?.(
-        `${TAG} [L0-search] START topK=${topK}, retrieveCount=${retrieveCount}, ` +
-        `queryEmbeddingDims=${queryEmbedding.length}, ` +
-        `queryNorm=${Math.sqrt(Array.from(queryEmbedding).reduce((s, v) => s + v * v, 0)).toFixed(4)}`,
-      );
-
-      const rows = this.stmtL0SearchVec!.all(
-        Buffer.from(queryEmbedding.buffer),
-        retrieveCount,
-      ) as Array<{ record_id: string; distance: number }>;
-
-      this.logger?.debug?.(`${TAG} [L0-search] vec0 returned ${rows.length} candidate(s)`);
-
-      if (rows.length === 0) return [];
-
       const results: L0VectorSearchResult[] = [];
-
-      for (const { record_id, distance } of rows) {
+      const limit = Math.trunc(topK);
+      for (const { record_id, distance } of this.vectorCandidates("L0", queryEmbedding, limit, filter)) {
         // sqlite-vec returns null distance for zero vectors (cosine undefined when ‖v‖=0).
         // Skip these — they are placeholder vectors from embedding-service-unavailable fallback.
         if (distance == null || Number.isNaN(distance)) {
@@ -1947,14 +1952,11 @@ export class VectorStore implements IMemoryStore {
           recorded_at: meta.recorded_at,
           timestamp: meta.timestamp ?? 0,
         });
+        if (results.length === limit) break;
       }
 
-      // Trim back to the caller's requested topK (we over-fetched above).
-      const trimmed = results.slice(0, topK);
-      this.logger?.info(
-        `${TAG} [L0-search] DONE returning ${trimmed.length} result(s) (from ${results.length} valid, ${rows.length} raw)`,
-      );
-      return trimmed;
+      this.logger?.info(`${TAG} [L0-search] DONE returning ${results.length} result(s)`);
+      return results;
     } catch (err) {
       this.logger?.warn(
         `${TAG} [L0-search] FAILED (non-fatal, returning empty): ${err instanceof Error ? err.message : String(err)}`,
