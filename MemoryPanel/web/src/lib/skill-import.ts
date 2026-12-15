@@ -35,7 +35,10 @@ function parseSkillFrontmatter(raw: string): {
   if (!fmMatch) {
     return { frontmatter: null, body: normalized };
   }
-  return { frontmatter: fmMatch[1], body: normalized.slice(fmMatch[0].length) };
+  const rest = normalized.slice(fmMatch[0].length);
+  // 与 Core skill-format.ts 一致：允许关闭围栏与正文之间留 1 个空行，仅用于预检，不改提交原文 content。
+  const body = rest.startsWith('\n') ? rest.slice(1) : rest;
+  return { frontmatter: fmMatch[1], body };
 }
 
 function readFrontmatterScalar(frontmatter: string | null, key: string): string {
@@ -44,13 +47,42 @@ function readFrontmatterScalar(frontmatter: string | null, key: string): string 
   if (!match) return '';
   const value = match[1].trim();
   if (!value) return '';
-  if (
-    (value.startsWith('"') && value.endsWith('"')) ||
-    (value.startsWith("'") && value.endsWith("'"))
-  ) {
-    return value.slice(1, -1).trim();
+  if (value.startsWith('"')) {
+    let content = '';
+    for (let i = 1; i < value.length; i += 1) {
+      if (value[i] === '\\' && i + 1 < value.length) {
+        content += value[i + 1];
+        i += 1;
+        continue;
+      }
+      if (value[i] === '"') {
+        const trailing = value.slice(i + 1);
+        if (/^(?:[ \t]+#.*|[ \t]*)$/.test(trailing)) {
+          return content.trim();
+        }
+        break;
+      }
+      content += value[i];
+    }
+  } else if (value.startsWith("'")) {
+    let content = '';
+    for (let i = 1; i < value.length; i += 1) {
+      if (value[i] === "'" && value[i + 1] === "'") {
+        content += "'";
+        i += 1;
+        continue;
+      }
+      if (value[i] === "'") {
+        const trailing = value.slice(i + 1);
+        if (/^(?:[ \t]+#.*|[ \t]*)$/.test(trailing)) {
+          return content.trim();
+        }
+        break;
+      }
+      content += value[i];
+    }
   }
-  return value.replace(/[ \t]+#.*$/, '').trim();
+  return value.replace(/(?:^|[ \t]+)#.*$/, '').trim();
 }
 
 export function extractSkillContent(
