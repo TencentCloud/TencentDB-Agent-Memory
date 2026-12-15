@@ -22,7 +22,7 @@ it("only opts in the listed GitHub HTTPS repositories", () => {
   expect(githubSubmodulesEnabled("git@github.com:example/checkout.git")).toBe(false);
 });
 
-it("indexes the pinned submodule and drops its symbols on opt-out or removal", async () => {
+it("publishes only complete checkouts and drops submodule symbols on opt-out or removal", async () => {
   const root = mkdtempSync(join(tmpdir(), "cg-gitlink-"));
   const git = (cwd: string, ...args: string[]) =>
     execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -54,7 +54,7 @@ it("indexes the pinned submodule and drops its symbols on opt-out or removal", a
     writeFileSync(join(lib, "rules.ts"), "export const changed = true;\n");
     git(lib, "commit", "-qam", "advance child branch");
 
-    writeFileSync(join(app, ".gitmodules"), '[submodule "tax"]\npath = packages/tax\nurl = ../tax.git\n');
+    writeFileSync(join(app, ".gitmodules"), '[submodule "tax"]\npath = packages/tax\nurl = ../missing.git\n');
     writeFileSync(join(app, "checkout.ts"),
       'import { regionalSalesTax } from "./packages/tax/rules";\n' +
       'export function invoice(n: number) { return n + regionalSalesTax(n); }\n');
@@ -78,8 +78,17 @@ it("indexes the pinned submodule and drops its symbols on opt-out or removal", a
       expect(result.status).toBe(status);
       return result;
     };
-    expect((await waitForBuild()).status).toBe("ready");
     const dir = cgService.dirFor(...key);
+    const initial = await waitForBuild();
+    expect(initial.status).toBe("failed");
+    expect(initial.sync_error).toContain("无法检出 GitHub 子模块");
+    expect(existsSync(join(dir, "checkout.ts"))).toBe(false);
+    expect(cgService.build(...key).kind).toBe("empty_dir");
+
+    git(app, "config", "--file", ".gitmodules", "submodule.tax.url", "../tax.git");
+    git(app, "add", ".gitmodules");
+    git(app, "commit", "-qm", "restore dependency");
+    await sync();
     expect(git(join(dir, "packages/tax"), "rev-parse", "HEAD")).toBe(pinned);
     const callers = () => executeTool(mod.instancePool.get(row.code_graph_id)!, "codegraph_callers", {
       symbol: "regionalSalesTax",
@@ -91,6 +100,8 @@ it("indexes the pinned submodule and drops its symbols on opt-out or removal", a
     expect(existsSync(join(dir, "packages/tax/rules.ts"))).toBe(false);
     expect((await callers()).text).not.toContain("invoice");
 
+    // A machine-wide active path filter must not silently omit this project's direct dependency.
+    config("submodule.active", "tools/");
     vi.stubEnv("KNOWLEDGE_GITHUB_SUBMODULES", "example/checkout");
     await sync();
     expect((await callers()).text).toContain("invoice");

@@ -7,7 +7,7 @@
  */
 
 import { join } from "node:path";
-import { mkdirSync, existsSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, existsSync, mkdtempSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import pLimit from "p-limit";
 import simpleGit from "simple-git";
 
@@ -70,7 +70,13 @@ async function headCommitIfGit(dir: string): Promise<string | undefined> {
 const SUBMODULE_MARKER = join(".git", "knowledge-submodules");
 
 // 子模块的增删和换址都需要干净的检出。切换目录失败时恢复先前的工作区。
-function replaceCheckout(dir: string, staging: string): void {
+function replaceCheckout(dir: string, staging: string, isExistingRepo: boolean): void {
+  if (!isExistingRepo) {
+    // 首次发布只能替换空目录，保留用户为本地构建放入的文件。
+    rmdirSync(dir);
+    renameSync(staging, dir);
+    return;
+  }
   const previous = `${staging}.previous`;
   renameSync(dir, previous);
   try {
@@ -348,8 +354,8 @@ export function createKnowledgeModule(config: KnowledgeModuleConfig): KnowledgeM
       }
       mkdirSync(dir, { recursive: true });
       setInternalStatus("cloning");
-      // 在同一文件系统准备新检出，子模块失败时不破坏原工作区。
-      const staging = freshTree && isExistingRepo ? mkdtempSync(`${dir}.checkout-`) : undefined;
+      // 首次拉取也要隔离，避免子模块失败后 /build 将残缺的工作区标为 ready。
+      const staging = freshTree ? mkdtempSync(`${dir}.checkout-`) : undefined;
       const checkoutDir = staging ?? dir;
       let res;
       try {
@@ -359,8 +365,8 @@ export function createKnowledgeModule(config: KnowledgeModuleConfig): KnowledgeM
           await checkoutGitHubSubmodules(checkoutDir);
         }
         if (staging) {
-          releaseInstance(codeGraphId);
-          replaceCheckout(dir, staging);
+          if (isExistingRepo) releaseInstance(codeGraphId);
+          replaceCheckout(dir, staging, isExistingRepo);
         }
       } catch (err) {
         if (staging) rmSync(staging, { recursive: true, force: true });

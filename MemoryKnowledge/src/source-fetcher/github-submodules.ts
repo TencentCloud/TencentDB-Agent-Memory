@@ -26,8 +26,8 @@ export async function checkoutGitHubSubmodules(dir: string): Promise<void> {
     ],
   });
 
-  // init 只做本地注册。不要向 update 传 --init 或 --recursive，避免新增未校验的地址。
-  await git.raw(["submodule", "init"]);
+  // 显式指定根路径，避免宿主机的 submodule.active 过滤掉直接依赖。
+  await git.raw(["submodule", "init", "--", "."]);
   const config = await git.raw(["config", "--local", "--null", "--list"]);
   const urls = config.split("\0").filter((entry) => /^submodule\..+\.url\n/.test(entry));
   if (!urls.length) return;
@@ -38,6 +38,7 @@ export async function checkoutGitHubSubmodules(dir: string): Promise<void> {
   }
 
   try {
+    // 不传 --init 或 --recursive，只检出已注册并校验过的直接子模块。
     await git.raw(["submodule", "update", "--checkout", "--depth", "1"]);
   } catch {
     throw new Error("无法检出 GitHub 子模块，请检查子仓库是否公开、锁定的提交是否仍可获取。");
