@@ -232,14 +232,17 @@ export class MemoryClient {
   deleteConversation(params: V3ConversationDeleteRequest = {}): Promise<V3ConversationDeleteData> {
     const messageIds = normalizeDeleteIds("message_ids", params.message_ids, 5000);
     // 同时接受 session_ids（推荐）与已废弃的单数 session_id，归一成数组。
-    const sessionIds = normalizeDeleteIds("session_ids", params.session_ids, 100);
     const legacySingle = params.session_id;
-    if (legacySingle !== undefined && !legacySingle) {
-      throw new ParamError("session_id must be a non-empty string");
+    let sessionIds = params.session_ids;
+    if (legacySingle !== undefined) {
+      if (typeof legacySingle !== "string" || !legacySingle.trim()) {
+        throw new ParamError("session_id must be a non-empty string");
+      }
+      if (sessionIds === undefined || Array.isArray(sessionIds)) {
+        sessionIds = [...(sessionIds ?? []), legacySingle];
+      }
     }
-    const mergedSessions = legacySingle
-      ? [...new Set([...(sessionIds ?? []), legacySingle])]
-      : sessionIds;
+    const mergedSessions = normalizeDeleteIds("session_ids", sessionIds, 100);
 
     if (!messageIds?.length && !mergedSessions?.length) {
       throw new ParamError(

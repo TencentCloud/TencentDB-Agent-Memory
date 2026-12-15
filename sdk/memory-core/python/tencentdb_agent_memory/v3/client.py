@@ -78,6 +78,17 @@ def _normalize_delete_ids(
     return deduped
 
 
+def _normalize_session_ids(
+    session_ids: Optional[List[str]], session_id: Optional[str]
+) -> Optional[List[str]]:
+    if session_id is not None:
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise ParamError("session_id must be a non-empty string")
+        if session_ids is None or isinstance(session_ids, (list, tuple)):
+            session_ids = [*(session_ids or []), session_id]
+    return _normalize_delete_ids("session_ids", session_ids, 100)
+
+
 def _validate_construction(team_id: str, agent_id: str, user_id: str) -> None:
     """v3 构造时 team+agent+user 必填，任一缺失立刻 ParamError，避免 422 才暴露。
 
@@ -305,15 +316,7 @@ class MemoryClient:
         ``session_ids``。
         """
         normalized_messages = _normalize_delete_ids("message_ids", message_ids, 5000)
-        normalized_sessions = _normalize_delete_ids("session_ids", session_ids, 100)
-
-        if session_id is not None:
-            if not isinstance(session_id, str) or not session_id.strip():
-                raise ParamError("session_id must be a non-empty string")
-            merged = list(normalized_sessions or [])
-            if session_id.strip() not in merged:
-                merged.append(session_id.strip())
-            normalized_sessions = merged
+        normalized_sessions = _normalize_session_ids(session_ids, session_id)
 
         if not normalized_messages and not normalized_sessions:
             raise ParamError(
@@ -691,15 +694,7 @@ class AsyncMemoryClient:
     ) -> Dict[str, Any]:
         """``POST /v3/conversation/delete``（异步）。语义同同步版本。"""
         normalized_messages = _normalize_delete_ids("message_ids", message_ids, 5000)
-        normalized_sessions = _normalize_delete_ids("session_ids", session_ids, 100)
-
-        if session_id is not None:
-            if not isinstance(session_id, str) or not session_id.strip():
-                raise ParamError("session_id must be a non-empty string")
-            merged = list(normalized_sessions or [])
-            if session_id.strip() not in merged:
-                merged.append(session_id.strip())
-            normalized_sessions = merged
+        normalized_sessions = _normalize_session_ids(session_ids, session_id)
 
         if not normalized_messages and not normalized_sessions:
             raise ParamError(
