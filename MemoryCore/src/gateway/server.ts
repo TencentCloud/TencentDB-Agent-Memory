@@ -1960,8 +1960,9 @@ export class TdaiGateway {
     // VDB is available — set STORE_MODE=sqlite to keep the VDB-dependent
     // pieces local while exercising the rest of the service-mode wiring.
     const storeModeOverride =
-      process.env.STORE_MODE === "sqlite" || process.env.STORE_MODE === "tcvdb" || process.env.STORE_MODE === "mongodb"
-        ? (process.env.STORE_MODE as "sqlite" | "tcvdb" | "mongodb")
+      process.env.STORE_MODE === "sqlite" || process.env.STORE_MODE === "tcvdb" ||
+      process.env.STORE_MODE === "mongodb" || process.env.STORE_MODE === "lancedb"
+        ? (process.env.STORE_MODE as "sqlite" | "tcvdb" | "mongodb" | "lancedb")
         : undefined;
     const effectiveStoreMode = storeModeOverride ?? (this.config.deployMode === "service" ? "tcvdb" : "sqlite");
     // T12 fail-fast: mongodb backend hard-requires MONGODB_ENDPOINT/DATABASE

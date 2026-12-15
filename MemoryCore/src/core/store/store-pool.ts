@@ -25,6 +25,7 @@ import { VectorStore } from "./sqlite/memory-store.js";
 import { TcvdbMemoryStore } from "./tcvdb/memory-store.js";
 import { TcvdbSkillStore } from "./tcvdb/skill-store.js";
 import { MongoMemoryStore } from "./mongodb/memory-store.js";
+import { LanceMemoryStore } from "./lancedb/memory-store.js";
 import { MongoSkillStore } from "./mongodb/skill-store.js";
 import { getSharedMongoClientPool } from "./mongodb/client-pool.js";
 import type { MongoClientPool } from "./mongodb/client-pool.js";
@@ -60,7 +61,7 @@ interface Logger {
   error: (message: string) => void;
 }
 
-export type StoreMode = "sqlite" | "tcvdb" | "mongodb";
+export type StoreMode = "sqlite" | "tcvdb" | "mongodb" | "lancedb";
 
 export interface KafkaMetricOptions {
   /** Kafka Broker 列表 (逗号分隔或数组) */
@@ -186,10 +187,12 @@ export class StorePool {
     // caller resolves, but the presence check is authoritative here.
     const backend: StoreMode = mongoConfig
       ? "mongodb"
+      : this.mode === "lancedb" ? "lancedb"
       : (this.mode === "tcvdb" && vdbConfig ? "tcvdb" : "sqlite");
     const fingerprint =
       backend === "mongodb" && mongoConfig ? this.computeMongoFingerprint(mongoConfig)
       : backend === "tcvdb" && vdbConfig ? this.computeFingerprint(vdbConfig)
+      : backend === "lancedb" ? `lancedb:${instanceId}`
       : `sqlite:${instanceId}`;
     const cached = this.pool.get(instanceId);
 
@@ -213,6 +216,7 @@ export class StorePool {
     // 创建新 Store
     const pooledStore =
       backend === "mongodb" && mongoConfig ? this.createMongoStore(mongoConfig)
+      : backend === "lancedb" ? this.createLanceStore(instanceId)
       : backend === "tcvdb" && vdbConfig ? this.createTcvdbStore(vdbConfig)
       : this.createSqliteStore(instanceId);
 
@@ -224,6 +228,7 @@ export class StorePool {
 
     const storeDesc =
       backend === "mongodb" && mongoConfig ? `mongodb ${mongoConfig.endpoint} / ${mongoConfig.database}`
+      : backend === "lancedb" ? `lancedb @ ${this.getLancePath(instanceId)}`
       : backend === "tcvdb" && vdbConfig ? `${vdbConfig.url} / ${vdbConfig.database}`
       : `sqlite @ ${this.getSqlitePath(instanceId)}`;
     this.logger.info(
@@ -446,6 +451,42 @@ export class StorePool {
 
   private computeMongoFingerprint(mongoConfig: MongoConfig): string {
     return `mongodb:${mongoConfig.endpoint}|${mongoConfig.database}|${mongoConfig.user}`;
+  }
+
+  // ════════════════════════════════════════════════════════
+  // Internal — LanceDB Store
+  // ════════════════════════════════════════════════════════
+
+  private createLanceStore(instanceId: string): PooledStore {
+    let embeddingService: EmbeddingService | undefined;
+    const embCfg = this.memoryCfg.embedding;
+    if (embCfg.enabled && embCfg.provider !== "local" && embCfg.provider !== "none" && embCfg.apiKey) {
+      embeddingService = createEmbeddingService({
+        provider: embCfg.provider,
+        baseUrl: embCfg.baseUrl,
+        apiKey: embCfg.apiKey,
+        model: embCfg.model,
+        dimensions: embCfg.dimensions,
+        maxInputChars: embCfg.maxInputChars,
+      }, this.logger as StoreLogger);
+    }
+    const dims = embCfg.provider === "none" ? 0 : (embCfg.dimensions ?? 0);
+    const dbPath = this.getLancePath(instanceId);
+    const dbDir = path.dirname(dbPath);
+    if (!existsSync(dbDir)) mkdirSync(dbDir, { recursive: true });
+    const store = new LanceMemoryStore({ uri: dbPath, dimensions: dims, logger: this.logger as StoreLogger });
+    return {
+      store,
+      embedding: (embeddingService ?? new NoopEmbeddingService()) as unknown as EmbeddingService,
+      bm25Encoder: this.sharedBm25Encoder,
+    };
+  }
+
+  private getLancePath(instanceId: string): string {
+    if (instanceId === "default") {
+      return path.join(this.dataDir, "lance");
+    }
+    return path.join(this.dataDir, "instances", instanceId, "lance");
   }
 
   // ════════════════════════════════════════════════════════

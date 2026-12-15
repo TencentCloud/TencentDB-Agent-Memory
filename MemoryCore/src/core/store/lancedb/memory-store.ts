@@ -1,0 +1,878 @@
+/**
+ * LanceDB memory store — embedded, file-backed vector + full-text store.
+ *
+ * Design notes:
+ * - LanceDB tables are opened lazily and created on first init with a seed row
+ *   (so the fixed-size vector column schema is inferred even before any data
+ *   is written); the seed row is deleted immediately afterwards.
+ * - Isolation is enforced twice: a SQL `where` predicate is pushed down to
+ *   LanceDB, and results are re-checked with `rowMatchesIsolation()` after
+ *   retrieval (over-fetch compensates for post-filtering).
+ * - Embeddings are computed client-side (like SQLite); when the embedding
+ *   provider is "none" (`dimensions === 0`) the store runs in keyword-only
+ *   mode and no vector column is created.
+ * - FTS uses an inverted (fts) index on a jieba-tokenized text column.
+ */
+import fs from "node:fs";
+import path from "node:path";
+import * as lance from "@lancedb/lancedb";
+import type { Connection, Table } from "@lancedb/lancedb";
+import type {
+  IMemoryStore,
+  MaybePromise,
+  StoreInitResult,
+  StoreCapabilities,
+  StoreLogger,
+  EmbeddingProviderInfo,
+  IsolationFilter,
+  L1QueryFilter,
+  L1CountFilter,
+  L1RecordRow,
+  L1SearchResult,
+  L1FtsResult,
+  L0Record,
+  L0CountFilter,
+  L0QueryRow,
+  L0SessionGroup,
+  L0SearchResult,
+  L0FtsResult,
+  L0PaginatedFilter,
+  L0PaginatedResult,
+  L1PaginatedFilter,
+  L1PaginatedResult,
+  ProfileRecord,
+  ProfileSyncRecord,
+  ProfileFilter,
+  MemoryContentClearFilter,
+  MemoryContentClearResult,
+  BatchDeleteResult,
+} from "../types.js";
+import {
+  DEFAULT_ISOLATION_ID,
+  rowMatchesIsolation,
+} from "../types.js";
+import type { MemoryRecord } from "../../record/l1-writer.js";
+import { extractQueryTokens, tokenizeForFts } from "../tokenize.js";
+
+const TAG = "[lancedb-store]";
+const L1_TABLE = "l1_records";
+const L0_TABLE = "l0_conversations";
+const PROFILE_TABLE = "profiles";
+const FTS_COLUMN = "fts_text";
+const ZERO_VEC_BUFFER = 8;
+
+export interface LanceMemoryStoreOptions {
+  /** Directory for the LanceDB dataset (one dataset per instance/tenant). */
+  uri: string;
+  /** Embedding dimensions; 0 → keyword-only mode (no vector column). */
+  dimensions: number;
+  logger?: StoreLogger;
+}
+
+type Row = Record<string, unknown>;
+
+/** Escape a literal for a LanceDB SQL `where` string predicate. */
+function lit(value: string): string {
+  return `'${String(value).replaceAll("'", "''")}'`;
+}
+
+/** Build a LanceDB SQL `where` predicate from an IsolationFilter. */
+function isolationWhere(filter?: IsolationFilter): string {
+  if (!filter) return "";
+  const parts: string[] = [];
+  if (filter.teamId !== undefined) parts.push(`team_id = ${lit(filter.teamId)}`);
+  if (filter.userId !== undefined) parts.push(`user_id = ${lit(filter.userId)}`);
+  if (filter.agentId !== undefined) parts.push(`agent_id = ${lit(filter.agentId)}`);
+  if (filter.sessionId !== undefined) parts.push(`session_id = ${lit(filter.sessionId)}`);
+  if (filter.taskId !== undefined) parts.push(`task_id = ${lit(filter.taskId)}`);
+  if (filter.sessionKey !== undefined) parts.push(`session_key = ${lit(filter.sessionKey)}`);
+  return parts.join(" AND ");
+}
+
+/** Build a generic equality predicate from a snake_case filter object. */
+function whereFrom(fields: Record<string, string | number | undefined>): string {
+  const parts: string[] = [];
+  for (const [k, v] of Object.entries(fields)) {
+    if (v === undefined) continue;
+    parts.push(typeof v === "number" ? `${k} = ${v}` : `${k} = ${lit(v)}`);
+  }
+  return parts.join(" AND ");
+}
+
+/** Turn an FTS5 MATCH expression into a plain token string for LanceDB FTS. */
+function ftsText(ftsQuery: string): string {
+  const tokens = ftsQuery
+    .replaceAll('"', " ")
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => t && !/^(OR|AND|NOT)$/i.test(t));
+  const meaningful = tokens.length > 0 ? tokens : extractQueryTokens(ftsQuery);
+  return meaningful.join(" ");
+}
+
+function num(v: unknown, fallback = 0): number {
+  const n = typeof v === "number" ? v : Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+function str(v: unknown, fallback = ""): string {
+  return typeof v === "string" ? v : fallback;
+}
+function json(v: unknown): string {
+  return typeof v === "string" ? v : JSON.stringify(v ?? {});
+}
+function vec(v: unknown): number[] | undefined {
+  if (v == null) return undefined;
+  if (Array.isArray(v)) return Array.from(v as ArrayLike<number>);
+  if (v instanceof Float32Array) return Array.from(v);
+  return undefined;
+}
+
+export class LanceMemoryStore implements IMemoryStore {
+  readonly supportsDeferredEmbedding = true;
+
+  private readonly uri: string;
+  private readonly dimensions: number;
+  private readonly logger?: StoreLogger;
+  private conn?: Connection;
+  private l1?: Table;
+  private l0?: Table;
+  private profiles?: Table;
+  private initPromise?: Promise<StoreInitResult>;
+  private degraded = false;
+  private ftsAvailable = false;
+  private vecReady = false;
+  private embeddingInfo?: EmbeddingProviderInfo;
+
+  constructor(opts: LanceMemoryStoreOptions) {
+    this.uri = opts.uri;
+    this.dimensions = Math.max(0, Math.floor(opts.dimensions ?? 0));
+    this.logger = opts.logger;
+    this.vecReady = this.dimensions > 0;
+  }
+
+  // ── Lifecycle ────────────────────────────────────────────
+
+  init(providerInfo?: EmbeddingProviderInfo): MaybePromise<StoreInitResult> {
+    if (!this.initPromise) {
+      this.embeddingInfo = providerInfo;
+      this.initPromise = this._init().catch((err) => {
+        this.degraded = true;
+        this.logger?.warn?.(
+          `${TAG} init failed; store degraded: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        return { needsReindex: false, reason: "lancedb init failed" };
+      });
+    }
+    return this.initPromise;
+  }
+
+  private async _init(): Promise<StoreInitResult> {
+    fs.mkdirSync(this.uri, { recursive: true });
+    this.conn = await lance.connect(this.uri);
+    const existing = new Set(await this.conn.tableNames());
+
+    this.l1 = existing.has(L1_TABLE) ? await this.conn.openTable(L1_TABLE) : await this._createL1();
+    this.l0 = existing.has(L0_TABLE) ? await this.conn.openTable(L0_TABLE) : await this._createL0();
+    this.profiles = existing.has(PROFILE_TABLE)
+      ? await this.conn.openTable(PROFILE_TABLE)
+      : await this._createProfiles();
+
+    // Ensure FTS indices exist (idempotent-ish: check existing indices first).
+    await this._ensureFtsIndex(this.l1, FTS_COLUMN);
+    await this._ensureFtsIndex(this.l0, FTS_COLUMN);
+    this.ftsAvailable = true;
+    return { needsReindex: false };
+  }
+
+  private _seedRow(base: Row): Row {
+    return {
+      ...base,
+      ...(this.vecReady ? { vector: new Array(this.dimensions).fill(0) } : {}),
+    };
+  }
+
+  private async _createL1(): Promise<Table> {
+    const seed = this._seedRow({
+      record_id: "__seed__",
+      content: "",
+      [FTS_COLUMN]: "",
+      type: "",
+      priority: 0,
+      scene_name: "",
+      session_key: "",
+      session_id: "",
+      team_id: DEFAULT_ISOLATION_ID,
+      task_id: DEFAULT_ISOLATION_ID,
+      user_id: DEFAULT_ISOLATION_ID,
+      agent_id: DEFAULT_ISOLATION_ID,
+      version: 0,
+      timestamp_str: "",
+      timestamp_start: "",
+      timestamp_end: "",
+      created_time: "",
+      updated_time: "",
+      metadata_json: "{}",
+    });
+    const table = await this.conn!.createTable(L1_TABLE, [seed], { mode: "overwrite" });
+    await table.delete("record_id = '__seed__'");
+    return table;
+  }
+
+  private async _createL0(): Promise<Table> {
+    const seed = this._seedRow({
+      record_id: "__seed__",
+      session_key: "",
+      session_id: "",
+      team_id: DEFAULT_ISOLATION_ID,
+      task_id: DEFAULT_ISOLATION_ID,
+      user_id: DEFAULT_ISOLATION_ID,
+      agent_id: DEFAULT_ISOLATION_ID,
+      role: "",
+      message_text: "",
+      [FTS_COLUMN]: "",
+      recorded_at: "",
+      timestamp: 0,
+    });
+    const table = await this.conn!.createTable(L0_TABLE, [seed], { mode: "overwrite" });
+    await table.delete("record_id = '__seed__'");
+    return table;
+  }
+
+  private async _createProfiles(): Promise<Table> {
+    const seed: Row = {
+      id: "__seed__",
+      type: "l2",
+      filename: "",
+      content: "",
+      content_md5: "",
+      team_id: DEFAULT_ISOLATION_ID,
+      agent_id: DEFAULT_ISOLATION_ID,
+      user_id: "",
+      session_id: "",
+      version: 0,
+      created_at_ms: 0,
+      updated_at_ms: 0,
+    };
+    const table = await this.conn!.createTable(PROFILE_TABLE, [seed], { mode: "overwrite" });
+    await table.delete("id = '__seed__'");
+    return table;
+  }
+
+  private async _ensureFtsIndex(table: Table, column: string): Promise<void> {
+    try {
+      const indices = await table.listIndices();
+      if (indices.some((i) => (i.columns ?? []).includes(column) && i.indexType.toLowerCase() === "inverted")) return;
+      await table.createIndex(column, { config: lance.Index.fts() });
+    } catch (err) {
+      this.ftsAvailable = false;
+      this.logger?.warn?.(
+        `${TAG} FTS index unavailable: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  isDegraded(): boolean {
+    return this.degraded;
+  }
+
+  getCapabilities(): StoreCapabilities {
+    return {
+      vectorSearch: this.vecReady && !this.degraded,
+      ftsSearch: this.ftsAvailable && !this.degraded,
+      nativeHybridSearch: false,
+      sparseVectors: false,
+      profileRows: true,
+    };
+  }
+
+  isFtsAvailable(): boolean {
+    return this.ftsAvailable && !this.degraded;
+  }
+
+  close(): void {
+    // LanceDB connections are lightweight handles; no explicit close needed.
+    this.conn = undefined;
+    this.l1 = undefined;
+    this.l0 = undefined;
+    this.profiles = undefined;
+  }
+
+  // ── Shared helpers ───────────────────────────────────────
+
+  private async _upsertRow(table: Table | undefined, idField: string, id: string, row: Row): Promise<boolean> {
+    if (!table || this.degraded) return false;
+    try {
+      await table.delete(`${idField} = ${lit(id)}`);
+      await table.add([row]);
+      return true;
+    } catch (err) {
+      this.logger?.warn?.(`${TAG} upsert failed for ${id}: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+  }
+
+  private _l1Row(record: MemoryRecord, embedding?: Float32Array): Row {
+    const row: Row = {
+      record_id: record.id,
+      content: record.content,
+      [FTS_COLUMN]: tokenizeForFts(record.content),
+      type: record.type ?? "",
+      priority: num(record.priority, 50),
+      scene_name: record.scene_name ?? "",
+      session_key: record.sessionKey ?? "",
+      session_id: record.sessionId ?? "",
+      team_id: record.teamId || DEFAULT_ISOLATION_ID,
+      task_id: record.taskId || DEFAULT_ISOLATION_ID,
+      user_id: record.userId || DEFAULT_ISOLATION_ID,
+      agent_id: record.agentId || DEFAULT_ISOLATION_ID,
+      version: num(record.version, 0),
+      timestamp_str: record.timestamps?.[0] ?? record.createdAt ?? "",
+      timestamp_start: record.timestamps?.[0] ?? "",
+      timestamp_end: record.timestamps?.[record.timestamps.length - 1] ?? "",
+      created_time: record.createdAt ?? "",
+      updated_time: record.updatedAt ?? "",
+      metadata_json: json(record.metadata),
+    };
+    if (this.vecReady && embedding && !embedding.every((v) => v === 0)) {
+      row.vector = Array.from(embedding);
+    }
+    return row;
+  }
+
+  private _l0Row(record: L0Record, embedding?: Float32Array): Row {
+    const row: Row = {
+      record_id: record.id,
+      session_key: record.sessionKey ?? "",
+      session_id: record.sessionId ?? "",
+      team_id: record.teamId || DEFAULT_ISOLATION_ID,
+      task_id: record.taskId || DEFAULT_ISOLATION_ID,
+      user_id: record.userId || DEFAULT_ISOLATION_ID,
+      agent_id: record.agentId || DEFAULT_ISOLATION_ID,
+      role: record.role ?? "",
+      message_text: record.messageText ?? "",
+      [FTS_COLUMN]: tokenizeForFts(record.messageText ?? ""),
+      recorded_at: record.recordedAt ?? "",
+      timestamp: num(record.timestamp, 0),
+    };
+    if (this.vecReady && embedding && !embedding.every((v) => v === 0)) {
+      row.vector = Array.from(embedding);
+    }
+    return row;
+  }
+
+  // ── L1 Write ─────────────────────────────────────────────
+
+  upsertL1(record: MemoryRecord, embedding?: Float32Array): MaybePromise<boolean> {
+    return this._upsertRow(this.l1, "record_id", record.id, this._l1Row(record, embedding));
+  }
+
+  async deleteL1(recordId: string, filter?: IsolationFilter): Promise<boolean> {
+    const w = whereFrom({ record_id: recordId, ...(filter ? {
+      team_id: filter.teamId, user_id: filter.userId, agent_id: filter.agentId,
+      session_id: filter.sessionId, task_id: filter.taskId, session_key: filter.sessionKey,
+    } : {}) });
+    try { await this.l1?.delete(w); return true; } catch { return false; }
+  }
+
+  async deleteL1Batch(recordIds: string[], filter?: IsolationFilter): Promise<boolean> {
+    if (recordIds.length === 0) return true;
+    const ids = recordIds.map((id) => lit(id)).join(", ");
+    const iso = filter ? ` AND ${isolationWhere(filter)}` : "";
+    try { await this.l1?.delete(`record_id IN (${ids})${iso}`); return true; } catch { return false; }
+  }
+
+  async deleteL1Expired(cutoffIso: string): Promise<number> {
+    if (!this.l1) return 0;
+    try {
+      const before = await this.l1.countRows();
+      await this.l1.delete(`updated_time < ${lit(cutoffIso)}`);
+      return before - (await this.l1.countRows());
+    } catch { return 0; }
+  }
+
+  // ── L1 Read ──────────────────────────────────────────────
+
+  async countL1(filter?: L1CountFilter): Promise<number> {
+    if (!this.l1) return 0;
+    try {
+      const w = whereFrom({
+        type: filter?.type, session_id: filter?.sessionId,
+        team_id: filter?.teamId, user_id: filter?.userId,
+        agent_id: filter?.agentId, task_id: filter?.taskId,
+      });
+      return await this.l1.countRows(w || undefined);
+    } catch { return 0; }
+  }
+
+  async queryL1Records(filter?: L1QueryFilter): Promise<L1RecordRow[]> {
+    if (!this.l1) return [];
+    try {
+      const parts: string[] = [];
+      if (filter?.recordIds?.length) {
+        parts.push(`record_id IN (${filter.recordIds.map((id) => lit(id)).join(", ")})`);
+      }
+      if (filter?.sessionKey !== undefined) parts.push(`session_key = ${lit(filter.sessionKey)}`);
+      if (filter?.sessionId !== undefined) parts.push(`session_id = ${lit(filter.sessionId)}`);
+      if (filter?.taskId !== undefined) parts.push(`task_id = ${lit(filter.taskId)}`);
+      if (filter?.teamId !== undefined) parts.push(`team_id = ${lit(filter.teamId)}`);
+      if (filter?.userId !== undefined) parts.push(`user_id = ${lit(filter.userId)}`);
+      if (filter?.agentId !== undefined) parts.push(`agent_id = ${lit(filter.agentId)}`);
+      if (filter?.updatedAfter !== undefined) parts.push(`updated_time > ${lit(filter.updatedAfter)}`);
+      let q = this.l1.query();
+      if (parts.length) q = q.where(parts.join(" AND "));
+      const rows = await q.toArray();
+      return rows.map((r) => this._toL1Row(r as Row));
+    } catch { return []; }
+  }
+
+  private _toL1Row(r: Row): L1RecordRow {
+    return {
+      record_id: str(r.record_id), content: str(r.content), type: str(r.type),
+      priority: num(r.priority, 50), scene_name: str(r.scene_name),
+      session_key: str(r.session_key), session_id: str(r.session_id),
+      team_id: str(r.team_id), task_id: str(r.task_id),
+      user_id: str(r.user_id), agent_id: str(r.agent_id), version: num(r.version),
+      timestamp_str: str(r.timestamp_str), timestamp_start: str(r.timestamp_start),
+      timestamp_end: str(r.timestamp_end), created_time: str(r.created_time),
+      updated_time: str(r.updated_time), metadata_json: json(r.metadata_json),
+    };
+  }
+
+  async getAllL1Texts(): Promise<Array<{ record_id: string; content: string; updated_time: string }>> {
+    if (!this.l1) return [];
+    try {
+      const rows = await this.l1.query().select(["record_id", "content", "updated_time"]).toArray();
+      return rows.map((r) => ({
+        record_id: str(r.record_id), content: str(r.content), updated_time: str(r.updated_time),
+      }));
+    } catch { return []; }
+  }
+
+  // ── L1 Search ────────────────────────────────────────────
+
+  async searchL1Vector(
+    queryEmbedding: Float32Array, topK = 5, _queryText?: string, filter?: IsolationFilter,
+  ): Promise<L1SearchResult[]> {
+    if (!this.l1 || !this.vecReady || this.degraded) return [];
+    try {
+      const w = isolationWhere(filter);
+      const retrieve = filter ? Math.max(topK * 5, topK + ZERO_VEC_BUFFER) : topK + ZERO_VEC_BUFFER;
+      let q = this.l1.vectorSearch(Array.from(queryEmbedding)).distanceType("cosine").limit(retrieve);
+      if (w) q = q.where(w);
+      const rows = await q.toArray();
+      const out: L1SearchResult[] = [];
+      for (const r of rows) {
+        const d = num((r as Row)._distance, Number.NaN);
+        if (!Number.isFinite(d)) continue;
+        const row = r as Row;
+        if (filter && !rowMatchesIsolation(row as never, filter)) continue;
+        const base = this._toL1Row(row);
+        out.push({
+          ...base,
+          score: Math.max(0, Math.min(1, 1 - d)),
+        });
+        if (out.length >= topK) break;
+      }
+      return out;
+    } catch (err) {
+      this.logger?.warn?.(`${TAG} searchL1Vector failed: ${err instanceof Error ? err.message : String(err)}`);
+      return [];
+    }
+  }
+
+  async searchL1Fts(ftsQuery: string, limit = 20, filter?: IsolationFilter): Promise<L1FtsResult[]> {
+    if (!this.l1 || !this.ftsAvailable) return [];
+    try {
+      const text = ftsText(ftsQuery);
+      if (!text) return [];
+      const w = isolationWhere(filter);
+      let q = this.l1.search(text, "fts", FTS_COLUMN);
+      if (w) q = q.where(w);
+      const rows = await q.limit(Math.max(limit * 5, limit)).toArray();
+      const out: L1FtsResult[] = [];
+      for (const r of rows) {
+        const row = r as Row;
+        if (filter && !rowMatchesIsolation(row, filter)) continue;
+        const base = this._l1RowToSearch(row);
+        out.push({ ...base, score: this._ftsScore(row) });
+        if (out.length >= limit) break;
+      }
+      return out;
+    } catch { return []; }
+  }
+
+  private _ftsScore(row: Row): number {
+    const raw = row._score ?? row.score ?? 1;
+    const n = num(raw, 1);
+    return n > 0 && n <= 1 ? n : n / (1 + n);
+  }
+
+  private _l1RowToSearch(row: Row): Omit<L1SearchResult, "score"> {
+    return {
+      record_id: str(row.record_id),
+      content: str(row.content),
+      type: str(row.type),
+      priority: num(row.priority),
+      scene_name: str(row.scene_name),
+      timestamp_str: str(row.timestamp_str),
+      timestamp_start: str(row.timestamp_start),
+      timestamp_end: str(row.timestamp_end),
+      version: num(row.version),
+      session_key: str(row.session_key),
+      session_id: str(row.session_id),
+      team_id: str(row.team_id),
+      task_id: str(row.task_id),
+      user_id: str(row.user_id),
+      agent_id: str(row.agent_id),
+      metadata_json: json(row.metadata_json),
+    };
+  }
+
+  // ── L0 Write ─────────────────────────────────────────────
+
+  upsertL0(record: L0Record, embedding?: Float32Array): MaybePromise<boolean> {
+    return this._upsertRow(this.l0, "record_id", record.id, this._l0Row(record, embedding));
+  }
+
+  async updateL0Embedding(recordId: string, embedding: Float32Array): Promise<boolean> {
+    if (!this.l0 || !this.vecReady) return false;
+    try {
+      const rows = await this.l0.query().where(`record_id = ${lit(recordId)}`).limit(1).toArray();
+      if (rows.length === 0) return false;
+      const row: Row = { ...(rows[0] as Row), vector: Array.from(embedding) };
+      delete row._rowid;
+      await this.l0.delete(`record_id = ${lit(recordId)}`);
+      await this.l0.add([row]);
+      return true;
+    } catch { return false; }
+  }
+
+  async insertL0Batch(records: L0Record[]): Promise<number> {
+    if (!this.l0 || records.length === 0) return 0;
+    try {
+      await this.l0.add(records.map((r) => this._l0Row(r)));
+      return records.length;
+    } catch { return 0; }
+  }
+
+  async deleteL0(recordId: string, filter?: IsolationFilter): Promise<boolean> {
+    const w = whereFrom({ record_id: recordId, ...(filter ? {
+      team_id: filter.teamId, user_id: filter.userId, agent_id: filter.agentId,
+      session_id: filter.sessionId, task_id: filter.taskId, session_key: filter.sessionKey,
+    } : {}) });
+    try { await this.l0?.delete(w); return true; } catch { return false; }
+  }
+
+  async deleteL0Expired(cutoffIso: string): Promise<number> {
+    if (!this.l0) return 0;
+    try {
+      const before = await this.l0.countRows();
+      await this.l0.delete(`recorded_at < ${lit(cutoffIso)}`);
+      return before - (await this.l0.countRows());
+    } catch { return 0; }
+  }
+
+  // ── L0 Read ──────────────────────────────────────────────
+
+  async countL0(filter?: L0CountFilter): Promise<number> {
+    if (!this.l0) return 0;
+    try {
+      const w = whereFrom({
+        session_id: filter?.sessionId, team_id: filter?.teamId,
+        user_id: filter?.userId, agent_id: filter?.agentId, task_id: filter?.taskId,
+        ...(filter?.timeStartMs !== undefined ? { timestamp: filter.timeStartMs } : {}),
+      });
+      return await this.l0.countRows(w || undefined);
+    } catch { return 0; }
+  }
+
+  private async _queryL0Rows(sessionKey: string, afterRecordedAtMs?: number, limit = 50): Promise<L0QueryRow[]> {
+    if (!this.l0) return [];
+    const parts = [`session_key = ${lit(sessionKey)}`];
+    if (afterRecordedAtMs !== undefined) parts.push(`timestamp > ${afterRecordedAtMs}`);
+    try {
+      const rows = await this.l0.query().where(parts.join(" AND ")).limit(limit).toArray();
+      return rows.map((r) => this._toL0QueryRow(r as Row));
+    } catch { return []; }
+  }
+
+  private _toL0QueryRow(r: Row): L0QueryRow {
+    return {
+      record_id: str(r.record_id), session_key: str(r.session_key), session_id: str(r.session_id),
+      team_id: str(r.team_id), task_id: str(r.task_id), user_id: str(r.user_id),
+      agent_id: str(r.agent_id), role: str(r.role), message_text: str(r.message_text),
+      recorded_at: str(r.recorded_at), timestamp: num(r.timestamp),
+    };
+  }
+
+  queryL0ForL1(sessionKey: string, afterRecordedAtMs?: number, limit = 50): Promise<L0QueryRow[]> {
+    return this._queryL0Rows(sessionKey, afterRecordedAtMs, limit);
+  }
+
+  async queryL0GroupedBySessionId(
+    sessionKey: string, afterRecordedAtMs?: number, limit = 50,
+  ): Promise<L0SessionGroup[]> {
+    const rows = await this._queryL0Rows(sessionKey, afterRecordedAtMs, limit);
+    const groups = new Map<string, L0SessionGroup>();
+    for (const r of rows) {
+      const key = `${r.session_id}\u0000${r.team_id}\u0000${r.user_id}\u0000${r.agent_id}\u0000${r.task_id}`;
+      let g = groups.get(key);
+      if (!g) {
+        g = {
+          sessionId: r.session_id, teamId: r.team_id || undefined,
+          userId: r.user_id, agentId: r.agent_id, taskId: r.task_id || undefined,
+          messages: [],
+        };
+        groups.set(key, g);
+      }
+      g.messages.push({
+        id: r.record_id, role: r.role, content: r.message_text,
+        timestamp: r.timestamp, recordedAtMs: Date.parse(r.recorded_at),
+      });
+    }
+    return [...groups.values()];
+  }
+
+  async getAllL0Texts(): Promise<Array<{ record_id: string; message_text: string; recorded_at: string }>> {
+    if (!this.l0) return [];
+    try {
+      const rows = await this.l0.query().select(["record_id", "message_text", "recorded_at"]).toArray();
+      return rows.map((r) => ({
+        record_id: str(r.record_id), message_text: str(r.message_text), recorded_at: str(r.recorded_at),
+      }));
+    } catch { return []; }
+  }
+
+  // ── L0 Search ────────────────────────────────────────────
+
+  async searchL0Vector(
+    queryEmbedding: Float32Array, topK = 5, _queryText?: string, filter?: IsolationFilter,
+  ): Promise<L0SearchResult[]> {
+    if (!this.l0 || !this.vecReady || this.degraded) return [];
+    try {
+      const w = isolationWhere(filter);
+      const retrieve = filter ? Math.max(topK * 5, topK + ZERO_VEC_BUFFER) : topK + ZERO_VEC_BUFFER;
+      let q = this.l0.vectorSearch(Array.from(queryEmbedding)).distanceType("cosine").limit(retrieve);
+      if (w) q = q.where(w);
+      const rows = await q.toArray();
+      const out: L0SearchResult[] = [];
+      for (const r of rows) {
+        const row = r as Row;
+        const d = num(row._distance, Number.NaN);
+        if (!Number.isFinite(d)) continue;
+        if (filter && !rowMatchesIsolation(row, filter)) continue;
+        const base = this._toL0QueryRow(row);
+        out.push({
+          ...base, role: base.role, score: Math.max(0, Math.min(1, 1 - d)),
+        });
+        if (out.length >= topK) break;
+      }
+      return out;
+    } catch { return []; }
+  }
+
+  async searchL0Fts(ftsQuery: string, limit = 20, filter?: IsolationFilter): Promise<L0FtsResult[]> {
+    if (!this.l0 || !this.ftsAvailable) return [];
+    try {
+      const text = ftsText(ftsQuery);
+      if (!text) return [];
+      const w = isolationWhere(filter);
+      let q = this.l0.search(text, "fts", FTS_COLUMN);
+      if (w) q = q.where(w);
+      const rows = await q.limit(Math.max(limit * 5, limit)).toArray();
+      const out: L0FtsResult[] = [];
+      for (const r of rows) {
+        const row = r as Row;
+        if (filter && !rowMatchesIsolation(row, filter)) continue;
+        out.push({ ...this._toL0QueryRow(row), score: this._ftsScore(row) });
+        if (out.length >= limit) break;
+      }
+      return out;
+    } catch { return []; }
+  }
+
+  // ── Profiles ─────────────────────────────────────────────
+
+  private _toProfile(r: Row): ProfileRecord {
+    return {
+      id: str(r.id), type: (r.type === "l3" ? "l3" : "l2"),
+      filename: str(r.filename), content: str(r.content), contentMd5: str(r.content_md5),
+      teamId: str(r.team_id) || undefined, agentId: str(r.agent_id) || undefined,
+      userId: str(r.user_id) || undefined, sessionId: str(r.session_id) || undefined,
+      version: num(r.version), createdAtMs: num(r.created_at_ms), updatedAtMs: num(r.updated_at_ms),
+    };
+  }
+
+  async pullProfiles(): Promise<ProfileRecord[]> {
+    if (!this.profiles) return [];
+    try {
+      const rows = await this.profiles.query().toArray();
+      return rows.map((r) => this._toProfile(r as Row));
+    } catch { return []; }
+  }
+
+  async queryProfilesByIds(ids: string[]): Promise<ProfileRecord[]> {
+    if (!this.profiles || ids.length === 0) return [];
+    try {
+      const rows = await this.profiles.query()
+        .where(`id IN (${ids.map((id) => lit(id)).join(", ")})`).toArray();
+      return rows.map((r) => this._toProfile(r as Row));
+    } catch { return []; }
+  }
+
+  async queryProfiles(filter?: ProfileFilter): Promise<ProfileRecord[]> {
+    if (!this.profiles) return [];
+    try {
+      const w = whereFrom({
+        type: filter?.type, team_id: filter?.teamId,
+        user_id: filter?.userId, agent_id: filter?.agentId,
+      });
+      let q = this.profiles.query();
+      if (w) q = q.where(w);
+      const rows = await q.toArray();
+      return rows
+        .map((r) => this._toProfile(r as Row))
+        .filter((p) => !filter?.pathPrefix || p.filename.startsWith(filter.pathPrefix));
+    } catch { return []; }
+  }
+
+  async countProfiles(filter?: ProfileFilter): Promise<number> {
+    return (await this.queryProfiles(filter)).length;
+  }
+
+  async syncProfiles(records: ProfileSyncRecord[]): Promise<void> {
+    if (!this.profiles || records.length === 0) return;
+    try {
+      const rows = records.map((r) => ({
+        id: r.id, type: r.type, filename: r.filename, content: r.content,
+        content_md5: r.contentMd5, team_id: r.teamId || DEFAULT_ISOLATION_ID,
+        agent_id: r.agentId || DEFAULT_ISOLATION_ID, user_id: r.userId || "",
+        session_id: r.sessionId || "", version: num(r.version),
+        created_at_ms: num(r.createdAtMs), updated_at_ms: num(r.updatedAtMs),
+      }));
+      await this.profiles.delete(`id IN (${records.map((r) => lit(r.id)).join(", ")})`);
+      await this.profiles.add(rows);
+    } catch (err) {
+      this.logger?.warn?.(`${TAG} syncProfiles failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async deleteProfiles(recordIds: string[]): Promise<void> {
+    if (!this.profiles || recordIds.length === 0) return;
+    try {
+      await this.profiles.delete(`id IN (${recordIds.map((id) => lit(id)).join(", ")})`);
+    } catch { /* ignore */ }
+  }
+
+  // ── Reindex ──────────────────────────────────────────────
+
+  async reindexAll(
+    embedFn: (text: string) => Promise<Float32Array>,
+    onProgress?: (done: number, total: number, layer: "L1" | "L0") => void,
+  ): Promise<{ l1Count: number; l0Count: number }> {
+    if (!this.vecReady) return { l1Count: 0, l0Count: 0 };
+
+    const reindexTable = async (
+      table: Table | undefined,
+      idField: string,
+      textField: string,
+      layer: "L1" | "L0",
+    ): Promise<number> => {
+      if (!table) return 0;
+      const all = await table.query().toArray();
+      for (let i = 0; i < all.length; i++) {
+        const row = { ...(all[i] as Row) };
+        delete row._rowid;
+        delete row._distance;
+        delete row._score;
+        row.vector = Array.from(await embedFn(str(row[textField])));
+        await table.delete(`${idField} = ${lit(str(row[idField]))}`);
+        await table.add([row]);
+        onProgress?.(i + 1, all.length, layer);
+      }
+      return all.length;
+    };
+
+    const l1Count = await reindexTable(this.l1, "record_id", "content", "L1");
+    const l0Count = await reindexTable(this.l0, "record_id", "message_text", "L0");
+    return { l1Count, l0Count };
+  }
+
+  // ── Optional v2 pagination ───────────────────────────────
+
+  async queryL0Paginated(filter: L0PaginatedFilter): Promise<L0PaginatedResult> {
+    if (!this.l0) return { rows: [], total: 0 };
+    const w = whereFrom({
+      session_id: filter.sessionId, team_id: filter.teamId, user_id: filter.userId,
+      agent_id: filter.agentId, task_id: filter.taskId,
+      ...(filter.timeStartMs !== undefined ? { timestamp: filter.timeStartMs } : {}),
+    });
+    try {
+      const total = await this.l0.countRows(w || undefined);
+      let q = this.l0.query();
+      if (w) q = q.where(w);
+      const rows = await q.limit(filter.limit).toArray();
+      return { rows: rows.slice(filter.offset).map((r) => this._toL0QueryRow(r as Row)), total };
+    } catch { return { rows: [], total: 0 }; }
+  }
+
+  async queryL1Paginated(filter: L1PaginatedFilter): Promise<L1PaginatedResult> {
+    if (!this.l1) return { rows: [], total: 0 };
+    const w = whereFrom({
+      type: filter.type, session_id: filter.sessionId, team_id: filter.teamId,
+      user_id: filter.userId, agent_id: filter.agentId, task_id: filter.taskId,
+    });
+    try {
+      const total = await this.l1.countRows(w || undefined);
+      let q = this.l1.query();
+      if (w) q = q.where(w);
+      const rows = await q.limit(filter.limit + filter.offset).toArray();
+      return { rows: rows.slice(filter.offset).map((r) => this._toL1Row(r as Row)), total };
+    } catch { return { rows: [], total: 0 }; }
+  }
+
+  async deleteL0BySession(sessionId: string, filter?: IsolationFilter): Promise<number> {
+    if (!this.l0) return 0;
+    const w = whereFrom({ session_id: sessionId, ...(filter ? {
+      team_id: filter.teamId, user_id: filter.userId, agent_id: filter.agentId,
+      task_id: filter.taskId, session_key: filter.sessionKey,
+    } : {}) });
+    try {
+      const before = await this.l0.countRows(w);
+      await this.l0.delete(w);
+      return before - (await this.l0.countRows(w));
+    } catch { return 0; }
+  }
+
+  async clearMemoryContent(filter: MemoryContentClearFilter): Promise<MemoryContentClearResult> {
+    if (!filter.teamId || !filter.agentId) {
+      throw new Error(`${TAG} clearMemoryContent requires non-empty teamId and agentId`);
+    }
+    const w = `team_id = ${lit(filter.teamId)} AND agent_id = ${lit(filter.agentId)}`;
+    let l0Deleted = 0, l1Deleted = 0, profilesDeleted = 0;
+    try {
+      if (this.l0) {
+        const before = await this.l0.countRows(w);
+        await this.l0.delete(w);
+        l0Deleted = before - (await this.l0.countRows(w));
+      }
+      if (this.l1) {
+        const before = await this.l1.countRows(w);
+        await this.l1.delete(w);
+        l1Deleted = before - (await this.l1.countRows(w));
+      }
+      if (this.profiles) {
+        const before = await this.profiles.countRows(w);
+        await this.profiles.delete(w);
+        profilesDeleted = before - (await this.profiles.countRows(w));
+      }
+    } catch (err) {
+      this.logger?.warn?.(`${TAG} clearMemoryContent failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    return { l0Deleted, l1Deleted, profilesDeleted };
+  }
+}
+
+// Type-only alias used in a few call sites for clarity.
+export type LanceStore = LanceMemoryStore;
+export { path as __lancePath };
