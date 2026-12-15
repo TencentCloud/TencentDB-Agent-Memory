@@ -53,6 +53,9 @@ upstream:
     - agent_source: pi
       protocol: openai-chat
       display_name: Pi
+    - agent_source: zcode
+      protocol: openai-chat
+      display_name: Zcode
     # ── header-only 客户端(hermes / openclaw):走 anthropic /v1/messages,
     #    通过 x-team-id / x-agent-id / x-task-id 请求头预选身份 ──
     - agent_source: hermes
