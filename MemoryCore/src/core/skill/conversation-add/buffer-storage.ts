@@ -131,8 +131,6 @@ export interface AgentDeadTasksDoc {
 
 /** data-current / archive 缓存内容。使用 { messages: [...] } 而不是纯 JSONL，简化读写。 */
 export interface BufferedMessages {
-  /** Bounded replay window for trusted callers that provide an event key. */
-  recent?: Array<[string, import("./add-handler.js").AddConversationResult]>;
   messages: Array<Record<string, unknown>>;
 }
 
@@ -195,7 +193,7 @@ export class SkillBufferStorage {
     try {
       const parsed = JSON.parse(raw) as BufferedMessages;
       if (!parsed.messages) return { messages: [] };
-      return { messages: parsed.messages, ...(parsed.recent && { recent: parsed.recent }) };
+      return { messages: parsed.messages };
     } catch {
       // 损坏 → 视为空
       return { messages: [] };

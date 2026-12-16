@@ -1196,7 +1196,6 @@ export async function handleConversationAdd(
   auth: V2AuthContext,
   requestId: string,
   deps: SkillRouterDeps,
-  eventKey?: string,
 ): Promise<ApiResponseEnvelope> {
   // [obs] proxy 每轮结束都会打，是最高频的 skill 接口。分段事件：
   //   skill.handleConversationAdd.schema_parse / resolve_wired / handler_handle / done
@@ -1264,7 +1263,7 @@ export async function handleConversationAdd(
       // STRICT prompt (SKILL_REVIEW_PROMPT_STRICT)。老 client 不传即走 default。
       ...(input.strict_mode === true ? { mode: 'strict' as const } : {}),
       // 透传 requestId 给 handler 内部分段 obsLogger 用；trigger.archive 也会再透传一层
-      perfRequestId: requestId, eventKey,
+      perfRequestId: requestId,
     });
     obsLogger.info("skill.handleConversationAdd.handler_handle", {
       req_id: requestId, dur_ms: Date.now() - t0Handle,
@@ -1372,7 +1371,7 @@ export async function handleForceArchive(
     });
 
     // 归档后清空 buffer + 重置 meta（与 add-handler 归档后行为一致）
-    await wired.buffer.writeSession(sess, { ...current, messages: [] }, {
+    await wired.buffer.writeSession(sess, { messages: [] }, {
       ...meta,
       tool_call_count: 0,
       byte_count: 0,

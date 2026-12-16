@@ -17,6 +17,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { obsLogger } from "../../report/obs-logger.js";
 
 // ── Common types ──────────────────────────────────────────────────────────
 
@@ -350,7 +351,8 @@ export class LocalSkillAgentTaskQueue implements ISkillAgentTaskQueue {
         }
       }
       if (Date.now() > deadline) {
-        throw new Error("[skill-agent-queue] mutex wait timeout");
+        const kind = key.startsWith("session:") ? "session" : "agent tasks";
+        throw new Error(`[skill-agent-queue] ${kind} mutex wait timeout`);
       }
       await sleep(10);
     }
@@ -744,7 +746,8 @@ export class RedisSkillAgentTaskQueue implements ISkillAgentTaskQueue {
       const ok = await this.client.set(key, token, "NX", "PX", opts.lockTtlMs);
       if (ok === "OK") return token;
       if (Date.now() > deadline) {
-        throw new Error("[skill-agent-queue] mutex wait timeout");
+        const kind = key.startsWith(this.sessionMutexPrefix) ? "session" : "agent tasks";
+        throw new Error(`[skill-agent-queue] ${kind} mutex wait timeout`);
       }
       await sleep(20 + Math.floor(Math.random() * 30));
     }
@@ -769,25 +772,30 @@ export class RedisSkillAgentTaskQueue implements ISkillAgentTaskQueue {
     const ttl = 60_000;
     const token = await this.claim(key, { lockTtlMs: ttl, waitDeadlineMs: 10_000 });
     let lost = false;
-    const checkOwner = async () => {
-      if (lost || await this.client.eval(LUA_RENEW, 1, key, token, ttl) !== 1) {
-        throw new Error("[skill-agent-queue] session lock lost");
-      }
+    const renew = async () => {
+      if (!lost && await this.client.eval(LUA_RENEW, 1, key, token, ttl) === 0) lost = true;
     };
-    // 慢存储和任务锁排队可能耗时较长。续租失败或令牌已被替换时不再确认成功。
-    const timer = setInterval(() => void checkOwner().catch(() => { lost = true; }), ttl / 4);
+    const checkOwner = async () => {
+      await renew();
+      if (lost) throw new Error("[skill-agent-queue] session lock lost");
+    };
+    // A background timeout is inconclusive. Still require ownership before each write.
+    const timer = setInterval(() => void renew().catch(err => {
+      obsLogger.warn("skill.session_mutex.renew_failed", { error: err instanceof Error ? err.message : String(err) });
+    }), ttl / 4);
     let result: T;
     try {
       result = await fn(checkOwner);
-    } catch (error) {
-      await this.client.eval(LUA_RELEASE, 1, key, token).catch(() => {});
-      throw error;
     } finally {
       clearInterval(timer);
+      try {
+        if (await this.client.eval(LUA_RELEASE, 1, key, token) === 0) lost = true;
+      } catch (err) {
+        // The TTL releases the lock. Preserve the operation's result or original error.
+        obsLogger.warn("skill.session_mutex.release_failed", { error: err instanceof Error ? err.message : String(err) });
+      }
     }
-    if (await this.client.eval(LUA_RELEASE, 1, key, token) !== 1 || lost) {
-      throw new Error("[skill-agent-queue] session lock lost");
-    }
+    if (lost) throw new Error("[skill-agent-queue] session lock lost");
     return result;
   }
 

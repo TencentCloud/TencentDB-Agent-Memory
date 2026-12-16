@@ -69,17 +69,6 @@ function writers(mode: string) {
 }
 
 describe("Skill conversation session mutex", () => {
-  it("replays a keyed write across replicas and a forced archive without appending it again", async () => {
-    const [a, b] = writers("replicas");
-    const input = { ...session, eventKey: "event", messages: [{ role: "user" as const, content: "text" }] };
-    const result = await a.handler.handle(input);
-    expect(await b.handler.handle(input)).toEqual(result);
-    expect((await b.buffer.readCurrent(session)).messages).toHaveLength(1);
-    await flush(b);
-    expect(await a.handler.handle(input)).toEqual(result);
-    expect((await a.buffer.readCurrent(session)).messages).toHaveLength(0);
-  });
-
   it.each(["standalone", "replicas"])("preserves both concurrent appends and counters (%s)", async mode => {
     const [first, second] = writers(mode);
     await Promise.all([append(first, "one"), append(second, "two")]);
@@ -122,6 +111,44 @@ describe("Skill conversation session mutex", () => {
     const [one, two] = await Promise.all([append(wired, "one"), append(wired, "two")]);
     expect(one.archived!.archive_key).not.toBe(two.archived!.archive_key);
     expect(await wired.buffer.readArchive(two.archived!.archive_key)).toMatchObject({ messages: [{ content: "two" }] });
+  });
+
+  it.each(["append", "flush"])("preserves a committed %s when Redis release fails", async mode => {
+    const { client } = redisLocks();
+    const wired = wire(storage(), client);
+    if (mode === "flush") await append(wired, "before");
+    const run = client.eval.bind(client);
+    vi.spyOn(client, "eval").mockImplementation(async (script, n, key, ...args) => {
+      if (script.includes("DEL") && String(key).includes(":session-mutex:")) throw new Error("release failed");
+      return run(script, n, key, ...args);
+    });
+    if (mode === "flush") {
+      expect(await flush(wired)).toMatchObject({ code: 0, data: { status: "archived" } });
+      expect((await wired.buffer.readTasks(session)).tasks).toHaveLength(1);
+    } else {
+      expect(await append(wired, "once")).toEqual({ status: "ok" });
+      expect((await wired.buffer.readCurrent(session)).messages).toHaveLength(1);
+    }
+  });
+
+  it("continues after a transient renewal error but remembers confirmed lease loss", async () => {
+    const { client } = redisLocks();
+    const queue = new RedisSkillAgentTaskQueue({ client });
+    const calls = vi.spyOn(client, "eval");
+    vi.useFakeTimers();
+    try {
+      const slow = () => queue.withSessionMutex("chat", async checkOwner => {
+        await vi.advanceTimersByTimeAsync(15_000);
+        await checkOwner();
+        return "ok";
+      });
+      calls.mockRejectedValueOnce(new Error("renewal timed out"));
+      await expect(slow()).resolves.toBe("ok");
+      calls.mockResolvedValueOnce(0);
+      await expect(slow()).rejects.toThrow("session lock lost");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("refuses a stale write and cannot unlock another replica's lease", async () => {
