@@ -230,6 +230,17 @@ export class SkillBufferStorage {
     await this.storage.writeFile(this.metaKey(sess), JSON.stringify(meta));
   }
 
+  async writeSession(
+    sess: SessionKey, buf: BufferedMessages, meta: SessionMeta, checkOwner: () => Promise<void>,
+  ): Promise<void> {
+    await checkOwner();
+    // 即使其中一个写入失败，也要等另一个结束再释放会话锁，避免迟到的写入覆盖下一轮。
+    const writes = await Promise.allSettled([this.writeCurrent(sess, buf), this.writeMeta(sess, meta)]);
+    for (const result of writes) {
+      if (result.status === "rejected") throw result.reason;
+    }
+  }
+
   private defaultMeta(sess: SessionKey): SessionMeta {
     return {
       session_id: sess.session_id,
@@ -248,8 +259,8 @@ export class SkillBufferStorage {
    * 写归档文件；若 key 已存在直接视为成功（对齐设计 §7.4 ④）。
    *
    * 注：我们不用 If-None-Match: * 头（storage 抽象层未暴露），
-   * 而是 exists() → putObject 两步。同 session 由 proxy 保证串行，
-   * 且 archived_at_ms 递增（毫秒时间戳），实际不会撞。
+   * 而是 exists() → putObject 两步。会话追加和强制归档共享会话锁，
+   * 在锁内按 meta.last_archived_at_ms 递增时间戳。
    */
   async writeArchive(sess: SessionKey, archivedAtMs: number, buf: BufferedMessages): Promise<void> {
     const key = this.archiveKey(sess, archivedAtMs);
