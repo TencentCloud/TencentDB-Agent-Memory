@@ -205,6 +205,17 @@ export class MongoMetadataStore implements IMetadataStore {
     }
   }
 
+  async replaceNativeState(key: string, expected: string, next: string | null): Promise<boolean> {
+    const coll = this.col<{ _id: string; value: string }>("meta_native_state");
+    const filter = { _id: key, value: expected };
+    if (next === null) {
+      const result = await coll.deleteOne(filter);
+      return result.acknowledged && result.deletedCount === 1;
+    }
+    const result = await coll.updateOne(filter, { $set: { value: next } });
+    return result.acknowledged && result.matchedCount === 1;
+  }
+
   async readNativeState(key: string): Promise<string | null> {
     const row = await this.col<{ _id: string; value: string }>("meta_native_state").findOne({ _id: key });
     return row?.value ?? null;

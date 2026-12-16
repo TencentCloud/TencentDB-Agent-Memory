@@ -30,18 +30,18 @@ async function check(store: IMetadataStore & NativeSessionStore) {
         "instance", "trace", metadata, write);
     const neverWrite = async (): Promise<never> => assert.fail("unexpected append");
 
-    // A concurrent miss may write twice, but the later writer must return
-    // the original winning result. No reservation is visible before success.
+    // Neither an identical retry nor conflicting content may enter the writer.
     const entered = Promise.withResolvers<void>();
     const resume = Promise.withResolvers<ReturnType<typeof value>>();
     const slow = send(0, async () => { entered.resolve(); return resume.promise; });
     await entered.promise;
-    assert.equal(await store.readNativeState(receipt(0)), null);
-    const fast = await send(0, async () => value("first"));
-    assert.equal(fast.code, 0);
-    resume.resolve(value("late"));
+    assert.equal((await send(0, neverWrite, "changed")).message, "EVENT_CONFLICT");
+    assert.equal((await send(0, neverWrite)).message, "IN_PROGRESS");
+    resume.resolve(value("first"));
+    const original = await slow;
+    assert.equal(original.code, 0);
     const replay = await send(0, neverWrite);
-    assert.deepEqual((await slow).data, replay.data);
+    assert.equal((original.data as { duplicate: boolean }).duplicate, false);
     assert.equal((replay.data as { duplicate: boolean }).duplicate, true);
     assert.deepEqual((replay.data as { result: unknown }).result, value("first"));
     assert.deepEqual(JSON.parse((await store.readNativeState(receipt(0)))!), { fingerprint, result: value("first") });
@@ -52,8 +52,12 @@ async function check(store: IMetadataStore & NativeSessionStore) {
     assert.deepEqual(denied.data, { retryable: false });
     assert.equal(await store.readNativeState(receipt(1)), null);
     assert.equal((await send(1, async () => { throw Error("unknown outcome"); })).code, 503);
-    assert.equal(await store.readNativeState(receipt(1)), null);
+    const claim = (await store.readNativeState(receipt(1)))!;
+    assert.equal(JSON.parse(claim).status, "writing");
+    const expired = JSON.stringify({ ...JSON.parse(claim), expires_at: 0 });
+    assert.equal(await store.replaceNativeState(receipt(1), claim, expired), true);
     assert.equal((await send(1, async () => value("retry"))).code, 0);
+    assert.equal(await store.replaceNativeState(receipt(1), claim, null), false);
 
     // Completed legacy receipts still replay. An interrupted upgrade can
     // resume immediately even when the former lease deadline is in the future.

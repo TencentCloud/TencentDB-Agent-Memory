@@ -119,6 +119,14 @@ export class SqliteMetadataStore implements IMetadataStore {
       .run(key, value, now, now).changes === 1;
   }
 
+  replaceNativeState(key: string, expected: string, next: string | null): boolean {
+    const result = next === null
+      ? this.db.prepare("DELETE FROM meta_native_state WHERE key = ? AND value = ?").run(key, expected)
+      : this.db.prepare("UPDATE meta_native_state SET value = ?, updated_at_ms = ? WHERE key = ? AND value = ?")
+          .run(next, Date.now(), key, expected);
+    return result.changes === 1;
+  }
+
   readNativeState(key: string): string | null {
     const row = this.db.prepare("SELECT value FROM meta_native_state WHERE key = ?").get(key);
     return row ? String(row.value) : null;

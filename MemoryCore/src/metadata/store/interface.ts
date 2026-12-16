@@ -73,10 +73,11 @@ export class DuplicateUserKeyError extends Error {
   }
 }
 
-/** Insert-only store for session bindings and successful capture receipts. */
+/** Bindings are immutable. Each receipt is claimed and committed by compare-and-swap. */
 export interface NativeSessionStore {
   insertNativeState(key: string, value: string): MaybePromise<boolean>;
   readNativeState(key: string): MaybePromise<string | null>;
+  replaceNativeState(key: string, expected: string, next: string | null): MaybePromise<boolean>;
 }
 
 export interface IMetadataStore {

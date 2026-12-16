@@ -72,7 +72,7 @@ function nativeHandler(operation: "probe" | "bind" | "append" | "context" | "ass
     const access = stateless ? "probe" :
       operation === "context" || operation === "assets" || operation === "flush" ? "check" : operation;
     const outcome = await nativeCapture(access,
-      body, auth.serviceId, requestId, metadata, async (event) => {
+      body, auth.serviceId, requestId, metadata, async (event, receipt) => {
       const { user_id, team_id, agent_id, task_id, session_id } = input;
       const target = { user_id, team_id, agent_id, task_id, session_id };
       if (input.channel === "skill") {
@@ -81,7 +81,7 @@ function nativeHandler(operation: "probe" | "bind" | "append" | "context" | "ass
           { role: "tool_call", tool_name: event.tool_name, tool_call_id: id, content: event.content },
           { role: "tool_result", tool_name: event.tool_name, tool_call_id: id, content: event.result },
         ] : [{ role: event.role, content: event.content }];
-        const saved = await deps.appendNativeSkill?.({ ...target, space_id: auth.serviceId, messages }, auth, requestId);
+        const saved = await deps.appendNativeSkill?.({ ...target, space_id: auth.serviceId, messages }, auth, requestId, receipt);
         if (!saved || saved.code === 404 || saved.code === 50301) throw new NativeRejected(503, "SKILL_UNAVAILABLE");
         if (saved.code === 40001) throw new NativeRejected(400, "INVALID_SKILL_MESSAGE");
         if (saved.code !== 0 || !saved.data) throw new Error("Skill append unconfirmed");
@@ -89,7 +89,7 @@ function nativeHandler(operation: "probe" | "bind" | "append" | "context" | "ass
       }
       const result = await handleConversationAdd({
         ...target, messages: [{ role: event.role, content: event.content }],
-      }, auth, requestId, deps);
+      }, auth, requestId, deps, receipt);
       if (result.code === 4291) throw new NativeRejected(4291, "MEMORY_LIMIT_EXCEEDED");
       if (result.code === 400 || result.code === 422) throw new NativeRejected(result.code, "INVALID_CHAT_MESSAGE");
       if (result.code === 503) throw new NativeRejected(503, "STORE_UNAVAILABLE");

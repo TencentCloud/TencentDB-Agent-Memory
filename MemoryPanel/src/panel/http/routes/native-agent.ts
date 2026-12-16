@@ -22,10 +22,17 @@ export function registerNativeAgentRoutes(api: Hono, deps: PanelDeps): void {
           (body.instance_id !== undefined && body.instance_id !== ctx.instanceId)) {
         return respondControlError(c, 403, "NATIVE_IDENTITY_MISMATCH");
       }
+      const bindingRequest = operation === "binding/resolve" || operation === "binding/check";
       const native = (fields: Record<string, unknown>) => deps.kernelHttp.postEnvelope("/v3" + path, {
         session_id: body.session_id, team_id: body.team_id, agent_id: body.agent_id, user_id: body.user_id,
         task_id: body.task_id, ...fields,
-      }, toKernelCredentials(ctx, { timeoutMs: operation === "skill/flush" ? 30_000 : 15_000 }));
+      }, toKernelCredentials(ctx, {
+        timeoutMs: operation === "skill/flush" ? 30_000 : 15_000,
+        policy: {
+          privateBody: true, requireHttpSuccess: true,
+          missingRoute: bindingRequest ? { code: "NATIVE_ROUTE_NOT_FOUND", except: "BINDING_NOT_FOUND" } : undefined,
+        },
+      }));
       const action = body.operation;
       if (operation === "assets/query" && (action === "skill.read" || action === "kb.tools" || action === "kb.read")) {
         const inspected = await native({ operation: "asset.inspect", asset_id: body.asset_id });
@@ -69,7 +76,7 @@ export function registerNativeAgentRoutes(api: Hono, deps: PanelDeps): void {
         ...(operation === "context" && typeof body.read_timeout_ms === "number" ? { read_timeout_ms: body.read_timeout_ms } : {}),
         asset_id: body.asset_id, path: body.path,
       });
-      if (operation === "binding/resolve" || operation === "binding/check") {
+      if (bindingRequest) {
         if (response.code === 404 && response.message === "BINDING_NOT_FOUND") return respondEnvelope(c, response);
         const binding = response.data as { user_id?: string; protocol_version?: unknown; capabilities?: unknown } | null;
         if (response.code === 404 || (response.code === 0 && (

@@ -17,16 +17,16 @@ async function pause(point) {
   await new Promise(() => {}); // The parent sends SIGKILL, no graceful shutdown.
 }
 
-const { readNativeState, insertNativeState } = Store.prototype;
-Store.prototype.readNativeState = async function (key) {
-  const value = await readNativeState.call(this, key);
-  if (value === null) await pause('before');
-  return value;
-};
+const { insertNativeState, replaceNativeState } = Store.prototype;
 Store.prototype.insertNativeState = async function (key, value) {
-  const receipt = JSON.parse(value).fingerprint;
-  if (receipt) await pause('written');
   const inserted = await insertNativeState.call(this, key, value);
-  if (receipt && inserted) await pause('committed');
+  if (inserted && JSON.parse(value).status === 'writing') await pause('before');
   return inserted;
+};
+Store.prototype.replaceNativeState = async function (key, expected, value) {
+  const receipt = value && JSON.parse(value).result;
+  if (receipt) await pause('written');
+  const saved = await replaceNativeState.call(this, key, expected, value);
+  if (receipt && saved) await pause('committed');
+  return saved;
 };

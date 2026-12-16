@@ -1,8 +1,10 @@
-import { createHash } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
+import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { MetadataError, type MetadataService } from "../metadata/service/metadata-service.js";
 import { errorEnvelope, successEnvelope } from "./v2-router.js";
 
+const leaseMs = 15_000;
 const binding = z.object({
   session_id: z.string().regex(/^agy-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i),
   team_id: z.string().min(1), agent_id: z.string().min(1), user_id: z.string().min(1),
@@ -27,7 +29,7 @@ function digest(fields: unknown[]): string {
 
 export async function nativeCapture(operation: Operation, body: unknown,
   instanceId: string, requestId: string, metadata: MetadataService,
-  append: (message: CaptureMessage) => Promise<string | Record<string, unknown>>) {
+  append: (message: CaptureMessage, receipt: string) => Promise<string | Record<string, unknown>>) {
   const parsed = (operation === "probe" ? probe : binding).safeParse(body);
   if (!parsed.success) return errorEnvelope(400, "INVALID_BINDING", requestId);
   const { user_id, team_id, agent_id, session_id, task_id } = parsed.data;
@@ -55,8 +57,8 @@ export async function nativeCapture(operation: Operation, body: unknown,
     capabilities: ["binding/check", "context", "capture/append", "capture/batch", "assets/query", "skill/flush"],
   }, requestId);
   if (operation === "probe" && session_id === undefined) return describe();
-  if (!metadata.nativeState) return errorEnvelope(503, "NATIVE_STORAGE_UNAVAILABLE", requestId);
   const state = metadata.nativeState;
+  if (!state) return errorEnvelope(503, "NATIVE_STORAGE_UNAVAILABLE", requestId);
   const key = digest(["antigravity", instanceId, user_id, session_id]);
   const target = JSON.stringify([team_id, agent_id, task_id ?? null]);
   let existing = await state.readNativeState(key);
@@ -67,7 +69,7 @@ export async function nativeCapture(operation: Operation, body: unknown,
   if (existing !== target) return errorEnvelope(409, "BINDING_CONFLICT", requestId);
   if (operation !== "append") return describe();
 
-  async function capture(msg: CaptureMessage) {
+  const capture = async (msg: CaptureMessage) => {
     const eventId = [session_id, msg.step, msg.fragment].join(":");
     const receipt = digest([channel, key, msg.step, msg.fragment]);
     const fingerprint = digest(msg.role === "tool_pair" ? [msg.role, msg.tool_name, msg.content, msg.result] : [msg.role, msg.content]);
@@ -80,43 +82,75 @@ export async function nativeCapture(operation: Operation, body: unknown,
       return successEnvelope({ receipt, event_id: eventId, channel, result, record_id, duplicate, replay: duplicate }, requestId);
     }
 
-    async function read(storageKey: string) {
-      const raw = await state.readNativeState(storageKey);
-      if (raw === null) return undefined;
-      try { return JSON.parse(raw); } catch { return null; }
-    }
-
+    const busy = (ms: number) => errorEnvelope(409, "IN_PROGRESS", requestId, {
+      retryable: true, retry_after_ms: Math.min(1000, Math.max(1, ms)),
+    });
+    const owner = randomUUID();
+    const claim = () => JSON.stringify({ fingerprint, owner, status: "writing", expires_at: Date.now() + leaseMs });
+    let storageKey = receipt;
+    let held: string;
     try {
-      let storageKey = receipt;
-      let saved = await read(storageKey);
-      // A pre-upgrade claim cannot prove delivery. Leave it intact and
-      // remember the first successful retry without waiting for its deadline.
-      if (saved?.status === "in_progress") {
-        if (typeof saved.fingerprint !== "string") return invalid();
-        if (saved.fingerprint !== fingerprint) return conflict();
-        storageKey = "retry:" + receipt;
-        saved = await read(storageKey);
+      // Claim before any business write, across processes and replicas. Give
+      // short concurrent writes time to finish, then let the client retry.
+      const until = Date.now() + 500;
+      for (;;) {
+        const raw = await state.readNativeState(storageKey);
+        held = claim();
+        if (raw === null) {
+          if (await state.insertNativeState(storageKey, held)) break;
+        } else {
+          let saved;
+          try { saved = JSON.parse(raw); } catch { return invalid(); }
+          if (typeof saved?.fingerprint !== "string") return invalid();
+          if (saved.fingerprint !== fingerprint) return conflict();
+          if (saved.status === "in_progress" && storageKey === receipt) {
+            // The previous version stored successful retries separately.
+            storageKey = "retry:" + receipt;
+            continue;
+          }
+          if (saved.status !== "writing") {
+            if (!valid(saved.result) || (saved.status !== undefined && (saved.status !== "committed" ||
+                (channel === "chat" && saved.record_id !== saved.result)))) return invalid();
+            return reply(saved.result, true);
+          }
+          if (!Number.isFinite(saved.expires_at) || !saved.owner) return invalid();
+          if (saved.expires_at <= Date.now()) {
+            if (await state.replaceNativeState(storageKey, raw, held)) break;
+          } else if (Date.now() >= until) return busy(saved.expires_at - Date.now());
+        }
+        if (Date.now() >= until) return busy(100);
+        await sleep(25);
       }
-      if (saved === undefined) {
-        const result = await append(msg);
-        if (!valid(result)) return invalid();
-        if (await state.insertNativeState(storageKey, JSON.stringify({ fingerprint, result })))
-          return reply(result, false);
-        // Concurrent callers can both append. Only the first receipt wins.
-        saved = await read(storageKey);
-        if (saved === undefined) return errorEnvelope(503, "RECEIPT_UNAVAILABLE", requestId, { retryable: true });
+
+      // Serialize renewals with commit/release. A stale writer can never
+      // replace another owner's receipt, even if its request finishes late.
+      let renewal = Promise.resolve();
+      let lost = false;
+      const timer = setInterval(() => {
+        renewal = renewal.then(async () => {
+          if (lost) return;
+          const next = claim();
+          if (await state.replaceNativeState(storageKey, held, next)) held = next;
+          else lost = true;
+        }).catch(() => { lost = true; });
+      }, leaseMs / 3);
+      let result;
+      try {
+        try { result = await append(msg, receipt); }
+        finally { clearInterval(timer); await renewal; }
+      } catch (error) {
+        if (error instanceof NativeRejected && !lost && await state.replaceNativeState(storageKey, held, null))
+          return errorEnvelope(error.code, error.message, requestId, { retryable: error.code === 503 });
+        throw error;
       }
-      if (typeof saved?.fingerprint !== "string" || !valid(saved.result)) return invalid();
-      if (saved.status !== undefined && (saved.status !== "committed" ||
-          (channel === "chat" && saved.record_id !== saved.result))) return invalid();
-      if (saved.fingerprint !== fingerprint) return conflict();
-      return reply(saved.result, true);
-    } catch (error) {
-      if (error instanceof NativeRejected)
-        return errorEnvelope(error.code, error.message, requestId, { retryable: error.code === 503 });
+      if (!valid(result)) return invalid();
+      if (lost || !await state.replaceNativeState(storageKey, held, JSON.stringify({ fingerprint, result })))
+        return busy(100);
+      return reply(result, false);
+    } catch {
       return errorEnvelope(503, "CAPTURE_UNCONFIRMED", requestId, { retryable: true });
     }
-  }
+  };
   if (!batch) return capture(messages[0]);
   // Preserve transcript order. Only the acknowledged prefix may be checkpointed.
   const results = [];

@@ -81,6 +81,7 @@ export class KernelFetchError extends Error {
 }
 
 export interface MetaFetchConfig {
+  policy?: import('./types.js').KernelRequestPolicy;
   endpoint: string;
   apiKey: string;
   serviceId: string;
@@ -138,9 +139,9 @@ export async function executeMetaFetch<T>(
   const log = cfg.logger;
   const startedAt = Date.now();
   const reqId = cfg.requestId ?? randomUUID();
-  const native = path.startsWith('/v3/native/antigravity/');
+  const policy = cfg.policy;
   // These calls can contain complete conversation text, tool output, credentials or files.
-  const privateBody = native || path === '/v3/meta/auth/verify' ||
+  const privateBody = policy?.privateBody || path === '/v3/meta/auth/verify' ||
     path === '/v3/skill/get' || path === '/v3/skill/files/read';
   logRemoteMeta(log, 'request', reqId, {
     path,
@@ -167,12 +168,11 @@ export async function executeMetaFetch<T>(
     });
     const env = (await resp.json().catch(() => null)) as RawEnvelope<unknown> | null;
     // Older gateways can send an HTML 404 for an unregistered route.
-    if ((path === '/v3/native/antigravity/binding/resolve' || path === '/v3/native/antigravity/binding/check') &&
-        resp.status === 404 && env?.message !== 'BINDING_NOT_FOUND') {
-      throw new KernelFetchError(404, 'NATIVE_ROUTE_NOT_FOUND');
+    if (policy?.missingRoute && resp.status === 404 && env?.message !== policy.missingRoute.except) {
+      throw new KernelFetchError(404, policy.missingRoute.code);
     }
-    if (native && !resp.ok && env?.code === 0) {
-      throw new KernelFetchError(502, 'INVALID_NATIVE_RESPONSE');
+    if (policy?.requireHttpSuccess && !resp.ok && env?.code === 0) {
+      throw new KernelFetchError(502, 'INVALID_UPSTREAM_RESPONSE');
     }
     if (!env || typeof env.code !== 'number') {
       const err = new KernelFetchError(502, `invalid envelope from ${path} (http ${resp.status})`);
@@ -198,7 +198,7 @@ export async function executeMetaFetch<T>(
           request_id: envelope.request_id,
           durationMs: Date.now() - startedAt,
           envelopeCode: env.code,
-          envelopeMessage: envelope.message,
+          envelopeMessage: privateBody ? '[redacted]' : envelope.message,
         });
       } else {
         logRemoteMeta(log, 'response', envelope.request_id, {
@@ -217,8 +217,8 @@ export async function executeMetaFetch<T>(
         request_id: envelope.request_id,
         durationMs: Date.now() - startedAt,
         envelopeCode: env.code,
-        envelopeMessage: envelope.message,
-        error: err.message,
+        envelopeMessage: privateBody ? '[redacted]' : envelope.message,
+        error: privateBody ? '[redacted]' : err.message,
       });
       throw err;
     }
@@ -241,7 +241,7 @@ export async function executeMetaFetch<T>(
       durationMs: Date.now() - startedAt,
       request_id: reqId,
       envelopeCode: code,
-      error: message,
+      error: privateBody ? '[redacted]' : message,
     });
     throw new KernelFetchError(code, message);
   } finally {

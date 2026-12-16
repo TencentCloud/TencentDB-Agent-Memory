@@ -225,7 +225,7 @@ async function recordAudit(
 
 export interface V2RouterDeps {
   isNativeSkillAvailable?: () => boolean;
-  appendNativeSkill?: V2RouterDeps["flushNativeSkill"];
+  appendNativeSkill?: (body: unknown, auth: V2AuthContext, requestId: string, eventKey: string) => Promise<ApiResponseEnvelope>;
   flushNativeSkill?: (body: unknown, auth: V2AuthContext, requestId: string) => Promise<ApiResponseEnvelope>;
   /** Get the default IMemoryStore (standalone fallback). */
   getStore: () => IMemoryStore | undefined;
@@ -677,7 +677,8 @@ export async function handleV2Route(
 // L0 Conversation Handlers
 // ============================
 
-async function handleConversationAdd(body: unknown, auth: V2AuthContext, requestId: string, deps: V2RouterDeps): Promise<ApiResponseEnvelope> {
+async function handleConversationAdd(body: unknown, auth: V2AuthContext, requestId: string, deps: V2RouterDeps,
+  nativeReceipt?: string): Promise<ApiResponseEnvelope> {
   const parsed = conversationAddRequestSchema.safeParse(body);
   if (!parsed.success) return errorEnvelope(400, formatZodError(parsed.error), requestId);
   const { session_id, messages } = parsed.data;
@@ -735,7 +736,8 @@ async function handleConversationAdd(body: unknown, auth: V2AuthContext, request
     // Full UUID (hyphens stripped, 32 hex) — do NOT truncate. At ~1e8 messages
     // a 12-hex (48-bit) id collides ~18 times by the birthday bound, and an
     // upsert-based write would silently overwrite the colliding message.
-    const id = `msg-${randomUUID().replace(/-/g, "")}`;
+    // Only the authenticated native gateway supplies this single-event key.
+    const id = "msg-" + (nativeReceipt ? nativeReceipt.slice(0, 32) : randomUUID().replace(/-/g, ""));
     const ingestRecordedAtMs = ingestBaseMs + index;
     const recordedAtMs = msg.recorded_at
       ? new Date(msg.recorded_at).getTime()
@@ -762,12 +764,12 @@ async function handleConversationAdd(body: unknown, auth: V2AuthContext, request
   // single batch insert when the store supports it AND no per-message embedding
   // is required (keyword-only backends, e.g. Mongo). Otherwise fall back to the
   // per-record upsert loop (sqlite/tcvdb, incl. vector embedding).
-  // These IDs belong exclusively to this attempt. Never match by message
+  // Ordinary requests allocate fresh IDs. Never match by message
   // content: a user may intentionally send the same text twice.
   let attempted = 0;
   let confirmed = 0;
   try {
-    if (store.insertL0Batch && !embedding) {
+    if (!nativeReceipt && store.insertL0Batch && !embedding) {
       attempted = acceptedRecords.length;
       confirmed = await store.insertL0Batch(acceptedRecords);
     } else {
@@ -785,6 +787,8 @@ async function handleConversationAdd(body: unknown, auth: V2AuthContext, request
     deps.logger.warn(`${TAG} L0 write failed for request ${requestId}`);
   }
   if (confirmed !== acceptedRecords.length) {
+    // Never compensate a stable key: an earlier attempt may already have committed it.
+    if (nativeReceipt) return errorEnvelope(503, "L0_WRITE_UNCONFIRMED", requestId);
     // An ordered bulk insert may throw after persisting a prefix. Clean up
     // even when the store cannot tell us how many rows it wrote.
     const cleanup = await Promise.allSettled(acceptedIds.slice(0, attempted).map(async id =>

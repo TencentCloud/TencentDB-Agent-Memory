@@ -1,6 +1,13 @@
 import type { MetaEnvelope } from './envelope.js';
 
+export interface KernelRequestPolicy {
+  privateBody?: boolean;
+  requireHttpSuccess?: boolean;
+  missingRoute?: { code: string; except: string };
+}
+
 export interface KernelCredentials {
+  policy?: KernelRequestPolicy;
   endpoint: string;
   apiKey: string;
   instanceId: string;
@@ -26,7 +33,7 @@ export type { MetaEnvelope };
 
 export function toKernelCredentials(
   ctx: MetaCallContext,
-  config: { timeoutMs: number },
+  config: { timeoutMs: number; policy?: KernelRequestPolicy },
   opts?: { omitUserKey?: boolean },
 ): KernelCredentials {
   const omitUserKey = opts?.omitUserKey;
@@ -36,7 +43,7 @@ export function toKernelCredentials(
     apiKey: ctx.gatewayApiKey,
     instanceId: ctx.instanceId,
     userKey,
-    timeoutMs: config.timeoutMs,
+    ...config,
     requestId: ctx.reqId,
     extraHeaders: ctx.extraHeaders,
   };

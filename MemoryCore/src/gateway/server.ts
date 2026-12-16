@@ -1170,8 +1170,8 @@ export class TdaiGateway {
 
       v2Deps.isNativeSkillAvailable = () => this.config.deployMode !== "service" ||
         this.ensureSkillSharedQueue() instanceof RedisSkillAgentTaskQueue;
-      v2Deps.appendNativeSkill = (body, auth, requestId) =>
-        appendSkillConversation(body, auth, requestId, skillDeps);
+      v2Deps.appendNativeSkill = (body, auth, requestId, eventKey) =>
+        appendSkillConversation(body, auth, requestId, skillDeps, eventKey);
       v2Deps.flushNativeSkill = (body, auth, requestId) =>
         handleForceArchive(body, auth, requestId, skillDeps);
 

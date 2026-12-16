@@ -503,14 +503,21 @@ async function checkRecovery({ coreChild, startCore, work, core, key, native, us
   const event = (step, content) => ({ step, fragment: 0, role: 'user', content });
   await native('binding/resolve', target);
   const first = { channel: 'chat', event: event(0, 'confirmed prefix') };
-  const race = await Promise.all(Array.from({ length: 4 }, () => append(first)));
+  const attempts = await Promise.allSettled(Array.from({ length: 4 }, () => append(first)));
+  const race = [];
+  for (const result of attempts) {
+    if (result.status === 'fulfilled') race.push(result.value);
+    else {
+      assert.match(result.reason.message, /409 IN_PROGRESS/);
+      race.push(await append(first));
+    }
+  }
   const winners = race.filter(r => !r.duplicate);
   assert.equal(winners.length, 1);
   const original = winners[0];
   for (const response of race) assert.equal(response.record_id, original.record_id);
-  // Concurrent misses may append multiple rows before the first receipt wins.
   const prefix = await query();
-  assert.ok(prefix.length >= 1 && prefix.length <= race.length);
+  assert.equal(prefix.length, 1);
   assert.ok(prefix.some(m => m.id === original.record_id));
   assert.ok(prefix.every(m => m.content === 'confirmed prefix'));
   await assert.rejects(append({ ...first, channel: 'unknown' }), /400 INVALID_CAPTURE_CHANNEL/);
@@ -542,7 +549,10 @@ async function checkRecovery({ coreChild, startCore, work, core, key, native, us
   coreChild.kill('SIGKILL');
   await closed;
   for (const result of await Promise.all(held)) assert.ok(result instanceof TypeError, 'connection lost before ACK');
-  await startCore(); // No instrumentation on the replacement process.
+  // Simulate a real restart: allow the last dead writer's lease to expire.
+  const expires = Date.now() + 15_100;
+  await startCore();
+  await new Promise(resolve => setTimeout(resolve, Math.max(0, expires - Date.now())));
 
   const skillDir = join(work, 'data', 'skill_buffer', user.user_id, target.team_id, target.agent_id, target.session_id);
   const readSkill = async (path) => JSON.parse(await readFile(path, 'utf8')).messages;
@@ -558,26 +568,26 @@ async function checkRecovery({ coreChild, startCore, work, core, key, native, us
     const saved = await append(body);
     await assert.rejects(append({ ...body, event: { ...body.event, content: 'changed' } }), /409 EVENT_CONFLICT/);
     assert.equal(saved.duplicate, point === 'committed');
-    if (point === 'committed' && body.channel === 'chat')
+    if (point !== 'before' && body.channel === 'chat')
       assert.equal(saved.record_id, before.find((m) => m.content === body.event.content).id);
     const again = await append(body);
     assert.equal(again.duplicate, true);
     assert.deepEqual(again.result, saved.result);
   }
   const after = await query();
-  assert.deepEqual(contents(after), ['chat before', 'chat committed', 'chat written', 'chat written', ...contents(prefix)]);
+  assert.deepEqual(contents(after), ['chat before', 'chat committed', 'chat written', ...contents(prefix)]);
   assert.equal(new Set(after.map((m) => m.id)).size, after.length);
   const archive = await native('skill/flush', target);
   assert.equal(archive.status, 'archived');
   const archived = await readSkill(join(work, 'data', archive.archive_key));
-  assert.deepEqual(contents(archived), ['skill committed', 'skill written', 'skill written', 'tool input', 'tool output']);
+  assert.deepEqual(contents(archived), ['skill committed', 'skill written', 'tool input', 'tool output']);
   const pair = archived.filter((m) => m.tool_call_id);
   assert.deepEqual(pair.map((m) => m.role), ['tool_call', 'tool_result']);
   assert.equal(pair[0].tool_call_id, pair[1].tool_call_id);
   assert.equal((await native('skill/flush', target)).status, 'empty');
   console.log('PASS Core SIGKILL + restart, 4 concurrent appends, replay of confirmed prefix');
-  console.log('PASS chat L0 rows before/after retry: before 0/1, written 1/2, committed 1/1 (original ID)');
-  console.log('PASS Skill messages before/after retry: before pair 0/2, written 1/2, committed 1/1');
+  console.log('PASS chat L0 rows before/after retry: before 0/1, written 1/1, committed 1/1 (original ID)');
+  console.log('PASS Skill messages before/after retry: before pair 0/2, written 1/1, committed 1/1');
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url))
