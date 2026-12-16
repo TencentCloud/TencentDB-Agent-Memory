@@ -69,6 +69,17 @@ function writers(mode: string) {
 }
 
 describe("Skill conversation session mutex", () => {
+  it("replays a keyed write across replicas and a forced archive without appending it again", async () => {
+    const [a, b] = writers("replicas");
+    const input = { ...session, eventKey: "event", messages: [{ role: "user" as const, content: "text" }] };
+    const result = await a.handler.handle(input);
+    expect(await b.handler.handle(input)).toEqual(result);
+    expect((await b.buffer.readCurrent(session)).messages).toHaveLength(1);
+    await flush(b);
+    expect(await a.handler.handle(input)).toEqual(result);
+    expect((await a.buffer.readCurrent(session)).messages).toHaveLength(0);
+  });
+
   it.each(["standalone", "replicas"])("preserves both concurrent appends and counters (%s)", async mode => {
     const [first, second] = writers(mode);
     await Promise.all([append(first, "one"), append(second, "two")]);
