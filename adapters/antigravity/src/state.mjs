@@ -45,6 +45,13 @@ function save(file, state) {
   }
 }
 
+// Windows can report a disappearing lock as access denied while another
+// process still holds a directory handle. Retry through the bounded lock loop.
+function lockChanged({ code }) {
+  return ['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(code) ||
+    (process.platform === 'win32' && ['EPERM', 'EACCES', 'EBUSY'].includes(code));
+}
+
 // Publish an already populated directory. A competing process cannot replace
 // a non-empty lock. Only unlink the exact dead owner's unique marker.
 function tryLock(file) {
@@ -54,7 +61,7 @@ function tryLock(file) {
   function release(dir, owner) {
     unlinkSync(join(dir, owner));
     try { rmdirSync(dir); } catch (err) {
-      if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(err.code)) throw err;
+      if (!lockChanged(err)) throw err;
     }
   }
   if (existsSync(lock)) {
@@ -69,7 +76,7 @@ function tryLock(file) {
         release(lock, owner);
       } else rmdirSync(lock);
     } catch (err) {
-      if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(err.code)) throw err;
+      if (!lockChanged(err)) throw err;
       return;
     }
   }
@@ -92,7 +99,8 @@ export async function withSession(cfg, id, run, wait = 3000) {
   let unlock;
   while (!(unlock = tryLock(file))) {
     if (performance.now() >= until) throw Error('SESSION_BUSY');
-    await sleep(25, undefined, { signal: cfg.signal });
+    // Desynchronize simultaneous Stop hooks and imports.
+    await sleep(5 + Math.random() * 20, undefined, { signal: cfg.signal });
   }
   try {
     const state = readSession(directory, id);
