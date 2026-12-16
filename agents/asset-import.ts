@@ -1,15 +1,14 @@
-import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { createInterface } from 'node:readline/promises';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 
 
-let KIND = 'openclaw';
 // 以下为本文件内联的共享扫盘工具与导入引擎（原 MemoryPanel/scripts/asset-import/*）。
 // 仅依赖 Node 内置模块；与公共 CLI 行为保持一致。
 // ════════════════════════════════════════════════════════════════════════════
@@ -660,7 +659,7 @@ export class PanelClient {
 }
 
 /** 读取可选的 --env-file（dotenv 风格）。 */
-export function loadEnvFile(path: string): void {
+export function loadEnvFile(path: string, env = process.env): void {
   try {
     const raw = readFileSync(path, 'utf-8');
     for (const line of raw.split('\n')) {
@@ -670,7 +669,7 @@ export function loadEnvFile(path: string): void {
       if (eq < 0) continue;
       const k = t.slice(0, eq).trim();
       const v = t.slice(eq + 1).trim().replace(/^["']|["']$/g, '');
-      if (!(k in process.env)) process.env[k] = v;
+      if (!(k in env)) env[k] = v;
     }
   } catch (err) {
     throw new Error(`读取 env-file 失败: ${(err as Error).message}`);
@@ -1197,6 +1196,9 @@ export async function uploadSession(client: PanelClient, ctx: WriteCtx, input: S
 // ── CLI 解析与主流程 ──
 interface CliOpts {
   command: 'import';
+  dryRun?: boolean;
+  skillsDir?: string;
+  pluginDir?: string;
   agentId?: string;
   teamId?: string;
   teamName?: string;
@@ -1210,8 +1212,8 @@ interface CliOpts {
   stateFile: string;
   interactive: boolean;
   yes: boolean;
-  /** session 导入时的提取范围：memory=仅落库，skill=仅抽取技能，both=都做（默认）。 */
-  extract: 'memory' | 'skill' | 'both';
+  /** Antigravity defaults to conversation only. Legacy sources default to both. */
+  extract?: 'memory' | 'skill' | 'both';
   /** 指定扫描哪个 agent/ide；auto 则按当前 workspace/./ 识别。 */
   source: string;
   workspace?: string;
@@ -1237,16 +1239,25 @@ function parseCli(argv: string[]): CliOpts {
       interactive: { type: 'string' },
       y: { type: 'boolean' },
       yes: { type: 'boolean' },
-      extract: { type: 'string', default: 'both' },
+      extract: { type: 'string' },
       source: { type: 'string', default: 'auto' },
+      'dry-run': { type: 'boolean' },
+      'skills-dir': { type: 'string' },
+      'plugin-dir': { type: 'string' },
     },
   });
   const command: CliOpts['command'] = 'import';
+  if (values.extract !== undefined && !['memory', 'skill', 'both'].includes(values.extract)) {
+    throw new Error('Expected --extract memory, skill or both');
+  }
 
   const target = values.target === 'team' ? 'team' : 'agent';
   const yes = values.y === true || values.yes === true;
   return {
     command,
+    dryRun: values['dry-run'],
+    skillsDir: values['skills-dir'],
+    pluginDir: values['plugin-dir'],
     agentId: values['agent-id'],
     teamId: values['team-id'],
     teamName: values['team-name'],
@@ -1260,10 +1271,7 @@ function parseCli(argv: string[]): CliOpts {
     stateFile: values['state-file'] as string,
     interactive: values.interactive !== 'false' && !yes,
     yes,
-    extract:
-      values.extract === 'memory' || values.extract === 'skill'
-        ? (values.extract as 'memory' | 'skill')
-        : 'both',
+    extract: values.extract as CliOpts['extract'],
     source: (values.source as string) || 'auto',
     workspace: values.workspace as string | undefined,
   };
@@ -1349,16 +1357,124 @@ async function selectItems<T>(
   return items;
 }
 
+// Load only the repository's plugin or an explicitly selected trusted package.
+// Never execute a plugin discovered by scanning a project's .agents directory.
+async function loadAntigravity(pluginDir?: string) {
+  const root = pluginDir ? resolve(pluginDir) : fileURLToPath(new URL('../adapters/antigravity/', import.meta.url));
+  const entry = join(root, 'src', 'manage.mjs');
+  const client = join(root, 'src', 'client.mjs');
+  const manifest = join(root, 'plugin.json');
+  const hint = 'Use the full repository or --plugin-dir pointing to a trusted, freshly extracted tdam ZIP';
+  try {
+    if (JSON.parse(readFileSync(manifest, 'utf8')).name !== 'tdam') throw new Error(hint);
+    const { importHistory } = await import(pathToFileURL(entry).href);
+    const { profile } = await import(pathToFileURL(client).href);
+    if (typeof importHistory !== 'function' || typeof profile !== 'function') throw new Error(hint);
+    return { importHistory, profile };
+  } catch (err) {
+    if (err instanceof SyntaxError || ['ENOENT', 'ERR_MODULE_NOT_FOUND'].includes((err as NodeJS.ErrnoException).code ?? ''))
+      throw new Error(hint);
+    throw err;
+  }
+}
+
+async function importAntigravity(opts: CliOpts, env: NodeJS.ProcessEnv): Promise<void> {
+  if (opts.target !== 'agent' || opts.agentName || opts.teamName)
+    throw new Error('Use a fixed Antigravity profile or specify --team-id and --agent-id');
+  const { importHistory, profile } = await loadAntigravity(opts.pluginDir);
+  const scoped = {
+    ...env,
+    TDAI_TEAM_ID: opts.teamId || env.TDAI_TEAM_ID,
+    TDAI_AGENT_ID: opts.agentId || env.TDAI_AGENT_ID,
+    TDAI_PANEL_URL: env.TDAI_PANEL_URL || env.PANEL_URL,
+    TDAI_USER_KEY: opts.userKey || env.TDAI_USER_KEY,
+  };
+  // Discover the target using the same project marker as source selection.
+  const cwd = projectCwd(opts);
+  const workspace = nativeWorkspace(cwd) ?? (opts.workspace ? realpathSync(cwd) : undefined);
+  const extract = opts.extract ?? 'memory';
+  const cfg = await profile(workspace, { local: opts.dryRun, env: scoped }).catch((err: Error) => {
+    if (opts.dryRun && err.message === 'Missing Panel profile or TDAI_USER_KEY') return null;
+    throw err;
+  });
+  const target = cfg && { panel: cfg.panel, service: cfg.service, team: cfg.team, agent: cfg.agent, task: cfg.task };
+  if (!opts.dryRun && cfg?.overrides?.some((key: string) =>
+    !(key === 'team' && opts.teamId) && !(key === 'agent' && opts.agentId)))
+    throw new Error('TARGET_MISMATCH: environment overrides saved profile. Check --dry-run and correct TDAI_* variables');
+  let items: ScannedSkill[] = [];
+  if (opts.skillsDir) {
+    const root = realpathSync(opts.skillsDir);
+    if (!statSync(root).isDirectory()) throw new Error('Invalid --skills-dir');
+    if (!opts.dryRun && !opts.yes && !process.stdin.isTTY)
+      throw new Error('Use --yes to confirm standalone Skill upload');
+    // A selected Skill directory must not pull in files from linked directories.
+    if (readdirSync(root, { withFileTypes: true, recursive: true }).some((e) => e.isSymbolicLink()))
+      throw new Error('Linked files are not supported in --skills-dir');
+    items = collectSkillDirs('antigravity', [root]);
+  }
+  let ids = opts.sessions;
+  if (!ids && !opts.skillsDir && !opts.dryRun && !opts.yes) {
+    if (!process.stdin.isTTY || !opts.interactive)
+      throw new Error('Select --sessions UUID or confirm all sessions with --yes');
+    const preview = await importHistory(null, { all: true, extract, dry: true });
+    const selected = await selectItems<{ id: string; chat: number; skill: number }>(
+      `Antigravity → ${cfg.agent}`, preview.sessions, (s) => s.id,
+      (s) => `Chat Memory ${s.chat} / Skill ${s.skill}`, true,
+    );
+    if (!selected.length) return;
+    ids = selected.map((s) => s.id).join(',');
+  }
+  // A standalone Skill directory never implies permission to send all home conversations.
+  const result = ids || !opts.skillsDir
+    ? await importHistory(cfg, { session: ids, all: !ids, extract, dry: opts.dryRun })
+    : { dry_run: !!opts.dryRun, sessions: [], errors: [] };
+  const skills: { name: string; resources: number; status: string }[] = [];
+  if (opts.skillsDir) {
+    const selected = opts.dryRun ? items : await selectItems(
+      `Skill → ${cfg.agent}`, items, (s) => s.name, (s) => skillDescription(s.content), !opts.yes,
+    );
+    const client = !opts.dryRun && selected.length
+      ? new PanelClient({ panelUrl: cfg.panel, serviceId: cfg.service, userKey: cfg.key })
+      : undefined;
+    const userId = client && await resolveUserId(client, cfg.key);
+    if (client && userId)
+      await resolveAgent(client, { userId, teamId: cfg.team, agentId: cfg.agent });
+    for (const skill of selected) {
+      let status = 'preview';
+      if (client && userId) {
+        try {
+          const uploaded = await uploadSkill(client, {
+            teamId: cfg.team, agentId: cfg.agent, target: 'agent', userId,
+          }, skill);
+          status = typeof uploaded === 'string' ? uploaded : 'oversized';
+        } catch {
+          status = 'failed';
+          process.exitCode = 1;
+        }
+      }
+      skills.push({ name: skill.name, resources: skill.resources.length, status });
+    }
+  }
+  console.log(JSON.stringify({ ...result, target, skills }));
+  if (result.errors.length) process.exitCode = 1;
+}
+
 async function main(): Promise<void> {
   const opts = parseCli(process.argv.slice(2));
-  KIND = resolveSource(opts.source, opts.workspace);
-  if (opts.envFile) loadEnvFile(opts.envFile);
+  // Inherit existing values for detection. Only file-specific additions are own properties.
+  const env: NodeJS.ProcessEnv = Object.create(process.env);
+  if (opts.envFile) loadEnvFile(opts.envFile, env);
+  const adapter = ADAPTERS[resolveSource(opts.source, opts.workspace, env)];
+  if ('importAssets' in adapter) return adapter.importAssets(opts, { ...process.env, ...env });
+  if (opts.pluginDir) throw new Error('--plugin-dir requires --source antigravity');
+  // Legacy scanners read their own home-directory overrides from the CLI environment.
+  if (opts.envFile) Object.assign(process.env, env);
   if (opts.userKey) process.env.TDAI_USER_KEY = opts.userKey;
-
+  if (opts.skillsDir) throw new Error('--skills-dir requires --source antigravity');
+  if (opts.dryRun) throw new Error('--dry-run currently supports --source antigravity');
   const cfg = await loadConfigFromEnv(opts.interactive);
   const client = new PanelClient(cfg);
-  // 单文件专属源：直接锁定为自身 KIND
-  const kind: string = KIND;
+  const kind = adapter.kind;
 
   // 单一 userKey：反查 user_id，owner 对齐
   const userId = await resolveUserId(client, cfg.userKey);
@@ -1387,13 +1503,13 @@ async function main(): Promise<void> {
   // ── 阶段一：选择要导入的 skill（先列举，再全导入/不导入/部分导入）──
   const skills = await selectItems(
     `导入 skill 到 agent ${agent.agentId}`,
-    scanSkills(scanOpts),
+    adapter.scanSkills(scanOpts),
     (s) => s.name,
     (s) => s.name,
     opts.interactive,
     (s) => [
       `描述: ${skillDescription(s.content)}`,
-      `来源: ${s.sourceKey.replace(`skill:${KIND}:`, '')}`,
+      `来源: ${s.sourceKey.replace(`skill:${kind}:`, '')}`,
       `关联脚本: ${s.resources.length}`,
     ],
   );
@@ -1430,7 +1546,7 @@ async function main(): Promise<void> {
     opts.sessions && existsSync(opts.sessions) && statSync(opts.sessions).isDirectory()
       ? opts.sessions
       : undefined;
-  let sessions = scanSessions(sessionsDir, scanOpts);
+  let sessions = adapter.scanSessions(sessionsDir, scanOpts);
   if (opts.sessions && !sessionsDir) {
     const ids = new Set(opts.sessions.split(',').map((s) => s.trim()).filter(Boolean));
     if (ids.size) sessions = sessions.filter((s) => ids.has(s.sessionId));
@@ -1476,7 +1592,7 @@ async function main(): Promise<void> {
     for (const s of sessions) {
       if (!opts.force && isDone(cp, ck(s.sourceKey))) continue;
       try {
-        await uploadSession(client, ctx, { session: s, extract: opts.extract });
+        await uploadSession(client, ctx, { session: s, extract: opts.extract ?? 'both' });
         results.imported++;
         markDone(cp, ck(s.sourceKey));
       } catch (e) {
@@ -1511,7 +1627,8 @@ async function main(): Promise<void> {
 function runIfMain(metaUrl: string): void {
   const self = fileURLToPath(metaUrl);
   const entry = process.argv[1] ? resolve(process.argv[1]) : '';
-  if (entry !== self) return;
+  // argv may use a junction or a macOS /var alias while the module URL is canonical.
+  if (entry !== self && (!entry || !existsSync(entry) || realpathSync(entry) !== self)) return;
   main().catch((e) => {
     console.error(`错误: ${(e as Error).message}`);
     process.exit(1);
@@ -1526,7 +1643,7 @@ interface IdeAdapter {
   scanSkills(opts?: ScanOptions): ScannedSkill[];
   scanSessions(sessionsDir?: string, opts?: ScanOptions): ScannedSession[];
   scanSessionsOverride(kind: AgentKind, sessionsDir: string): ScannedSession[];
-  detect(): boolean;
+  detect(env?: NodeJS.ProcessEnv): boolean;
 }
 
 function make_openclawAdapter(): IdeAdapter {
@@ -1726,9 +1843,9 @@ function scanSessionsOverride(kind: AgentKind, sessionsDir: string): ScannedSess
 function make_codebuddyAdapter(): IdeAdapter {
 const KIND = 'codebuddy' as const;
 
-function detect(): boolean {
+function detect(env = process.env): boolean {
   // 仅看 home / 环境变量；cwd 判定统一交给 resolveSource 的 detectByCwdMarker
-  return Boolean(process.env.CODEBUDDY_HOME) || existsSync(join(home(), '.codebuddy'));
+  return Boolean(env.CODEBUDDY_HOME) || existsSync(join(home(), '.codebuddy'));
 }
 
 function scanSkills(opts?: ScanOptions): ScannedSkill[] {
@@ -1825,8 +1942,8 @@ function scanSessionsOverride(kind: AgentKind, sessionsDir: string): ScannedSess
 function make_codexAdapter(): IdeAdapter {
 const KIND = 'codex' as const;
 
-function detect(): boolean {
-  return Boolean(process.env.OPENAI_API_KEY || process.env.CODEX_HOME || process.env.CODEX_HOME_DIR);
+function detect(env = process.env): boolean {
+  return Boolean(env.OPENAI_API_KEY || env.CODEX_HOME || env.CODEX_HOME_DIR);
 }
 
 function scanSkills(opts?: ScanOptions): ScannedSkill[] {
@@ -1925,8 +2042,8 @@ function scanSessionsOverride(kind: AgentKind, sessionsDir: string): ScannedSess
 function make_claude_codeAdapter(): IdeAdapter {
 const KIND = 'claude-code' as const;
 
-function detect(): boolean {
-  return Boolean(process.env.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CODE_ENTRY);
+function detect(env = process.env): boolean {
+  return Boolean(env.CLAUDE_CONFIG_DIR || env.CLAUDE_CODE_ENTRY);
 }
 
 function scanSkills(opts?: ScanOptions): ScannedSkill[] {
@@ -2057,8 +2174,8 @@ function parseDshSessionLines(text: string): ScannedSession['messages'] {
   return msgs;
 }
 
-function dshHome(): string {
-  const env = process.env.DSH_HOME?.trim();
+function dshHome(source = process.env): string {
+  const env = source.DSH_HOME?.trim();
   return env ? resolve(env) : join(home(), '.dsh');
 }
 function dshAgentsHome(): string {
@@ -2148,8 +2265,9 @@ function dshBundledSkillDir(): string | undefined {
   return undefined;
 }
 
-function detect(): boolean {
-  return existsSync(join(dshHome(), 'skills')) || existsSync(join(dshHome(), 'AGENTS.md')) || existsSync(join(dshHome(), 'sessions'));
+function detect(env = process.env): boolean {
+  const root = dshHome(env);
+  return existsSync(join(root, 'skills')) || existsSync(join(root, 'AGENTS.md')) || existsSync(join(root, 'sessions'));
 }
 
 function scanSkills(opts?: ScanOptions): ScannedSkill[] {
@@ -2659,8 +2777,22 @@ function scanSessionsOverride(kind: AgentKind, sessionsDir: string): ScannedSess
   return { kind: KIND, scanSkills, scanSessions, scanSessionsOverride, detect };
 }
 
-export const ADAPTERS: Record<string, IdeAdapter> = {
-  openclaw: make_openclawAdapter(), codebuddy: make_codebuddyAdapter(), codex: make_codexAdapter(), 'claude-code': make_claude_codeAdapter(), dsh: make_dshAdapter(), hermes: make_hermesAdapter(), workbuddy: make_workbuddyAdapter(),
+interface NativeAdapter {
+  kind: string;
+  detect(): boolean;
+  importAssets(opts: CliOpts, env: NodeJS.ProcessEnv): Promise<void>;
+}
+
+const defaultAdapter = make_openclawAdapter();
+export const ADAPTERS: Record<string, IdeAdapter | NativeAdapter> = {
+  openclaw: defaultAdapter,
+  codebuddy: make_codebuddyAdapter(),
+  codex: make_codexAdapter(),
+  'claude-code': make_claude_codeAdapter(),
+  dsh: make_dshAdapter(),
+  hermes: make_hermesAdapter(),
+  workbuddy: make_workbuddyAdapter(),
+  antigravity: { kind: 'antigravity', detect: hasAntigravityHistory, importAssets: importAntigravity },
 };
 
 /** 各 adapter 在项目目录（cwd）下的专属 marker 目录（用于「项目本地优先」判定）。 */
@@ -2685,32 +2817,50 @@ function detectByCwdMarker(workspace?: string): string | undefined {
 }
 
 /** auto：先检测「当前路径（cwd，或 --workspace 指定目录）」的项目专属目录，再回退到「家目录 / 环境变量」。 */
-export function resolveSource(source: string, workspace?: string): string {
+export function resolveSource(source: string, workspace?: string, env = process.env): string {
   const s = (source || 'auto').trim();
-  if (s !== 'auto' && ADAPTERS[s]) return s;
+  if (s !== 'auto' && Object.hasOwn(ADAPTERS, s)) return s;
+  const installed = nativeWorkspace(projectCwd({ workspace }));
+  if (installed && ADAPTERS.antigravity.detect()) return 'antigravity';
   // 第一级：当前路径（cwd / --workspace）的项目专属 marker 目录
   const byCwd = detectByCwdMarker(workspace);
   if (byCwd) return byCwd;
   // 第二级：家目录 / 环境变量 marker（detect 已不含 cwd 判定）
   for (const k of Object.keys(ADAPTERS)) {
     const a = ADAPTERS[k];
-    if (a.detect && a.detect()) return k;
+    if (a.detect(env)) return k;
   }
   return 'openclaw';
 }
 
-function currentAdapter(): IdeAdapter {
-  return ADAPTERS[KIND] ?? ADAPTERS.openclaw;
+function nativeWorkspace(directory: string): string | undefined {
+  for (let dir = realpathSync(directory); ; dir = dirname(dir)) {
+    if (existsSync(join(dir, '.agents/plugins/tdam/.tdam-install'))) return dir;
+    if (existsSync(join(dir, '.git')) || dirname(dir) === dir) return undefined;
+  }
 }
 
+function hasAntigravityHistory(): boolean {
+  return ['antigravity-cli', 'antigravity', 'antigravity-ide'].some((host) => {
+    const root = join(home(), '.gemini', host, 'brain');
+    if (!existsSync(root)) return false;
+    return readdirSync(root).some((id) =>
+      /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id) &&
+      ['transcript_full.jsonl', 'transcript.jsonl'].some((file) =>
+        existsSync(join(root, id, '.system_generated', 'logs', file))),
+    );
+  });
+}
+
+// Preserve the standalone scanner exports for callers that do not run the CLI.
 export function scanSkills(opts?: ScanOptions): ScannedSkill[] {
-  return currentAdapter().scanSkills(opts);
+  return defaultAdapter.scanSkills(opts);
 }
 export function scanSessions(sessionsDir?: string, opts?: ScanOptions): ScannedSession[] {
-  return currentAdapter().scanSessions(sessionsDir, opts);
+  return defaultAdapter.scanSessions(sessionsDir, opts);
 }
 export function scanSessionsOverride(kind: AgentKind, sessionsDir: string): ScannedSession[] {
-  return currentAdapter().scanSessionsOverride(kind, sessionsDir);
+  return defaultAdapter.scanSessionsOverride(kind, sessionsDir);
 }
 
 runIfMain(import.meta.url);

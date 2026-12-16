@@ -1,0 +1,79 @@
+name: Antigravity archive
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/antigravity.yml'
+      - 'adapters/antigravity/**'
+      - 'agents/asset-import.ts'
+  pull_request:
+    paths:
+      - '.github/workflows/antigravity.yml'
+      - 'adapters/antigravity/**'
+      - 'agents/asset-import.ts'
+permissions:
+  contents: read
+jobs:
+  runtime:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Check unsupported Node diagnostics
+        run: node --test --test-name-pattern="incompatible Node" adapters/antigravity/test/candidate.test.mjs
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+      - name: Test the minimum supported Node version
+        env:
+          NODE_OPTIONS: --experimental-strip-types
+        run: node --test --test-concurrency=1 adapters/antigravity/test/transcript.test.mjs adapters/antigravity/test/candidate.test.mjs adapters/antigravity/test/importer.test.mjs adapters/antigravity/test/recovery.test.mjs
+
+  candidate:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify clean source distribution
+        shell: bash
+        run: |
+          test -z "$(git ls-files 'MemoryPanel/web/public/downloads/tdam-*.zip')"
+          python adapters/antigravity/test/packaging.py
+      - run: python adapters/antigravity/package.py --worktree --update-panel
+      - name: Compare Panel download with independent Git build
+        run: python adapters/antigravity/package.py dist --check-panel
+      - run: node --test --test-concurrency=1 adapters/antigravity/test/transcript.test.mjs adapters/antigravity/test/candidate.test.mjs adapters/antigravity/test/importer.test.mjs adapters/antigravity/test/recovery.test.mjs
+      - run: python adapters/antigravity/test/ci-agy.py
+      - run: node --test adapters/antigravity/test/distribution.test.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tdam-${{ runner.os }}-${{ github.sha }}
+          path: dist/tdam-*.zip
+
+  verify-archives:
+    needs: candidate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tdam-*-${{ github.sha }}
+          path: packages
+      - name: Compare the three candidate ZIPs
+        shell: bash
+        run: |
+          set -euo pipefail
+          packages=(packages/*/tdam-*.zip)
+          test "${#packages[@]}" -eq 3
+          sha256sum "${packages[@]}" | tee checksums.txt
+          test "$(cut -d ' ' -f 1 checksums.txt | sort -u | wc -l)" -eq 1
