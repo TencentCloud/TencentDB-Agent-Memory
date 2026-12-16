@@ -89,6 +89,9 @@ export function filterHeartbeatMessages(messages: any[], logger: PluginLogger | 
       if (content.length < beforeLen) {
         removed++;
         if (content.length === 0) messages.splice(i, 1);
+        // The retained message lost blocks in place; drop its cached count so
+        // later snapshots do not read the pre-strip value.
+        else invalidateTokenCache(msg);
       }
     }
   }
