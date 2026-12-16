@@ -8,6 +8,7 @@ import { registerHealthRoutes, registerMetaInstanceRoutes } from './routes/meta/
 import { registerMetaProxyRoutes } from './routes/meta/proxy.js';
 import { registerSkillProxyRoutes } from './routes/skill/proxy.js';
 import { registerAnalyticsProxyRoutes } from './routes/analytics/proxy.js';
+import { registerNativeAgentRoutes } from './routes/native-agent.js';
 import { registerChatMemoryRoutes } from './routes/chat-memory.js';
 import { registerTaskRoutes } from './routes/task.js';
 import { registerTaskSourceRoutes } from './routes/task-source.js';
@@ -38,6 +39,7 @@ export function buildPanelApp(deps: PanelDeps): Hono {
   registerAnalyticsProxyRoutes(api, deps);
   // Chat Memory 面板 3-tab 专属业务路由（12.3 决策例外，见 chat-memory.ts 顶注释）
   registerChatMemoryRoutes(api, deps);
+  registerNativeAgentRoutes(api, deps);
   // Task 聚合路由：task/list + 批量 task-agent/list 一次返回
   registerTaskRoutes(api, deps);
   // Task 外部来源：/api/v1/task/source/* → 内核 /v3/task-source/*（令牌随请求体下发，不留存）

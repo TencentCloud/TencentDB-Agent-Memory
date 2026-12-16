@@ -93,7 +93,7 @@ import {
 } from "../api-trace/index.js";
 import { readApiTraceEnabled } from "../utils/env-config.js";
 import { readMongoEnvConfig } from "../utils/env-config.js";
-import { makeSkillRouteTable } from "./skill-handlers.js";
+import { handleConversationAdd as appendSkillConversation, handleForceArchive, makeSkillRouteTable } from "./skill-handlers.js";
 import { handleV3AnalyticsRoute, createAnalyticsChClientAsync } from "./analytics/index.js";
 import type { AnalyticsChClient } from "./analytics/index.js";
 import type { SkillRouterDeps as SkillRouterDeps } from "./skill-handlers.js";
@@ -102,6 +102,8 @@ import {
   RedisSkillAgentTaskQueue,
   LocalSkillAgentTaskQueue,
   SkillWorkerPool,
+  SkillBufferStorage,
+  SkillCoreSink,
   parseAgentTuple as parseSkillAgentTuple,
   type ISkillAgentTaskQueue,
   type WiredConversationAddHandler,
@@ -110,7 +112,6 @@ import {
   type SkillCandidatesSink,
 } from "../core/skill/conversation-add/index.js";
 import type { ISkillExtractor } from "../core/skill/queue/types.js";
-import type { SkillBufferStorage } from "../core/skill/conversation-add/index.js";
 import { makeKnowledgeRouteTable } from "./knowledge-handlers.js";
 import { makeChatMemoryRouteTable, clearChatMemoryContentResilient } from "./chat-memory-handlers.js";
 import { makeMemoryPromptRouteTable } from "./memory-prompt-handlers.js";
@@ -1166,6 +1167,13 @@ export class TdaiGateway {
           return wired;
         };
       }
+
+      v2Deps.isNativeSkillAvailable = () => this.config.deployMode !== "service" ||
+        this.ensureSkillSharedQueue() instanceof RedisSkillAgentTaskQueue;
+      v2Deps.appendNativeSkill = (body, auth, requestId, eventKey) =>
+        appendSkillConversation(body, auth, requestId, skillDeps, eventKey);
+      v2Deps.flushNativeSkill = (body, auth, requestId) =>
+        handleForceArchive(body, auth, requestId, skillDeps);
 
       // ── Offload V2 routes (async ingest + mmd query) ──
       const offloadDeps: OffloadV2Deps = {
@@ -2466,8 +2474,7 @@ export class TdaiGateway {
       resolveBuffer: async (instanceId: string): Promise<SkillBufferStorage> => {
         const storage = await gateway.resolveStorageForInstance(instanceId);
         // SkillBufferStorage 是每次 new 的 (轻量), 但 storage adapter 是缓存的
-        const { SkillBufferStorage: Cls } = await import("../core/skill/conversation-add/buffer-storage.js");
-        return new Cls({ storage });
+        return new SkillBufferStorage({ storage });
       },
       resolveExtractor: async (instanceId: string): Promise<ISkillExtractor> => {
         if (!usePerInstanceSkill) {
@@ -2483,7 +2490,6 @@ export class TdaiGateway {
       },
       resolveSink: async (instanceId: string): Promise<SkillCandidatesSink> => {
         const metadataService = await gateway.ensureMetadataService(instanceId).catch(() => undefined);
-        const { SkillCoreSink } = await import("../core/skill/conversation-add/skill-core-sink.js");
         return new SkillCoreSink({ metadata: metadataService, logger: gateway.logger });
       },
     });

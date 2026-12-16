@@ -13,7 +13,7 @@
 import type { IMemoryStore, IsolationFilter, L1SearchResult } from "../store/types.js";
 import { hasClientEmbedding, type EmbeddingService } from "../store/embedding.js";
 import type { Logger } from "../types.js";
-import { recallL1Candidates } from "./l1-candidate-recall.js";
+import { recallL1Candidates, type QueryBudget } from "./l1-candidate-recall.js";
 
 // ============================
 // Types
@@ -76,6 +76,7 @@ function hasNativeL1Hybrid(store: IMemoryStore): boolean {
 // ============================
 
 export async function executeMemorySearch(params: {
+  budget?: QueryBudget;
   query: string;
   limit: number;
   type?: string;
@@ -133,6 +134,7 @@ export async function executeMemorySearch(params: {
 
   const candidateK = limit * 3;
   const recalled = await recallL1Candidates({
+    budget: params.budget,
     query,
     topK: candidateK,
     vectorStore,

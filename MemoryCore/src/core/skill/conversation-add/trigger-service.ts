@@ -27,6 +27,7 @@ import { randomUUID } from "node:crypto";
 import type {
   AgentTuple,
   ISkillAgentTaskQueue,
+  SessionOperation,
 } from "./agent-task-queue.js";
 import type {
   BufferedMessages,
@@ -38,6 +39,10 @@ import { obsLogger } from "../../report/obs-logger.js";
 
 export interface TriggerArchiveInput {
   session: SessionKey;
+  /** 会话追加和强制归档在写入前校验租约，直接抽取不读写会话 buffer。 */
+  checkOwner?: () => Promise<void>;
+  /** 同一会话在同一毫秒连续归档时，避免复用上一批的文件名。 */
+  previousArchivedAtMs?: number;
   bufferAtTrigger: BufferedMessages;
   /** 业务侧 task 引用（透传字段），可选。 */
   taskRefId?: string;
@@ -103,6 +108,11 @@ export class SkillTriggerService {
     this.now = opts.now ?? (() => Date.now());
   }
 
+  withSessionMutex<T>(session: SessionKey, fn: SessionOperation<T>): Promise<T> {
+    // 锁与实际写入路径一致，避免同一 buffer 因 task 等请求参数不同而绕过互斥。
+    return this.queue.withSessionMutex(JSON.stringify([session.instance_id, this.buffer.currentKey(session)]), fn);
+  }
+
   /**
    * 触发一次归档。执行 §7.4 ①→②→③→④。
    * 失败会抛异常，让 Handler 转换成 500 交给 Client 重试。
@@ -111,7 +121,7 @@ export class SkillTriggerService {
     const { session, bufferAtTrigger, taskRefId } = input;
 
     // ① 生成标识
-    const archivedAtMs = this.now();
+    const archivedAtMs = Math.max(this.now(), (input.previousArchivedAtMs ?? -1) + 1);
     const archiveKey = this.buffer.archiveKey(session, archivedAtMs);
     // 前缀 `skill-extract-task-` 是内部 anchor（跟业务侧 task_id 明确区分）。
     // 一次归档 = 一个 SkillTaskEntry.task_id；handler 侧 `[skill-perf] phase=trigger.enqueueAgent
@@ -166,6 +176,7 @@ export class SkillTriggerService {
     //
     // 失败态：writeArchive 抛错 → 直接向 handler 抛异常，无残留。
     const t0Arch = Date.now();
+    await input.checkOwner?.();
     await this.buffer.writeArchive(session, archivedAtMs, bufferAtTrigger);
     obsLogger.info("skill.trigger.write_archive", {
       req_id: rid, task_id: taskId, instance_id: instanceId,
@@ -206,6 +217,7 @@ export class SkillTriggerService {
         doc.updated_at_ms = archivedAtMs;
 
         const t0Write = Date.now();
+        await input.checkOwner?.();
         await this.buffer.writeTasks(agent, doc);
         obsLogger.info("skill.trigger.write_tasks", {
           req_id: rid, task_id: taskId, instance_id: instanceId,

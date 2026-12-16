@@ -103,6 +103,7 @@ function isStorePkCollision(err: unknown): boolean {
 type Row = Record<string, SQLInputValue>;
 
 export class SqliteMetadataStore implements IMetadataStore {
+  get nativeSessions() { return this; }
   private db!: DatabaseSync;
   private readonly dbPath: string;
   private initialized = false;
@@ -110,6 +111,25 @@ export class SqliteMetadataStore implements IMetadataStore {
   /** @param dbPath 文件路径或 ":memory:"。 */
   constructor(dbPath: string) {
     this.dbPath = dbPath;
+  }
+
+  insertNativeState(key: string, value: string): boolean {
+    const now = Date.now();
+    return this.db.prepare("INSERT INTO meta_native_state (key, value, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?) ON CONFLICT(key) DO NOTHING")
+      .run(key, value, now, now).changes === 1;
+  }
+
+  replaceNativeState(key: string, expected: string, next: string | null): boolean {
+    const result = next === null
+      ? this.db.prepare("DELETE FROM meta_native_state WHERE key = ? AND value = ?").run(key, expected)
+      : this.db.prepare("UPDATE meta_native_state SET value = ?, updated_at_ms = ? WHERE key = ? AND value = ?")
+          .run(next, Date.now(), key, expected);
+    return result.changes === 1;
+  }
+
+  readNativeState(key: string): string | null {
+    const row = this.db.prepare("SELECT value FROM meta_native_state WHERE key = ?").get(key);
+    return row ? String(row.value) : null;
   }
 
   init(): void {
@@ -121,6 +141,7 @@ export class SqliteMetadataStore implements IMetadataStore {
     this.db = new DbSync(this.dbPath);
     this.db.exec("PRAGMA busy_timeout = 5000");
     this.db.exec("PRAGMA foreign_keys = ON");
+    this.db.exec("CREATE TABLE IF NOT EXISTS meta_native_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL)");
     this.createSchema();
     this.initialized = true;
   }
@@ -1434,6 +1455,13 @@ export class SqliteMetadataStore implements IMetadataStore {
       input.metadata_json ?? "{}",
     );
     return this.getAssetById(assetId)!;
+  }
+
+  getAssetsByIds(ids: string[]): AssetEntity[] {
+    if (!ids.length) return [];
+    const placeholders = ids.map(() => "?").join(",");
+    return this.all("SELECT * FROM meta_assets WHERE asset_id IN (" + placeholders + ")", ...ids)
+      .map(row => this.mapAsset(row)!);
   }
 
   getAssetById(assetId: string): AssetEntity | null {

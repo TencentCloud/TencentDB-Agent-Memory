@@ -259,6 +259,20 @@ export const DEFAULT_METADATA_QUOTA_LIMITS: MetadataQuotaLimits = {
 };
 
 export class MetadataService {
+  get nativeState() {
+    return this.store.nativeSessions;
+  }
+
+  async canCaptureNativeSession(userId: string, teamId: string, agentId: string, taskId?: string): Promise<boolean> {
+    const [member, agent, team, task] = await Promise.all([
+      this.store.getTeamMember(teamId, userId), this.store.getAgentById(agentId),
+      this.store.getTeamById(teamId),
+      taskId ? this.store.getTaskById(taskId) : null,
+    ]);
+    return member?.status === "active" && team?.status === "active" && agent?.status === "active"
+      && agent.owner_user_id === userId && agent.team_id === teamId
+      && (!taskId || task?.team_id === teamId);
+  }
   private readonly quota: MetadataQuotaLimits;
   private readonly memorySystemUser?: MemorySystemUserConfig;
   private _configParams?: import("./config-param-service.js").IConfigParamService;
@@ -1639,6 +1653,14 @@ export class MetadataService {
     this.ensuredSkillAssets.set(assetId, true);
   }
 
+  async getVisibleFixedAsset(agentId: string, assetId: string) {
+    const [agent, asset, fixed] = await Promise.all([
+      this.store.getAgentById(agentId), this.getAssetById(assetId), this.store.getAgentFixedAsset(agentId, assetId),
+    ]);
+    if (!agent || !asset || !fixed || FILTERED_STATUSES.includes(asset.status) || !canBindAsset(agent, asset)) return null;
+    return asset;
+  }
+
   async listAgentFixedAssetsWithDetail(
     params: ListWithDetailParams,
   ): Promise<AgentFixedAssetDetailResult> {
@@ -1651,9 +1673,10 @@ export class MetadataService {
       : undefined;
     const bindingPage = await this.store.listAgentFixedAssets(params.agent_id, pagination, { assetTypes });
     const items: AgentAssetView[] = [];
-
+    const assets = await this.store.getAssetsByIds(bindingPage.items.map(b => b.asset_id));
+    const byId = new Map(assets.map(asset => [asset.asset_id, asset]));
     for (const b of bindingPage.items) {
-      const asset = await this.getAssetById(b.asset_id);
+      const asset = byId.get(b.asset_id);
       if (!asset) continue;
 
       if (FILTERED_STATUSES.includes(asset.status)) continue;

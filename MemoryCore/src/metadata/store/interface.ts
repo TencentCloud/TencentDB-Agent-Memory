@@ -73,7 +73,15 @@ export class DuplicateUserKeyError extends Error {
   }
 }
 
+/** Bindings are immutable. Each receipt is claimed and committed by compare-and-swap. */
+export interface NativeSessionStore {
+  insertNativeState(key: string, value: string): MaybePromise<boolean>;
+  readNativeState(key: string): MaybePromise<string | null>;
+  replaceNativeState(key: string, expected: string, next: string | null): MaybePromise<boolean>;
+}
+
 export interface IMetadataStore {
+  readonly nativeSessions?: NativeSessionStore;
   /** 初始化存储（建表/建索引/建连接）。幂等。 */
   init(): MaybePromise<void>;
   /** 关闭存储连接。 */
@@ -160,6 +168,7 @@ export interface IMetadataStore {
 
   // ── Asset ──（仅主表；详情表留在 control 面板）
   createAsset(input: CreateAssetInput): MaybePromise<AssetEntity>;
+  getAssetsByIds(assetIds: string[]): MaybePromise<AssetEntity[]>;
   getAssetById(assetId: string): MaybePromise<AssetEntity | null>;
   updateAsset(assetId: string, patch: Partial<AssetEntity>): MaybePromise<AssetEntity | null>;
   deleteAssets(assetIds: string[]): MaybePromise<BatchDeleteResult>;

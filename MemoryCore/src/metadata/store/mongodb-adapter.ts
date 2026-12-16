@@ -113,6 +113,7 @@ export interface MongoMetadataStoreOptions {
 }
 
 export class MongoMetadataStore implements IMetadataStore {
+  get nativeSessions() { return this; }
   private readonly client: MongoClient;
   private readonly db: Db;
   private readonly useTransactions: boolean;
@@ -191,6 +192,33 @@ export class MongoMetadataStore implements IMetadataStore {
     const pipeline: Document[] = [...base, { $sort: sort }, { $skip: p.offset }, { $limit: p.limit }];
     const docs = await c.aggregate(pipeline).toArray();
     return { items: docs as T[], total };
+  }
+
+  async insertNativeState(key: string, value: string): Promise<boolean> {
+    try {
+      const result = await this.col<{ _id: string; value: string }>("meta_native_state").insertOne({ _id: key, value });
+      if (!result.acknowledged) throw new Error("Unacknowledged native state write");
+      return true;
+    } catch (error) {
+      if ((error as { code?: number }).code === 11000) return false;
+      throw error;
+    }
+  }
+
+  async replaceNativeState(key: string, expected: string, next: string | null): Promise<boolean> {
+    const coll = this.col<{ _id: string; value: string }>("meta_native_state");
+    const filter = { _id: key, value: expected };
+    if (next === null) {
+      const result = await coll.deleteOne(filter);
+      return result.acknowledged && result.deletedCount === 1;
+    }
+    const result = await coll.updateOne(filter, { $set: { value: next } });
+    return result.acknowledged && result.matchedCount === 1;
+  }
+
+  async readNativeState(key: string): Promise<string | null> {
+    const row = await this.col<{ _id: string; value: string }>("meta_native_state").findOne({ _id: key });
+    return row?.value ?? null;
   }
 
   async init(): Promise<void> {
@@ -1212,6 +1240,11 @@ export class MongoMetadataStore implements IMetadataStore {
     };
     await this.col("meta_assets").insertOne({ ...asset });
     return asset;
+  }
+
+  async getAssetsByIds(ids: string[]): Promise<AssetEntity[]> {
+    if (!ids.length) return [];
+    return this.col<AssetEntity>("meta_assets").find({ asset_id: { $in: ids } } as Document, PROJECT_NO_ID).toArray();
   }
 
   async getAssetById(assetId: string): Promise<AssetEntity | null> {

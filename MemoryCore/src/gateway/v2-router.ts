@@ -15,6 +15,8 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
+import { createNativeRoutes, authenticateNative } from "./native-agent.js";
+import type { QueryBudget } from "../core/tools/l1-candidate-recall.js";
 import type http from "node:http";
 import { classifyError } from "./error-handler.js";
 import type { IMemoryStore, L0Record, ProfileSyncRecord } from "../core/store/types.js";
@@ -150,7 +152,9 @@ function collectV3Missing(
 }
 
 /** /v3 强 isolation 覆盖的 L0–L3 子路径（去掉前缀后的 path）。 */
+const nativeRoutes = createNativeRoutes();
 const V3_ALLOWED_SUBPATHS = new Set<string>([
+  ...Object.keys(nativeRoutes).map(path => path.slice(V3_PREFIX.length)),
   "/conversation/add",
   "/conversation/query",
   "/conversation/search",
@@ -220,6 +224,9 @@ async function recordAudit(
 // ============================
 
 export interface V2RouterDeps {
+  isNativeSkillAvailable?: () => boolean;
+  appendNativeSkill?: (body: unknown, auth: V2AuthContext, requestId: string, eventKey: string) => Promise<ApiResponseEnvelope>;
+  flushNativeSkill?: (body: unknown, auth: V2AuthContext, requestId: string) => Promise<ApiResponseEnvelope>;
   /** Get the default IMemoryStore (standalone fallback). */
   getStore: () => IMemoryStore | undefined;
   /** Get the default EmbeddingService (standalone fallback). */
@@ -399,7 +406,7 @@ async function resolveStorageForRequest(
 // Route table
 // ============================
 
-type RouteHandler = (
+export type RouteHandler = (
   body: unknown,
   auth: V2AuthContext,
   requestId: string,
@@ -432,6 +439,7 @@ const DATAPLANE_HANDLERS: Record<string, RouteHandler> = {
 };
 
 const routeTable: Record<string, RouteHandler> = {
+  ...nativeRoutes,
   // L0–L3 数据面：历史读写接口保留 /v2 与 /v3 双入口；count 仅按 sdk-v3.yaml 暴露 /v3。
   ...Object.fromEntries(
     Object.entries(DATAPLANE_HANDLERS).flatMap(([sub, h]) => {
@@ -573,7 +581,7 @@ export async function handleV2Route(
     };
 
     const bodyStart = Date.now();
-    const body = method === "GET"
+    let body = method === "GET"
       ? Object.fromEntries(new URL(req.url ?? pathname, "http://localhost").searchParams.entries())
       : await parseJsonBody(req);
     perfMark("parseJsonBody", `dur=${Date.now() - bodyStart}ms len=${req.headers["content-length"] ?? "?"}`);
@@ -590,6 +598,14 @@ export async function handleV2Route(
     // /v3 走严格校验：必须同时提供 team_id + agent_id + user_id + session_id，
     // 缺任意一个直接 422，且不走 legacyCompatMode 退化。
     const headers = (req.headers ?? {}) as Record<string, string | string[] | undefined>;
+    if (Object.hasOwn(nativeRoutes, pathname)) {
+      const verified = await authenticateNative(body, headers["x-tdai-user-key"], auth, requestId, resolvedDeps);
+      if (verified.error) {
+        sendJson(res, verified.error.code, verified.error);
+        return true;
+      }
+      body = verified.body;
+    }
     const isoLegacyCompat = isV3 ? false : (deps.isolationConfig?.legacyCompatMode ?? false);
     const isoResolved = resolveIsolation(body as Record<string, unknown> | undefined, headers, {
       legacyCompatMode: isoLegacyCompat,
@@ -661,7 +677,8 @@ export async function handleV2Route(
 // L0 Conversation Handlers
 // ============================
 
-async function handleConversationAdd(body: unknown, auth: V2AuthContext, requestId: string, deps: V2RouterDeps): Promise<ApiResponseEnvelope> {
+async function handleConversationAdd(body: unknown, auth: V2AuthContext, requestId: string, deps: V2RouterDeps,
+  nativeReceipt?: string): Promise<ApiResponseEnvelope> {
   const parsed = conversationAddRequestSchema.safeParse(body);
   if (!parsed.success) return errorEnvelope(400, formatZodError(parsed.error), requestId);
   const { session_id, messages } = parsed.data;
@@ -719,7 +736,8 @@ async function handleConversationAdd(body: unknown, auth: V2AuthContext, request
     // Full UUID (hyphens stripped, 32 hex) — do NOT truncate. At ~1e8 messages
     // a 12-hex (48-bit) id collides ~18 times by the birthday bound, and an
     // upsert-based write would silently overwrite the colliding message.
-    const id = `msg-${randomUUID().replace(/-/g, "")}`;
+    // Only the authenticated native gateway supplies this single-event key.
+    const id = "msg-" + (nativeReceipt ? nativeReceipt.slice(0, 32) : randomUUID().replace(/-/g, ""));
     const ingestRecordedAtMs = ingestBaseMs + index;
     const recordedAtMs = msg.recorded_at
       ? new Date(msg.recorded_at).getTime()
@@ -746,16 +764,40 @@ async function handleConversationAdd(body: unknown, auth: V2AuthContext, request
   // single batch insert when the store supports it AND no per-message embedding
   // is required (keyword-only backends, e.g. Mongo). Otherwise fall back to the
   // per-record upsert loop (sqlite/tcvdb, incl. vector embedding).
-  if (store.insertL0Batch && !embedding) {
-    await store.insertL0Batch(acceptedRecords);
-  } else {
-    for (const record of acceptedRecords) {
-      let emb: Float32Array | undefined;
-      if (embedding) {
-        try { emb = await embedding.embed(record.messageText); } catch (e) { console.warn(`[v2-router] L0 embedding failed:`, e); }
+  // Ordinary requests allocate fresh IDs. Never match by message
+  // content: a user may intentionally send the same text twice.
+  let attempted = 0;
+  let confirmed = 0;
+  try {
+    if (!nativeReceipt && store.insertL0Batch && !embedding) {
+      attempted = acceptedRecords.length;
+      confirmed = await store.insertL0Batch(acceptedRecords);
+    } else {
+      for (const record of acceptedRecords) {
+        let emb: Float32Array | undefined;
+        if (embedding) {
+          try { emb = await embedding.embed(record.messageText); } catch (e) { console.warn(`[v2-router] L0 embedding failed:`, e); }
+        }
+        attempted++;
+        if (!await store.upsertL0(record, emb)) break;
+        confirmed++;
       }
-      await store.upsertL0(record, emb);
     }
+  } catch {
+    deps.logger.warn(`${TAG} L0 write failed for request ${requestId}`);
+  }
+  if (confirmed !== acceptedRecords.length) {
+    // Never compensate a stable key: an earlier attempt may already have committed it.
+    if (nativeReceipt) return errorEnvelope(503, "L0_WRITE_UNCONFIRMED", requestId);
+    // An ordered bulk insert may throw after persisting a prefix. Clean up
+    // even when the store cannot tell us how many rows it wrote.
+    const cleanup = await Promise.allSettled(acceptedIds.slice(0, attempted).map(async id =>
+      store.deleteL0(id, iso)));
+    const removed = cleanup.filter(r => r.status === "fulfilled" && r.value).length;
+    if (removed < confirmed || cleanup.some(r => r.status === "rejected")) {
+      deps.logger.warn(`${TAG} L0 cleanup unconfirmed for request ${requestId}`);
+    }
+    return errorEnvelope(503, "L0_WRITE_UNCONFIRMED", requestId);
   }
 
   // Notify pipeline: trigger async L1 extraction (service mode).
@@ -1201,7 +1243,7 @@ async function handleAtomicCount(body: unknown, _auth: V2AuthContext, requestId:
   return successEnvelope<CountData>({ total }, requestId);
 }
 
-async function handleAtomicSearch(body: unknown, auth: V2AuthContext, requestId: string, deps: V2RouterDeps): Promise<ApiResponseEnvelope> {
+async function handleAtomicSearch(body: unknown, auth: V2AuthContext, requestId: string, deps: V2RouterDeps, budget?: QueryBudget): Promise<ApiResponseEnvelope> {
   const parsed = atomicSearchRequestSchema.safeParse(body);
   if (!parsed.success) return errorEnvelope(400, formatZodError(parsed.error), requestId);
   const { query, type } = parsed.data;
@@ -1220,7 +1262,7 @@ async function handleAtomicSearch(body: unknown, auth: V2AuthContext, requestId:
     // 不传 sessionId：L1 召回应跨 session（agent 维度）
   } : undefined;
   const result = await executeMemorySearch({
-    query, limit, type,
+    query, limit, type, budget,
     filter: searchFilter,
     vectorStore: deps.getStore(),
     embeddingService: deps.getEmbedding(),
