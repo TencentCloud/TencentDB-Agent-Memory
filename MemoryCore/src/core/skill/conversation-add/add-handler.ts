@@ -82,6 +82,8 @@ export interface AddConversationInput {
    * 缺省则事件字段少一个 req_id，业务逻辑不受影响。
    */
   perfRequestId?: string;
+  /** Internal, never taken from the public Skill payload. */
+  eventKey?: string;
 }
 
 export interface AddConversationResult {
@@ -173,6 +175,8 @@ export class SkillConversationAddHandler {
       this.buffer.readCurrent(sess),
       this.buffer.readMeta(sess),
     ]);
+    const previous = input.eventKey && current.recent?.find(([key]) => key === input.eventKey);
+    if (previous) return previous[1];
     obsLogger.info("skill.add_handler.read_buffer", {
       req_id: rid, session_id: input.session_id, instance_id: input.instance_id,
       dur_ms: Date.now() - t0Buf,
@@ -273,7 +277,14 @@ export class SkillConversationAddHandler {
     };
     const t0Wb = Date.now();
     const messages = shouldArchive ? [] : combinedMessages;
-    await this.buffer.writeSession(sess, { messages }, nextMeta, checkOwner);
+    // Save the result alongside the messages, so a retry after a lost
+    // acknowledgement does not increment counters or archive a second time.
+    if (input.eventKey) {
+      current.recent ??= [];
+      current.recent.push([input.eventKey, result]);
+      if (current.recent.length > 100) current.recent.shift();
+    }
+    await this.buffer.writeSession(sess, { ...current, messages }, nextMeta, checkOwner);
     obsLogger.info("skill.add_handler.write_back", {
       req_id: rid, session_id: input.session_id, instance_id: input.instance_id,
       dur_ms: Date.now() - t0Wb,
