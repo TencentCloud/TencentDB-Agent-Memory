@@ -1,38 +1,37 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
-import { fixture } from './panel-fixture.mjs';
+import { fixture, reply, sandbox, src, transcript } from './panel-fixture.mjs';
 import { execFile } from 'node:child_process';
-import { access, appendFile, copyFile, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, appendFile, copyFile, mkdir, open, readFile, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { digest, withSession } from '../src/state.mjs';
 
-const reply = (res, body, status = 200) => res.writeHead(status).end(JSON.stringify(body));
 const jsonFile = (state, id) => join(state, 'sessions', id + '.json');
 const loadState = async (state, id) => JSON.parse(await readFile(jsonFile(state, id), 'utf8'));
 
-const src = fileURLToPath(new URL('../src/', import.meta.url));
 const input = (step_index, content = '<USER_REQUEST>\nprivate body\n</USER_REQUEST>') =>
   JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', step_index, content }) + '\n';
 const modelRow = (step_index, fields) =>
   JSON.stringify({ source: 'MODEL', status: 'DONE', step_index, ...fields }) + '\n';
+const startEvent = { hookEventName: 'SessionStart' };
 const turnEvent = lastUserInput => ({ hookEventName: 'PreInvocation', invocationNum: 0, lastUserInput });
+const withSkill = { TDAI_AGY_CAPTURE_SKILL: 'true' };
+const denyCapture = (action, _, res) => action === 'capture/append' && reply(res, { code: 403 });
 
 test('concurrent Stop and import share IDs, merge two host copies and isolate a partial Skill failure', async (t) => {
-  const { rows, faults, log, other, hook, call, id } = await fixture(t);
+  const { rows, faults, log, other, hook, call, id, pending } = await fixture(t);
   for (const file of [log, other]) await writeFile(file, input(0) + input(1));
   const [a, b, preview] = await Promise.all([hook().done, hook().done, call(['import', '--all'])]);
   assert.deepEqual([a.code, b.code, a.value, b.value], [0, 0, {}, {}]);
   assert.equal(preview.sessions.length, 1);
   assert.equal(preview.summary.scanned, 2);
   assert.equal(rows.size, 2);
-  faults.before = (action, data, res) => {
-    if (data.channel === 'skill' && data.event.step === 1)
-      return reply(res, { code: 409, message: 'EVENT_CONFLICT', request_id: 'trace-123' });
-  };
+  faults.event = (event, channel) => channel === 'skill' && event.step === 1
+    ? { code: 409, message: 'EVENT_CONFLICT', request_id: 'trace-123' } : undefined;
   const failed = await call(['import', '--all', '--extract', 'both'], {}, 1);
   assert.deepEqual(failed.summary, { scanned: 4, confirmed: 1, skipped: 2, pending: 1, errors: 1 });
   assert.match(failed.errors[0].message, /EVENT_CONFLICT/);
@@ -40,28 +39,22 @@ test('concurrent Stop and import share IDs, merge two host copies and isolate a 
   assert.deepEqual((await call(['status'], { TDAI_USER_KEY: '' })).pending, [
     { session: id, channel: 'skill', step: 1, fragment: 0, trace_id: 'trace-123' },
   ]);
-  delete faults.before;
+  delete faults.event;
   const recovered = await call(['import', '--session', id, '--extract', 'both']);
   assert.deepEqual(recovered.summary, { scanned: 4, confirmed: 1, skipped: 3, pending: 0, errors: 0 });
   assert.equal(rows.size, 4);
-  assert.deepEqual((await call(['status'])).pending, []);
+  assert.deepEqual(await pending(), []);
 });
 
 test('exiting before and after remote commit keeps the pointer until a confirmed replay', async (t) => {
-  const { rows, requests, faults, log, hook, call, id } = await fixture(t);
-  await writeFile(log, input(0) + input(1));
+  const { rows, requests, faults, hook, call, id, pending } = await fixture(t, { initial: input(0) + input(1) });
   for (const phase of ['before', 'after']) {
     const child = hook();
-    const crash = () => {
-      child.proc.kill();
-      return true;
-    };
-    if (phase === 'before') faults.before = (action) => action === 'capture/append' && crash();
-    else faults.after = crash;
+    faults[phase] = action => (phase === 'after' || action === 'capture/append') && child.proc.kill();
     assert.notEqual((await child.done).code, 0);
     delete faults[phase];
     assert.equal(rows.size, phase === 'before' ? 0 : 1);
-    assert.equal((await call(['status'])).pending[0].step, 0);
+    assert.equal((await pending())[0].step, 0);
   }
   const replay = await call(['sync', '--session', id]);
   assert.deepEqual(replay.summary, { scanned: 2, confirmed: 1, skipped: 1, pending: 0, errors: 0 });
@@ -69,12 +62,11 @@ test('exiting before and after remote commit keeps the pointer until a confirmed
   assert.equal(submitted.length, 3);
   assert.equal(new Set(submitted.map((r) => JSON.stringify(r))).size, 1);
   assert.equal(rows.size, 2);
-  assert.deepEqual((await call(['status'])).pending, []);
+  assert.deepEqual(await pending(), []);
 });
 
 test('an old Panel cannot capture, rotated keys resume but other accounts and targets cannot', async (t) => {
-  const { rows, faults, log, hook, call, requests, state, id } = await fixture(t);
-  await writeFile(log, input(0));
+  const { rows, faults, log, hook, call, requests, state, id } = await fixture(t, { initial: input(0) });
   for (const result of [
     '<html>private-key</html>',
     JSON.stringify({ code: 0, data: { protocol_version: 1 } }),
@@ -88,15 +80,11 @@ test('an old Panel cannot capture, rotated keys resume but other accounts and ta
   delete faults.before;
   assert.equal((await call(['sync', '--all'])).summary.confirmed, 1);
   await appendFile(log, input(1));
-  const other = await hook({}, { TDAI_USER_KEY: 'another-user' }).done;
-  assert.match(other.err, /ACCOUNT_CHANGED/);
+  const other = { TDAI_USER_KEY: 'another-user' };
+  assert.match((await hook({}, other).done).err, /ACCOUNT_CHANGED/);
   const moved = await call(['sync', '--all'], { TDAI_AGENT_ID: 'different' }, 1);
   assert.match(moved.errors[0].message, /BINDING_CONFLICT/);
-  const turn = await hook(
-    turnEvent('private body'),
-    { TDAI_USER_KEY: 'another-user' },
-  ).done;
-  assert.deepEqual(turn.value, {});
+  assert.deepEqual((await hook(turnEvent('private body'), other).done).value, {});
   assert.ok(!requests.some((r) => r.action === 'context'));
   const rotated = await call(['sync', '--all'], { TDAI_USER_KEY: 'rotated' });
   assert.equal(rotated.summary.confirmed, 1);
@@ -106,51 +94,47 @@ test('an old Panel cannot capture, rotated keys resume but other accounts and ta
   assert.ok(!onDisk.includes('private body') && !onDisk.includes('private-key'));
 });
 
-test('turn reuses the caller assertion but always checks current read permissions', async (t) => {
-  const { requests, hook, faults } = await fixture(t);
-  await hook({ hookEventName: 'SessionStart' }).done;
-  requests.length = 0;
-  faults.before = (action, data, res) => {
-    if (action === 'binding/resolve') return false;
-    return reply(res, { code: 403, message: 'ASSET_NOT_BOUND' }, 403);
-  };
-  const turn = turnEvent('test');
-  assert.deepEqual((await hook(turn).done).value, {});
-  assert.deepEqual(requests.map(r => r.action), ['context']);
-  assert.equal(requests[0].data.include_assets, true);
-  assert.ok(requests.every((r) => r.data.user_id === 'owner'));
-  requests.length = 0;
-  await hook(turn, { TDAI_USER_KEY: 'rotated' }).done;
-  assert.equal(requests[0].action, 'binding/resolve');
-  assert.deepEqual(requests.map(r => r.action), ['binding/resolve', 'context']);
+test('warm turns reuse identity under the capture lock and recheck permissions even after key rotation', async t => {
+  const { state, id, requests, hook, faults } = await fixture(t);
+  await hook(startEvent).done;
+  const turn = turnEvent('ice');
+  await withSession({ directory: state }, id, async () => {
+    requests.length = 0;
+    const { err } = await hook(turn).done;
+    assert.equal(requests[0]?.action, 'context', err);
+    assert.equal(requests[0].data.user_id, 'owner');
+  });
+  faults.before = (action, _, res) => action !== 'binding/resolve' &&
+    reply(res, { code: 403, message: 'ASSET_NOT_BOUND' }, 403);
+  for (const [key, actions] of [[{}, ['context']], [{ TDAI_USER_KEY: 'rotated' }, ['binding/resolve', 'context']]]) {
+    requests.length = 0;
+    assert.deepEqual((await hook(turn, key).done).value, {});
+    assert.deepEqual(requests.map(r => r.action), actions);
+    assert.equal(requests.at(-1).data.include_assets, true);
+    assert.equal(requests.at(-1).data.user_id, 'owner');
+  }
 });
 
 test('turn reads memory and visible skills together, pages past filtered rows and supports v1', async (t) => {
   const { requests, hook, faults } = await fixture(t);
   const turn = turnEvent('glacier');
   const skill = { asset_type: 'skill', asset_id: 'ice', name: 'glacier' };
-  let page = { items: [skill], total: 1 };
-  let generation = 0;
-  faults.before = (action, data, res) => {
-    if (action === 'binding/resolve') return false;
-    const value =
-      action === 'context'
-        ? { items: [{ content: 'blue ' + ++generation }], asset_page: page }
-        : { items: [skill], total: 101 };
-    return reply(res, { code: 0, data: value });
-  };
-  await hook({ hookEventName: 'SessionStart' }).done;
-  for (const [first, offsets] of [
-    [page, []],
-    [{ items: [], total: 101 }, [100]],
-    [undefined, [0, 100]],
-    [null, []],
+  await hook(startEvent).done;
+  for (const [content, page, offsets] of [
+    ['blue skill', { items: [skill], total: 1 }, []],
+    ['blue filtered', { items: [], total: 101 }, [100]],
+    ['blue v1', undefined, [0, 100]],
+    ['blue unavailable', null, []],
   ]) {
-    page = first;
+    faults.before = (action, _, res) => action !== 'binding/resolve' && reply(res, {
+      code: 0, data: action === 'context'
+        ? { items: [{ content }], asset_page: page }
+        : { items: [skill], total: 101 },
+    });
     requests.length = 0;
     const result = await hook(turn).done;
     const text = result.value.injectSteps[0].systemMessage.systemMessage;
-    assert.match(text, /Memory: blue/);
+    assert.ok(text.includes('Memory: ' + content));
     assert.equal(text.includes('Skill ice: glacier'), page !== null);
     assert.equal(requests[0].action, 'context');
     assert.deepEqual(requests.slice(1).map(r => r.data.offset), offsets);
@@ -160,29 +144,36 @@ test('turn reads memory and visible skills together, pages past filtered rows an
   assert.equal(requests.length, 0);
 });
 
-test('partial JSONL and background continuation retain a pending cursor without a receipt cache', async (t) => {
-  const { rows, requests, log, hook, call } = await fixture(t);
-  await writeFile(log, input(0) + input(1).trim());
+test('Stop and sync retain incomplete JSONL until completion and wait for an idle Stop', async t => {
+  const { rows, events, log, hook, call, id, pending } = await fixture(t, { initial: input(0) + input(1).trimEnd() });
   await hook().done;
   assert.equal(rows.size, 1);
-  assert.equal((await call(['status'])).pending.length, 1);
+  const tail = await pending();
+  assert.equal(tail.length, 1);
+  const sync = () => call(['sync', '--session', id]);
+  const partial = await sync();
+  assert.equal(partial.summary.incomplete, 1);
+  assert.equal(partial.sessions[0].incomplete, true);
+  assert.deepEqual(await pending(), tail);
   await appendFile(log, '\n');
-  await hook({ fullyIdle: false, continuationActive: true }).done;
-  assert.equal(rows.size, 2);
-  assert.equal((await call(['status'])).pending.length, 1);
-  await hook({ fullyIdle: true, continuationActive: true }).done;
-  assert.equal(requests.filter((r) => r.action === 'capture/append').length, 2);
-  assert.deepEqual((await call(['status'])).pending, []);
+  assert.equal((await sync()).summary.confirmed, 1);
+  assert.deepEqual(await pending(), []);
+  await appendFile(log, input(2));
+  for (const fullyIdle of [false, true]) {
+    await hook({ fullyIdle, continuationActive: true }).done;
+    assert.equal((await pending()).length, fullyIdle ? 0 : 1);
+    assert.equal(rows.size, 3);
+    assert.equal(events().length, 3);
+  }
   await appendFile(log, '{"invalid":"private body"}\n');
   const failed = await call(['import', '--all'], {}, 1);
   assert.match(failed.errors[0].message, /unknown transcript format/);
-  assert.equal(failed.summary.skipped, 2);
-  assert.equal(rows.size, 2);
+  assert.equal(failed.summary.skipped, 3);
+  assert.equal(rows.size, 3);
 });
 
 test('permission failures and mismatched receipts cannot advance a local acknowledgment', async (t) => {
-  const { rows, faults, log, hook, call, requests } = await fixture(t);
-  await writeFile(log, input(0));
+  const { rows, faults, log, hook, call, requests, pending } = await fixture(t, { initial: input(0) });
   await call(['setup', '--no-recall', '--no-capture']);
   assert.deepEqual((await hook().done).value, {});
   assert.equal(requests.length, 0);
@@ -194,7 +185,7 @@ test('permission failures and mismatched receipts cannot advance a local acknowl
     const rejected = await call(['sync', '--all'], {}, 1);
     assert.equal(rejected.summary.pending, 1);
     assert.equal(rejected.summary.skipped, 0);
-    assert.equal((await call(['status'])).pending[0].trace_id, 'denied');
+    assert.equal((await pending())[0].trace_id, 'denied');
     assert.equal(rows.size, 0);
   }
   delete faults.before;
@@ -208,35 +199,28 @@ test('permission failures and mismatched receipts cannot advance a local acknowl
   const replay = await call(['sync', '--all']);
   assert.equal(replay.summary.skipped, 1);
   assert.equal(rows.size, 1);
-  assert.deepEqual((await call(['status'])).pending, []);
+  assert.deepEqual(await pending(), []);
 });
 
 test('one overall Hook deadline also covers a stalled second read', async (t) => {
   const { faults, hook, requests } = await fixture(t);
   faults.before = (action) => action !== 'binding/resolve';
   const start = Date.now();
-  const results = await Promise.all([
-    hook({ hookEventName: 'SessionStart' }).done,
-    hook(turnEvent('private body')).done,
-  ]);
+  const results = await Promise.all([hook(startEvent).done, hook(turnEvent('private body')).done]);
   assert.ok(requests.some((r) => r.action === 'context'));
   assert.deepEqual(results.map(r => [r.code, r.value]), [[0, {}], [0, {}]]);
   assert.ok(Date.now() - start < 4000, 'stalled reads exceeded the Hook budget plus process overhead');
 });
 
 test('IDE Stop isolates unreadable input and archives later rows, repaired input can be synced', async (t) => {
-  const { log, rows, hook, call, requests } = await fixture(t);
-  const ide = log.replace('antigravity', 'antigravity-ide');
-  await mkdir(dirname(ide), { recursive: true });
+  const { env, id, rows, hook, call, events } = await fixture(t);
+  const ide = transcript(env.HOME, 'antigravity-ide', id);
   const initial =
     input(0) + input(1, '<USER_REQUEST>inline</USER_REQUEST>\n<ATTACHMENTS>hidden</ATTACHMENTS>');
   await writeFile(ide, initial + input(2, 'unframed private body') + input(3));
   const stop = () => hook({ transcriptPath: ide }).done;
   assert.match((await stop()).err, /unknown user input framing/);
-  assert.deepEqual(
-    requests.filter((r) => r.data.event).map((r) => r.data.event.content),
-    ['private body', 'inline', 'private body'],
-  );
+  assert.deepEqual(events().map(e => e.content), ['private body', 'inline', 'private body']);
   assert.equal((await call(['status'])).isolated[0].step, 2);
   await appendFile(ide, input(4));
   await stop();
@@ -245,17 +229,15 @@ test('IDE Stop isolates unreadable input and archives later rows, repaired input
   assert.equal((await call(['sync', '--all'])).summary.confirmed, 1);
   assert.deepEqual((await call(['status'])).isolated, []);
   assert.equal(rows.size, 5);
-  const bad = ide.replace('antigravity-ide', 'antigravity-ide-other');
-  await mkdir(dirname(bad), { recursive: true });
+  const bad = transcript(env.HOME, 'antigravity-ide-other', id);
   await writeFile(bad, input(5));
   assert.match((await hook({ transcriptPath: bad }).done).err, /Unexpected transcript path/);
   assert.equal(rows.size, 5);
 });
 
 test('Stop seeks past 24 MiB, keeps separate channel cursors and resets on rewrite or rotation', async (t) => {
-  const { rename, stat } = await import('node:fs/promises');
-  const { state, log, hook, requests, rows, id } = await fixture(t);
-  const both = () => hook({}, { TDAI_AGY_CAPTURE_SKILL: 'true' }).done;
+  const { state, log, hook, steps, rows, id } = await fixture(t);
+  const both = () => hook({}, withSkill).done;
   const filler =
     JSON.stringify({ type: 'SYSTEM_MESSAGE', source: 'SYSTEM', content: 'x'.repeat(1024) }) + '\r\n';
   await writeFile(log, input(0) + filler.repeat(24576) + input(1).trim());
@@ -270,23 +252,23 @@ test('Stop seeks past 24 MiB, keeps separate channel cursors and resets on rewri
   assert.deepEqual(await offsets(), [first, size + 1]);
   await both();
   assert.deepEqual(await offsets(), [size + 1, size + 1]);
-  assert.equal(requests.filter((r) => r.data.event?.step === 0).length, 2);
+  assert.deepEqual(steps(), [0, 0, 1]);
   // The line completed while the Skill channel was off.
   assert.equal(rows.size, 3);
-  await writeFile(log, input(2));
-  await both();
-  assert.equal(rows.size, 5);
-  await writeFile(log, input(3) + input(4));
-  await both();
-  assert.equal(rows.size, 9);
-  await rename(log, log + '.old');
-  await writeFile(log, input(5) + input(6));
-  await both();
-  assert.equal(rows.size, 13);
+  for (const [content, count, rotate] of [
+    [input(2), 5],
+    [input(3) + input(4), 9],
+    [input(5) + input(6), 13, true],
+  ]) {
+    if (rotate) await rename(log, log + '.old');
+    await writeFile(log, content);
+    await both();
+    assert.equal(rows.size, count);
+  }
 });
 
 test('Stop and import share coding tool IDs and never send tool output to Chat', async (t) => {
-  const { log, hook, requests, call } = await fixture(t);
+  const { log, hook, events, call } = await fixture(t);
   const names = ['run_command', 'edit_file', 'write_file', 'grep_search'];
   const rows = [
     { type: 'PLANNER_RESPONSE', tool_calls: names.map((name) => ({ name, args: name })) },
@@ -294,51 +276,47 @@ test('Stop and import share coding tool IDs and never send tool output to Chat',
   ];
   const batch = start => rows.map((row, i) => modelRow(start + i, row)).join('');
   await writeFile(log, batch(0));
-  const sent = () => requests.filter((r) => r.action === 'capture/append').map((r) => r.data);
   await hook().done;
-  assert.deepEqual(sent(), []);
-  await hook({}, { TDAI_AGY_CAPTURE_SKILL: 'true' }).done;
-  assert.deepEqual(sent(), [], 'enabling the environment flag cannot backfill disabled calls');
+  assert.deepEqual(events(), []);
+  await hook({}, withSkill).done;
+  assert.deepEqual(events(), [], 'enabling the environment flag cannot backfill disabled calls');
   await appendFile(log, batch(10));
-  await hook({}, { TDAI_AGY_CAPTURE_SKILL: 'true' }).done;
-  assert.deepEqual(sent().map(({ channel, event }) => [channel, event.fragment, event.tool_name, event.result]),
-    names.map((name, i) => ['skill', i, name, 'output-' + name]));
-  const preview = await call(['sync', '--all', '--extract', 'both', '--dry-run']);
-  assert.equal(preview.summary.scanned, names.length);
-  const synced = await call(['sync', '--all', '--extract', 'both']);
-  assert.equal(synced.summary.scanned, names.length);
-  assert.equal(synced.summary.confirmed, 0);
-  assert.equal(sent().length, names.length);
-  const replay = await call(['import', '--all', '--extract', 'both']);
-  assert.equal(replay.summary.skipped, names.length);
-  assert.equal(replay.summary.confirmed, names.length);
-  assert.equal(sent().length, 2 * names.length);
+  await hook({}, withSkill).done;
+  assert.deepEqual(events('chat'), []);
+  assert.deepEqual(events('skill').map(e => [e.fragment, e.tool_name, e.result]),
+    names.map((name, i) => [i, name, 'output-' + name]));
+  const all = ['--all', '--extract', 'both'];
+  for (const flags of [['--dry-run'], []]) {
+    const { summary } = await call(['sync', ...all, ...flags]);
+    assert.equal(summary.scanned, names.length);
+    assert.equal(summary.confirmed, 0);
+    assert.equal(events().length, names.length);
+  }
+  const { summary } = await call(['import', ...all]);
+  assert.equal(summary.skipped, names.length);
+  assert.equal(summary.confirmed, names.length);
+  assert.equal(events().length, 2 * names.length);
 });
 
 test('unresolved tool batch is reread after append and a failed channel does not skip its event', async (t) => {
-  const { log, hook, rows, faults, requests } = await fixture(t);
-  const both = () => hook({}, { TDAI_AGY_CAPTURE_SKILL: 'true' }).done;
-  await writeFile(
-    log,
-    input(0) + modelRow(1, { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'read_file', id: 'f' }] }),
-  );
+  const initial = input(0) + modelRow(1, { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'read_file', id: 'f' }] });
+  const { log, hook, rows, faults, events } = await fixture(t, { initial });
+  const both = () => hook({}, withSkill).done;
   await both();
   assert.equal(rows.size, 2);
   await appendFile(log, modelRow(2, { type: 'GENERIC', tool_call_id: 'f', content: 'ok' }) + input(3));
-  faults.before = (action, data, res) => {
-    if (data.event?.step === 1) return reply(res, { code: 503 });
-  };
+  faults.event = event => event.step === 1 ? { code: 503 } : undefined;
   await both();
   assert.equal(rows.size, 3);
-  delete faults.before;
+  delete faults.event;
   await both();
   assert.equal(rows.size, 5);
-  assert.equal(requests.filter((r) => r.data.event?.step === 3 && r.data.channel === 'chat').length, 1);
-  assert.equal(requests.filter((r) => r.data.event?.role === 'tool_pair').length, 2);
+  assert.equal(events('chat').filter(e => e.step === 3).length, 1);
+  assert.equal(events('skill').filter(e => e.role === 'tool_pair').length, 2);
 });
 
 test('configured recall survives a slow context, limits paging and renders authorized shared sources', async (t) => {
-  const { faults, requests, hook, call, env } = await fixture(t);
+  const { faults, requests, hook, call } = await fixture(t);
   await call(['setup', '--turn-timeout-ms', '2600', '--startup-timeout-ms', '3300']);
   const status = await call(['status']);
   assert.equal(status.turnTimeoutMs, 2600);
@@ -350,25 +328,20 @@ test('configured recall survives a slow context, limits paging and renders autho
     scenarios: { entries: [{ path: 'guest.md' }] },
   };
   const skill = { name: 'ice', asset_id: 'skill-id', asset_type: 'skill' };
-  let failPage = false;
-  faults.before = (action, data, res) => {
-    if (action === 'binding/resolve') return false;
-    if (action === 'context') {
-      const payload = {
-        items: [{ content: (failPage ? 'y' : 'x').repeat(4500) }],
-        shared: [source],
-        asset_page: { items: [skill], total: 501 },
-      };
-      setTimeout(() => reply(res, { code: 0, data: payload }), data.phase === 'turn' ? 750 : 0);
-    } else if (failPage) reply(res, { code: 503 }, 503);
-    else reply(res, { code: 0, data: { items: [], total: 501 } });
-    return true;
-  };
-  const result = await hook({ hookEventName: 'SessionStart' }).done;
-  assert.match(JSON.stringify(result.value), /Shared \[borrowed\] Profile: guest profile/);
-  assert.match(JSON.stringify(result.value), /guest\.md/);
+  const page = { items: [skill], total: 501 };
+  const context = (content, res) => reply(res, {
+    code: 0, data: { items: [{ content }], shared: [source], asset_page: page },
+  });
+  faults.before = (action, _, res) => action === 'context' && context('start', res);
+  const startup = (await hook(startEvent).done).value.injectSteps[0].systemMessage.systemMessage;
+  assert.match(startup, /Shared \[borrowed\] Profile: guest profile/);
+  assert.match(startup, /guest\.md/);
   for (const fail of [false, true]) {
-    failPage = fail;
+    faults.before = (action, _, res) => {
+      if (action === 'context') return setTimeout(() => context((fail ? 'y' : 'x').repeat(4500), res), 750);
+      if (action === 'assets/query') return fail ? reply(res, { code: 503 }, 503)
+        : reply(res, { code: 0, data: { items: [], total: 501 } });
+    };
     requests.length = 0;
     const turn = await hook(turnEvent('ice')).done;
     const text = turn.value.injectSteps[0].systemMessage.systemMessage;
@@ -379,7 +352,7 @@ test('configured recall survives a slow context, limits paging and renders autho
     assert.ok(requests[0].data.read_timeout_ms > 750 && requests[0].data.read_timeout_ms <= 2600);
     assert.equal(requests[1].data.offset, 100);
   }
-  await call(['setup', '--turn-timeout-ms', '99999'], env, 1);
+  await call(['setup', '--turn-timeout-ms', '99999'], {}, 1);
 });
 
 test('24,000 messages leave one small JSON checkpoint and a warm Stop sends nothing', async (t) => {
@@ -395,36 +368,32 @@ test('24,000 messages leave one small JSON checkpoint and a warm Stop sends noth
   await assert.rejects(access(join(state, 'confirmed.sqlite')), { code: 'ENOENT' });
 });
 
-test('warm recall uses the verified caller while a capture owns the session', async (t) => {
-  const { state, requests, hook, id } = await fixture(t);
-  await hook({ hookEventName: 'SessionStart' }).done;
-  requests.length = 0;
-  await withSession({ directory: state }, id, async () => {
-    const turn = await hook(turnEvent('ice')).done;
-    assert.equal(requests[0]?.action, 'context', turn.err);
-    assert.equal(requests[0].data.user_id, 'owner');
-  });
-});
-
-async function legacyPending(state, version, id, channel, step, trace) {
+async function legacyDatabase(state, version, seed) {
   await mkdir(state);
   const file = join(state, 'confirmed.sqlite');
   const db = new DatabaseSync(file);
   try {
-    db.exec('CREATE TABLE pending (session TEXT, channel TEXT, attempt TEXT NOT NULL, ' +
-      'step INTEGER, fragment INTEGER, trace_id TEXT, PRIMARY KEY (session, channel)); PRAGMA user_version=' + version);
-    db.prepare('INSERT INTO pending VALUES (?,?,?,?,?,?)').run(id, channel, 'v' + version, step, 0, trace);
+    db.exec('PRAGMA user_version=' + version);
+    seed(db);
   } finally {
     db.close();
   }
   return file;
 }
 
+function legacyPending(state, version, id, channel, step, trace) {
+  return legacyDatabase(state, version, db => {
+    db.exec('CREATE TABLE pending (session TEXT, channel TEXT, attempt TEXT NOT NULL, ' +
+      'step INTEGER, fragment INTEGER, trace_id TEXT, PRIMARY KEY (session, channel))');
+    db.prepare('INSERT INTO pending VALUES (?,?,?,?,?,?)').run(id, channel, 'v' + version, step, 0, trace);
+  });
+}
+
 test('v1 upgrade keeps pending work and leaves the legacy database untouched', async (t) => {
-  const { state, hook, id, call, requests } = await fixture(t);
+  const { state, hook, id, requests, pending } = await fixture(t);
   const path = await legacyPending(state, 1, id, 'skill', 5, null);
-  await hook({ hookEventName: 'SessionStart' }).done;
-  assert.equal((await call(['status'])).pending[0].step, 5);
+  await hook(startEvent).done;
+  assert.equal((await pending())[0].step, 5);
   const watch = new DatabaseSync(path, { readOnly: true });
   assert.equal(watch.prepare('PRAGMA user_version').get().user_version, 1);
   try {
@@ -455,12 +424,12 @@ test('MCP checks status and queries assets without synthetic sessions or binding
 });
 
 test('capture resumes after the off interval, retaining older failed sends and skipping a partial line', async (t) => {
-  const { call, hook, log, requests, faults, id } = await fixture(t);
+  const { call, hook, log, requests, steps, faults, id, pending } = await fixture(t);
   await call(['setup']);
   await writeFile(log, input(0));
-  faults.before = (action, data, res) => action === 'capture/append' && res.end('{"code":403}');
+  faults.before = denyCapture;
   await hook().done;
-  assert.equal((await call(['status'])).pending[0].step, 0);
+  assert.equal((await pending())[0].step, 0);
   delete faults.before;
   await call(['setup', '--no-capture', '--no-recall']);
   requests.length = 0;
@@ -470,9 +439,8 @@ test('capture resumes after the off interval, retaining older failed sends and s
   await call(['setup']);
   await appendFile(log, '\n' + input(3));
   await hook().done;
-  const sent = () => requests.filter(r => r.data.event).map(r => r.data.event.step);
-  assert.deepEqual(sent(), [0, 3]);
-  assert.deepEqual((await call(['status'])).pending, []);
+  assert.deepEqual(steps(), [0, 3]);
+  assert.deepEqual(await pending(), []);
   // No Stop during the second pause. Repeating setup cannot discard the gap.
   await call(['setup', '--no-capture']);
   await appendFile(log, input(4));
@@ -483,17 +451,15 @@ test('capture resumes after the off interval, retaining older failed sends and s
   assert.equal(await policyId(), active);
   await appendFile(log, input(5));
   await hook().done;
-  assert.deepEqual(sent(), [0, 3, 5]);
-  const recovery = await call(['sync', '--session', id]);
-  assert.equal(recovery.summary.confirmed, 0);
-  assert.deepEqual(sent(), [0, 3, 5]);
-  const replay = await call(['import', '--session', id, '--extract', 'memory']);
-  assert.equal(replay.summary.confirmed, 3);
-  assert.deepEqual(sent(), [0, 3, 5, 1, 2, 4]);
+  assert.deepEqual(steps(), [0, 3, 5]);
+  assert.equal((await call(['sync', '--session', id])).summary.confirmed, 0);
+  assert.deepEqual(steps(), [0, 3, 5]);
+  assert.equal((await call(['import', '--session', id, '--extract', 'memory'])).summary.confirmed, 3);
+  assert.deepEqual(steps(), [0, 3, 5, 1, 2, 4]);
 });
 
 test('back-to-back pauses without Stop preserve separate Chat and Skill windows', async (t) => {
-  const { call, log, id, requests } = await fixture(t);
+  const { call, log, id, steps } = await fixture(t);
   await call(['setup']);
   await writeFile(log, input(0));
   await call(['setup', '--no-capture', '--skill']);
@@ -504,16 +470,14 @@ test('back-to-back pauses without Stop preserve separate Chat and Skill windows'
   await call(['setup', '--skill']);
   await appendFile(log, input(3));
   await call(['sync', '--session', id, '--extract', 'both']);
-  const sent = channel => requests.filter(r => r.data.channel === channel).map(r => r.data.event.step);
-  assert.deepEqual(sent('chat'), [0, 3]);
-  assert.deepEqual(sent('skill'), [1, 3]);
+  assert.deepEqual(steps('chat'), [0, 3]);
+  assert.deepEqual(steps('skill'), [1, 3]);
 });
 
 test('enabling Skill never backfills earlier tool results or a pair spanning activation', async (t) => {
-  const { call, hook, log, requests, id } = await fixture(t);
+  const { call, hook, log, steps, id } = await fixture(t, { initial: input(0) });
   const tool = (n) => modelRow(n, { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', id: String(n) }] });
   const result = (n) => modelRow(n + 1, { type: 'GENERIC', tool_call_id: String(n), content: 'result-' + n });
-  await writeFile(log, input(0));
   await call(['setup']);
   await appendFile(log, input(1) + tool(2) + result(2) + tool(4));
   await hook().done;
@@ -522,7 +486,6 @@ test('enabling Skill never backfills earlier tool results or a pair spanning act
   const applied = await hook().done;
   assert.equal(applied.code, 0, applied.err);
   assert.doesNotMatch(applied.err, /\[tdam\]/);
-  const steps = (channel) => requests.filter(r => r.data.channel === channel).map(r => r.data.event.step);
   assert.deepEqual(steps('chat'), [1, 8]);
   assert.deepEqual(steps('skill'), [6, 8]);
   await call(['import', '--session', id, '--extract', 'skill']);
@@ -530,86 +493,72 @@ test('enabling Skill never backfills earlier tool results or a pair spanning act
 });
 
 test('a shorter replica cannot acknowledge a pending event in another log', async (t) => {
-  const { call, hook, id, log, other, faults, rows } = await fixture(t);
-  await writeFile(log, input(0) + input(1));
+  const { call, hook, id, log, other, faults, rows, pending } = await fixture(t, { initial: input(0) + input(1) });
   await hook().done;
   await appendFile(log, input(2));
-  faults.before = (action, data, res) => action === 'capture/append' && res.end('{"code":403}');
+  faults.before = denyCapture;
   await hook().done;
   delete faults.before;
-  const pending = (await call(['status', '--session', id])).pending;
-  assert.equal(pending[0].step, 2);
+  const before = (await call(['status', '--session', id])).pending;
+  assert.equal(before[0].step, 2);
   await writeFile(other, input(0) + input(1));
   await hook({ transcriptPath: other }).done;
-  assert.deepEqual((await call(['status', '--session', id])).pending, pending);
+  assert.deepEqual((await call(['status', '--session', id])).pending, before);
   assert.equal(rows.size, 2);
   assert.equal((await call(['sync', '--session', id])).summary.confirmed, 1);
-  assert.deepEqual((await call(['status'])).pending, []);
+  assert.deepEqual(await pending(), []);
   assert.equal(rows.size, 3);
 });
 
-test('read-only turns heal a failed startup and a lost binding once, never retry a denial', async (t) => {
+test('read-only turns limit injection, recover a lost binding once and never retry a denial', async t => {
   const { call, requests, faults, hook } = await fixture(t);
   await call(['setup', '--no-capture']);
-  let offline = true, bound = false, missing = false, forbidden = false;
-  faults.before = (action, data, res) => {
-    if (action === 'binding/resolve') {
-      if (offline) return res.writeHead(503).end('{"code":503}');
-      bound = true;
-      return;
-    }
-    if (action !== 'context') return;
-    if (forbidden) return res.writeHead(403).end('{"code":403}');
-    if (!bound || missing) return res.writeHead(404).end('{"code":404,"message":"BINDING_NOT_FOUND"}');
-    return res.end('{"code":0,"data":{"items":[{"content":"healed"}],"asset_page":null}}');
-  };
   const turn = turnEvent('ice');
-  const check = async (actions, success = true) => {
+  const check = async (actions, inject = false) => {
     requests.length = 0;
-    const { value } = await hook(turn).done;
+    const { code, value, err } = await hook(turn).done;
+    assert.equal(code, 0, err);
     assert.deepEqual(requests.map(r => r.action), actions);
-    if (success) assert.match(JSON.stringify(value), /healed/);
-    else assert.deepEqual(value, {});
+    if (!inject) return assert.deepEqual(value, {});
+    const text = value.injectSteps[0].systemMessage.systemMessage;
+    assert.match(text, /healed/);
+    assert.ok(text.endsWith('[truncated]') && text.length <= 4000);
   };
-  await hook({ hookEventName: 'SessionStart' }).done;
-  offline = false;
-  await check(['binding/resolve', 'context']);
-  await check(['context'], false);
-  bound = false;
-  await check(['context', 'binding/resolve', 'context'], false);
-  missing = true;
-  await check(['context', 'binding/resolve', 'context'], false);
-  forbidden = true;
-  await check(['context'], false);
-});
-
-test('partial tail is visible in sync summary and status until completion', async (t) => {
-  const { call, log, id } = await fixture(t);
-  await writeFile(log, input(0) + input(1).trimEnd());
-  const res = await call(['sync', '--session', id]);
-  assert.equal(res.summary.incomplete, 1);
-  assert.equal(res.sessions[0].incomplete, true);
-  assert.equal((await call(['status'])).pending.length, 1);
-  await appendFile(log, '\n');
-  assert.equal((await call(['sync', '--session', id])).summary.confirmed, 1);
-  assert.deepEqual((await call(['status'])).pending, []);
+  faults.before = (_, __, res) => reply(res, { code: 503 }, 503);
+  assert.deepEqual((await hook(startEvent).done).value, {});
+  await check(['binding/resolve']);
+  const content = 'healed ' + 'x'.repeat(10000);
+  for (const [responses, actions, inject] of [
+    [[200], ['binding/resolve', 'context'], true],
+    [[404, 200], ['context', 'binding/resolve', 'context']],
+    [[404, 404], ['context', 'binding/resolve', 'context']],
+    [[403], ['context']],
+  ]) {
+    faults.before = (action, _, res) => {
+      if (action !== 'context') return;
+      const status = responses.shift();
+      if (status === 200) return reply(res, { code: 0, data: { items: [{ content }], asset_page: null } });
+      return reply(res, { code: status, message: status === 404 ? 'BINDING_NOT_FOUND' : 'FORBIDDEN' }, status);
+    };
+    await check(actions, inject);
+  }
 });
 
 test('v2 pending positions survive upgrade and only a full replay with that event clears them', async (t) => {
-  const { call, hook, state, id, log, other } = await fixture(t);
+  const { call, hook, state, id, log, other, pending } = await fixture(t);
   await legacyPending(state, 2, id, 'chat', 1, 'old');
   await writeFile(other, input(0));
   await hook({ transcriptPath: other }).done;
-  assert.equal((await call(['status'])).pending[0].trace_id, 'old');
+  assert.equal((await pending())[0].trace_id, 'old');
   await call(['sync', '--session', id]);
-  assert.equal((await call(['status'])).pending[0].step, 1);
+  assert.equal((await pending())[0].step, 1);
   await writeFile(log, input(0) + input(1));
   await call(['sync', '--session', id]);
-  assert.deepEqual((await call(['status'])).pending, []);
+  assert.deepEqual(await pending(), []);
 });
 
 test('a changed disabled prefix fails closed until the log is explicitly reviewed', async (t) => {
-  const { call, hook, log, rows, id } = await fixture(t);
+  const { call, hook, log, rows, id, pending } = await fixture(t);
   await call(['setup', '--no-capture']);
   await writeFile(log, input(0));
   await call(['setup']);
@@ -617,49 +566,44 @@ test('a changed disabled prefix fails closed until the log is explicitly reviewe
   const { err } = await hook().done;
   assert.match(err, /CAPTURE_BOUNDARY_CHANGED/);
   assert.equal(rows.size, 0);
-  assert.equal((await call(['status'])).pending.length, 1);
+  assert.equal((await pending()).length, 1);
   const explicit = await call(['import', '--session', id]);
   assert.equal(explicit.summary.confirmed, 2);
   await appendFile(log, input(11));
   assert.doesNotMatch((await hook().done).err, /CAPTURE_BOUNDARY_CHANGED/);
   assert.equal(rows.size, 3);
-  assert.deepEqual((await call(['status'])).pending, []);
+  assert.deepEqual(await pending(), []);
 });
 
 test('a Stop and a normal sync cannot retire a denied explicit import outside the capture window', async (t) => {
-  const { call, hook, id, log, faults, requests } = await fixture(t);
-  await writeFile(log, input(0));
+  const { call, hook, id, log, faults, steps, pending } = await fixture(t, { initial: input(0) });
   await call(['setup']);
-  faults.before = (action, _, res) => action === 'capture/append' && res.end(JSON.stringify({
-    code: 4291, message: 'MEMORY_LIMIT_EXCEEDED', data: { retryable: false },
-  }));
+  faults.event = () => ({ code: 4291, message: 'MEMORY_LIMIT_EXCEEDED', data: { retryable: false } });
   const denied = await call(['import', '--session', id], {}, 1);
   assert.match(denied.errors[0].message, /4291 MEMORY_LIMIT_EXCEEDED/);
-  delete faults.before;
+  delete faults.event;
   await appendFile(log, input(1));
   await hook().done;
   await call(['sync', '--session', id]);
-  assert.deepEqual(requests.filter(r => r.data.event).map(r => r.data.event.step), [0, 1]);
-  assert.equal((await call(['status'])).pending[0].step, 0);
+  assert.deepEqual(steps(), [0, 1]);
+  assert.equal((await pending())[0].step, 0);
   assert.equal((await call(['import', '--session', id])).summary.confirmed, 1);
-  assert.deepEqual((await call(['status'])).pending, []);
+  assert.deepEqual(await pending(), []);
 });
 
 test('only a definite first binding denial permits correcting the target', async (t) => {
-  const { hook, log, call, requests, faults, id } = await fixture(t);
-  await writeFile(log, input(0));
+  const { hook, call, requests, faults, env } = await fixture(t, { initial: input(0) });
   faults.before = (action, _, res) => action === 'binding/resolve' &&
-    res.writeHead(403).end('{"code":403,"message":"TARGET_NOT_WRITABLE"}');
+    reply(res, { code: 403, message: 'TARGET_NOT_WRITABLE' }, 403);
   assert.match((await hook({}, { TDAI_AGENT_ID: 'wrong' }).done).err, /TARGET_NOT_WRITABLE/);
   delete faults.before;
   assert.equal((await call(['sync', '--all'])).summary.confirmed, 1);
   assert.deepEqual(requests.filter(r => r.data.event).map(r => r.data.agent_id), ['agent']);
   assert.match((await hook({}, { TDAI_AGENT_ID: 'wrong' }).done).err, /BINDING_CONFLICT/);
   const other = randomUUID();
-  const file = log.replace(id, other);
-  await mkdir(dirname(file), { recursive: true });
+  const file = transcript(env.HOME, 'antigravity', other);
   await writeFile(file, input(1));
-  faults.before = (_, __, res) => res.writeHead(503).end('{"code":503}');
+  faults.before = (_, __, res) => reply(res, { code: 503 }, 503);
   const event = { conversationId: other, transcriptPath: file };
   assert.match((await hook(event).done).err, /503/);
   delete faults.before;
@@ -667,8 +611,7 @@ test('only a definite first binding denial permits correcting the target', async
 });
 
 test('history preview reports the effective target and execution checks every expected field before I/O', async (t) => {
-  const { call, child, log, env, requests } = await fixture(t);
-  await writeFile(log, input(0));
+  const { call, child, env, requests } = await fixture(t, { initial: input(0) });
   await call(['setup']);
   const changed = { TDAI_AGENT_ID: 'second', TDAI_TASK_ID: 'job' };
   const preview = await call(['import', '--all', '--dry-run'], { ...changed, TDAI_USER_KEY: '' });
@@ -693,8 +636,7 @@ test('history preview reports the effective target and execution checks every ex
 });
 
 test('workspace ownership accepts subdirectories but rejects unrelated mounts, junctions and nested repos', async (t) => {
-  const { env } = await fixture(t);
-  const project = join(env.HOME, 'project');
+  const project = join(sandbox(t), 'project');
   const file = join(project, '.agents/plugins/tdam/src/client.mjs');
   const nested = join(project, 'packages/sub');
   const sibling = project + '-other';
@@ -739,8 +681,7 @@ test('checkSession and recovery queries use the scoped directory even after modu
 });
 
 test('recall avoids cold policy data, rechecks permissions and injects only changed content', async (t) => {
-  const { call, log, hook, id, requests, faults } = await fixture(t);
-  await writeFile(log, input(0));
+  const { call, log, hook, id, requests, faults } = await fixture(t, { initial: input(0) });
   const { profile } = await call(['setup']);
   const saved = JSON.parse(await readFile(profile, 'utf8'));
   assert.equal(saved.capturePolicy, undefined);
@@ -748,11 +689,10 @@ test('recall avoids cold policy data, rechecks permissions and injects only chan
   assert.ok((await readFile(policy, 'utf8')).includes(id));
   await rm(policy);
   let content = 'first';
-  faults.before = (action, _, res) => action === 'context' && res.end(JSON.stringify({
+  faults.before = (action, _, res) => action === 'context' && reply(res, {
     code: 0, data: { profile: { content }, items: [{ content }], asset_page: null },
-  }));
-  for (const hookEventName of ['SessionStart', 'PreInvocation']) {
-    const event = { hookEventName, invocationNum: 0, lastUserInput: 'question' };
+  });
+  for (const event of [startEvent, turnEvent('question')]) {
     assert.match(JSON.stringify((await hook(event).done).value), /first/);
     assert.deepEqual((await hook(event).done).value, {});
   }
@@ -765,8 +705,8 @@ test('recall avoids cold policy data, rechecks permissions and injects only chan
 });
 
 test('batch retries only the unconfirmed suffix and leaves denied entries pending for the next Stop', async (t) => {
-  const { call, hook, id, log, faults, batches } = await fixture(t, { batch: true });
-  await writeFile(log, input(0) + input(1) + input(2) + input(3));
+  const initial = input(0) + input(1) + input(2) + input(3);
+  const { call, hook, id, faults, batches, pending } = await fixture(t, { batch: true, initial });
   faults.event = event => {
     if (event.step === 1 && batches.length === 1)
       return { code: 409, message: 'IN_PROGRESS', data: { retryable: true, retry_after_ms: 1 } };
@@ -777,23 +717,20 @@ test('batch retries only the unconfirmed suffix and leaves denied entries pendin
   assert.deepEqual(batches, [[0, 1, 2, 3], [1, 2, 3]]);
   assert.match(denied.errors[0].message, /ASSET_TYPE_DISABLED/);
   assert.deepEqual(denied.summary, { scanned: 4, confirmed: 2, skipped: 0, pending: 2, errors: 1 });
-  assert.equal((await call(['status'])).pending[0].step, 2);
+  assert.equal((await pending())[0].step, 2);
   assert.doesNotMatch((await hook().done).err, /\[tdam\]/);
   assert.deepEqual(batches.at(-1), [2, 3]);
-  assert.deepEqual((await call(['status'])).pending, []);
+  assert.deepEqual(await pending(), []);
 });
 
 test('Stop caps capture at 100 events and batches are bounded by count and encoded bytes', async (t) => {
-  const { call, hook, id, log, batches, requests } = await fixture(t, { batch: true });
-  const rows = Array.from({ length: 201 }, (_, step) => {
-    const line = input(step);
-    return step < 30 ? line.replace('private body', '冰'.repeat(4000)) : line;
-  });
-  await writeFile(log, rows.join(''));
+  const large = '<USER_REQUEST>' + '冰'.repeat(4000) + '</USER_REQUEST>';
+  const initial = Array.from({ length: 201 }, (_, step) => input(step, step < 30 ? large : undefined)).join('');
+  const { call, hook, id, batches, requests, pending } = await fixture(t, { batch: true, initial });
   assert.doesNotMatch((await hook().done).err, /\[tdam\]/);
   assert.deepEqual(batches.flat(), Array.from({ length: 100 }, (_, i) => i));
   assert.ok(batches.length >= 2);
-  assert.equal((await call(['status'])).pending[0].step, 100);
+  assert.equal((await pending())[0].step, 100);
   assert.equal((await call(['sync', '--session', id])).summary.confirmed, 101);
   assert.deepEqual(batches.slice(-2).map(xs => xs.length), [100, 1]);
   assert.deepEqual(batches.flat(), Array.from({ length: 201 }, (_, i) => i));
@@ -802,19 +739,17 @@ test('Stop caps capture at 100 events and batches are bounded by count and encod
 });
 
 test('Stop resumes within a 101-fragment message without resending the first 100', async (t) => {
-  const { log, hook, call, requests } = await fixture(t, { batch: true });
-  await writeFile(log, input(5).replace('private body', 'x'.repeat(4096 * 100 + 1)));
+  const initial = input(5, '<USER_REQUEST>' + 'x'.repeat(4096 * 100 + 1) + '</USER_REQUEST>');
+  const { hook, events, pending } = await fixture(t, { batch: true, initial });
   await hook().done;
-  assert.equal((await call(['status'])).pending[0].fragment, 100);
+  assert.equal((await pending())[0].fragment, 100);
   await hook().done;
-  assert.deepEqual((await call(['status'])).pending, []);
-  const fragments = requests.filter(r => r.data.channel).flatMap(r => r.data.events ?? [r.data.event]).map(e => e.fragment);
-  assert.deepEqual(fragments, Array.from({ length: 101 }, (_, i) => i));
+  assert.deepEqual(await pending(), []);
+  assert.deepEqual(events().map(e => e.fragment), Array.from({ length: 101 }, (_, i) => i));
 });
 
 test('damaged JSON cannot reset the binding or upload anything', async (t) => {
-  const { state, id, log, hook, requests } = await fixture(t);
-  await writeFile(log, input(0));
+  const { state, id, hook, requests } = await fixture(t, { initial: input(0) });
   await hook().done;
   const original = await loadState(state, id);
   requests.length = 0;
@@ -827,23 +762,19 @@ test('damaged JSON cannot reset the binding or upload anything', async (t) => {
 });
 
 test('fresh capture and replay work with SQLite disabled', async (t) => {
-  const { state, id, hook, log, requests } = await fixture(t);
+  const { state, id, hook, events } = await fixture(t, { initial: input(0) });
   const env = { NODE_OPTIONS: '--no-experimental-sqlite' };
-  await writeFile(log, input(0));
   for (let i = 0; i < 2; i++) {
     const result = await hook({}, env).done;
     assert.equal(result.code, 0, result.err);
     assert.doesNotMatch(result.err, /\[tdam\]/);
   }
-  assert.equal(requests.filter(r => r.data.event).length, 1);
+  assert.equal(events().length, 1);
   assert.equal(Object.values((await loadState(state, id)).cursors)[0].offset, Buffer.byteLength(input(0)));
 });
 
 test('v4 migration preserves target, verified offset and disabled Skill ranges without a receipt table', async (t) => {
-  const { state, env, id, hook, log, requests, call } = await fixture(t);
-  const { open } = await import('node:fs/promises');
-  const { createHash } = await import('node:crypto');
-  await writeFile(log, input(0));
+  const { state, env, id, hook, log, requests, steps, call } = await fixture(t, { initial: input(0) });
   const file = await realpath(log);
   // v4 used fstat. On Windows, Node 22 can return dev=0 for stat(path).
   const handle = await open(file, 'r');
@@ -852,10 +783,8 @@ test('v4 migration preserves target, verified offset and disabled Skill ranges w
   const target = [env.TDAI_PANEL_URL, 'service', binding];
   const identity = digest(info.dev, info.ino, info.birthtimeMs);
   const witness = createHash('sha256').update(input(0)).digest('hex');
-  await mkdir(state);
-  const old = new DatabaseSync(join(state, 'confirmed.sqlite'));
-  try {
-    old.exec('PRAGMA user_version=4; CREATE TABLE bindings(session,target,actor);' +
+  await legacyDatabase(state, 4, old => {
+    old.exec('CREATE TABLE bindings(session,target,actor);' +
       'CREATE TABLE offsets(source,identity,offset,witness,size,modified);' +
       'CREATE TABLE skill_observations(source,identity,size,gaps)');
     old.prepare('INSERT INTO bindings VALUES (?,?,?)').run(binding.session_id, digest(...target), digest('user', 'owner'));
@@ -863,15 +792,13 @@ test('v4 migration preserves target, verified offset and disabled Skill ranges w
       digest('jsonl-1', file, ...target, 'chat'), identity, info.size, witness, info.size, info.mtimeMs);
     old.prepare('INSERT INTO skill_observations VALUES (?,?,?,?)').run(
       digest(file, ...target), identity, info.size, JSON.stringify([[0, info.size]]));
-  } finally {
-    old.close();
-  }
+  });
   await appendFile(log, input(1));
   assert.match((await hook({}, { TDAI_AGENT_ID: 'other' }).done).err, /BINDING_CONFLICT/);
   assert.equal(requests.length, 0);
-  assert.doesNotMatch((await hook({}, { TDAI_AGY_CAPTURE_SKILL: 'true' }).done).err, /\[tdam\]/);
+  assert.doesNotMatch((await hook({}, withSkill).done).err, /\[tdam\]/);
   const sync = await call(['sync', '--session', id, '--extract', 'both']);
   assert.equal(sync.summary.skipped, 3);
-  assert.deepEqual(requests.filter(r => r.data.event).map(r => r.data.event.step), [1, 1]);
+  assert.deepEqual(steps(), [1, 1]);
   assert.equal(Object.keys((await loadState(state, id)).cursors).length, 2);
 });

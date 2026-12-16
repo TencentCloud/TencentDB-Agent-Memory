@@ -2,13 +2,14 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const src = fileURLToPath(new URL('../src/', import.meta.url));
+export const src = fileURLToPath(new URL('../src/', import.meta.url));
+export const reply = (res, body, status = 200) => res.writeHead(status).end(JSON.stringify(body));
 
 export function sandbox(t) {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'tdam 测试 ')));
@@ -45,21 +46,22 @@ export async function listen(t, handle) {
 
 // Each Hook/command gets a fresh OS process. The loopback server injects faults
 // at the HTTP boundary, while Core's own contract tests exercise real storage.
-export async function fixture(t, { batch = false } = {}) {
+export async function fixture(t, { batch = false, initial } = {}) {
   const home = sandbox(t);
   const id = randomUUID();
   const state = join(home, 'state');
   const log = transcript(home, 'antigravity', id);
   const other = transcript(home, 'antigravity-cli', id);
+  if (initial !== undefined) writeFileSync(log, initial);
   const batches = [];
   const rows = new Map();
   const requests = [];
   const faults = {};
   const panel = await listen(t, (request, response, raw) => {
     const data = JSON.parse(raw);
-    const action = request.url.split('antigravity/')[1];
+    const action = request.url.split('antigravity/')[1] ?? request.url;
     requests.push({ action, data });
-    const ok = (value) => response.end(JSON.stringify({ code: 0, data: value }));
+    const ok = value => reply(response, { code: 0, data: value });
     if (faults.before?.(action, data, response, request)) return;
     if (action === 'binding/resolve' || action === 'binding/check') {
       return ok({
@@ -74,7 +76,7 @@ export async function fixture(t, { batch = false } = {}) {
     if (batch) batches.push(events.map(event => event.step));
     const results = [];
     for (const event of events) {
-      const refusal = faults.event?.(event);
+      const refusal = faults.event?.(event, channel);
       if (refusal) {
         results.push(refusal);
         break;
@@ -87,28 +89,20 @@ export async function fixture(t, { batch = false } = {}) {
     }
     if (faults.after?.(data, response)) return;
     if (data.events) ok({ results });
-    else response.end(JSON.stringify(results[0]));
+    else reply(response, results[0]);
   });
   const env = {
-    ...localEnv(home),
-    TDAI_AGY_STATE_DIR: state,
-    TDAI_PANEL_URL: panel,
-    TDAI_SERVICE_ID: 'service',
-    TDAI_USER_KEY: 'private-key',
-    TDAI_TEAM_ID: 'team',
-    TDAI_AGENT_ID: 'agent',
-    TDAI_TASK_ID: '',
-    TDAI_AGY_CAPTURE_SKILL: 'false',
+    ...localEnv(home), TDAI_AGY_STATE_DIR: state, TDAI_PANEL_URL: panel,
+    TDAI_SERVICE_ID: 'service', TDAI_USER_KEY: 'private-key', TDAI_TEAM_ID: 'team', TDAI_AGENT_ID: 'agent',
+    TDAI_TASK_ID: '', TDAI_AGY_CAPTURE_SKILL: 'false',
   };
   function child(script, args, event, overrides) {
     const proc = spawn(process.execPath, [join(src, script), ...args], {
-      env: { ...env, ...overrides },
-      windowsHide: true,
-      timeout: 15000,
+      env: { ...env, ...overrides }, windowsHide: true, timeout: 15000,
     });
     let out = '', err = '';
-    proc.stdout.on('data', (s) => (out += s));
-    proc.stderr.on('data', (s) => (err += s));
+    proc.stdout.setEncoding('utf8').on('data', chunk => { out += chunk; });
+    proc.stderr.setEncoding('utf8').on('data', chunk => { err += chunk; });
     proc.stdin.end(event && JSON.stringify(event));
     const done = once(proc, 'close').then(([code]) => {
       assert.doesNotMatch(err + out, /private-key|private body/);
@@ -124,5 +118,11 @@ export async function fixture(t, { batch = false } = {}) {
     assert.equal(result.code, expected, result.err + JSON.stringify(result.value));
     return result.value;
   };
-  return { rows, requests, batches, faults, state, env, id, log, other, hook, call, child };
+  // Inspect attempted uploads, including retries, regardless of the negotiated batch size.
+  const events = channel => requests
+    .filter(r => r.action === 'capture/append' && (!channel || r.data.channel === channel))
+    .flatMap(({ data }) => data.events ?? [data.event]);
+  const steps = channel => events(channel).map(event => event.step);
+  const pending = async () => (await call(['status'])).pending;
+  return { rows, requests, events, steps, batches, faults, state, env, id, log, other, hook, call, child, pending };
 }
