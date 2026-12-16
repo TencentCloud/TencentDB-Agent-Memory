@@ -20,6 +20,7 @@ import { getPanelSession } from '@/lib/panelSession';
 import { piProxyEndpoint, piProxySetup } from '@/lib/pi-proxy';
 import { tea } from '@/lib/tea-bridge';
 import { CopyButton } from './CopyButton';
+import { AntigravityGuide } from './AntigravityGuide';
 import { MemCommands } from './MemCommands';
 import './style.css';
 
@@ -286,6 +287,7 @@ export function GuidePage() {
   // 快速接入三步曲：下载配置包 → 接入 IDE → 导入历史数据。
   // 默认定位第 1 步，步骤条引导用户一步步往下走。
   const [quickTab, setQuickTab] = useState<QuickTab>('download');
+  const [native, setNative] = useState(false);
   // 已走过的步骤（用于步骤条"已完成"态，让用户知道进度）
   const [visitedSteps, setVisitedSteps] = useState<QuickTab[]>(['download']);
   const [practice, setPractice] = useState<PracticeId>('team');
@@ -391,6 +393,16 @@ export function GuidePage() {
 
       {mainTab === 'quick' ? (
         <section className="guide-surface">
+          <div className="guide-method-picker" role="group" aria-label={t('guide.connection')}>
+            <button type="button" aria-pressed={!native} className={!native ? 'active' : ''} onClick={() => setNative(false)}>
+              <b>{t('guide.method.proxy')}</b>
+              <small>{t('guide.step.ide.sub')}</small>
+            </button>
+            <button type="button" aria-pressed={native} className={native ? 'active' : ''} onClick={() => setNative(true)}>
+              <b>{t('guide.method.native')}</b>
+              <small>{t('guide.agy.native')}</small>
+            </button>
+          </div>
           {/* 三步流程步骤条：下载配置包 → 接入 IDE → 导入历史数据 */}
           <ol className="guide-stepper" aria-label={t('guide.quick.tabs.aria')}>
             {QUICK_STEPS.map((step, index) => {
@@ -408,8 +420,8 @@ export function GuidePage() {
                   >
                     <span className="guide-stepper-badge">{isDone ? '✓' : index + 1}</span>
                     <span className="guide-stepper-meta">
-                      <b>{t(step.title)}</b>
-                      <small>{t(step.sub)}</small>
+                      <b>{t(native && step.id === 'download' ? 'guide.agy.download' : step.title)}</b>
+                      <small>{t(native ? `guide.agy.${step.id}.sub` : step.sub)}</small>
                     </span>
                   </button>
                 </li>
@@ -417,8 +429,9 @@ export function GuidePage() {
             })}
           </ol>
 
-          {/* 第 1 步：下载配置包 */}
-          {quickTab === 'download' && (
+          {native && <AntigravityGuide step={quickTab} />}
+          {/* Proxy · 第 1 步：下载配置包 */}
+          {!native && quickTab === 'download' && (
             <div className="guide-package-download">
               <div>
                 <b>{t('guide.download.title')}</b>
@@ -434,7 +447,7 @@ export function GuidePage() {
           )}
 
           {/* 第 2 步：接入 IDE */}
-          {quickTab === 'ide' && (
+          {!native && quickTab === 'ide' && (
             <>
               <div className="guide-prepare">
                 <div className="guide-prepare-row">
@@ -626,7 +639,7 @@ export function GuidePage() {
           )}
 
           {/* 第 3 步：导入历史数据 */}
-          {quickTab === 'history' && (
+          {!native && quickTab === 'history' && (
             <div className="guide-history">
               <h3>{t('guide.quick.history.title')}</h3>
               <p>{t('guide.quick.history.desc')}</p>
@@ -681,7 +694,7 @@ export function GuidePage() {
                 {t('guide.step.next')} →
               </button>
             )}
-            {quickTab === 'history' && (
+            {!native && quickTab === 'history' && (
               <span className="guide-step-done">{t('guide.step.done')}</span>
             )}
           </nav>

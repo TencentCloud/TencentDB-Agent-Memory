@@ -401,6 +401,12 @@ docker run -d --name tdai-memory-hub \
 
 Open [http://localhost:8125](http://localhost:8125).
 
+## Native Google Antigravity integration
+
+Back up the data, then upgrade MemoryCore and the MemoryPanel backend to native protocol 1. To offer a download, run `python3 adapters/antigravity/package.py --update-panel` from the full repository before building the web UI. Wiki and CodeGraph also require MemoryKnowledge.
+
+Users need Node.js 22.16 or later and `agy`. In Panel, go to **Getting Started → Quick Setup → Native plugin (Antigravity)** and follow the [setup guide](./agents/antigravity/README.md). Use HTTPS for remote access. Check that sending questions and visible replies to the team service is permitted before enabling capture.
+
 ## Using Proxy with Agents
 
 The Proxy supports 9 agent clients. **Full setup instructions, adaptation details, and FAQs** for each agent are in the [`agents/`](./agents/) directory:

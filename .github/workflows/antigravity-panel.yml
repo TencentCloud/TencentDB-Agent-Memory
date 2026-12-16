@@ -1,0 +1,70 @@
+name: Antigravity Panel guide
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/antigravity-panel.yml'
+      - 'MemoryPanel/web/**'
+      - 'MemoryPanel/docker/local/**'
+      - 'deploy/panel-knowledge-combined/**'
+      - 'deploy/dockerhub/publish.sh'
+  pull_request:
+    paths:
+      - '.github/workflows/antigravity-panel.yml'
+      - 'MemoryPanel/web/**'
+      - 'MemoryPanel/docker/local/**'
+      - 'deploy/panel-knowledge-combined/**'
+      - 'deploy/dockerhub/publish.sh'
+permissions:
+  contents: read
+jobs:
+  guide:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install locked Panel dependencies from the public registry
+        working-directory: MemoryPanel/web
+        run: |
+          deps=$(mktemp -d)
+          cp package.json "$deps/"
+          # Preserve package versions and integrity. The private mirror adds a path prefix.
+          jq '(.packages[] | select(.resolved? | type == "string") | .resolved) |=
+              sub("^https://mirrors[.]tencent[.]com/npm/"; "https://registry.npmjs.org/")' package-lock.json > "$deps/package-lock.json"
+          npm ci --prefix "$deps" --registry=https://registry.npmjs.org
+          mv "$deps/node_modules" .
+      - name: Build and test a standalone checkout without plugin assets
+        run: |
+          npm run build --prefix MemoryPanel/web
+          npm test --prefix MemoryPanel/web -- --maxWorkers=2 --minWorkers=1
+      - name: Install the verified CLI for the guide command test
+        if: hashFiles('adapters/antigravity/plugin.json') != ''
+        run: python3 adapters/antigravity/test/ci-agy.py
+      - name: Verify optional downloads in the guide and both Docker contexts
+        if: hashFiles('adapters/antigravity/plugin.json') != ''
+        env:
+          TDAI_TEST_CANDIDATE_DIR: ${{ runner.temp }}/candidate
+        run: |
+          set -euo pipefail
+          python3 adapters/antigravity/package.py dist --update-panel
+          python3 -m zipfile -e dist/tdam-*.zip "$TDAI_TEST_CANDIDATE_DIR"
+          npm run build --prefix MemoryPanel/web
+          cmp dist/tdam-*.zip MemoryPanel/web/dist/downloads/tdam-*.zip
+          npm test --prefix MemoryPanel/web -- --maxWorkers=2 --minWorkers=1 antigravity.test.tsx
+          ctx="$RUNNER_TEMP/memory-hub"
+          local="$RUNNER_TEMP/panel"
+          # Stage clean, public-registry build contexts without changing either source lockfile.
+          PREPARE_ONLY=1 CTX_DIR="$ctx" bash deploy/panel-knowledge-combined/build.sh
+          rsync -a --exclude=node_modules --exclude=dist MemoryPanel/ "$local/"
+          for target in "$local" "$ctx/panel"; do
+            jq '(.packages[] | select(.resolved? | type == "string") | .resolved) |=
+                sub("^https://mirrors[.]tencent[.]com/npm/"; "https://registry.npmjs.org/")' MemoryPanel/web/package-lock.json > "$target/web/package-lock.json"
+          done
+          docker build --target ui-builder --build-arg APT_MIRROR=deb.debian.org -t tdam-panel-ui -f "$local/docker/local/Dockerfile.local" "$local"
+          docker build --target panel-ui-builder -t tdam-hub-ui "$ctx"
+          for image in tdam-panel-ui tdam-hub-ui; do
+            docker run --rm --network none "$image" sh -c 'cat dist/downloads/tdam-*.zip' | cmp - dist/tdam-*.zip
+          done

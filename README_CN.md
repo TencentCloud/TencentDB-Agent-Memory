@@ -75,6 +75,8 @@ MongoDB 存储后端为**试验特性**（默认关闭），见
 </tr>
 </table>
 
+**Google Antigravity 原生接入**　从面板「使用说明 → 快速接入 → 原生插件接入（Antigravity）」安装 `tdam`。保留原有模型设置，在新对话里找回项目约定、核对历史原文或查询团队资料。[接入说明](./agents/antigravity/README_CN.md) · [管理员准备](./agents/antigravity/README_CN.md#管理员准备)
+
 各客户端具体配置步骤见上表或[接入总览](./agents/README.md)。
 
 OpenCode 提供[现成的适配配置](./adapters/opencode/README.md)，Pi 需加载 [`pi-plugin` 扩展](./MemoryCore/pi-plugin/README.md)，通过 OpenAI Chat Completions 协议接入。完成会话绑定后，可以保存常用的 Team、Agent 和 Task 组合，供新会话直接使用。

@@ -74,6 +74,8 @@ One Proxy, unchanged protocol, zero-code integration — point the Agent's base 
 </tr>
 </table>
 
+**Google Antigravity**  Install `tdam` from **Getting Started → Quick Setup → Native plugin (Antigravity)** in Panel. Keep your model settings, recall project decisions across conversations and search chats, Skills and team documents. [Setup and history import](./agents/antigravity/README.md)
+
 See [**INSTALL.md**](./INSTALL.md#using-proxy-with-agents) for links to the exact configuration steps of each client.
 
 OpenCode has a [ready-to-use adapter configuration](./adapters/opencode/README.md), and Pi uses the [`pi-plugin` extension](./MemoryCore/pi-plugin/README.md) to connect through OpenAI Chat Completions. After binding a session, you can save a Team, Agent, and Task combination as the default for new sessions.

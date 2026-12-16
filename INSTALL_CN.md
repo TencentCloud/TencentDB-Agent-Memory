@@ -332,6 +332,12 @@ docker run -d --name tdai-memory-hub \
 
 打开 [http://localhost:8125](http://localhost:8125)。
 
+## 原生接入 Google Antigravity
+
+管理员先备份数据，依次升级 MemoryCore 和 MemoryPanel 后端至原生协议 1，再发布前端。若需要面板提供 ZIP，请在构建前[准备插件下载文件](./MemoryPanel/web/README.md#antigravity-插件下载)。Wiki 和 CodeGraph 还需要部署 MemoryKnowledge。
+
+使用者准备 Node.js 22.16 或更高版本和 `agy`，在面板「使用说明 → 快速接入 → 原生插件接入（Antigravity）」按页面提示安装插件，选择本人拥有的 Agent。远程连接使用 HTTPS。首次使用前请确认允许将问题和可见回复发送到团队服务。
+
 ## 通过 Proxy 接入各类 Agent
 
 Proxy 目前支持 8 类 AI Agent 客户端。每个 agent 的**完整接入配置、适配细节、常见问题**

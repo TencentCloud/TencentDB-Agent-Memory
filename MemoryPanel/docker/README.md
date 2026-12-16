@@ -16,7 +16,7 @@ docker/
 
 | 镜像名（示例） | Dockerfile | 构建上下文 | 说明 |
 |----------------|------------|------------|------|
-| `team-memory-control:local` | `docker/local/Dockerfile.local` | **仓库根目录** `.` | Control HTTP 服务，默认 `:8123` |
+| `team-memory-control:local` | `docker/local/Dockerfile.local` | `MemoryPanel/` | Control HTTP 服务，默认 `:8123` |
 
 ---
 
@@ -32,13 +32,14 @@ docker/
 |-------|------|
 | `base` | `node:22-slim` + 原生编译工具链（`better-sqlite3` 需要 `python3`/`make`/`g++`） |
 | `ui-builder` | 编译 `web/`：`npm install` + `npm run build` → `dist/` |
-| `runtime` | 拷贝全仓源码、`npm install`、嵌入 UI 产物，启动 Control |
+| `runtime` | 拷贝面板源码、`npm install`、嵌入 UI 产物，启动 Control |
 
 ### 构建参数
 
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
 | `PANEL_UI` | `web` | 前端工程目录（当前活跃面板为 `web/`；`frontend/` 为历史目录，已不维护） |
+| `APT_MIRROR` | `mirrors.tencent.com` | Debian 软件源域名。外部 CI 使用 `deb.debian.org`。 |
 | `WEB_UI` | `1` | `1` 正常构建面板 UI；`0` 跳过 UI 构建、生成占位 `index.html`（见下文「禁用面板 UI 构建」） |
 
 运行时通过 `METADATA_INSTANCES_CONFIG` 指定实例表，`UI_DIST_DIR=./web/dist` 托管前端。
@@ -56,10 +57,11 @@ docker/
 
 - Docker（建议启用 BuildKit）
 - Node 引擎要求与仓库一致：`>=22`（见根 `package.json`）
-- 在 **仓库根目录** 执行构建（上下文为整个仓库）
+- 在 **MemoryPanel/** 目录执行构建，该目录是 Docker 构建上下文。
+- 如需附带 Antigravity 下载包，先在项目根目录[准备静态下载文件](../web/README.md#antigravity-插件下载)。
 
 ```bash
-# 在仓库根目录
+# 在 MemoryPanel 目录
 docker build \
   --build-arg PANEL_UI=web \
   -t team-memory-control:local \
@@ -122,7 +124,7 @@ BuildKit 会优先使用 `<dockerfile>.dockerignore`（而非仓库根 `.dockeri
 - `.env`、`data/`、`*.db` — 禁止把密钥与本地数据打进镜像
 - `docs/`、测试报告等 — 缩小构建上下文
 
-**安全提示**：`config/metadata-instances.json` **会**随 `COPY . .` 进入镜像。若含真实 `api_key`，生产镜像应改为运行时挂载，或在 dockerignore 中排除该文件并强制 `-v` 挂载。
+**安全提示**　构建上下文已排除 `config/*.json`。请在运行时以只读方式挂载实例配置文件。
 
 ---
 

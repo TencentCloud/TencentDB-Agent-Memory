@@ -7,7 +7,7 @@
 #   - 安装全量依赖；原生依赖 better-sqlite3 需 python3/make/g++ 编译；
 #   - web/ 前端在独立 stage 构建，产物由 UI_DIST_DIR 静态托管。
 #
-# 注意：构建上下文为仓库根（镜像会打包当前工作树）。
+# 注意：构建上下文为 MemoryPanel/，在该目录内执行以下命令。
 #
 # Build:
 #   docker build --build-arg PANEL_UI=web -t team-memory-control:local \
@@ -23,8 +23,9 @@ ARG PANEL_UI=web
 # ── base：node:22-slim + 腾讯云 apt 镜像 + 原生编译工具链 ──────────────
 FROM node:22-slim AS base
 
-RUN sed -i 's|deb.debian.org|mirrors.tencent.com|g' /etc/apt/sources.list.d/debian.sources 2>/dev/null || \
-    sed -i 's|deb.debian.org|mirrors.tencent.com|g' /etc/apt/sources.list 2>/dev/null || true
+ARG APT_MIRROR=mirrors.tencent.com
+RUN sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources 2>/dev/null || \
+    sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list 2>/dev/null || true
 
 # better-sqlite3 原生编译 + git（可选）+ curl（healthcheck）
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
