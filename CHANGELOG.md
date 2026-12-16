@@ -9,14 +9,6 @@
 
 ---
 
-## [Unreleased]
-
-### Google Antigravity 原生插件
-
-- 支持从面板安装 `tdam`、选择 Agent 和任务，并跨会话查找记忆。默认保存可见对话，Skill 采集需单独开启。
-- 历史导入可先预演并核对目标。面板生成的命令会阻止写入与选择不符的目标。插件独立打包，普通前端开发和构建无需 Python。详见[验收记录](./agents/antigravity/acceptance.zh-CN.md)。
-- [English guide](./agents/antigravity/README.md) covers native setup, data sharing, history preview and destination checks.
-
 ## [2.0.4] — 2026-11-18
 
 ### 📦 技能压缩包导入

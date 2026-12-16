@@ -16,7 +16,7 @@ docker/
 
 | 镜像名（示例） | Dockerfile | 构建上下文 | 说明 |
 |----------------|------------|------------|------|
-| `team-memory-control:local` | `docker/local/Dockerfile.local` | **仓库根目录** `.` | Control HTTP 服务，默认 `:8123` |
+| `team-memory-control:local` | `docker/local/Dockerfile.local` | `MemoryPanel/` | Control HTTP 服务，默认 `:8123` |
 
 ---
 
@@ -32,13 +32,14 @@ docker/
 |-------|------|
 | `base` | `node:22-slim` + 原生编译工具链（`better-sqlite3` 需要 `python3`/`make`/`g++`） |
 | `ui-builder` | 编译 `web/`：`npm install` + `npm run build` → `dist/` |
-| `runtime` | 拷贝全仓源码、`npm install`、嵌入 UI 产物，启动 Control |
+| `runtime` | 拷贝面板源码、`npm install`、嵌入 UI 产物，启动 Control |
 
 ### 构建参数
 
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
 | `PANEL_UI` | `web` | 前端工程目录（当前活跃面板为 `web/`；`frontend/` 为历史目录，已不维护） |
+| `APT_MIRROR` | `mirrors.tencent.com` | Debian 软件源域名。外部 CI 使用 `deb.debian.org`。 |
 | `WEB_UI` | `1` | `1` 正常构建面板 UI；`0` 跳过 UI 构建、生成占位 `index.html`（见下文「禁用面板 UI 构建」） |
 
 运行时通过 `METADATA_INSTANCES_CONFIG` 指定实例表，`UI_DIST_DIR=./web/dist` 托管前端。
