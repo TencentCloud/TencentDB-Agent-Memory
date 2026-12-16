@@ -765,8 +765,11 @@ async function handleConversationAdd(body: unknown, auth: V2AuthContext, request
         confirmed++;
       }
     }
-  } catch {
-    deps.logger.warn(`${TAG} L0 write failed for request ${requestId}`);
+  } catch (err) {
+    deps.logger.warn(
+      `${TAG} L0 write failed for request ${requestId} confirmed=${confirmed} attempted=${attempted}: ` +
+      `${err instanceof Error ? err.message : String(err)}`,
+    );
   }
   if (confirmed !== acceptedRecords.length) {
     // An ordered bulk insert may throw after persisting a prefix. Clean up
@@ -775,7 +778,14 @@ async function handleConversationAdd(body: unknown, auth: V2AuthContext, request
       store.deleteL0(id, iso)));
     const removed = cleanup.filter(r => r.status === "fulfilled" && r.value).length;
     if (removed < confirmed || cleanup.some(r => r.status === "rejected")) {
-      deps.logger.warn(`${TAG} L0 cleanup unconfirmed for request ${requestId}`);
+      const failures = cleanup.flatMap((result, i) => {
+        if (result.status === "fulfilled" && result.value) return [];
+        const reason = result.status === "rejected" ? result.reason : "not removed";
+        return [`${acceptedIds[i]}: ${reason instanceof Error ? reason.message : String(reason)}`];
+      });
+      deps.logger.warn(
+        `${TAG} L0 cleanup unconfirmed for request ${requestId} removed=${removed} confirmed=${confirmed}: ${failures.join(", ")}`,
+      );
     }
     return errorEnvelope(503, "L0_WRITE_UNCONFIRMED", requestId);
   }
