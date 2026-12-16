@@ -43,7 +43,8 @@ export function toKernelCredentials(
     apiKey: ctx.gatewayApiKey,
     instanceId: ctx.instanceId,
     userKey,
-    ...config,
+    timeoutMs: config.timeoutMs,
+    policy: config.policy,
     requestId: ctx.reqId,
     extraHeaders: ctx.extraHeaders,
   };

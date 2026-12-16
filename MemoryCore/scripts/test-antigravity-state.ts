@@ -47,7 +47,8 @@ async function check(store: IMetadataStore & NativeSessionStore) {
     assert.deepEqual(JSON.parse((await store.readNativeState(receipt(0)))!), { fingerprint, result: value("first") });
     assert.equal((await send(0, neverWrite, "changed")).message, "EVENT_CONFLICT");
 
-    const denied = await send(1, async () => { throw new NativeRejected(4291, "MEMORY_LIMIT_EXCEEDED"); });
+    const deny = async () => { throw new NativeRejected(4291, "MEMORY_LIMIT_EXCEEDED"); };
+    const denied = await send(1, deny);
     assert.equal(denied.code, 4291);
     assert.deepEqual(denied.data, { retryable: false });
     assert.equal(await store.readNativeState(receipt(1)), null);
@@ -56,6 +57,8 @@ async function check(store: IMetadataStore & NativeSessionStore) {
     assert.equal(JSON.parse(claim).status, "writing");
     const expired = JSON.stringify({ ...JSON.parse(claim), expires_at: 0 });
     assert.equal(await store.replaceNativeState(receipt(1), claim, expired), true);
+    assert.equal((await send(1, deny)).code, 4291);
+    assert.equal((await send(1, neverWrite, "changed")).message, "EVENT_CONFLICT");
     assert.equal((await send(1, async () => value("retry"))).code, 0);
     assert.equal(await store.replaceNativeState(receipt(1), claim, null), false);
 

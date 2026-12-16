@@ -86,9 +86,10 @@ export async function nativeCapture(operation: Operation, body: unknown,
       retryable: true, retry_after_ms: Math.min(1000, Math.max(1, ms)),
     });
     const owner = randomUUID();
-    const claim = () => JSON.stringify({ fingerprint, owner, status: "writing", expires_at: Date.now() + leaseMs });
+    const claim = (expires_at = Date.now() + leaseMs) => JSON.stringify({ fingerprint, owner, status: "writing", expires_at });
     let storageKey = receipt;
     let held: string;
+    let fresh = false;
     try {
       // Claim before any business write, across processes and replicas. Give
       // short concurrent writes time to finish, then let the client retry.
@@ -97,7 +98,8 @@ export async function nativeCapture(operation: Operation, body: unknown,
         const raw = await state.readNativeState(storageKey);
         held = claim();
         if (raw === null) {
-          if (await state.insertNativeState(storageKey, held)) break;
+          fresh = await state.insertNativeState(storageKey, held);
+          if (fresh) break;
         } else {
           let saved;
           try { saved = JSON.parse(raw); } catch { return invalid(); }
@@ -139,8 +141,13 @@ export async function nativeCapture(operation: Operation, body: unknown,
         try { result = await append(msg, receipt); }
         finally { clearInterval(timer); await renewal; }
       } catch (error) {
-        if (error instanceof NativeRejected && !lost && await state.replaceNativeState(storageKey, held, null))
-          return errorEnvelope(error.code, error.message, requestId, { retryable: error.code === 503 });
+        if (error instanceof NativeRejected && !lost) {
+          // A failed store response or a previous writer may have committed.
+          // Keep the fingerprint but allow the same event to retry immediately.
+          const retryable = error.code === 503;
+          if (await state.replaceNativeState(storageKey, held, fresh && !retryable ? null : claim(0)))
+            return errorEnvelope(error.code, error.message, requestId, { retryable });
+        }
         throw error;
       }
       if (!valid(result)) return invalid();

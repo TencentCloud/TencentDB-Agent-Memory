@@ -150,6 +150,8 @@ describe("native agent permissions and capture", () => {
     write.mockResolvedValueOnce(false);
     const input = { event: event(8) };
     expect(await request(append, input)).toMatchObject({ code: 503, data: { retryable: true } });
+    expect(await request(append, { event: { ...input.event, content: "changed" } }))
+      .toMatchObject({ code: 409, message: "EVENT_CONFLICT" });
     expect(deps.notifyPipeline).not.toHaveBeenCalled();
     expect(deps.quotaManager!.reportMemoryAdded).not.toHaveBeenCalled();
     expect(await request(append, input)).toMatchObject({ code: 0, data: { duplicate: false } });
