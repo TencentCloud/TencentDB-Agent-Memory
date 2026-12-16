@@ -99,6 +99,36 @@ function whereFrom(fields: Record<string, string | number | undefined>): string 
   return parts.join(" AND ");
 }
 
+/** L0 filter predicates shared by countL0 and queryL0Paginated (SQLite parity). */
+function l0WhereParts(filter?: L0CountFilter): string[] {
+  const parts: string[] = [];
+  if (filter?.sessionId) {
+    const s = lit(filter.sessionId);
+    parts.push(`(session_key = ${s} OR session_id = ${s})`);
+  }
+  if (filter?.teamId !== undefined) parts.push(`team_id = ${lit(filter.teamId)}`);
+  if (filter?.userId !== undefined) parts.push(`user_id = ${lit(filter.userId)}`);
+  if (filter?.agentId !== undefined) parts.push(`agent_id = ${lit(filter.agentId)}`);
+  if (filter?.taskId !== undefined) parts.push(`task_id = ${lit(filter.taskId)}`);
+  if (filter?.timeStartMs !== undefined) parts.push(`timestamp >= ${filter.timeStartMs}`);
+  if (filter?.timeEndMs !== undefined) parts.push(`timestamp <= ${filter.timeEndMs}`);
+  return parts;
+}
+
+/** L1 filter predicates shared by countL1 and queryL1Paginated (SQLite parity). */
+function l1WhereParts(filter?: L1CountFilter): string[] {
+  const parts: string[] = [];
+  if (filter?.type) parts.push(`type = ${lit(filter.type)}`);
+  if (filter?.sessionId) parts.push(`session_id = ${lit(filter.sessionId)}`);
+  if (filter?.teamId !== undefined) parts.push(`team_id = ${lit(filter.teamId)}`);
+  if (filter?.userId !== undefined) parts.push(`user_id = ${lit(filter.userId)}`);
+  if (filter?.agentId !== undefined) parts.push(`agent_id = ${lit(filter.agentId)}`);
+  if (filter?.taskId !== undefined) parts.push(`task_id = ${lit(filter.taskId)}`);
+  if (filter?.timeStart) parts.push(`updated_time >= ${lit(filter.timeStart)}`);
+  if (filter?.timeEnd) parts.push(`updated_time <= ${lit(filter.timeEnd)}`);
+  return parts;
+}
+
 /** Turn an FTS5 MATCH expression into a plain token string for LanceDB FTS. */
 function ftsText(ftsQuery: string): string {
   const tokens = ftsQuery
@@ -178,9 +208,11 @@ export class LanceMemoryStore implements IMemoryStore {
       : await this._createProfiles();
 
     // Ensure FTS indices exist (idempotent-ish: check existing indices first).
-    await this._ensureFtsIndex(this.l1, FTS_COLUMN);
-    await this._ensureFtsIndex(this.l0, FTS_COLUMN);
-    this.ftsAvailable = true;
+    // Only advertise FTS when *both* tables have a usable index — a failed
+    // index must not be overwritten by an unconditional `true` here.
+    const l1Fts = await this._ensureFtsIndex(this.l1, FTS_COLUMN);
+    const l0Fts = await this._ensureFtsIndex(this.l0, FTS_COLUMN);
+    this.ftsAvailable = l1Fts && l0Fts;
     return { needsReindex: false };
   }
 
@@ -258,16 +290,17 @@ export class LanceMemoryStore implements IMemoryStore {
     return table;
   }
 
-  private async _ensureFtsIndex(table: Table, column: string): Promise<void> {
+  private async _ensureFtsIndex(table: Table, column: string): Promise<boolean> {
     try {
       const indices = await table.listIndices();
-      if (indices.some((i) => (i.columns ?? []).includes(column) && i.indexType.toLowerCase() === "inverted")) return;
+      if (indices.some((i) => (i.columns ?? []).includes(column) && i.indexType.toLowerCase() === "inverted")) return true;
       await table.createIndex(column, { config: lance.Index.fts() });
+      return true;
     } catch (err) {
-      this.ftsAvailable = false;
       this.logger?.warn?.(
         `${TAG} FTS index unavailable: ${err instanceof Error ? err.message : String(err)}`,
       );
+      return false;
     }
   }
 
@@ -302,8 +335,12 @@ export class LanceMemoryStore implements IMemoryStore {
   private async _upsertRow(table: Table | undefined, idField: string, id: string, row: Row): Promise<boolean> {
     if (!table || this.degraded) return false;
     try {
-      await table.delete(`${idField} = ${lit(id)}`);
-      await table.add([row]);
+      // mergeInsert is a single transaction: a failed write leaves the old
+      // row intact (delete-then-add used to lose it on any add failure).
+      await table.mergeInsert(idField)
+        .whenMatchedUpdateAll()
+        .whenNotMatchedInsertAll()
+        .execute([row]);
       return true;
     } catch (err) {
       this.logger?.warn?.(`${TAG} upsert failed for ${id}: ${err instanceof Error ? err.message : String(err)}`);
@@ -395,11 +432,7 @@ export class LanceMemoryStore implements IMemoryStore {
   async countL1(filter?: L1CountFilter): Promise<number> {
     if (!this.l1) return 0;
     try {
-      const w = whereFrom({
-        type: filter?.type, session_id: filter?.sessionId,
-        team_id: filter?.teamId, user_id: filter?.userId,
-        agent_id: filter?.agentId, task_id: filter?.taskId,
-      });
+      const w = l1WhereParts(filter).join(" AND ");
       return await this.l1.countRows(w || undefined);
     } catch { return 0; }
   }
@@ -541,9 +574,7 @@ export class LanceMemoryStore implements IMemoryStore {
       if (rows.length === 0) return false;
       const row: Row = { ...(rows[0] as Row), vector: Array.from(embedding) };
       delete row._rowid;
-      await this.l0.delete(`record_id = ${lit(recordId)}`);
-      await this.l0.add([row]);
-      return true;
+      return await this._upsertRow(this.l0, "record_id", recordId, row);
     } catch { return false; }
   }
 
@@ -577,11 +608,7 @@ export class LanceMemoryStore implements IMemoryStore {
   async countL0(filter?: L0CountFilter): Promise<number> {
     if (!this.l0) return 0;
     try {
-      const w = whereFrom({
-        session_id: filter?.sessionId, team_id: filter?.teamId,
-        user_id: filter?.userId, agent_id: filter?.agentId, task_id: filter?.taskId,
-        ...(filter?.timeStartMs !== undefined ? { timestamp: filter.timeStartMs } : {}),
-      });
+      const w = l0WhereParts(filter).join(" AND ");
       return await this.l0.countRows(w || undefined);
     } catch { return 0; }
   }
@@ -589,9 +616,18 @@ export class LanceMemoryStore implements IMemoryStore {
   private async _queryL0Rows(sessionKey: string, afterRecordedAtMs?: number, limit = 50): Promise<L0QueryRow[]> {
     if (!this.l0) return [];
     const parts = [`session_key = ${lit(sessionKey)}`];
-    if (afterRecordedAtMs !== undefined) parts.push(`timestamp > ${afterRecordedAtMs}`);
+    // The L1 runner cursor is the write time (recorded_at), not the
+    // conversation timestamp. Compare ISO strings just like SQLite does, and
+    // read oldest-first so a limited backlog never skips earlier messages.
+    if (afterRecordedAtMs !== undefined && afterRecordedAtMs > 0) {
+      parts.push(`recorded_at > ${lit(new Date(afterRecordedAtMs).toISOString())}`);
+    }
     try {
-      const rows = await this.l0.query().where(parts.join(" AND ")).limit(limit).toArray();
+      const rows = await this.l0.query()
+        .where(parts.join(" AND "))
+        .orderBy({ columnName: "recorded_at", ascending: true })
+        .limit(limit)
+        .toArray();
       return rows.map((r) => this._toL0QueryRow(r as Row));
     } catch { return []; }
   }
@@ -630,7 +666,10 @@ export class LanceMemoryStore implements IMemoryStore {
         timestamp: r.timestamp, recordedAtMs: Date.parse(r.recorded_at),
       });
     }
-    return [...groups.values()];
+    // Match SQLite: groups are ordered by their earliest message timestamp.
+    return [...groups.values()].sort(
+      (a, b) => (a.messages[0]?.timestamp ?? 0) - (b.messages[0]?.timestamp ?? 0),
+    );
   }
 
   async getAllL0Texts(): Promise<Array<{ record_id: string; message_text: string; recorded_at: string }>> {
@@ -750,8 +789,11 @@ export class LanceMemoryStore implements IMemoryStore {
         session_id: r.sessionId || "", version: num(r.version),
         created_at_ms: num(r.createdAtMs), updated_at_ms: num(r.updatedAtMs),
       }));
-      await this.profiles.delete(`id IN (${records.map((r) => lit(r.id)).join(", ")})`);
-      await this.profiles.add(rows);
+      // Transactional replace: keep the previous rows if the new write fails.
+      await this.profiles.mergeInsert("id")
+        .whenMatchedUpdateAll()
+        .whenNotMatchedInsertAll()
+        .execute(rows);
     } catch (err) {
       this.logger?.warn?.(`${TAG} syncProfiles failed: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -780,15 +822,23 @@ export class LanceMemoryStore implements IMemoryStore {
     ): Promise<number> => {
       if (!table) return 0;
       const all = await table.query().toArray();
+      const updated: Row[] = [];
       for (let i = 0; i < all.length; i++) {
         const row = { ...(all[i] as Row) };
         delete row._rowid;
         delete row._distance;
         delete row._score;
         row.vector = Array.from(await embedFn(str(row[textField])));
-        await table.delete(`${idField} = ${lit(str(row[idField]))}`);
-        await table.add([row]);
+        updated.push(row);
         onProgress?.(i + 1, all.length, layer);
+      }
+      // One transactional merge per table: if embedding/merge fails, no row
+      // has been removed from the table.
+      if (updated.length > 0) {
+        await table.mergeInsert(idField)
+          .whenMatchedUpdateAll()
+          .whenNotMatchedInsertAll()
+          .execute(updated);
       }
       return all.length;
     };
@@ -802,41 +852,46 @@ export class LanceMemoryStore implements IMemoryStore {
 
   async queryL0Paginated(filter: L0PaginatedFilter): Promise<L0PaginatedResult> {
     if (!this.l0) return { rows: [], total: 0 };
-    const w = whereFrom({
-      session_id: filter.sessionId, team_id: filter.teamId, user_id: filter.userId,
-      agent_id: filter.agentId, task_id: filter.taskId,
-      ...(filter.timeStartMs !== undefined ? { timestamp: filter.timeStartMs } : {}),
-    });
+    const w = l0WhereParts(filter).join(" AND ");
     try {
       const total = await this.l0.countRows(w || undefined);
       let q = this.l0.query();
       if (w) q = q.where(w);
-      const rows = await q.limit(filter.limit).toArray();
-      return { rows: rows.slice(filter.offset).map((r) => this._toL0QueryRow(r as Row)), total };
+      const rows = await q
+        .orderBy({ columnName: "timestamp", ascending: false })
+        .offset(filter.offset)
+        .limit(filter.limit)
+        .toArray();
+      return { rows: rows.map((r) => this._toL0QueryRow(r as Row)), total };
     } catch { return { rows: [], total: 0 }; }
   }
 
   async queryL1Paginated(filter: L1PaginatedFilter): Promise<L1PaginatedResult> {
     if (!this.l1) return { rows: [], total: 0 };
-    const w = whereFrom({
-      type: filter.type, session_id: filter.sessionId, team_id: filter.teamId,
-      user_id: filter.userId, agent_id: filter.agentId, task_id: filter.taskId,
-    });
+    const w = l1WhereParts(filter).join(" AND ");
     try {
       const total = await this.l1.countRows(w || undefined);
       let q = this.l1.query();
       if (w) q = q.where(w);
-      const rows = await q.limit(filter.limit + filter.offset).toArray();
-      return { rows: rows.slice(filter.offset).map((r) => this._toL1Row(r as Row)), total };
+      const rows = await q
+        .orderBy({ columnName: "updated_time", ascending: false })
+        .offset(filter.offset)
+        .limit(filter.limit)
+        .toArray();
+      return { rows: rows.map((r) => this._toL1Row(r as Row)), total };
     } catch { return { rows: [], total: 0 }; }
   }
 
   async deleteL0BySession(sessionId: string, filter?: IsolationFilter): Promise<number> {
     if (!this.l0) return 0;
-    const w = whereFrom({ session_id: sessionId, ...(filter ? {
-      team_id: filter.teamId, user_id: filter.userId, agent_id: filter.agentId,
-      task_id: filter.taskId, session_key: filter.sessionKey,
-    } : {}) });
+    // An empty session id would match legacy rows whose session_key/session_id
+    // are both empty — refuse it just like the SQLite backend does.
+    const sid = (sessionId ?? "").trim();
+    if (!sid) throw new Error(`${TAG} deleteL0BySession requires a non-empty sessionId`);
+    const parts = [`(session_key = ${lit(sid)} OR session_id = ${lit(sid)})`];
+    const iso = isolationWhere(filter);
+    if (iso) parts.push(iso);
+    const w = parts.join(" AND ");
     try {
       const before = await this.l0.countRows(w);
       await this.l0.delete(w);
@@ -845,10 +900,13 @@ export class LanceMemoryStore implements IMemoryStore {
   }
 
   async clearMemoryContent(filter: MemoryContentClearFilter): Promise<MemoryContentClearResult> {
-    if (!filter.teamId || !filter.agentId) {
+    const teamId = (filter?.teamId ?? "").trim();
+    const agentId = (filter?.agentId ?? "").trim();
+    if (!teamId || !agentId) {
       throw new Error(`${TAG} clearMemoryContent requires non-empty teamId and agentId`);
     }
-    const w = `team_id = ${lit(filter.teamId)} AND agent_id = ${lit(filter.agentId)}`;
+    const userId = filter.userId?.trim() || undefined;
+    const w = `team_id = ${lit(teamId)} AND agent_id = ${lit(agentId)}${userId ? ` AND user_id = ${lit(userId)}` : ""}`;
     let l0Deleted = 0, l1Deleted = 0, profilesDeleted = 0;
     try {
       if (this.l0) {
