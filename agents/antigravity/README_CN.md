@@ -1,6 +1,6 @@
 # Google Antigravity 原生插件
 
-在面板「使用说明 → 快速接入 → Antigravity」选择本人拥有的 Agent 和可选任务，按页面提示安装并配置 `tdam`。插件沿用宿主的模型设置。
+在面板「使用说明 → 快速接入 → 原生插件接入（Antigravity）」选择本人拥有的 Agent 和可选任务，按页面提示安装并配置 `tdam`。插件沿用宿主的模型设置。
 
 [历史导入](asset-import.md) · [架构](architecture.zh-CN.md) · [验收记录](acceptance.zh-CN.md)
 

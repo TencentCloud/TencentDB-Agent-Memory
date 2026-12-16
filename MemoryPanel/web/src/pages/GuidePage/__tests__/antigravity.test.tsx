@@ -89,7 +89,8 @@ beforeEach(async () => {
 describe('Antigravity guide', () => {
   it('offers a dedicated package, generates shell-safe commands for an owned Agent and previews before import', async () => {
     const { container } = render(page);
-    click(/Antigravity/);
+    expect(screen.getByRole('button', { name: /Memory Proxy/ })).toHaveAttribute('aria-pressed', 'true');
+    click(/Native plugin.*Antigravity/);
     expect(await screen.findByRole('link', { name: /ZIP/ })).toHaveAttribute(
       'href',
       '/downloads/tdam-1.2.3.zip',

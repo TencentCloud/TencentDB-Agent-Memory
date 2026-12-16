@@ -1,8 +1,8 @@
 # Agents
 
-**Google Antigravity 原生插件**　从面板「使用说明 → 快速接入 → Antigravity」安装 `tdam`，沿用宿主模型连接。[接入说明](./antigravity/README_CN.md) · [历史导入](./antigravity/asset-import.md) · [English](./antigravity/README.md)
+**模型代理**　Memory Proxy 的[来源清单](../MemoryProxy/src/supported-agents.ts)包括下表七种客户端、[OpenCode](./opencode/) 和 [Pi](../MemoryCore/pi-plugin/)。
 
-**模型代理**　Memory Proxy 的[来源清单](../MemoryProxy/src/supported-agents.ts)包括下表七种客户端、[OpenCode](./opencode/) 和 [Pi](../MemoryCore/pi-plugin/)。Antigravity 单独走 Panel 的原生接口。
+**Google Antigravity 原生插件**　从面板「使用说明 → 快速接入 → 原生插件接入（Antigravity）」安装 `tdam`，沿用宿主模型连接。[接入说明](./antigravity/README_CN.md) · [历史导入](./antigravity/asset-import.md) · [English](./antigravity/README.md)
 
 > 🛠 **想接入一个新的 AI Agent 客户端（未在下表中）？**
 > 阅读 [**新客户端二开适配指南 →**](./adapter-agent-development.md)

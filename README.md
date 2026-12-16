@@ -53,10 +53,6 @@ See [**Data Migration Tool (v2 → v3)**](./MemoryCore/scripts/migrate-v2-to-v3/
 
 ## All Agents Share the Same Memory Server
 
-**Google Antigravity**  Install `tdam` from **Getting Started → Quick Setup → Antigravity** in Panel. Keep your model settings, recall project decisions across conversations and search chats, Skills and team documents. [Setup and history import](./agents/antigravity/README.md)
-
-**Model proxy integrations**
-
 One Proxy, unchanged protocol, zero-code integration — point the Agent's base URL to the Proxy and configure its User Key. Most clients don't require a plugin, hook, or MCP server.
 
 <table>
@@ -77,6 +73,8 @@ One Proxy, unchanged protocol, zero-code integration — point the Agent's base 
 <td align="center" width="140" colspan="2"><a href="./MemoryCore/pi-plugin/README.md"><img src="https://pi.dev/favicon.svg" width="48" height="48" alt="" /><br /><sub><b>Pi</b></sub></a></td>
 </tr>
 </table>
+
+**Google Antigravity**  Install `tdam` from **Getting Started → Quick Setup → Native plugin (Antigravity)** in Panel. Keep your model settings, recall project decisions across conversations and search chats, Skills and team documents. [Setup and history import](./agents/antigravity/README.md)
 
 See [**INSTALL.md**](./INSTALL.md#using-proxy-with-agents) for links to the exact configuration steps of each client.
 

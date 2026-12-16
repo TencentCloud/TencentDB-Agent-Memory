@@ -1596,7 +1596,9 @@ export const enUS = {
   // Main tabs
   'guide.quick.title': 'Quick Setup',
   'guide.connection': 'Choose a connection',
-  'guide.agy.native': 'Native plugin · Keep your model settings',
+  'guide.agy.native': 'Antigravity · Keep your model settings',
+  'guide.method.proxy': 'Memory Proxy',
+  'guide.method.native': 'Native plugin',
   'guide.agy.download': 'Download plugin',
   'guide.agy.download.sub': 'Install tdam',
   'guide.agy.unavailable': 'Plugin download unavailable. Ask your Panel administrator for the tdam ZIP.',

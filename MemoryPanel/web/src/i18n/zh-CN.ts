@@ -1557,7 +1557,9 @@ export const zhCN = {
   // 主 tab
   'guide.quick.title': '快速接入',
   'guide.connection': '选择接入方式',
-  'guide.agy.native': '原生插件 · 保留宿主模型设置',
+  'guide.agy.native': 'Antigravity · 保留宿主模型设置',
+  'guide.method.proxy': '模型代理接入（Memory Proxy）',
+  'guide.method.native': '原生插件接入',
   'guide.agy.download': '下载插件',
   'guide.agy.download.sub': '安装 tdam',
   'guide.agy.unavailable': '暂时无法下载插件。请联系 Panel 管理员获取 tdam 压缩包。',

@@ -54,10 +54,6 @@ MongoDB 存储后端为**试验特性**（默认关闭），见
 
 ## 所有 Agent 共享同一个 Memory Server
 
-**Google Antigravity 原生接入**　从面板「使用说明 → 快速接入 → Antigravity」安装 `tdam`。保留原有模型设置，在新对话里找回项目约定、核对历史原文或查询团队资料。[接入说明](./agents/antigravity/README_CN.md) · [管理员准备](./agents/antigravity/README_CN.md#管理员准备)
-
-**模型代理接入**
-
 在客户端按接入指南配置 Proxy 地址和 User Key，即可使用同一套团队记忆服务。常见客户端通过原有模型协议接入，无需另装插件、Hook 或 MCP Server。
 
 <table>
@@ -78,6 +74,8 @@ MongoDB 存储后端为**试验特性**（默认关闭），见
 <td align="center" width="140" colspan="2"><a href="./MemoryCore/pi-plugin/README.md"><img src="https://pi.dev/favicon.svg" width="48" height="48" alt="" /><br /><sub><b>Pi</b></sub></a></td>
 </tr>
 </table>
+
+**Google Antigravity 原生接入**　从面板「使用说明 → 快速接入 → 原生插件接入（Antigravity）」安装 `tdam`。保留原有模型设置，在新对话里找回项目约定、核对历史原文或查询团队资料。[接入说明](./agents/antigravity/README_CN.md) · [管理员准备](./agents/antigravity/README_CN.md#管理员准备)
 
 各客户端具体配置步骤见上表或[接入总览](./agents/README.md)。
 

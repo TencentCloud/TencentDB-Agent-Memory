@@ -395,11 +395,11 @@ export function GuidePage() {
         <section className="guide-surface">
           <div className="guide-method-picker" role="group" aria-label={t('guide.connection')}>
             <button type="button" aria-pressed={!native} className={!native ? 'active' : ''} onClick={() => setNative(false)}>
-              <b>Memory Proxy</b>
+              <b>{t('guide.method.proxy')}</b>
               <small>{t('guide.step.ide.sub')}</small>
             </button>
             <button type="button" aria-pressed={native} className={native ? 'active' : ''} onClick={() => setNative(true)}>
-              <b>Antigravity</b>
+              <b>{t('guide.method.native')}</b>
               <small>{t('guide.agy.native')}</small>
             </button>
           </div>
