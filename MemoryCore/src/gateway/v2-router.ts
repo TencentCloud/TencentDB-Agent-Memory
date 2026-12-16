@@ -746,16 +746,38 @@ async function handleConversationAdd(body: unknown, auth: V2AuthContext, request
   // single batch insert when the store supports it AND no per-message embedding
   // is required (keyword-only backends, e.g. Mongo). Otherwise fall back to the
   // per-record upsert loop (sqlite/tcvdb, incl. vector embedding).
-  if (store.insertL0Batch && !embedding) {
-    await store.insertL0Batch(acceptedRecords);
-  } else {
-    for (const record of acceptedRecords) {
-      let emb: Float32Array | undefined;
-      if (embedding) {
-        try { emb = await embedding.embed(record.messageText); } catch (e) { console.warn(`[v2-router] L0 embedding failed:`, e); }
+  // These IDs belong exclusively to this attempt. Never match by message
+  // content: a user may intentionally send the same text twice.
+  let attempted = 0;
+  let confirmed = 0;
+  try {
+    if (store.insertL0Batch && !embedding) {
+      attempted = acceptedRecords.length;
+      confirmed = await store.insertL0Batch(acceptedRecords);
+    } else {
+      for (const record of acceptedRecords) {
+        let emb: Float32Array | undefined;
+        if (embedding) {
+          try { emb = await embedding.embed(record.messageText); } catch (e) { console.warn(`[v2-router] L0 embedding failed:`, e); }
+        }
+        attempted++;
+        if (!await store.upsertL0(record, emb)) break;
+        confirmed++;
       }
-      await store.upsertL0(record, emb);
     }
+  } catch {
+    deps.logger.warn(`${TAG} L0 write failed for request ${requestId}`);
+  }
+  if (confirmed !== acceptedRecords.length) {
+    // An ordered bulk insert may throw after persisting a prefix. Clean up
+    // even when the store cannot tell us how many rows it wrote.
+    const cleanup = await Promise.allSettled(acceptedIds.slice(0, attempted).map(async id =>
+      store.deleteL0(id, iso)));
+    const removed = cleanup.filter(r => r.status === "fulfilled" && r.value).length;
+    if (removed < confirmed || cleanup.some(r => r.status === "rejected")) {
+      deps.logger.warn(`${TAG} L0 cleanup unconfirmed for request ${requestId}`);
+    }
+    return errorEnvelope(503, "L0_WRITE_UNCONFIRMED", requestId);
   }
 
   // Notify pipeline: trigger async L1 extraction (service mode).
