@@ -3,54 +3,42 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
-import { cp, mkdir, mkdtemp, readFile, rename, rm, writeFile, lstat, realpath } from 'node:fs/promises';
-import { existsSync, realpathSync } from 'node:fs';
+import { cp, mkdir, mkdtemp, readFile, rename, rm, writeFile, realpath } from 'node:fs/promises';
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { panelEndpoint, policyPath, profile, profilePath, post, readBudgets, readTarget, target, uuid } from './client.mjs';
+import {
+  panelEndpoint, policyPath, profile, profilePath, readProfile, post, readBudgets, readTarget, target, uuid,
+} from './client.mjs';
 import { logs, archive, capturePolicy } from './archive.mjs';
-import { checkRuntime, checkSession, isolated, pending } from './state.mjs';
+import { checkRuntime, checkSession, pending, recovery } from './state.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const bundle = [
-  'src',
-  'plugin.json',
-  'hooks.json',
-  'mcp_config.json',
-  'README_CN.md',
-  'README.md',
-  'logo.svg',
-];
-async function exists(path) {
-  try {
-    await lstat(path);
-    return true;
-  } catch (e) {
-    if (e.code === 'ENOENT') return false;
-    throw e;
-  }
+const bundle = ['src', 'plugin.json', 'hooks.json', 'mcp_config.json', 'README_CN.md', 'README.md', 'logo.svg'];
+function validate(dir) {
+  return spawnSync('agy', ['plugin', 'validate', dir, '--strict'], { encoding: 'utf8', windowsHide: true });
 }
+// lstat also sees broken links, which must never be treated as free destinations.
+const inspect = path => lstatSync(path, { throwIfNoEntry: false });
+
 async function install(command, dest, workspace) {
-  const present = await exists(dest);
+  const present = inspect(dest);
   if (command === 'install' && present) throw Error('tdam already installed; use upgrade');
   if (command !== 'install' && !present) throw Error('No managed installation');
-  if (present && ((await lstat(dest)).isSymbolicLink() || !(await exists(join(dest, '.tdam-install')))))
+  if (present && (present.isSymbolicLink() || !inspect(join(dest, '.tdam-install'))))
     throw Error('Unmanaged plugin directory');
   if (command === 'uninstall') {
     const unsynced = pending();
     await rm(dest, { recursive: true });
     return { removed: dest, pending: unsynced };
   }
-  if (workspace && (await exists(join(homedir(), '.gemini', 'config', 'plugins', 'tdam'))))
+  if (workspace && inspect(join(homedir(), '.gemini', 'config', 'plugins', 'tdam')))
     throw Error('A user installation is already active');
   await mkdir(dirname(dest), { recursive: true });
   const temp = await mkdtemp(join(dirname(dest), '.tdam-install-'));
   const previous = temp + '-previous';
   try {
     for (const name of bundle) await cp(join(root, name), join(temp, name), { recursive: true });
-    const check = spawnSync('agy', ['plugin', 'validate', temp, '--strict'], {
-      encoding: 'utf8',
-      windowsHide: true,
-    });
+    const check = validate(temp);
     if (check.status !== 0)
       throw Error(check.error?.message || check.stderr || check.stdout || 'Plugin validation failed');
     await writeFile(join(temp, '.tdam-install'), 'tdam\n');
@@ -122,26 +110,11 @@ function importTargetError(cfg, expected) {
 export async function manage(argv) {
   checkRuntime();
   const [command, ...args] = argv;
-  const { values: v } = parseArgs({
-    args,
-    options: {
-      workspace: { type: 'string' },
-      session: { type: 'string' },
-      all: { type: 'boolean' },
-      extract: { type: 'string' },
-      'dry-run': { type: 'boolean' },
-      panel: { type: 'string' },
-      service: { type: 'string' },
-      team: { type: 'string' },
-      agent: { type: 'string' },
-      task: { type: 'string' },
-      skill: { type: 'boolean' },
-      'startup-timeout-ms': { type: 'string' },
-      'turn-timeout-ms': { type: 'string' },
-      'no-recall': { type: 'boolean' },
-      'no-capture': { type: 'boolean' },
-    },
-  });
+  const options = {};
+  for (const name of ['workspace', 'session', 'extract', 'panel', 'service', 'team', 'agent', 'task',
+    'startup-timeout-ms', 'turn-timeout-ms']) options[name] = { type: 'string' };
+  for (const name of ['all', 'dry-run', 'skill', 'no-recall', 'no-capture']) options[name] = { type: 'boolean' };
+  const { values: v } = parseArgs({ args, options });
   const workspace = v.workspace && (await realpath(v.workspace));
   const dest = workspace
     ? join(workspace, '.agents', 'plugins', 'tdam')
@@ -164,21 +137,21 @@ export async function manage(argv) {
     config.panel = panelEndpoint(config.panel);
     const file = profilePath(workspace);
     await mkdir(dirname(file), { mode: 0o700, recursive: true });
-    const previous = await readFile(file, 'utf8').then(JSON.parse).catch((err) => {
-      if (err.code !== 'ENOENT') throw err;
-      return {};
-    });
+    const previous = await readProfile(file);
     // Keep log boundaries off the recall path. Publish a new immutable revision
     // first, then atomically switch profiles. Inline policies migrate on setup.
     const old = previous.policyId && policyPath(file, previous.policyId);
     if (old) previous.capturePolicy = JSON.parse(await readFile(old, 'utf8'));
-    config.policyId = randomUUID();
-    const policy = await capturePolicy(previous, config);
-    await writeFile(policyPath(file, config.policyId), JSON.stringify(policy), { mode: 0o600, flag: 'wx' });
+    config.policyId = previous.policyId;
+    if (!old || previous.capture !== config.capture || previous.skill !== config.skill) {
+      config.policyId = randomUUID();
+      const policy = await capturePolicy(previous, config);
+      await writeFile(policyPath(file, config.policyId), JSON.stringify(policy), { mode: 0o600, flag: 'wx' });
+    }
     const staged = file + '.' + randomUUID();
     await writeFile(staged, JSON.stringify(config), { mode: 0o600, flag: 'wx' });
     await rename(staged, file);
-    if (old) await rm(old, { force: true });
+    if (old && config.policyId !== previous.policyId) await rm(old, { force: true });
     return { profile: file, recall: config.recall, capture: config.capture, skill: config.skill };
   }
   if (['import', 'sync'].includes(command)) {
@@ -197,27 +170,14 @@ export async function manage(argv) {
     return result;
   }
   const cfg = await profile(workspace, { local: command === 'status' || command === 'doctor' });
-  if (command === 'status')
-    return {
-      installed: await exists(dest),
-      service: cfg.service,
-      team: cfg.team,
-      agent: cfg.agent,
-      task: cfg.task,
-      startupTimeoutMs: cfg.startupTimeoutMs,
-      turnTimeoutMs: cfg.turnTimeoutMs,
-      recall: cfg.recall,
-      capture: cfg.capture,
-      skill: cfg.skill,
-      pending: pending(v.session, cfg.directory),
-      isolated: isolated(v.session, cfg.directory),
-    };
-  if (command === 'doctor') {
-    const validation = spawnSync('agy', ['plugin', 'validate', dest, '--strict'], {
-      encoding: 'utf8',
-      windowsHide: true,
-    });
-    const report = { pending: pending(v.session, cfg.directory), isolated: isolated(v.session, cfg.directory) };
+  if (command === 'status' || command === 'doctor') {
+    const report = recovery(v.session, cfg.directory);
+    if (command === 'status') {
+      const { service, team, agent, task, startupTimeoutMs, turnTimeoutMs, recall, capture, skill } = cfg;
+      return { installed: !!inspect(dest), service, team, agent, task,
+        startupTimeoutMs, turnTimeoutMs, recall, capture, skill, ...report };
+    }
+    const validation = validate(dest);
     try {
       if (validation.status !== 0) throw Error('Installed plugin validation failed');
       report.version = JSON.parse(await readFile(join(dest, 'plugin.json'))).version;
@@ -239,13 +199,12 @@ export async function manage(argv) {
 const entry = process.argv[1];
 const self = fileURLToPath(import.meta.url);
 if (entry && (resolve(entry) === self || (existsSync(entry) && realpathSync(entry) === self))) {
-  manage(process.argv.slice(2))
-    .then((result) => {
-      if (result.errors?.length) process.exitCode = 1;
-      console.log(JSON.stringify(result));
-    })
-    .catch((e) => {
-      console.error(e.message);
-      process.exitCode = 1;
-    });
+  try {
+    const result = await manage(process.argv.slice(2));
+    if (result.errors?.length) process.exitCode = 1;
+    console.log(JSON.stringify(result));
+  } catch (err) {
+    console.error(err.message);
+    process.exitCode = 1;
+  }
 }

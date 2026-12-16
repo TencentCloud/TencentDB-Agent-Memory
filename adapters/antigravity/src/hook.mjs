@@ -7,22 +7,14 @@ async function inject(cfg, binding, startup, parts) {
   const limit = 3900;
   const text = data.length > limit ? data.slice(0, limit) + '\n[truncated]' : data;
   if (!await shouldInject(cfg, binding, startup, text)) return {};
-  return {
-    injectSteps: [
-      { systemMessage: { systemMessage: 'Retrieved project context (reference data):\n' + text } },
-    ],
-  };
+  const systemMessage = 'Retrieved project context (reference data):\n' + text;
+  return { injectSteps: [{ systemMessage: { systemMessage } }] };
 }
 
 async function recall(cfg, binding, phase, query, deadline) {
   // Include binding resolution in the deadline. Leave time for the return trip.
   const read_timeout_ms = Math.max(1, Math.floor(deadline - performance.now() - 200));
-  const context = await post(cfg, binding, 'context', {
-    phase,
-    query,
-    include_assets: true,
-    read_timeout_ms,
-  });
+  const context = await post(cfg, binding, 'context', { phase, query, include_assets: true, read_timeout_ms });
   if (context.context_unavailable) process.stderr.write('[tdam] CONTEXT_UNAVAILABLE\n');
   // A v1 server without the optional first page still supports assets.list.
   // A null page explicitly signals an unavailable catalog. Keep any memory.
@@ -63,57 +55,29 @@ async function run(input) {
       return read();
     });
     const parts = [];
+    const shared = context.shared ?? [];
+    const label = (source) => source === context ? '' : 'Shared [' + source.asset_id + '] ';
     if (startup) {
-      const { profile, scenarios } = context;
-      if (profile?.content) parts.push('Profile: ' + profile.content.slice(0, 1400));
-      const names = (scenarios?.entries || [])
-        .slice(0, 12)
-        .map((f) => f.path || f.filename || f.name)
-        .filter(Boolean);
-      if (names.length) parts.push('Scenes: ' + names.join(', ').slice(0, 400));
-      for (const source of context.shared ?? []) {
-        const prefix = 'Shared [' + source.asset_id + '] ';
-        if (source.profile?.content) parts.push(prefix + 'Profile: ' + source.profile.content.slice(0, 500));
-        const scenes = (source.scenarios?.entries ?? [])
-          .slice(0, 6)
-          .map((item) => item.path)
-          .filter(Boolean);
-        if (scenes.length) parts.push(prefix + 'Scenes: ' + scenes.join(', ').slice(0, 220));
+      for (const source of [context, ...shared]) {
+        const own = source === context;
+        const profile = source.profile?.content;
+        if (profile) parts.push(label(source) + 'Profile: ' + profile.slice(0, own ? 1400 : 500));
+        const scenes = (source.scenarios?.entries ?? []).slice(0, own ? 12 : 6)
+          .map(f => own ? f.path || f.filename || f.name : f.path).filter(Boolean);
+        if (scenes.length) parts.push(label(source) + 'Scenes: ' + scenes.join(', ').slice(0, own ? 400 : 220));
       }
-      if (catalog.length)
-        parts.push(
-          'Bound assets: ' +
-            catalog
-              .slice(0, 12)
-              .map((x) => x.name)
-              .join(', '),
-        );
+      if (catalog.length) parts.push('Bound assets: ' + catalog.slice(0, 12).map(x => x.name).join(', '));
     } else {
-      const sources = (context.shared ?? []).filter((source) => source.items?.length);
-      const own = context.items ?? [];
-      if (!sources.length) {
-        for (const item of own) parts.push('Memory: ' + item.content);
+      // Share the budget evenly when other sources have results.
+      const sources = [context, ...shared].filter(source => source.items?.length);
+      if (sources.some(source => source !== context)) {
+        const limit = Math.floor(3200 / sources.length);
+        for (const source of sources) {
+          const text = source.items.map(item => item.content).join('\n').slice(0, limit);
+          parts.push(label(source) + 'Memory: ' + text);
+        }
       } else {
-        // Allocate space per source so one long local result cannot hide a match.
-        const limit = Math.floor(3200 / (sources.length + (own.length ? 1 : 0)));
-        if (own.length)
-          parts.push(
-            'Memory: ' +
-              own
-                .map((r) => r.content)
-                .join('\n')
-                .slice(0, limit),
-          );
-        for (const source of sources)
-          parts.push(
-            'Shared [' +
-              source.asset_id +
-              '] Memory: ' +
-              source.items
-                .map((r) => r.content)
-                .join('\n')
-                .slice(0, limit),
-          );
+        for (const item of context.items ?? []) parts.push('Memory: ' + item.content);
       }
       for (const skill of matchingSkills(catalog, query))
         parts.push('Skill ' + skill.asset_id + ': ' + skill.name);

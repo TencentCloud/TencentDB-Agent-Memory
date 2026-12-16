@@ -79,14 +79,9 @@ test('sync retries a lost response and a leased event with the original payload'
     attempts.push(body);
     if (attempts.length === 1) return request.socket.destroy();
     if (attempts.length === 2) {
-      response.writeHead(409).end(
-        JSON.stringify({
-          code: 409,
-          message: 'IN_PROGRESS',
-          data: { retryable: true, retry_after_ms: 1 },
-        }),
-      );
-      return;
+      return response.writeHead(409).end(JSON.stringify({
+        code: 409, message: 'IN_PROGRESS', data: { retryable: true, retry_after_ms: 1 },
+      }));
     }
     response.end(JSON.stringify({ code: 0, data: { duplicate: true, record_id: 'first-write' } }));
   });

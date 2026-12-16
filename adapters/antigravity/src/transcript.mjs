@@ -88,6 +88,8 @@ function message(row) {
 }
 
 const validStep = (row) => Number.isSafeInteger(row.step_index) && row.step_index >= 0;
+const modelStep = (row, type) =>
+  row.type === type && row.source === 'MODEL' && row.status === 'DONE' && validStep(row);
 const callId = (row) => row.tool_call_id ?? row.toolCallId ?? row.call_id ?? row.callId;
 
 // Only these coding tools may contribute arguments and output to Skill.
@@ -96,18 +98,8 @@ const skillTools = new Set(['read_file', 'run_command', 'edit_file', 'write_file
 
 function startBatch(row, start) {
   const calls = row.tool_calls;
-  if (
-    row.type !== 'PLANNER_RESPONSE' ||
-    row.source !== 'MODEL' ||
-    row.status !== 'DONE' ||
-    !validStep(row) ||
-    !Array.isArray(calls) ||
-    !calls.length ||
-    calls.length > 128 ||
-    !calls.every((c) => typeof c?.name === 'string') ||
-    !calls.some((c) => skillTools.has(c.name))
-  )
-    return;
+  if (!modelStep(row, 'PLANNER_RESPONSE') || !Array.isArray(calls) || calls.length > 128 ||
+      !calls.every(c => typeof c?.name === 'string') || !calls.some(c => skillTools.has(c.name))) return;
   const ids = calls.map((c) => callId(c) ?? c.id);
   // Never infer order when only some calls carry IDs, or one ID is reused.
   const identified = ids.some((id) => id !== undefined);
@@ -127,14 +119,7 @@ function startBatch(row, start) {
 }
 
 function pair(batch, row) {
-  if (
-    row.type !== 'GENERIC' ||
-    row.source !== 'MODEL' ||
-    row.status !== 'DONE' ||
-    !validStep(row) ||
-    row.step_index <= batch.step
-  )
-    return false;
+  if (!modelStep(row, 'GENERIC') || row.step_index <= batch.step) return false;
   const id = callId(row);
   const i = batch.ids ? batch.ids.indexOf(id) : batch.results.size;
   // Legacy captures have no IDs. Only the verified contiguous layout is safe.
@@ -190,13 +175,7 @@ export async function* transcriptFrames(path, progress = {}, options) {
         batch.nextStep++;
         continue;
       }
-      yield {
-        start: batch.start,
-        end: start,
-        step: batch.step,
-        issue: 'ambiguous tool results',
-        toolOnly: true,
-      };
+      yield { start: batch.start, end: start, step: batch.step, issue: 'ambiguous tool results', toolOnly: true };
       batch = undefined;
     }
     const step = validStep(row ?? {}) ? row.step_index : undefined;

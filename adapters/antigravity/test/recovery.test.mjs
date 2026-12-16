@@ -1,27 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { once } from 'node:events';
+import { promisify } from 'node:util';
 import { fixture } from './panel-fixture.mjs';
-import { spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { access, appendFile, copyFile, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { digest, withSession } from '../src/state.mjs';
 
+const reply = (res, body, status = 200) => res.writeHead(status).end(JSON.stringify(body));
 const jsonFile = (state, id) => join(state, 'sessions', id + '.json');
 const loadState = async (state, id) => JSON.parse(await readFile(jsonFile(state, id), 'utf8'));
 
 const src = fileURLToPath(new URL('../src/', import.meta.url));
-const input = (step) =>
-  JSON.stringify({
-    source: 'USER_EXPLICIT',
-    type: 'USER_INPUT',
-    status: 'DONE',
-    step_index: step,
-    content: '<USER_REQUEST>\nprivate body\n</USER_REQUEST>',
-  }) + '\n';
+const input = (step_index, content = '<USER_REQUEST>\nprivate body\n</USER_REQUEST>') =>
+  JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', step_index, content }) + '\n';
+const modelRow = (step_index, fields) =>
+  JSON.stringify({ source: 'MODEL', status: 'DONE', step_index, ...fields }) + '\n';
+const turnEvent = lastUserInput => ({ hookEventName: 'PreInvocation', invocationNum: 0, lastUserInput });
 
 test('concurrent Stop and import share IDs, merge two host copies and isolate a partial Skill failure', async (t) => {
   const { rows, faults, log, other, hook, call, id } = await fixture(t);
@@ -32,10 +30,8 @@ test('concurrent Stop and import share IDs, merge two host copies and isolate a 
   assert.equal(preview.summary.scanned, 2);
   assert.equal(rows.size, 2);
   faults.before = (action, data, res) => {
-    if (data.channel === 'skill' && data.event.step === 1) {
-      res.end(JSON.stringify({ code: 409, message: 'EVENT_CONFLICT', request_id: 'trace-123' }));
-      return true;
-    }
+    if (data.channel === 'skill' && data.event.step === 1)
+      return reply(res, { code: 409, message: 'EVENT_CONFLICT', request_id: 'trace-123' });
   };
   const failed = await call(['import', '--all', '--extract', 'both'], {}, 1);
   assert.deepEqual(failed.summary, { scanned: 4, confirmed: 1, skipped: 2, pending: 1, errors: 1 });
@@ -97,7 +93,7 @@ test('an old Panel cannot capture, rotated keys resume but other accounts and ta
   const moved = await call(['sync', '--all'], { TDAI_AGENT_ID: 'different' }, 1);
   assert.match(moved.errors[0].message, /BINDING_CONFLICT/);
   const turn = await hook(
-    { hookEventName: 'PreInvocation', invocationNum: 0, lastUserInput: 'private body' },
+    turnEvent('private body'),
     { TDAI_USER_KEY: 'another-user' },
   ).done;
   assert.deepEqual(turn.value, {});
@@ -116,29 +112,22 @@ test('turn reuses the caller assertion but always checks current read permission
   requests.length = 0;
   faults.before = (action, data, res) => {
     if (action === 'binding/resolve') return false;
-    res.writeHead(403).end(JSON.stringify({ code: 403, message: 'ASSET_NOT_BOUND' }));
-    return true;
+    return reply(res, { code: 403, message: 'ASSET_NOT_BOUND' }, 403);
   };
-  const turn = { hookEventName: 'PreInvocation', invocationNum: 0, lastUserInput: 'test' };
+  const turn = turnEvent('test');
   assert.deepEqual((await hook(turn).done).value, {});
-  assert.deepEqual(
-    requests.map((r) => r.action),
-    ['context'],
-  );
+  assert.deepEqual(requests.map(r => r.action), ['context']);
   assert.equal(requests[0].data.include_assets, true);
   assert.ok(requests.every((r) => r.data.user_id === 'owner'));
   requests.length = 0;
   await hook(turn, { TDAI_USER_KEY: 'rotated' }).done;
   assert.equal(requests[0].action, 'binding/resolve');
-  assert.deepEqual(
-    requests.map((r) => r.action),
-    ['binding/resolve', 'context'],
-  );
+  assert.deepEqual(requests.map(r => r.action), ['binding/resolve', 'context']);
 });
 
 test('turn reads memory and visible skills together, pages past filtered rows and supports v1', async (t) => {
   const { requests, hook, faults } = await fixture(t);
-  const turn = { hookEventName: 'PreInvocation', invocationNum: 0, lastUserInput: 'glacier' };
+  const turn = turnEvent('glacier');
   const skill = { asset_type: 'skill', asset_id: 'ice', name: 'glacier' };
   let page = { items: [skill], total: 1 };
   let generation = 0;
@@ -148,8 +137,7 @@ test('turn reads memory and visible skills together, pages past filtered rows an
       action === 'context'
         ? { items: [{ content: 'blue ' + ++generation }], asset_page: page }
         : { items: [skill], total: 101 };
-    res.end(JSON.stringify({ code: 0, data: value }));
-    return true;
+    return reply(res, { code: 0, data: value });
   };
   await hook({ hookEventName: 'SessionStart' }).done;
   for (const [first, offsets] of [
@@ -165,10 +153,7 @@ test('turn reads memory and visible skills together, pages past filtered rows an
     assert.match(text, /Memory: blue/);
     assert.equal(text.includes('Skill ice: glacier'), page !== null);
     assert.equal(requests[0].action, 'context');
-    assert.deepEqual(
-      requests.slice(1).map((r) => r.data.offset),
-      offsets,
-    );
+    assert.deepEqual(requests.slice(1).map(r => r.data.offset), offsets);
   }
   requests.length = 0;
   assert.deepEqual((await hook({ ...turn, invocationNum: 1 }).done).value, {});
@@ -204,17 +189,8 @@ test('permission failures and mismatched receipts cannot advance a local acknowl
   await call(['setup']);
   await appendFile(log, input(1));
   for (const status of [403, 200]) {
-    faults.before = (action, data, res) => {
-      if (action !== 'capture/append') return;
-      res.writeHead(status).end(
-        JSON.stringify({
-          code: 403,
-          message: 'TARGET_NOT_WRITABLE',
-          trace_id: 'denied',
-        }),
-      );
-      return true;
-    };
+    faults.before = (action, _, res) => action === 'capture/append' &&
+      reply(res, { code: 403, message: 'TARGET_NOT_WRITABLE', trace_id: 'denied' }, status);
     const rejected = await call(['sync', '--all'], {}, 1);
     assert.equal(rejected.summary.pending, 1);
     assert.equal(rejected.summary.skipped, 0);
@@ -222,13 +198,9 @@ test('permission failures and mismatched receipts cannot advance a local acknowl
     assert.equal(rows.size, 0);
   }
   delete faults.before;
-  faults.after = (data, res) =>
-    res.end(
-      JSON.stringify({
-        code: 0,
-        data: { channel: 'chat', event_id: 'unrelated', duplicate: false, record_id: 'wrong' },
-      }),
-    );
+  faults.after = (_, res) => reply(res, {
+    code: 0, data: { channel: 'chat', event_id: 'unrelated', duplicate: false, record_id: 'wrong' },
+  });
   const mismatch = await call(['sync', '--all'], {}, 1);
   assert.equal(mismatch.summary.pending, 1);
   assert.equal(rows.size, 1);
@@ -245,16 +217,10 @@ test('one overall Hook deadline also covers a stalled second read', async (t) =>
   const start = Date.now();
   const results = await Promise.all([
     hook({ hookEventName: 'SessionStart' }).done,
-    hook({ hookEventName: 'PreInvocation', invocationNum: 0, lastUserInput: 'private body' }).done,
+    hook(turnEvent('private body')).done,
   ]);
   assert.ok(requests.some((r) => r.action === 'context'));
-  assert.deepEqual(
-    results.map((r) => [r.code, r.value]),
-    [
-      [0, {}],
-      [0, {}],
-    ],
-  );
+  assert.deepEqual(results.map(r => [r.code, r.value]), [[0, {}], [0, {}]]);
   assert.ok(Date.now() - start < 4000, 'stalled reads exceeded the Hook budget plus process overhead');
 });
 
@@ -262,10 +228,9 @@ test('IDE Stop isolates unreadable input and archives later rows, repaired input
   const { log, rows, hook, call, requests } = await fixture(t);
   const ide = log.replace('antigravity', 'antigravity-ide');
   await mkdir(dirname(ide), { recursive: true });
-  const inline = (step, body) => JSON.stringify({ ...JSON.parse(input(step)), content: body }) + '\n';
   const initial =
-    input(0) + inline(1, '<USER_REQUEST>inline</USER_REQUEST>\n<ATTACHMENTS>hidden</ATTACHMENTS>');
-  await writeFile(ide, initial + inline(2, 'unframed private body') + input(3));
+    input(0) + input(1, '<USER_REQUEST>inline</USER_REQUEST>\n<ATTACHMENTS>hidden</ATTACHMENTS>');
+  await writeFile(ide, initial + input(2, 'unframed private body') + input(3));
   const stop = () => hook({ transcriptPath: ide }).done;
   assert.match((await stop()).err, /unknown user input framing/);
   assert.deepEqual(
@@ -327,17 +292,14 @@ test('Stop and import share coding tool IDs and never send tool output to Chat',
     { type: 'PLANNER_RESPONSE', tool_calls: names.map((name) => ({ name, args: name })) },
     ...names.map((name) => ({ type: 'GENERIC', tool_name: name, content: 'output-' + name })),
   ];
-  await writeFile(log, rows.map((row, step_index) =>
-    JSON.stringify({ step_index, source: 'MODEL', status: 'DONE', ...row }) + '\n',
-  ).join(''));
+  const batch = start => rows.map((row, i) => modelRow(start + i, row)).join('');
+  await writeFile(log, batch(0));
   const sent = () => requests.filter((r) => r.action === 'capture/append').map((r) => r.data);
   await hook().done;
   assert.deepEqual(sent(), []);
   await hook({}, { TDAI_AGY_CAPTURE_SKILL: 'true' }).done;
   assert.deepEqual(sent(), [], 'enabling the environment flag cannot backfill disabled calls');
-  await appendFile(log, rows.map((row, i) =>
-    JSON.stringify({ step_index: i + 10, source: 'MODEL', status: 'DONE', ...row }) + '\n',
-  ).join(''));
+  await appendFile(log, batch(10));
   await hook({}, { TDAI_AGY_CAPTURE_SKILL: 'true' }).done;
   assert.deepEqual(sent().map(({ channel, event }) => [channel, event.fragment, event.tool_name, event.result]),
     names.map((name, i) => ['skill', i, name, 'output-' + name]));
@@ -356,17 +318,15 @@ test('Stop and import share coding tool IDs and never send tool output to Chat',
 test('unresolved tool batch is reread after append and a failed channel does not skip its event', async (t) => {
   const { log, hook, rows, faults, requests } = await fixture(t);
   const both = () => hook({}, { TDAI_AGY_CAPTURE_SKILL: 'true' }).done;
-  const row = (step, fields) =>
-    JSON.stringify({ step_index: step, source: 'MODEL', status: 'DONE', ...fields }) + '\n';
   await writeFile(
     log,
-    input(0) + row(1, { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'read_file', id: 'f' }] }),
+    input(0) + modelRow(1, { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'read_file', id: 'f' }] }),
   );
   await both();
   assert.equal(rows.size, 2);
-  await appendFile(log, row(2, { type: 'GENERIC', tool_call_id: 'f', content: 'ok' }) + input(3));
+  await appendFile(log, modelRow(2, { type: 'GENERIC', tool_call_id: 'f', content: 'ok' }) + input(3));
   faults.before = (action, data, res) => {
-    if (data.event?.step === 1) return res.end(JSON.stringify({ code: 503 }));
+    if (data.event?.step === 1) return reply(res, { code: 503 });
   };
   await both();
   assert.equal(rows.size, 3);
@@ -399,9 +359,9 @@ test('configured recall survives a slow context, limits paging and renders autho
         shared: [source],
         asset_page: { items: [skill], total: 501 },
       };
-      setTimeout(() => res.end(JSON.stringify({ code: 0, data: payload })), data.phase === 'turn' ? 750 : 0);
-    } else if (failPage) res.writeHead(503).end(JSON.stringify({ code: 503 }));
-    else res.end(JSON.stringify({ code: 0, data: { items: [], total: 501 } }));
+      setTimeout(() => reply(res, { code: 0, data: payload }), data.phase === 'turn' ? 750 : 0);
+    } else if (failPage) reply(res, { code: 503 }, 503);
+    else reply(res, { code: 0, data: { items: [], total: 501 } });
     return true;
   };
   const result = await hook({ hookEventName: 'SessionStart' }).done;
@@ -410,15 +370,12 @@ test('configured recall survives a slow context, limits paging and renders autho
   for (const fail of [false, true]) {
     failPage = fail;
     requests.length = 0;
-    const turn = await hook({ hookEventName: 'PreInvocation', invocationNum: 0, lastUserInput: 'ice' }).done;
+    const turn = await hook(turnEvent('ice')).done;
     const text = turn.value.injectSteps[0].systemMessage.systemMessage;
     assert.match(text, /Shared \[borrowed\] Memory: cobalt/);
     assert.match(text, /Skill skill-id: ice/);
     assert.ok(text.length <= 4000);
-    assert.deepEqual(
-      requests.map((r) => r.action),
-      ['context', 'assets/query'],
-    );
+    assert.deepEqual(requests.map(r => r.action), ['context', 'assets/query']);
     assert.ok(requests[0].data.read_timeout_ms > 750 && requests[0].data.read_timeout_ms <= 2600);
     assert.equal(requests[1].data.offset, 100);
   }
@@ -426,8 +383,7 @@ test('configured recall survives a slow context, limits paging and renders autho
 });
 
 test('24,000 messages leave one small JSON checkpoint and a warm Stop sends nothing', async (t) => {
-  const { state, log, hook, call, id, faults } = await fixture(t);
-  const batches = batchServer(faults, id);
+  const { state, log, hook, call, id, batches } = await fixture(t, { batch: true });
   await writeFile(log, Array.from({ length: 24000 }, (_, i) => input(i)).join(''));
   assert.equal((await call(['sync', '--session', id])).summary.confirmed, 24000);
   assert.equal(batches.length, 240);
@@ -444,21 +400,29 @@ test('warm recall uses the verified caller while a capture owns the session', as
   await hook({ hookEventName: 'SessionStart' }).done;
   requests.length = 0;
   await withSession({ directory: state }, id, async () => {
-    const turn = await hook({ hookEventName: 'PreInvocation', invocationNum: 0, lastUserInput: 'ice' }).done;
+    const turn = await hook(turnEvent('ice')).done;
     assert.equal(requests[0]?.action, 'context', turn.err);
     assert.equal(requests[0].data.user_id, 'owner');
   });
 });
 
+async function legacyPending(state, version, id, channel, step, trace) {
+  await mkdir(state);
+  const file = join(state, 'confirmed.sqlite');
+  const db = new DatabaseSync(file);
+  try {
+    db.exec('CREATE TABLE pending (session TEXT, channel TEXT, attempt TEXT NOT NULL, ' +
+      'step INTEGER, fragment INTEGER, trace_id TEXT, PRIMARY KEY (session, channel)); PRAGMA user_version=' + version);
+    db.prepare('INSERT INTO pending VALUES (?,?,?,?,?,?)').run(id, channel, 'v' + version, step, 0, trace);
+  } finally {
+    db.close();
+  }
+  return file;
+}
+
 test('v1 upgrade keeps pending work and leaves the legacy database untouched', async (t) => {
   const { state, hook, id, call, requests } = await fixture(t);
-  await mkdir(state);
-  const path = join(state, 'confirmed.sqlite');
-  const legacy = new DatabaseSync(path);
-  legacy.exec('CREATE TABLE pending (session TEXT, channel TEXT, attempt TEXT NOT NULL, ' +
-    'step INTEGER, fragment INTEGER, trace_id TEXT, PRIMARY KEY (session, channel)); PRAGMA user_version=1');
-  legacy.prepare('INSERT INTO pending VALUES (?,?,?,?,?,?)').run(id, 'skill', 'old', 5, 0, null);
-  legacy.close();
+  const path = await legacyPending(state, 1, id, 'skill', 5, null);
   await hook({ hookEventName: 'SessionStart' }).done;
   assert.equal((await call(['status'])).pending[0].step, 5);
   const watch = new DatabaseSync(path, { readOnly: true });
@@ -467,7 +431,7 @@ test('v1 upgrade keeps pending work and leaves the legacy database untouched', a
     const version = () => watch.prepare('PRAGMA data_version').get().data_version;
     const before = version();
     requests.length = 0;
-    await hook({ hookEventName: 'PreInvocation', invocationNum: 0, lastUserInput: 'ice' }).done;
+    await hook(turnEvent('ice')).done;
     assert.equal(requests[0].action, 'context');
     assert.equal(version(), before);
   } finally {
@@ -512,8 +476,11 @@ test('capture resumes after the off interval, retaining older failed sends and s
   // No Stop during the second pause. Repeating setup cannot discard the gap.
   await call(['setup', '--no-capture']);
   await appendFile(log, input(4));
+  const { profile } = await call(['setup']);
+  const policyId = async () => JSON.parse(await readFile(profile, 'utf8')).policyId;
+  const active = await policyId();
   await call(['setup']);
-  await call(['setup']);
+  assert.equal(await policyId(), active);
   await appendFile(log, input(5));
   await hook().done;
   assert.deepEqual(sent(), [0, 3, 5]);
@@ -525,12 +492,27 @@ test('capture resumes after the off interval, retaining older failed sends and s
   assert.deepEqual(sent(), [0, 3, 5, 1, 2, 4]);
 });
 
+test('back-to-back pauses without Stop preserve separate Chat and Skill windows', async (t) => {
+  const { call, log, id, requests } = await fixture(t);
+  await call(['setup']);
+  await writeFile(log, input(0));
+  await call(['setup', '--no-capture', '--skill']);
+  await appendFile(log, input(1));
+  await call(['setup']);
+  await call(['setup', '--no-capture']);
+  await appendFile(log, input(2));
+  await call(['setup', '--skill']);
+  await appendFile(log, input(3));
+  await call(['sync', '--session', id, '--extract', 'both']);
+  const sent = channel => requests.filter(r => r.data.channel === channel).map(r => r.data.event.step);
+  assert.deepEqual(sent('chat'), [0, 3]);
+  assert.deepEqual(sent('skill'), [1, 3]);
+});
+
 test('enabling Skill never backfills earlier tool results or a pair spanning activation', async (t) => {
   const { call, hook, log, requests, id } = await fixture(t);
-  const row = (step_index, fields) =>
-    JSON.stringify({ source: 'MODEL', status: 'DONE', step_index, ...fields }) + '\n';
-  const tool = (n) => row(n, { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', id: String(n) }] });
-  const result = (n) => row(n + 1, { type: 'GENERIC', tool_call_id: String(n), content: 'result-' + n });
+  const tool = (n) => modelRow(n, { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', id: String(n) }] });
+  const result = (n) => modelRow(n + 1, { type: 'GENERIC', tool_call_id: String(n), content: 'result-' + n });
   await writeFile(log, input(0));
   await call(['setup']);
   await appendFile(log, input(1) + tool(2) + result(2) + tool(4));
@@ -581,7 +563,7 @@ test('read-only turns heal a failed startup and a lost binding once, never retry
     if (!bound || missing) return res.writeHead(404).end('{"code":404,"message":"BINDING_NOT_FOUND"}');
     return res.end('{"code":0,"data":{"items":[{"content":"healed"}],"asset_page":null}}');
   };
-  const turn = { hookEventName: 'PreInvocation', invocationNum: 0, lastUserInput: 'ice' };
+  const turn = turnEvent('ice');
   const check = async (actions, success = true) => {
     requests.length = 0;
     const { value } = await hook(turn).done;
@@ -615,15 +597,7 @@ test('partial tail is visible in sync summary and status until completion', asyn
 
 test('v2 pending positions survive upgrade and only a full replay with that event clears them', async (t) => {
   const { call, hook, state, id, log, other } = await fixture(t);
-  await mkdir(state);
-  const db = new DatabaseSync(join(state, 'confirmed.sqlite'));
-  try {
-    db.exec('CREATE TABLE pending (session TEXT, channel TEXT, attempt TEXT NOT NULL, ' +
-      'step INTEGER, fragment INTEGER, trace_id TEXT, PRIMARY KEY (session, channel)); PRAGMA user_version=2');
-    db.prepare('INSERT INTO pending VALUES (?,?,?,?,?,?)').run(id, 'chat', 'v2', 1, 0, 'old');
-  } finally {
-    db.close();
-  }
+  await legacyPending(state, 2, id, 'chat', 1, 'old');
   await writeFile(other, input(0));
   await hook({ transcriptPath: other }).done;
   assert.equal((await call(['status'])).pending[0].trace_id, 'old');
@@ -742,30 +716,25 @@ test('workspace ownership accepts subdirectories but rejects unrelated mounts, j
 
 test('checkSession and recovery queries use the scoped directory even after module initialization', async (t) => {
   const { env, id, state } = await fixture(t);
-  const script = [
-    "import { checkSession, withSession, pending, isolated } from './state.mjs';",
-    "import { profile, target } from './client.mjs';",
-    "const directory = process.env.HOME + '/scoped';",
-    "const cfg = await profile(undefined, { env: { ...process.env, TDAI_AGY_STATE_DIR: directory } });",
-    "const ref = target(cfg, process.argv[1]);",
-    "await checkSession(cfg, ref);",
-    "const resume = await checkSession(cfg, ref, { resume: true });",
-    "const id = process.argv[1];",
-    "await withSession(cfg, id, (state, save) => {",
-    "  state.pending['chat:file'] = {session:id, channel:'chat'};",
-    "  state.isolated['file:0'] = {session:id, channel:'chat', offset:0, message:'issue'};",
-    "  save();",
-    "});",
-    "console.log(JSON.stringify([resume, pending(id, directory).length, isolated(id, directory).length]));",
-  ].join('\n');
-  const proc = spawn(process.execPath, ['--input-type=module', '-e', script, id], {
-    env, cwd: src, windowsHide: true,
-  });
-  let out = '', err = '';
-  proc.stdout.on('data', data => out += data);
-  proc.stderr.on('data', data => err += data);
-  assert.equal((await once(proc, 'close'))[0], 0, err);
-  assert.deepEqual(JSON.parse(out), [true, 1, 1]);
+  const script = `
+    import { checkSession, withSession, pending, isolated } from './state.mjs';
+    import { profile, target } from './client.mjs';
+    const directory = process.env.HOME + '/scoped';
+    const cfg = await profile(undefined, { env: { ...process.env, TDAI_AGY_STATE_DIR: directory } });
+    const id = process.argv[1];
+    const ref = target(cfg, id);
+    await checkSession(cfg, ref);
+    const resume = await checkSession(cfg, ref, { resume: true });
+    await withSession(cfg, id, (state, save) => {
+      state.pending['chat:file'] = {session:id, channel:'chat'};
+      state.isolated['file:0'] = {session:id, channel:'chat', offset:0, message:'issue'};
+      save();
+    });
+    console.log(JSON.stringify([resume, pending(id, directory).length, isolated(id, directory).length]));
+  `;
+  const { stdout } = await promisify(execFile)(process.execPath, ['--input-type=module', '-e', script, id],
+    { env, cwd: src, windowsHide: true });
+  assert.deepEqual(JSON.parse(stdout), [true, 1, 1]);
   await assert.rejects(access(state), { code: 'ENOENT' });
 });
 
@@ -788,51 +757,22 @@ test('recall avoids cold policy data, rechecks permissions and injects only chan
     assert.deepEqual((await hook(event).done).value, {});
   }
   content = 'updated';
-  assert.match(JSON.stringify((await hook({
-    hookEventName: 'PreInvocation', invocationNum: 0, lastUserInput: 'question',
-  }).done).value), /updated/);
+  assert.match(JSON.stringify((await hook(turnEvent('question')).done).value), /updated/);
   assert.equal(requests.filter(r => r.action === 'context').length, 5);
   await appendFile(log, input(1));
   assert.match((await hook().done).err, /ENOENT/);
   assert.ok(!requests.some(r => r.action === 'capture/append'));
 });
 
-function batchServer(faults, id, intercept) {
-  const batches = [];
-  faults.before = (action, body, res) => {
-    const reply = (data) => res.end(JSON.stringify({ code: 0, data }));
-    if (action === 'binding/resolve') return reply({
-      protocol_version: 1, capabilities: ['capture/append', 'capture/batch'], user_id: 'owner',
-    });
-    if (action !== 'capture/append') return;
-    const events = body.events ?? [body.event];
-    batches.push(events.map(e => e.step));
-    const results = [];
-    for (const event of events) {
-      const refusal = intercept?.(event);
-      if (refusal) {
-        results.push(refusal);
-        break;
-      }
-      results.push({ code: 0, data: {
-        event_id: ['agy-' + id, event.step, event.fragment].join(':'),
-        channel: body.channel, duplicate: false, record_id: 'record-' + event.step,
-      } });
-    }
-    return body.events ? reply({ results }) : res.end(JSON.stringify(results[0]));
-  };
-  return batches;
-}
-
 test('batch retries only the unconfirmed suffix and leaves denied entries pending for the next Stop', async (t) => {
-  const { call, hook, id, log, faults } = await fixture(t);
+  const { call, hook, id, log, faults, batches } = await fixture(t, { batch: true });
   await writeFile(log, input(0) + input(1) + input(2) + input(3));
-  const batches = batchServer(faults, id, event => {
+  faults.event = event => {
     if (event.step === 1 && batches.length === 1)
       return { code: 409, message: 'IN_PROGRESS', data: { retryable: true, retry_after_ms: 1 } };
     if (event.step === 2 && batches.length === 2)
       return { code: 403, message: 'ASSET_TYPE_DISABLED', data: { retryable: false } };
-  });
+  };
   const denied = await call(['sync', '--session', id], {}, 1);
   assert.deepEqual(batches, [[0, 1, 2, 3], [1, 2, 3]]);
   assert.match(denied.errors[0].message, /ASSET_TYPE_DISABLED/);
@@ -844,8 +784,7 @@ test('batch retries only the unconfirmed suffix and leaves denied entries pendin
 });
 
 test('Stop caps capture at 100 events and batches are bounded by count and encoded bytes', async (t) => {
-  const { call, hook, id, log, faults, requests } = await fixture(t);
-  const batches = batchServer(faults, id);
+  const { call, hook, id, log, batches, requests } = await fixture(t, { batch: true });
   const rows = Array.from({ length: 201 }, (_, step) => {
     const line = input(step);
     return step < 30 ? line.replace('private body', '冰'.repeat(4000)) : line;
@@ -863,8 +802,7 @@ test('Stop caps capture at 100 events and batches are bounded by count and encod
 });
 
 test('Stop resumes within a 101-fragment message without resending the first 100', async (t) => {
-  const { log, hook, id, faults, call, requests } = await fixture(t);
-  batchServer(faults, id);
+  const { log, hook, call, requests } = await fixture(t, { batch: true });
   await writeFile(log, input(5).replace('private body', 'x'.repeat(4096 * 100 + 1)));
   await hook().done;
   assert.equal((await call(['status'])).pending[0].fragment, 100);
@@ -903,11 +841,13 @@ test('fresh capture and replay work with SQLite disabled', async (t) => {
 
 test('v4 migration preserves target, verified offset and disabled Skill ranges without a receipt table', async (t) => {
   const { state, env, id, hook, log, requests, call } = await fixture(t);
-  const { stat } = await import('node:fs/promises');
+  const { open } = await import('node:fs/promises');
   const { createHash } = await import('node:crypto');
   await writeFile(log, input(0));
   const file = await realpath(log);
-  const info = await stat(file);
+  // v4 used fstat. On Windows, Node 22 can return dev=0 for stat(path).
+  const handle = await open(file, 'r');
+  const info = await handle.stat().finally(() => handle.close());
   const binding = { session_id: 'agy-' + id, team_id: 'team', agent_id: 'agent' };
   const target = [env.TDAI_PANEL_URL, 'service', binding];
   const identity = digest(info.dev, info.ino, info.birthtimeMs);

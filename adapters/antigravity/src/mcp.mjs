@@ -2,40 +2,31 @@ import { createInterface } from 'node:readline';
 import { installedWorkspace, profile, readTarget, post, assets, matchingSkills } from './client.mjs';
 
 const string = { type: 'string', minLength: 1 };
-const definitions = [
-  ['status', 'Show the current authorized memory binding', {}, []],
-  ['mem_find', 'Search atomic memory', { query: string, asset_id: string }, ['query']],
-  ['chat_find', 'Search conversation messages', { query: string, asset_id: string }, ['query']],
-  ['scene_read', 'Read a scene file', { path: string, asset_id: string }, ['path']],
-  ['skill_find', 'Find visible bound skills', { query: string }, []],
-  [
-    'skill_read',
-    'Read a bound skill or one of its attachments',
-    { asset_id: string, path: string },
-    ['asset_id'],
-  ],
-  ['kb_list', 'List bound knowledge resources', {}, []],
-  ['kb_tools', 'List registered knowledge operations', { asset_id: string }, ['asset_id']],
-  [
-    'kb_read',
-    'Call a registered read-only knowledge operation',
-    { asset_id: string, tool: string, params: { type: 'object' } },
-    ['asset_id', 'tool', 'params'],
-  ],
-];
-const tools = definitions.map(([name, description, properties, required]) => ({
-  name,
-  description,
-  inputSchema: { type: 'object', properties, required, additionalProperties: false },
+// Keep each schema next to its Panel operation. Only publish the schema to MCP.
+const definitions = {
+  status: ['Show the current authorized memory binding', {}, []],
+  mem_find: ['Search atomic memory', { query: string, asset_id: string }, ['query'], 'memory.find'],
+  chat_find: ['Search conversation messages', { query: string, asset_id: string }, ['query'], 'chat.find'],
+  scene_read: ['Read a scene file', { path: string, asset_id: string }, ['path'], 'scene.read'],
+  skill_find: ['Find visible bound skills', { query: string }, []],
+  skill_read: ['Read a bound skill or one of its attachments', { asset_id: string, path: string }, ['asset_id'], 'skill.read'],
+  kb_list: ['List bound knowledge resources', {}, []],
+  kb_tools: ['List registered knowledge operations', { asset_id: string }, ['asset_id'], 'kb.tools'],
+  kb_read: ['Call a registered read-only knowledge operation',
+    { asset_id: string, tool: string, params: { type: 'object' } }, ['asset_id', 'tool', 'params'], 'kb.read'],
+};
+const tools = Object.entries(definitions).map(([name, [description, properties, required]]) => ({
+  name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false },
 }));
 const workspace = installedWorkspace();
+const protocols = ['2025-06-18', '2025-03-26', '2024-11-05'];
 async function invoke(name, args) {
-  const tool = tools.find((t) => t.name === name);
-  if (!tool || !args || typeof args !== 'object' || Array.isArray(args))
-    throw Error('Invalid tool request');
-  for (const key of tool.inputSchema.required) if (!(key in args)) throw Error('Missing ' + key);
+  if (typeof name !== 'string' || !Object.hasOwn(definitions, name) ||
+      !args || typeof args !== 'object' || Array.isArray(args)) throw Error('Invalid tool request');
+  const [, properties, required, operation] = definitions[name];
+  for (const key of required) if (!(key in args)) throw Error('Missing ' + key);
   for (const [key, value] of Object.entries(args)) {
-    const spec = tool.inputSchema.properties[key];
+    const spec = properties[key];
     if (!spec || !value || typeof value !== spec.type || Array.isArray(value))
       throw Error('Invalid ' + key);
   }
@@ -45,14 +36,6 @@ async function invoke(name, args) {
   if (name === 'skill_find') return matchingSkills(await assets(cfg, binding), args.query || '');
   if (name === 'kb_list')
     return (await assets(cfg, binding)).filter((x) => ['llm_wiki', 'code_graph'].includes(x.asset_type));
-  const operation = {
-    mem_find: 'memory.find',
-    chat_find: 'chat.find',
-    scene_read: 'scene.read',
-    skill_read: 'skill.read',
-    kb_tools: 'kb.tools',
-    kb_read: 'kb.read',
-  }[name];
   return post(cfg, binding, 'assets/query', { ...args, operation });
 }
 for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
@@ -62,26 +45,20 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     message = JSON.parse(line);
     if (message.id === undefined) continue;
     let result;
-    if (message.method === 'initialize')
+    if (message.method === 'initialize') {
+      const version = message.params?.protocolVersion;
       result = {
-        protocolVersion: ['2025-06-18', '2025-03-26', '2024-11-05'].includes(
-          message.params?.protocolVersion,
-        )
-          ? message.params.protocolVersion
-          : '2025-06-18',
+        protocolVersion: protocols.includes(version) ? version : protocols[0],
         capabilities: { tools: {} },
         serverInfo: { name: 'mem', version: '0.2.0' },
       };
-    else if (message.method === 'ping') result = {};
+    } else if (message.method === 'ping') result = {};
     else if (message.method === 'tools/list') result = { tools };
     else if (message.method === 'tools/call') {
       try {
         const value = JSON.stringify(await invoke(message.params.name, message.params.arguments || {}));
-        result = {
-          content: [
-            { type: 'text', text: value.length > 32000 ? value.slice(0, 31980) + '\n[truncated]' : value },
-          ],
-        };
+        const text = value.length > 32000 ? value.slice(0, 31980) + '\n[truncated]' : value;
+        result = { content: [{ type: 'text', text }] };
       } catch (err) {
         result = { isError: true, content: [{ type: 'text', text: err.message }] };
       }

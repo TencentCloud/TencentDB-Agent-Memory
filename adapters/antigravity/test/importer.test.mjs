@@ -2,10 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { execFile, spawnSync } from 'node:child_process';
-import { listen } from './panel-fixture.mjs';
+import { fixture, listen, localEnv, sandbox, transcript } from './panel-fixture.mjs';
 import { promisify } from 'node:util';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { cpSync, existsSync, mkdirSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ADAPTERS, resolveSource } from '../../../agents/asset-import.ts';
@@ -14,10 +13,12 @@ import { DEFAULT_SUPPORTED_AGENTS_FALLBACK } from '../../../MemoryCore/src/metad
 
 const entry = fileURLToPath(new URL('../../../agents/asset-import.ts', import.meta.url));
 
-function sandbox(t) {
-  const home = mkdtempSync(join(tmpdir(), 'tdam-import-'));
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 3 }));
-  return home;
+const sample = new URL('./fixtures/desktop-multitool/transcript-1.jsonl', import.meta.url);
+const execute = promisify(execFile);
+function markProject(project) {
+  const marker = join(project, '.agents/plugins/tdam');
+  mkdirSync(marker, { recursive: true });
+  writeFileSync(join(marker, '.tdam-install'), 'tdam\n');
 }
 
 test('all nine model proxy sources match Core, native capture stays separate', () => {
@@ -50,17 +51,18 @@ test('native imports use the registry and a copied entry can load a trusted extr
   const entry = join(alias, 'asset-import.ts');
   const plugin = join(alias, 'tdam package');
   cpSync(new URL('../../../agents/asset-import.ts', import.meta.url), entry);
-  const env = { ...process.env, HOME: home, USERPROFILE: home };
+  const env = localEnv(home);
   const run = (...args) => spawnSync(process.execPath, [entry, '--source', 'antigravity', '--dry-run', ...args],
     { env, cwd: home, encoding: 'utf8' });
   const missing = run();
   assert.equal(missing.status, 1);
   assert.match(missing.stderr, /--plugin-dir/);
   assert.doesNotMatch(missing.stderr, /Cannot find module/);
-  mkdirSync(join(plugin, 'src'), { recursive: true });
+  // Recursive cp through a Windows junction can fail when applying directory permissions.
   const src = new URL('../src/', import.meta.url);
-  cpSync(new URL('../plugin.json', import.meta.url), join(plugin, 'plugin.json'));
+  mkdirSync(join(plugin, 'src'), { recursive: true });
   for (const file of readdirSync(src)) cpSync(new URL(file, src), join(plugin, 'src', file));
+  cpSync(new URL('../plugin.json', import.meta.url), join(plugin, 'plugin.json'));
   const cli = spawnSync(process.execPath, [join(plugin, 'src/manage.mjs'), 'import', '--all', '--dry-run'],
     { env, cwd: home, encoding: 'utf8' });
   assert.equal(cli.status, 0, cli.stderr);
@@ -74,9 +76,8 @@ test('native imports use the registry and a copied entry can load a trusted extr
 
 test('CLI overrides and env files stay local to the native import, including on failure', (t) => {
   const home = sandbox(t);
-  const env = { ...process.env, HOME: home, USERPROFILE: home, TDAI_TEAM_ID: 'prior-team',
+  const env = { ...localEnv(home), TDAI_TEAM_ID: 'prior-team',
     TDAI_AGENT_ID: 'prior-agent', TDAI_USER_KEY: 'prior-key', PANEL_URL: 'http://localhost:8123' };
-  for (const key of ['TDAI_PANEL_URL', 'TDAI_SERVICE_ID', 'TDAI_AGY_STATE_DIR']) delete env[key];
   const config = join(home, 'import.env');
   writeFileSync(config, 'TDAI_SERVICE_ID=one\nTDAI_AGY_STATE_DIR=' + join(home, 'state'));
   const probe = join(home, 'probe.mjs');
@@ -101,32 +102,23 @@ test('CLI overrides and env files stay local to the native import, including on 
 });
 
 test('native session writes and replays use the same scoped target and state as the preview', async (t) => {
-  const home = sandbox(t);
-  const id = randomUUID();
-  const logs = join(home, '.gemini', 'antigravity-ide', 'brain', id, '.system_generated/logs');
-  mkdirSync(logs, { recursive: true });
-  cpSync(new URL('./fixtures/desktop-multitool/transcript-1.jsonl', import.meta.url),
-    join(logs, 'transcript_full.jsonl'));
+  const { id, env: server, faults } = await fixture(t);
+  const home = server.HOME;
+  cpSync(sample, transcript(home, 'antigravity-ide', id));
   const calls = [];
-  const panel = await listen(t, (req, res, raw) => {
-    const body = JSON.parse(raw);
+  faults.before = (_, body, res, req) => {
     calls.push([body.team_id, body.agent_id, body.task_id, req.headers['x-tdai-user-key']]);
-    const data = req.url.endsWith('/binding/resolve')
-      ? { ...body, user_id: 'alice', protocol_version: 1, capabilities: ['capture/append'] }
-      : { event_id: body.event_id, channel: body.channel, duplicate: false, record_id: body.event_id };
-    res.end(JSON.stringify({ code: 0, data }));
-  });
+  };
   const env = {
-    ...process.env, HOME: home, USERPROFILE: home, TDAI_TEAM_ID: 'prior-team', TDAI_AGENT_ID: 'prior-agent',
-    TDAI_PANEL_URL: panel, TDAI_USER_KEY: 'prior-key',
+    ...localEnv(home), TDAI_TEAM_ID: 'prior-team', TDAI_AGENT_ID: 'prior-agent',
+    TDAI_PANEL_URL: server.TDAI_PANEL_URL, TDAI_USER_KEY: 'prior-key',
     TDAI_SERVICE_ID: 'instance', TDAI_TASK_ID: 'task',
   };
-  delete env.TDAI_AGY_STATE_DIR;
   const config = join(home, 'import.env');
   const state = join(home, 'import state');
   writeFileSync(config, 'TDAI_AGY_STATE_DIR=' + state);
   const run = async (...args) => {
-    const { stdout } = await promisify(execFile)(process.execPath, [entry, '--source', 'antigravity',
+    const { stdout } = await execute(process.execPath, [entry, '--source', 'antigravity',
       '--env-file', config, '--team-id', 'team', '--agent-id', 'agent', '--user-key', 'test-override',
       '--sessions', id, '--extract', 'memory', ...args], { env, cwd: home, windowsHide: true });
     assert.doesNotMatch(stdout, /test-override|prior-key/);
@@ -148,9 +140,7 @@ test('native session writes and replays use the same scoped target and state as 
 test('preview distinguishes .agents from native history, detects IDE-only history, deduplicates three roots and reports invalid files', (t) => {
   const home = sandbox(t);
   const state = join(home, 'state');
-  const env = { ...process.env, HOME: home, USERPROFILE: home, TDAI_AGY_STATE_DIR: state };
-  for (const key of Object.keys(env)) if (key.startsWith('TDAI_') && key !== 'TDAI_AGY_STATE_DIR') delete env[key];
-  delete env.PANEL_URL;
+  const env = { ...localEnv(home), TDAI_AGY_STATE_DIR: state };
   function run(...args) {
     return spawnSync(process.execPath, [entry, '--dry-run', ...args], { cwd: home, env, encoding: 'utf8' });
   }
@@ -158,28 +148,20 @@ test('preview distinguishes .agents from native history, detects IDE-only histor
   assert.equal(resolveSource('auto', home), 'codex');
   assert.equal(resolveSource('antigravity', home), 'antigravity');
   const id = randomUUID();
-  function transcript(host, session) {
-    const dir = join(home, '.gemini', host, 'brain', session, '.system_generated/logs');
-    mkdirSync(dir, { recursive: true });
-    return join(dir, 'transcript_full.jsonl');
-  }
-  const sample = new URL('./fixtures/desktop-multitool/transcript-1.jsonl', import.meta.url);
-  cpSync(sample, transcript('antigravity-ide', id));
+  cpSync(sample, transcript(home, 'antigravity-ide', id));
   assert.notEqual(run().status, 0, '.agents must not silently switch a Codex workspace');
-  const marker = join(home, '.agents/plugins/tdam');
-  mkdirSync(marker, { recursive: true });
-  writeFileSync(join(marker, '.tdam-install'), 'tdam\n');
+  markProject(home);
   const onlyIde = run('--extract', 'memory');
   assert.equal(onlyIde.status, 0, onlyIde.stderr);
   assert.equal(JSON.parse(onlyIde.stdout).summary.scanned, 2);
-  for (const app of ['antigravity', 'antigravity-cli']) cpSync(sample, transcript(app, id));
+  for (const app of ['antigravity', 'antigravity-cli']) cpSync(sample, transcript(home, app, id));
   const r = run('--extract', 'both');
   assert.equal(r.status, 0, r.stderr);
   const preview = JSON.parse(r.stdout);
   assert.deepEqual(preview.sessions, [{ id, chat: 2, skill: 4, confirmed: 0, skipped: 0 }]);
   assert.equal(preview.summary.scanned, 6);
   const broken = randomUUID();
-  writeFileSync(transcript('antigravity', broken), '{"secret":"do not echo"\n');
+  writeFileSync(transcript(home, 'antigravity', broken), '{"secret":"do not echo"\n');
   const bad = run('--source', 'antigravity', '--extract', 'memory');
   assert.equal(bad.status, 1);
   assert.doesNotMatch(bad.stdout + bad.stderr, /do not echo/);
@@ -217,12 +199,12 @@ test('explicit standalone Skills verify ownership and use skill/create without u
     res.writeHead(400).end(JSON.stringify({ code: 400 }));
   });
   const env = {
-    ...process.env, HOME: home, USERPROFILE: home, TDAI_AGY_STATE_DIR: join(home, 'state'),
+    ...localEnv(home), TDAI_AGY_STATE_DIR: join(home, 'state'),
     TDAI_USER_KEY: 'test-key', TDAI_SERVICE_ID: 'service', TDAI_TEAM_ID: 'team', TDAI_AGENT_ID: 'agent',
     TDAI_PANEL_URL: panel,
   };
   for (const expected of ['created', 'skipped']) {
-    const { stdout } = await promisify(execFile)(process.execPath,
+    const { stdout } = await execute(process.execPath,
       [entry, '--source', 'antigravity', '--skills-dir', root, '--yes'], { env, cwd: home, windowsHide: true });
     const result = JSON.parse(stdout);
     assert.deepEqual(result.sessions, []);
@@ -234,32 +216,16 @@ test('explicit standalone Skills verify ownership and use skill/create without u
 });
 
 test('project discovery selects its own profile; only explicit Skill import uploads tool material', async (t) => {
-  const home = sandbox(t);
+  const { id, requests, env: server } = await fixture(t);
+  const home = server.HOME;
   const project = join(home, 'project');
-  const marker = join(project, '.agents/plugins/tdam');
-  mkdirSync(marker, { recursive: true });
-  writeFileSync(join(marker, '.tdam-install'), 'tdam\n');
-  const id = randomUUID();
-  const dir = join(home, '.gemini/antigravity-ide/brain', id, '.system_generated/logs');
-  mkdirSync(dir, { recursive: true });
-  cpSync(new URL('./fixtures/desktop-multitool/transcript-1.jsonl', import.meta.url),
-    join(dir, 'transcript_full.jsonl'));
-  const calls = [];
-  const panel = await listen(t, (req, res, raw) => {
-    const input = JSON.parse(raw);
-    calls.push(input);
-    const data = req.url.endsWith('/binding/resolve')
-      ? { ...input, user_id: 'owner', protocol_version: 1, capabilities: ['capture/append'] }
-      : { channel: input.channel, event_id: input.event_id, record_id: 'chat', result: { ok: true }, duplicate: false };
-    res.end(JSON.stringify({ code: 0, data }));
-  });
-  const env = { ...process.env, HOME: home, USERPROFILE: home };
-  for (const key of Object.keys(env)) if (key.startsWith('TDAI_') || key === 'PANEL_URL') delete env[key];
-  env.TDAI_USER_KEY = 'local';
+  markProject(project);
+  cpSync(sample, transcript(home, 'antigravity-ide', id));
+  const env = { ...localEnv(home), TDAI_USER_KEY: 'local' };
   const manage = fileURLToPath(new URL('../src/manage.mjs', import.meta.url));
-  const run = async (...args) => JSON.parse((await promisify(execFile)(process.execPath, args,
+  const run = async (...args) => JSON.parse((await execute(process.execPath, args,
     { env, cwd: project, windowsHide: true })).stdout);
-  const setup = (agent, ...args) => run(manage, 'setup', '--panel', panel,
+  const setup = (agent, ...args) => run(manage, 'setup', '--panel', server.TDAI_PANEL_URL,
     '--service', 'instance', '--team', 'team', '--agent', agent, ...args);
   await setup('global');
   const submit = (...args) => run(entry, '--sessions', id, ...args);
@@ -275,10 +241,10 @@ test('project discovery selects its own profile; only explicit Skill import uplo
   const preview = await submit('--dry-run');
   assert.equal(preview.target.agent, 'project');
   assert.equal(preview.summary.scanned, 2);
-  assert.equal(calls.length, 0);
+  assert.equal(requests.length, 0);
   assert.equal((await submit()).summary.confirmed, 2);
-  assert.ok(calls.every(c => !c.channel || c.channel === 'chat'));
+  assert.ok(requests.every(({ data }) => !data.channel || data.channel === 'chat'));
   assert.equal((await submit('--source', 'antigravity', '--extract', 'skill')).summary.confirmed, 4);
-  assert.equal(calls.filter(c => c.event?.role === 'tool_pair').length, 2);
-  assert.ok(calls.every(c => c.agent_id === 'project'));
+  assert.equal(requests.filter(({ data }) => data.event?.role === 'tool_pair').length, 2);
+  assert.ok(requests.every(({ data }) => data.agent_id === 'project'));
 });

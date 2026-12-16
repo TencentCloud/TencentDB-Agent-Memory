@@ -102,7 +102,8 @@ export async function withSession(cfg, id, run, wait = 3000) {
   }
 }
 
-function report(field, session, directory = stateDir) {
+// Status and doctor need both lists from the same per-session snapshot.
+export function recovery(session, directory = stateDir) {
   const root = join(directory, 'sessions');
   const ids = new Set();
   if (session) ids.add(session);
@@ -110,21 +111,32 @@ function report(field, session, directory = stateDir) {
     if (existsSync(root)) for (const name of readdirSync(root))
       if (name.endsWith('.json') && uuid.test(name.slice(0, -5))) ids.add(name.slice(0, -5));
     legacy(directory, rows => {
-      for (const row of rows(field)) if (uuid.test(row.session)) ids.add(row.session);
+      for (const field of ['pending', 'isolated'])
+        for (const row of rows(field)) if (uuid.test(row.session)) ids.add(row.session);
     });
   }
-  const entries = [...ids].sort().flatMap(id => Object.values(readSession(directory, id)[field]));
-  return [...new Map(entries.map(row => [JSON.stringify(row), row])).values()];
+  const pending = new Map(), isolated = new Map();
+  for (const id of [...ids].sort()) {
+    const state = readSession(directory, id);
+    for (const row of Object.values(state.pending)) pending.set(JSON.stringify(row), row);
+    for (const row of Object.values(state.isolated)) isolated.set(JSON.stringify(row), row);
+  }
+  return { pending: [...pending.values()], isolated: [...isolated.values()] };
 }
 
-export const pending = (session, directory) => report('pending', session, directory);
-export const isolated = (session, directory) => report('isolated', session, directory);
+export const pending = (session, directory) => recovery(session, directory).pending;
+export const isolated = (session, directory) => recovery(session, directory).isolated;
 
 // The capture writer owns the session until the scan finishes. Record a
 // pending pointer before network I/O, without logging messages or credentials.
 export function startCapture(state, save, cfg, binding, id, channels, paths, history) {
   const created = !state.target;
   state.target = pinTarget(state, cfg, binding);
+  function reconcile(key, positions) {
+    const row = state.pending[key];
+    if (row && (row.step === null || positions.has([binding.session_id, row.step, row.fragment].join(':'))))
+      delete state.pending[key];
+  }
   const markers = paths.map(path => channels.map(channel => {
     const source = digest(path);
     const normal = channel + ':' + source;
@@ -143,15 +155,13 @@ export function startCapture(state, save, cfg, binding, id, channels, paths, his
       },
       complete(positions) {
         delete state.pending[key];
-        const prior = state.pending[normal];
-        if (history && prior && (prior.step === null || positions.has(['agy-' + id, prior.step, prior.fragment].join(':'))))
-          delete state.pending[normal];
+        if (history) reconcile(normal, positions);
       },
     };
   }));
   save();
   return {
-    markers,
+    markers, reconcile,
     reject(err) {
       if (created && err.bindingRejected) delete state.target;
     },

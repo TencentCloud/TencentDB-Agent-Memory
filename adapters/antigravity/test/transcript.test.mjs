@@ -1,40 +1,46 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { transcriptMessages } from '../src/transcript.mjs';
+import { captureEvents, transcriptMessages } from '../src/transcript.mjs';
+import { sandbox } from './panel-fixture.mjs';
 
-test('preserves distinct inputs, ignores system rows and partial tails, splits Unicode safely', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'agy-parser-'));
-  try {
-    const text = '🗻'.repeat(4097);
-    const user = {
-      source: 'USER_EXPLICIT',
-      type: 'USER_INPUT',
-      status: 'DONE',
-      step_index: 0,
-      content:
-        '<USER_REQUEST>\n' + text + '\n</USER_REQUEST>\n<ADDITIONAL_METADATA>private</ADDITIONAL_METADATA>',
-    };
-    const rows = [user, { ...user, source: 'SYSTEM' }, { ...user, step_index: 2 }];
-    const path = join(dir, 'transcript_full.jsonl');
-    await writeFile(path, rows.map((r) => JSON.stringify(r)).join('\n') + '\n{"type":');
-    const events = await Array.fromAsync(transcriptMessages(path));
-    assert.deepEqual(
-      events.map((e) => [e.step, e.fragment]),
-      [
-        [0, 0],
-        [0, 1],
-        [2, 0],
-        [2, 1],
-      ],
-    );
-    assert.equal(events[0].content.length, 8192);
-    assert.equal(events[0].content + events[1].content, text);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
+const model = { status: 'DONE', source: 'MODEL' };
+function toolLog(t) {
+  const path = join(sandbox(t), 'tools.jsonl');
+  async function parse(rows) {
+    await writeFile(path, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+    return Array.fromAsync(captureEvents(path));
   }
+  return { path, parse };
+}
+
+test('preserves distinct inputs, ignores system rows and partial tails, splits Unicode safely', async (t) => {
+  const dir = sandbox(t);
+  const text = '🗻'.repeat(4097);
+  const user = {
+    source: 'USER_EXPLICIT',
+    type: 'USER_INPUT',
+    status: 'DONE',
+    step_index: 0,
+    content:
+      '<USER_REQUEST>\n' + text + '\n</USER_REQUEST>\n<ADDITIONAL_METADATA>private</ADDITIONAL_METADATA>',
+  };
+  const rows = [user, { ...user, source: 'SYSTEM' }, { ...user, step_index: 2 }];
+  const path = join(dir, 'transcript_full.jsonl');
+  await writeFile(path, rows.map((r) => JSON.stringify(r)).join('\n') + '\n{"type":');
+  const events = await Array.fromAsync(transcriptMessages(path));
+  assert.deepEqual(
+    events.map((e) => [e.step, e.fragment]),
+    [
+      [0, 0],
+      [0, 1],
+      [2, 0],
+      [2, 1],
+    ],
+  );
+  assert.equal(events[0].content.length, 8192);
+  assert.equal(events[0].content + events[1].content, text);
 });
 
 test('reads the desktop user and visible assistant reply as distinct roles', async () => {
@@ -80,31 +86,13 @@ test('resumed desktop Stop keeps the two identical replies at distinct positions
 });
 
 test('pair results by call ID across system and approval steps, never by mixed or ambiguous IDs', async (t) => {
-  const { captureEvents } = await import('../src/transcript.mjs');
-  const dir = await mkdtemp(join(tmpdir(), 'agy-tool-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const path = join(dir, 'tools.jsonl');
-  const model = { status: 'DONE', source: 'MODEL' };
+  const { parse } = toolLog(t);
   const calls = ['a', 'b'].map((id) => ({ name: 'read_file', id, args: 'read-' + id }));
   const request = { ...model, type: 'PLANNER_RESPONSE', step_index: 1, tool_calls: calls };
-  const result = (i, id) => ({
-    ...model,
-    type: 'GENERIC',
-    step_index: i,
-    tool_call_id: id,
-    content: 'file-' + id,
+  const result = (step_index, id) => ({
+    ...model, type: 'GENERIC', step_index, tool_call_id: id, content: 'file-' + id,
   });
-  const system = {
-    status: 'DONE',
-    source: 'SYSTEM',
-    type: 'SYSTEM_MESSAGE',
-    step_index: 2,
-    content: 'hidden',
-  };
-  async function parse(rows) {
-    await writeFile(path, rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
-    return Array.fromAsync(captureEvents(path));
-  }
+  const system = { status: 'DONE', source: 'SYSTEM', type: 'SYSTEM_MESSAGE', step_index: 2, content: 'hidden' };
   const forward = await parse([request, result(2, 'a'), result(3, 'b')]);
   assert.deepEqual(
     forward.map((e) => [e.step, e.fragment, e.content, e.result]),
@@ -136,11 +124,7 @@ test('pair results by call ID across system and approval steps, never by mixed o
 });
 
 test('Skill keeps coding tool pairs by ID and excludes unlisted tools and mismatched results', async (t) => {
-  const { captureEvents } = await import('../src/transcript.mjs');
-  const dir = await mkdtemp(join(tmpdir(), 'agy-code-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const path = join(dir, 'tools.jsonl');
-  const model = { status: 'DONE', source: 'MODEL' };
+  const { path, parse } = toolLog(t);
   const names = ['run_command', 'unknown_tool', 'edit_file', 'write_file', 'grep_search', 'read_file'];
   const calls = names.map((name, i) => ({ name, id: 'id-' + i, args: { i } }));
   const request = { ...model, type: 'PLANNER_RESPONSE', step_index: 0, tool_calls: calls };
@@ -148,10 +132,6 @@ test('Skill keeps coding tool pairs by ID and excludes unlisted tools and mismat
     ...model, type: 'GENERIC', step_index: calls.length - i, tool_call_id: id, tool_name: name,
     content: 'output-' + i,
   })).reverse();
-  async function parse(rows) {
-    await writeFile(path, rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
-    return Array.fromAsync(captureEvents(path));
-  }
   const events = await parse([request, ...results]);
   assert.deepEqual(events, [0, 2, 3, 4, 5].map((i) => ({
     role: 'tool_pair', tool_name: names[i], step: 0, fragment: i,

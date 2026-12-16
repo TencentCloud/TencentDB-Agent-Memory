@@ -57,6 +57,15 @@ export async function hookWorkspace(paths) {
   return workspace;
 }
 
+export async function readProfile(file) {
+  try {
+    return JSON.parse(await readFile(file, 'utf8'));
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+    return {};
+  }
+}
+
 export async function profile(workspace, { local = false, env = process.env } = {}) {
   // Match setup's canonical path even when the host uses a junction or symlink.
   if (workspace) {
@@ -68,13 +77,8 @@ export async function profile(workspace, { local = false, env = process.env } = 
     }
   }
   const directory = env.TDAI_AGY_STATE_DIR || stateDir;
-  let saved = {};
   const file = profilePath(workspace, directory);
-  try {
-    saved = JSON.parse(await readFile(file, 'utf8'));
-  } catch (err) {
-    if (err.code !== 'ENOENT') throw err;
-  }
+  const saved = await readProfile(file);
   const cfg = {
     directory,
     capturePolicy: saved.capturePolicy,
@@ -107,16 +111,8 @@ export function policyPath(file, id) {
 
 export function panelEndpoint(value) {
   const url = new URL(value);
-  if (
-    url.username ||
-    url.password ||
-    url.search ||
-    url.hash ||
-    !(
-      url.protocol === 'https:' ||
-      (url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))
-    )
-  )
+  const local = url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  if (url.username || url.password || url.search || url.hash || !(url.protocol === 'https:' || local))
     throw Error('Invalid Panel endpoint');
   return url.href.replace(/\/+$/, '');
 }
@@ -169,19 +165,12 @@ export async function withRetries(cfg, retry, request) {
   }
 }
 
+const requestTimeouts = { 'skill/flush': 28000, 'capture/append': 15000, 'assets/query': 12000, context: 7000 };
+
 export async function post(cfg, binding, action, fields = {}, retry = false) {
   return withRetries(cfg, retry, async () => {
-    const timeout = AbortSignal.timeout(
-      action === 'skill/flush'
-        ? 28000
-        : retry || action === 'capture/append'
-          ? 15000
-          : action === 'assets/query'
-            ? 12000
-            : action === 'context'
-              ? 7000
-              : 4500,
-    );
+    const ms = requestTimeouts[action] ?? 4500;
+    const timeout = AbortSignal.timeout(retry ? Math.max(ms, 15000) : ms);
     const response = await fetch(cfg.panel + '/api/v1/native/antigravity/' + action, {
       method: 'POST',
       redirect: 'error',
@@ -200,21 +189,13 @@ export async function post(cfg, binding, action, fields = {}, retry = false) {
       return null;
     });
     const code = Number(envelope?.code) || response.status;
-    if (
-      resolve &&
-      envelope?.message !== 'BINDING_NOT_FOUND' &&
-      ([404, 405, 426].includes(code) || (!envelope && response.ok))
-    )
+    if (resolve && envelope?.message !== 'BINDING_NOT_FOUND' &&
+        ([404, 405, 426].includes(code) || (!envelope && response.ok)))
       throw failure(upgrade, true, envelope);
     if (response.ok && envelope?.code === 0) {
       const data = envelope.data;
-      if (
-        resolve &&
-        (data?.protocol_version !== 1 ||
-          !Array.isArray(data.capabilities) ||
-          !data.capabilities.includes('capture/append'))
-      )
-        throw failure(upgrade, true, envelope);
+      if (resolve && (data?.protocol_version !== 1 || !Array.isArray(data.capabilities) ||
+          !data.capabilities.includes('capture/append'))) throw failure(upgrade, true, envelope);
       return data;
     }
     throw requestFailure(cfg, action, envelope, response.status);
@@ -238,10 +219,7 @@ export async function assets(cfg, binding, firstPage, maxItems = Infinity, maxPa
   }
 }
 export function matchingSkills(rows, query) {
-  const words = query
-    .toLowerCase()
-    .split(/[^\p{L}\p{N}_-]+/u)
-    .filter(Boolean);
+  const words = query.toLowerCase().split(/[^\p{L}\p{N}_-]+/u).filter(Boolean);
   return rows
     .filter((x) => x.asset_type === 'skill')
     .map((item) => {

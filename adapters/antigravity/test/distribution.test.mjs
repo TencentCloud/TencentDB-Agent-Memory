@@ -5,20 +5,18 @@ import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { localEnv, sandbox, transcript } from './panel-fixture.mjs';
+import { cpSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 
 const { version } = JSON.parse(readFileSync(new URL('../plugin.json', import.meta.url), 'utf8'));
 const zip = fileURLToPath(new URL(`../../../MemoryPanel/web/public/downloads/tdam-${version}.zip`, import.meta.url));
 test('Panel ZIP installs, executes, upgrades, rolls back and preserves unsynced work', (t) => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'tdam-安装 验收-')));
-  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 4 }));
+  const root = sandbox(t);
   const home = join(root, '独立 用户');
   const project = join(root, '项目 with spaces');
   const pkg = join(root, '解压 plugin');
   for (const dir of [home, project, pkg]) mkdirSync(dir);
-  const env = { ...process.env, HOME: home, USERPROFILE: home };
-  for (const name of Object.keys(env)) if (name.startsWith('TDAI_')) delete env[name];
+  const env = localEnv(home);
   const run = (exe, args, { input, fail = false } = {}) => {
     const r = spawnSync(exe, args, { cwd: project, env, input, windowsHide: true, encoding: 'utf8', timeout: 30000 });
     assert.ifError(r.error);
@@ -44,8 +42,7 @@ test('Panel ZIP installs, executes, upgrades, rolls back and preserves unsynced 
   cli('setup', ...ws, ...config, '--no-capture', '--no-recall');
   assert.equal(cli('status', ...ws).capture, false);
   const id = randomUUID();
-  const file = join(home, '.gemini/antigravity/brain', id, '.system_generated/logs/transcript_full.jsonl');
-  mkdirSync(join(file, '..'), { recursive: true });
+  const file = transcript(home, 'antigravity', id);
   cpSync(new URL('./fixtures/desktop/transcript.jsonl', import.meta.url), file);
   const alias = join(root, 'workspace alias');
   symlinkSync(project, alias, process.platform === 'win32' ? 'junction' : 'dir');
@@ -94,8 +91,7 @@ test('Panel ZIP installs, executes, upgrades, rolls back and preserves unsynced 
   cli('install');
   cli('setup', ...config.slice(0, -1), 'global', '--no-capture', '--no-recall');
   const fresh = randomUUID();
-  const next = join(home, '.gemini/antigravity/brain', fresh, '.system_generated/logs/transcript_full.jsonl');
-  mkdirSync(join(next, '..'), { recursive: true });
+  const next = transcript(home, 'antigravity', fresh);
   cpSync(file, next);
   const event = { hookEventName: 'Stop', workspacePaths: [project], conversationId: fresh, transcriptPath: next };
   const disabled = run(process.execPath, [join(userDir, 'src/hook.mjs')], { input: JSON.stringify(event) });
