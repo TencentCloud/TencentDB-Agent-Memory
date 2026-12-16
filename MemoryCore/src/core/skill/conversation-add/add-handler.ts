@@ -82,6 +82,8 @@ export interface AddConversationInput {
    * 缺省则事件字段少一个 req_id，业务逻辑不受影响。
    */
   perfRequestId?: string;
+  /** Internal, never taken from the public Skill payload. */
+  eventKey?: string;
 }
 
 export interface AddConversationResult {
@@ -145,11 +147,6 @@ export class SkillConversationAddHandler {
   }
 
   async handle(input: AddConversationInput): Promise<AddConversationResult> {
-    // [obs] handler 内部分段：readBuffer / prepareArchive / trigger.archive / writeBack。
-    // 走 obsLogger 底座（结构化事件 + FileLogger + ClickHouse 后端），
-    // 通过 req_id 与上游 handleConversationAdd + trigger + worker 关联全链路。
-    const rid = input.perfRequestId;
-
     // ① 校验
     this.validate(input);
     const sess: SessionKey = {
@@ -161,6 +158,13 @@ export class SkillConversationAddHandler {
       session_id: input.session_id,
     };
 
+    return this.trigger.withSessionMutex(sess, checkOwner => this.addLocked(input, sess, checkOwner));
+  }
+
+  private async addLocked(
+    input: AddConversationInput, sess: SessionKey, checkOwner: () => Promise<void>,
+  ): Promise<AddConversationResult> {
+    const rid = input.perfRequestId;
     // ② 计算 raw_bytes
     const rawBytes = totalMessagesBytes(input.messages);
 
@@ -171,6 +175,8 @@ export class SkillConversationAddHandler {
       this.buffer.readCurrent(sess),
       this.buffer.readMeta(sess),
     ]);
+    const previous = input.eventKey && current.recent?.find(([key]) => key === input.eventKey);
+    if (previous) return previous[1];
     obsLogger.info("skill.add_handler.read_buffer", {
       req_id: rid, session_id: input.session_id, instance_id: input.instance_id,
       dur_ms: Date.now() - t0Buf,
@@ -231,7 +237,9 @@ export class SkillConversationAddHandler {
       const t0Arch = Date.now();
       const archiveRes = await this.trigger.archive({
         session: sess,
-        bufferAtTrigger: { messages: combinedMessages as Array<Record<string, unknown>> },
+        checkOwner,
+        previousArchivedAtMs: meta.last_archived_at_ms,
+        bufferAtTrigger: { messages: combinedMessages },
         taskRefId: input.task_id,
         // strict_mode 透传:input.mode 仅在上游 handler 收到 body.strict_mode:true 时有值,
         // 走 trigger → SkillTaskEntry.mode → Worker → SkillExtractor STRICT prompt。
@@ -241,36 +249,11 @@ export class SkillConversationAddHandler {
         perfRequestId: input.perfRequestId,
       });
       obsLogger.info("skill.add_handler.trigger_archive", {
-        req_id: rid, session_id: input.session_id, instance_id: input.instance_id, instance_id: input.instance_id,
+        req_id: rid, session_id: input.session_id, instance_id: input.instance_id,
         dur_ms: Date.now() - t0Arch,
         task_id: archiveRes.taskId,
         archive_key: archiveRes.archiveKey,
         reason,
-      });
-
-      // 归档后清空 data-current + 计数
-      const nowMs = this.now();
-      const nextMeta: SessionMeta = {
-        session_id: sess.session_id,
-        space_id: sess.space_id,
-        user_id: sess.user_id,
-        team_id: sess.team_id,
-        agent_id: sess.agent_id,
-        tool_call_count: 0,
-        byte_count: 0,
-        last_appended_at_ms: nowMs,
-        last_archived_at_ms: archiveRes.archivedAtMs,
-      };
-
-      const t0Wb = Date.now();
-      await Promise.all([
-        this.buffer.writeCurrent(sess, { messages: [] }),
-        this.buffer.writeMeta(sess, nextMeta),
-      ]);
-      obsLogger.info("skill.add_handler.write_back", {
-        req_id: rid, session_id: input.session_id, instance_id: input.instance_id, instance_id: input.instance_id,
-        dur_ms: Date.now() - t0Wb,
-        archived: true,
       });
 
       result = {
@@ -282,34 +265,33 @@ export class SkillConversationAddHandler {
           reason,
         },
       };
-    } else {
-      // 未触发归档：直接把拼接后的 data-current 写回
-      const nowMs = this.now();
-      const nextMeta: SessionMeta = {
-        session_id: sess.session_id,
-        space_id: sess.space_id,
-        user_id: sess.user_id,
-        team_id: sess.team_id,
-        agent_id: sess.agent_id,
-        tool_call_count: nextTool,
-        byte_count: nextBytes,
-        last_appended_at_ms: nowMs,
-        last_archived_at_ms: meta.last_archived_at_ms,
-      };
-      const t0Wb = Date.now();
-      await Promise.all([
-        this.buffer.writeCurrent(sess, { messages: combinedMessages as Array<Record<string, unknown>> }),
-        this.buffer.writeMeta(sess, nextMeta),
-      ]);
-      obsLogger.info("skill.add_handler.write_back", {
-        req_id: rid, session_id: input.session_id, instance_id: input.instance_id, instance_id: input.instance_id,
-        dur_ms: Date.now() - t0Wb,
-        archived: false,
-        tool_count: nextTool,
-        byte_count: nextBytes,
-      });
     }
 
+    // 归档成功才清空当前会话并重置计数。两种路径都在锁内完成写回。
+    const nextMeta: SessionMeta = {
+      ...meta,
+      tool_call_count: shouldArchive ? 0 : nextTool,
+      byte_count: shouldArchive ? 0 : nextBytes,
+      last_appended_at_ms: this.now(),
+      last_archived_at_ms: result.archived?.archived_at_ms ?? meta.last_archived_at_ms,
+    };
+    const t0Wb = Date.now();
+    const messages = shouldArchive ? [] : combinedMessages;
+    // Save the result alongside the messages, so a retry after a lost
+    // acknowledgement does not increment counters or archive a second time.
+    if (input.eventKey) {
+      current.recent ??= [];
+      current.recent.push([input.eventKey, result]);
+      if (current.recent.length > 100) current.recent.shift();
+    }
+    await this.buffer.writeSession(sess, { ...current, messages }, nextMeta, checkOwner);
+    obsLogger.info("skill.add_handler.write_back", {
+      req_id: rid, session_id: input.session_id, instance_id: input.instance_id,
+      dur_ms: Date.now() - t0Wb,
+      archived: shouldArchive,
+      tool_count: nextMeta.tool_call_count,
+      byte_count: nextMeta.byte_count,
+    });
     return result;
   }
 
