@@ -375,7 +375,7 @@ export class LanceMemoryStore implements IMemoryStore {
       session_key: "",
       session_id: "",
       team_id: DEFAULT_ISOLATION_ID,
-      task_id: DEFAULT_ISOLATION_ID,
+      task_id: "",
       user_id: DEFAULT_ISOLATION_ID,
       agent_id: DEFAULT_ISOLATION_ID,
       version: 0,
@@ -397,7 +397,7 @@ export class LanceMemoryStore implements IMemoryStore {
       session_key: "",
       session_id: "",
       team_id: DEFAULT_ISOLATION_ID,
-      task_id: DEFAULT_ISOLATION_ID,
+      task_id: "",
       user_id: DEFAULT_ISOLATION_ID,
       agent_id: DEFAULT_ISOLATION_ID,
       role: "",
@@ -467,11 +467,18 @@ export class LanceMemoryStore implements IMemoryStore {
   }
 
   close(): void {
-    // LanceDB connections are lightweight handles; no explicit close needed.
+    try {
+      this.conn?.close();
+    } catch { /* already closed */ }
     this.conn = undefined;
     this.l1 = undefined;
     this.l0 = undefined;
     this.profiles = undefined;
+    // Allow the same instance to be re-initialized after close().
+    this.initPromise = undefined;
+    this.ftsAvailable = false;
+    this.degraded = false;
+    this.embeddingInfo = undefined;
   }
 
   // ── Shared helpers ───────────────────────────────────────
@@ -493,6 +500,10 @@ export class LanceMemoryStore implements IMemoryStore {
   }
 
   private _l1Row(record: MemoryRecord, embedding?: Float32Array): Row {
+    const timestamps = record.timestamps ?? [];
+    const tsStr = timestamps[0] ?? "";
+    const tsStart = timestamps.length > 0 ? timestamps.reduce((a, b) => (a < b ? a : b)) : tsStr;
+    const tsEnd = timestamps.length > 0 ? timestamps.reduce((a, b) => (a > b ? a : b)) : tsStr;
     const row: Row = {
       record_id: record.id,
       content: record.content,
@@ -503,13 +514,13 @@ export class LanceMemoryStore implements IMemoryStore {
       session_key: record.sessionKey ?? "",
       session_id: record.sessionId ?? "",
       team_id: record.teamId || DEFAULT_ISOLATION_ID,
-      task_id: record.taskId || DEFAULT_ISOLATION_ID,
+      task_id: record.taskId || "",
       user_id: record.userId || DEFAULT_ISOLATION_ID,
       agent_id: record.agentId || DEFAULT_ISOLATION_ID,
       version: num(record.version, 0),
-      timestamp_str: record.timestamps?.[0] ?? record.createdAt ?? "",
-      timestamp_start: record.timestamps?.[0] ?? "",
-      timestamp_end: record.timestamps?.[record.timestamps.length - 1] ?? "",
+      timestamp_str: tsStr,
+      timestamp_start: tsStart,
+      timestamp_end: tsEnd,
       created_time: record.createdAt ?? "",
       updated_time: record.updatedAt ?? "",
       metadata_json: json(record.metadata),
@@ -526,7 +537,7 @@ export class LanceMemoryStore implements IMemoryStore {
       session_key: record.sessionKey ?? "",
       session_id: record.sessionId ?? "",
       team_id: record.teamId || DEFAULT_ISOLATION_ID,
-      task_id: record.taskId || DEFAULT_ISOLATION_ID,
+      task_id: record.taskId || "",
       user_id: record.userId || DEFAULT_ISOLATION_ID,
       agent_id: record.agentId || DEFAULT_ISOLATION_ID,
       role: record.role ?? "",
@@ -743,6 +754,23 @@ export class LanceMemoryStore implements IMemoryStore {
 
   async insertL0Batch(records: L0Record[]): Promise<number> {
     if (!this.l0 || records.length === 0) return 0;
+
+    // The interface requires duplicate ids to surface as an error (like Mongo's
+    // unique _id). LanceDB `add()` has no uniqueness constraint, so reject both
+    // duplicates inside the batch and ids that already exist.
+    const seen = new Set<string>();
+    for (const r of records) {
+      if (seen.has(r.id)) {
+        throw new Error(`${TAG} insertL0Batch duplicate record id in batch: ${r.id}`);
+      }
+      seen.add(r.id);
+    }
+    const ids = [...seen].map((id) => lit(id)).join(", ");
+    const existing = await this.l0.query().where(`record_id IN (${ids})`).toArray();
+    if (existing.length > 0) {
+      throw new Error(`${TAG} insertL0Batch duplicate record id: ${str(existing[0].record_id)}`);
+    }
+
     try {
       await this.l0.add(records.map((r) => this._l0Row(r)));
       return records.length;
