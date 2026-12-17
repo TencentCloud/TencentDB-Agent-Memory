@@ -400,4 +400,62 @@ describe("LanceMemoryStore follow-up review fixes", () => {
     expect((await s3.searchL1Vector(new Float32Array([0, 1, 0]), 5)).map((r) => r.record_id)).toEqual(["a"]);
     s3.close();
   });
+
+  it("stores timestamp_start/end as the min/max timestamps", async () => {
+    const store = new LanceMemoryStore({ uri: freshDir(), dimensions: 0 });
+    await store.init();
+    await store.upsertL1({
+      ...l1("a", "2026-01-03T00:00:00.000Z"),
+      timestamps: [
+        "2026-01-03T00:00:00.000Z",
+        "2026-01-01T00:00:00.000Z",
+        "2026-01-02T00:00:00.000Z",
+      ],
+    });
+    const [row] = await store.queryL1Records({ recordIds: ["a"] });
+    expect(row.timestamp_str).toBe("2026-01-03T00:00:00.000Z");
+    expect(row.timestamp_start).toBe("2026-01-01T00:00:00.000Z");
+    expect(row.timestamp_end).toBe("2026-01-03T00:00:00.000Z");
+    store.close();
+  });
+
+  it("close() releases the connection so the same instance can be re-initialized", async () => {
+    const store = new LanceMemoryStore({ uri: freshDir(), dimensions: 0 });
+    await store.init();
+    await store.upsertL0(l0("a", new Date().toISOString(), 1));
+    expect(await store.countL0()).toBe(1);
+    store.close();
+    expect(store.isDegraded()).toBe(false);
+    const res = await store.init();
+    expect(res.needsReindex).toBe(false);
+    expect(await store.countL0()).toBe(1);
+    store.close();
+  });
+
+  it("insertL0Batch rejects duplicate record ids instead of appending duplicate rows", async () => {
+    const store = new LanceMemoryStore({ uri: freshDir(), dimensions: 0 });
+    await store.init();
+    const ts = new Date().toISOString();
+    expect(await store.insertL0Batch!([l0("a", ts, 1), l0("b", ts, 2)])).toBe(2);
+    await expect(store.insertL0Batch!([l0("b", ts, 3)])).rejects.toThrow(/duplicate/i);
+    expect(await store.countL0()).toBe(2);
+    // Duplicates inside the same batch are rejected too.
+    await expect(store.insertL0Batch!([l0("c", ts, 4), l0("c", ts, 5)])).rejects.toThrow(/duplicate/i);
+    expect(await store.countL0()).toBe(2);
+    store.close();
+  });
+
+  it("defaults task_id to an empty string like SQLite", async () => {
+    const store = new LanceMemoryStore({ uri: freshDir(), dimensions: 0 });
+    await store.init();
+    const ts = new Date().toISOString();
+    await store.upsertL1(l1("l1", ts));
+    await store.upsertL0(l0("l0", ts, 1));
+    const [r1] = await store.queryL1Records({ recordIds: ["l1"] });
+    const [r0] = await store.queryL0ForL1("sk");
+    expect(r1.task_id).toBe("");
+    expect(r0.task_id).toBe("");
+    expect((await store.queryL1Records({ taskId: "" })).map((r) => r.record_id)).toEqual(["l1"]);
+    store.close();
+  });
 });
