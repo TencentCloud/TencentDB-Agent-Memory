@@ -512,7 +512,7 @@ async function searchHybrid(
   userText: string,
   _pluginDataDir: string,
   maxResults: number,
-  _threshold: number,
+  threshold: number,
   vectorStore: IMemoryStore,
   embeddingService: EmbeddingService,
   logger?: Logger,
@@ -583,12 +583,12 @@ async function searchHybrid(
   ]);
 
   const keywordResults = keywordResult.records;
-  const embeddingResults = embeddingResult.results;
+  const embeddingResults = embeddingResult.results.filter((result) => result.score >= threshold);
   const timing: SearchTiming = {
     ftsMs: keywordResult.ms,
     embeddingMs: embeddingResult.ms,
     ftsHits: keywordResults.length,
-    embeddingHits: embeddingResults.length,
+    embeddingHits: embeddingResult.results.length,
   };
 
   if (keywordResults.length === 0 && embeddingResults.length === 0) {
