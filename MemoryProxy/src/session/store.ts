@@ -59,7 +59,12 @@ function spaceOf(id: SessionIdentity): string {
  * two memory instances, an API-key based session fallback shared by several
  * users, ...). A state is only served when every non-empty identity field it
  * carries matches the caller; legacy states without such fields stay
- * readable. Mirrors the `storedUserId` policy in `probeL2a`.
+ * readable.
+ *
+ * Intentionally asymmetric with `probeL2a`: that path deletes a mismatched row
+ * because the row lives under the caller's own namespace, while `get()` keeps
+ * the L1 entry — L1 is shared by every identity that collides on the key, so
+ * the owner may still need it (its L2a write-through can fail silently).
  */
 function stateMatchesIdentity(
   state: SessionInitState,
@@ -144,7 +149,14 @@ export class SessionStore {
     return this.identities.get(keyId);
   }
 
-  get(keyId: string): SessionInitState | undefined {
+  /**
+   * `identity` is the caller's tuple when known — `getOrRecover` passes it
+   * explicitly, so two requests interleaving on the same key each see their own
+   * verdict. L1-only readers (panel routes, skill/memory bridges) have no tuple
+   * and fall back to the identity bound by the latest `bind()`, which on a
+   * single pod is the request that most recently touched the key.
+   */
+  get(keyId: string, identity?: SessionIdentity): SessionInitState | undefined {
     const state = this.states.get(keyId);
     if (!state) return undefined;
 
@@ -153,7 +165,7 @@ export class SessionStore {
     // caller cannot mutate or evict the owner's entry. The entry is left in
     // place on purpose: the owner's L2a write-through may have failed
     // silently, in which case L1 is the only surviving copy.
-    const bound = this.identities.get(keyId);
+    const bound = identity ?? this.identities.get(keyId);
     if (bound && !stateMatchesIdentity(state, bound)) {
       console.log(
         `[cache] session=${keyId} L1 identity mismatch (state user=${state.userId ?? state.sessionInfo?.user_id ?? "-"}, ` +
@@ -392,7 +404,7 @@ export class SessionStore {
     // 代价：每轮多一次 storage GET（~50ms COS）。
     // 多节点无状态设计：L1 仅作为 L2a miss 时的降级 fallback（COS 抖动），
     // 不作为权威源。session-reset 可能在任意 pod 执行，L1 initialized 不可信。
-    const l1 = this.get(keyId);
+    const l1 = this.get(keyId, identity);
     // 不对 initialized 做 L1 短路 —— 一律走 L2a 拿权威状态。
 
     // Step 2: L2a SessionRepo (Redis / SQLite / ProxyStorage) — full SessionInitState.
@@ -447,6 +459,17 @@ export class SessionStore {
     }
     console.log(`[cache] session=${keyId} L2b binding hit outcome=${binding.outcome} → rebuild`);
 
+    // L2b is keyed by (spaceId, sessionId) only — the userId lives inside the
+    // binding. Never let a colliding caller consume (or refresh) another user's
+    // binding; mirrors doRebuild()'s Step 4.1 check, but has to run here as well
+    // because the bypassed branch below never reaches doRebuild().
+    if (binding.userId && identity.userId && binding.userId !== identity.userId) {
+      console.log(
+        `[session-recover] ${keyId} L2b user mismatch (bound=${binding.userId}, current=${identity.userId}) → ignore`,
+      );
+      return undefined;
+    }
+
     // Async touch (refresh 30d TTL, don't await)
     void this.bindingRepo
       .touchLastSeen(spaceOf(identity), identity.sessionId)
@@ -470,6 +493,13 @@ export class SessionStore {
 
     // Step 3.2: initialized outcome → rebuild via kernel
     const rebuilt = await this.rebuildFromBinding(keyId, identity, binding, ctx);
+    // Belt and braces: the rebuild writes `binding.userId` into the state, so a
+    // shared promise (or a binding mutated mid-flight) must not hand another
+    // identity's session back to the caller.
+    if (rebuilt && !stateMatchesIdentity(rebuilt, identity)) {
+      console.log(`[session-recover] ${keyId} rebuilt state identity mismatch → ignore`);
+      return undefined;
+    }
     return rebuilt ? this.tagRecoverySource(rebuilt, "l2b") : undefined;
   }
 
@@ -554,18 +584,21 @@ export class SessionStore {
     return row;
   }
 
-  /** In-flight promise deduplication: same keyId → same rebuild promise. */
+  /** In-flight promise deduplication: same keyId + identity → same rebuild promise. */
   private rebuildFromBinding(
     keyId: string,
     identity: SessionIdentity,
     binding: SessionBinding,
     ctx: RecoveryContext,
   ): Promise<SessionInitState | undefined> {
-    const inFlight = this.recoveryInFlight.get(keyId);
+    // Scoped to the identity: two users that collide on the L1 key must not
+    // share one rebuild, or the second caller receives the first one's state.
+    const flightKey = `${keyId}\u0000${spaceOf(identity)}\u0000${identity.userId}`;
+    const inFlight = this.recoveryInFlight.get(flightKey);
     if (inFlight) return inFlight;
     const p = this.doRebuild(keyId, identity, binding, ctx)
-      .finally(() => this.recoveryInFlight.delete(keyId));
-    this.recoveryInFlight.set(keyId, p);
+      .finally(() => this.recoveryInFlight.delete(flightKey));
+    this.recoveryInFlight.set(flightKey, p);
     return p;
   }
 

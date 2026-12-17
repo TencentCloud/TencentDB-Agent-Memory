@@ -12,7 +12,7 @@
  * the second one.
  */
 import { describe, expect, it, vi } from "vitest";
-import { SessionStore, type SessionIdentity } from "../store.js";
+import { SessionStore, type RecoveryContext, type SessionIdentity } from "../store.js";
 import type { SessionBinding } from "../../db/binding-repo.js";
 import type { SessionInitState } from "../types.js";
 
@@ -177,5 +177,47 @@ describe("SessionStore L2b identity ownership", () => {
 
     expect(recovered?.bypassed).toBe(true);
     expect(bindingRepo.deleteBinding).not.toHaveBeenCalled();
+  });
+
+  it("ignores a bypassed binding owned by another user", async () => {
+    const bindingRepo = makeBindingRepo({ outcome: "bypassed", userId: "user-a" });
+    const store = new SessionStore(undefined, undefined, bindingRepo);
+
+    const recovered = await store.getOrRecover(KEY, { ...identityA, userId: "user-b" }, {});
+
+    expect(recovered).toBeUndefined();
+    // B's lookup must not materialise a bypass state on the colliding key…
+    expect(bindingRepo.putBinding).not.toHaveBeenCalled();
+    // …nor refresh the owner's dormant-session wake-up TTL.
+    expect(bindingRepo.touchLastSeen).not.toHaveBeenCalled();
+    expect(store.get(KEY)).toBeUndefined();
+  });
+
+  it("does not share one rebuild between two identities colliding on the key", async () => {
+    const bindingRepo = makeBindingRepo({
+      outcome: "initialized",
+      userId: "user-a",
+      agentId: "agent-a",
+      taskId: "task-1",
+      agentSource: "codebuddy",
+    });
+    const metadataClient = {
+      getAgent: vi.fn(async () => ({ agent_id: "agent-a", name: "Agent A", prompt: "p" })),
+      getTask: vi.fn(async () => ({ task_id: "task-1", title: "Task 1" })),
+    };
+    const store = new SessionStore(undefined, undefined, bindingRepo);
+
+    const [a, b] = await Promise.all([
+      store.getOrRecover(KEY, identityA, {
+        metadataClient: metadataClient as unknown as RecoveryContext["metadataClient"],
+      }),
+      store.getOrRecover(KEY, { ...identityA, userId: "user-b" }, {
+        metadataClient: metadataClient as unknown as RecoveryContext["metadataClient"],
+      }),
+    ]);
+
+    expect(a?.userId).toBe("user-a");
+    expect(a?.sessionInfo?.agent_id).toBe("agent-a");
+    expect(b).toBeUndefined();
   });
 });
