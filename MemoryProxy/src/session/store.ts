@@ -123,9 +123,10 @@ export class SessionStore {
     if (!state) return undefined;
 
     if (state.status !== "initialized" && Date.now() - state.startedAt > this.ttlMs) {
+      // L1 is only a per-pod cache: dropping an expired pending entry must not
+      // delete the authoritative L2a row, which another pod may have advanced
+      // or initialized while this L1 copy was stale.
       this.states.delete(keyId);
-      const id = this.identities.get(keyId);
-      if (id) this.repo?.deleteBySessionId(spaceOf(id), id.userId, id.agentSource, id.sessionId);
       return undefined;
     }
 
@@ -270,8 +271,6 @@ export class SessionStore {
     for (const [keyId, state] of this.states) {
       if (state.status !== "initialized" && now - state.startedAt > this.ttlMs) {
         this.states.delete(keyId);
-        const id = this.identities.get(keyId);
-        if (id) this.repo?.deleteBySessionId(spaceOf(id), id.userId, id.agentSource, id.sessionId);
       }
     }
   }
