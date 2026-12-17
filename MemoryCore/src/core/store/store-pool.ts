@@ -25,7 +25,6 @@ import { VectorStore } from "./sqlite/memory-store.js";
 import { TcvdbMemoryStore } from "./tcvdb/memory-store.js";
 import { TcvdbSkillStore } from "./tcvdb/skill-store.js";
 import { MongoMemoryStore } from "./mongodb/memory-store.js";
-import { LanceMemoryStore } from "./lancedb/memory-store.js";
 import { MongoSkillStore } from "./mongodb/skill-store.js";
 import { getSharedMongoClientPool } from "./mongodb/client-pool.js";
 import type { MongoClientPool } from "./mongodb/client-pool.js";
@@ -45,6 +44,9 @@ export interface PooledStore {
   store: IMemoryStore;
   embedding: EmbeddingService;
   bm25Encoder?: BM25LocalEncoder;
+  /** Set when init() detects an embedding model/dimension migration. */
+  needsReindex?: boolean;
+  reindexReason?: string;
 }
 
 interface PoolEntry {
@@ -118,6 +120,8 @@ export class StorePool {
    * <100ms; 异步 worker 路径 L1/L2/L3 受 maxRetries=3 + 指数退避兜底)有时间完成.
    */
   private pendingCloses = new Set<Promise<void>>();
+  /** Background reindex tasks launched by getStore() when init() reports needsReindex. */
+  private pendingReindexes = new Set<Promise<void>>();
   /** Grace period 默认 30s, 远大于同步路径墙钟 (recall ~49ms / capture ~54ms),
    *  且 worker 路径即使撞上也有 reEnqueue 重试机制 (5s/15s/45s). */
   private graceCloseDelayMs = 30_000;
@@ -216,7 +220,7 @@ export class StorePool {
     // 创建新 Store
     const pooledStore =
       backend === "mongodb" && mongoConfig ? this.createMongoStore(mongoConfig)
-      : backend === "lancedb" ? this.createLanceStore(instanceId)
+      : backend === "lancedb" ? await this.createLanceStore(instanceId)
       : backend === "tcvdb" && vdbConfig ? this.createTcvdbStore(vdbConfig)
       : this.createSqliteStore(instanceId);
 
@@ -237,7 +241,43 @@ export class StorePool {
 
     // 初始化 Store (建表/检查连接)
     try {
-      await pooledStore.store.init();
+      const providerInfo =
+        pooledStore.embedding && !(pooledStore.embedding instanceof NoopEmbeddingService)
+          ? pooledStore.embedding.getProviderInfo()
+          : undefined;
+      const initResult = await pooledStore.store.init(providerInfo);
+      if (initResult.needsReindex) {
+        pooledStore.needsReindex = true;
+        pooledStore.reindexReason = initResult.reason;
+        this.logger.warn(
+          `${TAG} Store ${instanceId} (${backend}) requires reindex` +
+          `${initResult.reason ? `: ${initResult.reason}` : ""}`,
+        );
+        if (
+          pooledStore.embedding &&
+          !(pooledStore.embedding instanceof NoopEmbeddingService) &&
+          pooledStore.embedding.getDimensions() > 0 &&
+          typeof pooledStore.store.reindexAll === "function"
+        ) {
+          const embedSvc = pooledStore.embedding;
+          const task = pooledStore.store
+            .reindexAll((text) => embedSvc.embed(text))
+            .then((res) => {
+              this.logger.info(
+                `${TAG} Background reindex completed for ${instanceId}: L1=${res.l1Count}, L0=${res.l0Count}`,
+              );
+            })
+            .catch((err) => {
+              this.logger.warn(
+                `${TAG} Background reindex failed for ${instanceId}: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            })
+            .finally(() => {
+              this.pendingReindexes.delete(task);
+            });
+          this.pendingReindexes.add(task);
+        }
+      }
     } catch (e) {
       this.logger.warn(`${TAG} Store init failed for ${instanceId}: ${e}`);
     }
@@ -265,6 +305,10 @@ export class StorePool {
    * 进程关停场景下, 调用方可以选择缩短 grace 时间避免阻塞: setGraceCloseDelay(0)
    */
   async closeAll(): Promise<void> {
+    if (this.pendingReindexes.size > 0) {
+      await Promise.allSettled([...this.pendingReindexes]);
+    }
+
     // 关闭 Memory store pool
     const entries = [...this.pool.entries()];
     this.pool.clear();
@@ -457,7 +501,8 @@ export class StorePool {
   // Internal — LanceDB Store
   // ════════════════════════════════════════════════════════
 
-  private createLanceStore(instanceId: string): PooledStore {
+  private async createLanceStore(instanceId: string): Promise<PooledStore> {
+    const { LanceMemoryStore } = await import("./lancedb/memory-store.js");
     let embeddingService: EmbeddingService | undefined;
     const embCfg = this.memoryCfg.embedding;
     if (embCfg.enabled && embCfg.provider !== "local" && embCfg.provider !== "none" && embCfg.apiKey) {
@@ -467,10 +512,11 @@ export class StorePool {
         apiKey: embCfg.apiKey,
         model: embCfg.model,
         dimensions: embCfg.dimensions,
+        sendDimensions: embCfg.sendDimensions,
         maxInputChars: embCfg.maxInputChars,
       }, this.logger as StoreLogger);
     }
-    const dims = embCfg.provider === "none" ? 0 : (embCfg.dimensions ?? 0);
+    const dims = !embCfg.enabled || embCfg.provider === "none" ? 0 : (embCfg.dimensions ?? 0);
     const dbPath = this.getLancePath(instanceId);
     const dbDir = path.dirname(dbPath);
     if (!existsSync(dbDir)) mkdirSync(dbDir, { recursive: true });

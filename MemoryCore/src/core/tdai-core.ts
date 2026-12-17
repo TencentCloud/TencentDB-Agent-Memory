@@ -855,7 +855,8 @@ export class TdaiCore {
         this.cfg.cos?.bucket
       );
       const probe: SkillEnvProbe = {
-        outerStoreBackend: this.cfg.storeBackend,
+        outerStoreBackend:
+          this.cfg.storeBackend === "lancedb" ? "sqlite" : this.cfg.storeBackend,
         hasTcvdbCredentials: tcvdbHasCreds,
         hasCosCredentials: cosHasCreds,
         embeddingAvailable:
