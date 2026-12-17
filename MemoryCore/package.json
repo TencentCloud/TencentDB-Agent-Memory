@@ -115,6 +115,7 @@
     "@tencentdb-agent-memory/memory-sdk-ts-v2": "1.0.1-beta.1",
     "@tencentdb-agent-memory/tcvdb-text": "^0.1.1",
     "ai": "^6.0.164",
+    "apache-arrow": "^21.2.0",
     "crc-32": "^1.2.2",
     "dayjs": "^1.11.20",
     "fflate": "^0.8.3",

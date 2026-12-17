@@ -24,6 +24,15 @@ afterEach(() => {
   }
 });
 
+const l0 = (id: string, recordedAt: string, timestamp: number, extra: Record<string, string> = {}) => ({
+  id, sessionKey: "sk", sessionId: id, role: "user", messageText: id, recordedAt, timestamp, ...extra,
+});
+const l1 = (id: string, updatedAt: string, extra: Record<string, string> = {}) => ({
+  id, content: id, type: "persona" as const, priority: 50, scene_name: "",
+  source_message_ids: [], metadata: {}, timestamps: [updatedAt], createdAt: updatedAt, updatedAt,
+  sessionKey: "sk", sessionId: id, ...extra,
+});
+
 runMemoryStoreContract({
   backend: "lancedb",
   createStore: async (): Promise<IMemoryStore> => {
@@ -91,15 +100,6 @@ describe("LanceMemoryStore vector search + isolation", () => {
 });
 
 describe("LanceMemoryStore review regressions", () => {
-  const l0 = (id: string, recordedAt: string, timestamp: number, extra: Record<string, string> = {}) => ({
-    id, sessionKey: "sk", sessionId: id, role: "user", messageText: id, recordedAt, timestamp, ...extra,
-  });
-  const l1 = (id: string, updatedAt: string, extra: Record<string, string> = {}) => ({
-    id, content: id, type: "persona" as const, priority: 50, scene_name: "",
-    source_message_ids: [], metadata: {}, timestamps: [updatedAt], createdAt: updatedAt, updatedAt,
-    sessionKey: "sk", sessionId: id, ...extra,
-  });
-
   it("L0 cursor uses recorded_at (not timestamp) and returns oldest-first rows", async () => {
     const store = new LanceMemoryStore({ uri: freshDir(), dimensions: 0 });
     await store.init();
@@ -220,5 +220,184 @@ describe("LanceMemoryStore review regressions", () => {
     }
     expect((await store.queryL1Records()).map((r) => r.content)).toEqual(["keep"]);
     store.close();
+  });
+});
+
+describe("LanceMemoryStore follow-up review fixes", () => {
+  it("reuses an existing FTS index on reopen instead of rebuilding it", async () => {
+    const dir = freshDir();
+    const s1 = new LanceMemoryStore({ uri: dir, dimensions: 0 });
+    await s1.init();
+    s1.close();
+
+    const probe = await lance.connect(freshDir());
+    const probeTable = await probe.createTable("probe", [{ id: "p" }], { mode: "overwrite" });
+    const proto = Object.getPrototypeOf(probeTable) as any;
+    const spy = vi.spyOn(proto, "createIndex");
+    try {
+      const s2 = new LanceMemoryStore({ uri: dir, dimensions: 0 });
+      await s2.init();
+      expect(spy).not.toHaveBeenCalled();
+      s2.close();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("deleteL0/deleteL1 only report success when a row was actually removed", async () => {
+    const store = new LanceMemoryStore({ uri: freshDir(), dimensions: 0 });
+    await store.init();
+    const ts = new Date().toISOString();
+
+    await store.upsertL0({ ...l0("l0-a", ts, 1), teamId: "team-a" });
+    expect(await store.deleteL0("missing")).toBe(false);
+    expect(await store.deleteL0("l0-a", { teamId: "team-b" })).toBe(false);
+    expect(await store.countL0()).toBe(1);
+    expect(await store.deleteL0("l0-a", { teamId: "team-a" })).toBe(true);
+    expect(await store.countL0()).toBe(0);
+
+    await store.upsertL1({ ...l1("l1-a", ts), teamId: "team-a" });
+    expect(await store.deleteL1("missing")).toBe(false);
+    expect(await store.deleteL1("l1-a", { teamId: "team-b" })).toBe(false);
+    expect(await store.countL1()).toBe(1);
+    expect(await store.deleteL1("l1-a", { teamId: "team-a" })).toBe(true);
+    expect(await store.countL1()).toBe(0);
+    store.close();
+  });
+
+  it("syncProfiles enforces baselineVersion to reject stale writes", async () => {
+    const store = new LanceMemoryStore({ uri: freshDir(), dimensions: 0 });
+    await store.init();
+    const base = {
+      type: "l2" as const, filename: "f", contentMd5: "", teamId: "team", agentId: "agent",
+      createdAtMs: 1, updatedAtMs: 1,
+    };
+    await store.syncProfiles!([{ ...base, id: "p", content: "v1", version: 1 }]);
+
+    await expect(
+      store.syncProfiles!([{ ...base, id: "p", content: "stale", version: 2, baselineVersion: 0 }]),
+    ).rejects.toThrow(/conflict/i);
+    expect((await store.pullProfiles!()).map((p) => p.content)).toEqual(["v1"]);
+
+    await store.syncProfiles!([{ ...base, id: "p", content: "v2", version: 2, baselineVersion: 1 }]);
+    expect((await store.pullProfiles!()).map((p) => p.content)).toEqual(["v2"]);
+
+    // A new row may be created with a zero baseline.
+    await store.syncProfiles!([{ ...base, id: "q", content: "new", version: 1, baselineVersion: 0 }]);
+    expect((await store.pullProfiles!()).map((p) => p.id).sort()).toEqual(["p", "q"]);
+
+    // Without a baseline the write stays an unconditional upsert.
+    await store.syncProfiles!([{ ...base, id: "p", content: "v3", version: 3 }]);
+    expect((await store.pullProfiles!()).find((p) => p.id === "p")!.content).toBe("v3");
+    store.close();
+  });
+
+  it("TTL cleanup ignores empty timestamps and blocks deleting more than 80% at once", async () => {
+    const cutoff = "2026-01-01T00:00:00.000Z";
+
+    const l0Store = new LanceMemoryStore({ uri: freshDir(), dimensions: 0 });
+    await l0Store.init();
+    await l0Store.upsertL0(l0("empty", "", 1));
+    await l0Store.upsertL0(l0("old", "2020-01-01T00:00:00.000Z", 2));
+    await l0Store.upsertL0(l0("new", "2030-01-01T00:00:00.000Z", 3));
+    expect(await l0Store.deleteL0Expired(cutoff)).toBe(1);
+    expect((await l0Store.getAllL0Texts()).map((r) => r.record_id).sort()).toEqual(["empty", "new"]);
+    l0Store.close();
+
+    const l0Bulk = new LanceMemoryStore({ uri: freshDir(), dimensions: 0 });
+    await l0Bulk.init();
+    for (const id of ["a", "b", "c", "d", "e"]) {
+      await l0Bulk.upsertL0(l0(id, "2020-01-01T00:00:00.000Z", 1));
+    }
+    expect(await l0Bulk.deleteL0Expired(cutoff)).toBe(0);
+    expect(await l0Bulk.countL0()).toBe(5);
+    l0Bulk.close();
+
+    const l1Store = new LanceMemoryStore({ uri: freshDir(), dimensions: 0 });
+    await l1Store.init();
+    await l1Store.upsertL1(l1("empty", ""));
+    await l1Store.upsertL1(l1("old", "2020-01-01T00:00:00.000Z"));
+    await l1Store.upsertL1(l1("new", "2030-01-01T00:00:00.000Z"));
+    expect(await l1Store.deleteL1Expired(cutoff)).toBe(1);
+    expect((await l1Store.queryL1Records()).map((r) => r.record_id).sort()).toEqual(["empty", "new"]);
+    l1Store.close();
+
+    const l1Bulk = new LanceMemoryStore({ uri: freshDir(), dimensions: 0 });
+    await l1Bulk.init();
+    for (const id of ["a", "b", "c", "d", "e"]) {
+      await l1Bulk.upsertL1(l1(id, "2020-01-01T00:00:00.000Z"));
+    }
+    expect(await l1Bulk.deleteL1Expired(cutoff)).toBe(0);
+    expect(await l1Bulk.countL1()).toBe(5);
+    l1Bulk.close();
+  });
+
+  it("adds a vector column and requests reindex when enabling embeddings later", async () => {
+    const dir = freshDir();
+    const s1 = new LanceMemoryStore({ uri: dir, dimensions: 0 });
+    await s1.init();
+    await s1.upsertL1(l1("a", "2026-01-01T00:00:00.000Z"));
+    await s1.upsertL0(l0("m", "2026-01-01T00:00:00.000Z", 1));
+    s1.close();
+
+    const s2 = new LanceMemoryStore({ uri: dir, dimensions: 3 });
+    const info = await s2.init({ provider: "openai", model: "m1" });
+    expect(info.needsReindex).toBe(true);
+    expect(s2.getCapabilities().vectorSearch).toBe(true);
+    expect(await s2.upsertL1(l1("b", "2026-01-01T00:00:00.000Z"), new Float32Array([1, 0, 0]))).toBe(true);
+    expect((await s2.searchL1Vector(new Float32Array([1, 0, 0]), 5)).map((r) => r.record_id)).toEqual(["b"]);
+    const re = await s2.reindexAll(async () => new Float32Array([1, 0, 0]));
+    expect(re).toEqual({ l1Count: 2, l0Count: 1 });
+    expect((await s2.searchL1Vector(new Float32Array([1, 0, 0]), 5)).map((r) => r.record_id).sort()).toEqual(["a", "b"]);
+    expect((await s2.searchL0Vector(new Float32Array([1, 0, 0]), 5)).map((r) => r.record_id)).toEqual(["m"]);
+    s2.close();
+  });
+
+  it("migrates the vector column and requests reindex when dimensions change", async () => {
+    const dir = freshDir();
+    const s1 = new LanceMemoryStore({ uri: dir, dimensions: 3 });
+    await s1.init({ provider: "openai", model: "m1" });
+    expect(await s1.upsertL1(l1("a", "2026-01-01T00:00:00.000Z", { content: "lantern" }), new Float32Array([1, 0, 0]))).toBe(true);
+    expect(await s1.upsertL0(l0("m", "2026-01-01T00:00:00.000Z", 1), new Float32Array([1, 0, 0]))).toBe(true);
+    expect((await s1.searchL1Fts("lantern", 5)).map((r) => r.record_id)).toEqual(["a"]);
+    s1.close();
+
+    const s2 = new LanceMemoryStore({ uri: dir, dimensions: 4 });
+    const info = await s2.init({ provider: "openai", model: "m1" });
+    expect(info.needsReindex).toBe(true);
+    // The old 3-dim column must be gone: stale vectors are not searchable.
+    expect(await s2.searchL1Vector(new Float32Array([1, 0, 0, 0]), 5)).toEqual([]);
+    expect(await s2.searchL0Vector(new Float32Array([1, 0, 0, 0]), 5)).toEqual([]);
+    // FTS survives the vector-column migration.
+    expect((await s2.searchL1Fts("lantern", 5)).map((r) => r.record_id)).toEqual(["a"]);
+    expect(await s2.upsertL1(l1("b", "2026-01-01T00:00:00.000Z"), new Float32Array([0, 1, 0, 0]))).toBe(true);
+    expect((await s2.searchL1Vector(new Float32Array([0, 1, 0, 0]), 5)).map((r) => r.record_id)).toEqual(["b"]);
+    const re = await s2.reindexAll(async () => new Float32Array([0, 1, 0, 0]));
+    expect(re).toEqual({ l1Count: 2, l0Count: 1 });
+    expect((await s2.searchL1Vector(new Float32Array([0, 1, 0, 0]), 5)).map((r) => r.record_id).sort()).toEqual(["a", "b"]);
+    expect((await s2.searchL0Vector(new Float32Array([0, 1, 0, 0]), 5)).map((r) => r.record_id)).toEqual(["m"]);
+    s2.close();
+  });
+
+  it("clears stale vectors and requests reindex when the embedding model changes", async () => {
+    const dir = freshDir();
+    const s1 = new LanceMemoryStore({ uri: dir, dimensions: 3 });
+    await s1.init({ provider: "openai", model: "m1" });
+    await s1.upsertL1(l1("a", "2026-01-01T00:00:00.000Z"), new Float32Array([1, 0, 0]));
+    s1.close();
+
+    const s2 = new LanceMemoryStore({ uri: dir, dimensions: 3 });
+    const info = await s2.init({ provider: "openai", model: "m2" });
+    expect(info.needsReindex).toBe(true);
+    expect(await s2.searchL1Vector(new Float32Array([1, 0, 0]), 5)).toEqual([]);
+    expect((await s2.reindexAll(async () => new Float32Array([0, 1, 0]))).l1Count).toBe(1);
+    expect((await s2.searchL1Vector(new Float32Array([0, 1, 0]), 5)).map((r) => r.record_id)).toEqual(["a"]);
+    s2.close();
+
+    const s3 = new LanceMemoryStore({ uri: dir, dimensions: 3 });
+    const info3 = await s3.init({ provider: "openai", model: "m2" });
+    expect(info3.needsReindex).toBe(false);
+    expect((await s3.searchL1Vector(new Float32Array([0, 1, 0]), 5)).map((r) => r.record_id)).toEqual(["a"]);
+    s3.close();
   });
 });
