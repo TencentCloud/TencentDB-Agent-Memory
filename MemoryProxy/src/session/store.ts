@@ -50,6 +50,32 @@ function spaceOf(id: SessionIdentity): string {
   return id.spaceId ?? "";
 }
 
+/**
+ * Whether a cached state may be served to `identity`.
+ *
+ * L1 is keyed by `${agentSource}:${sessionKey}` only, while L2a/L2b are
+ * namespaced by `(spaceId, userId, agentSource, sessionId)` — so the same
+ * sessionKey can map to two identities (one conversation id reused against
+ * two memory instances, an API-key based session fallback shared by several
+ * users, ...). A state is only served when every non-empty identity field it
+ * carries matches the caller; legacy states without such fields stay
+ * readable. Mirrors the `storedUserId` policy in `probeL2a`.
+ */
+function stateMatchesIdentity(
+  state: SessionInitState,
+  identity: SessionIdentity,
+): boolean {
+  const storedUserId = state.userId ?? state.sessionInfo?.user_id;
+  if (identity.userId && storedUserId && storedUserId !== identity.userId) {
+    return false;
+  }
+  const storedSpaceId = state.sessionInfo?.space_id;
+  if (identity.spaceId && storedSpaceId && storedSpaceId !== identity.spaceId) {
+    return false;
+  }
+  return true;
+}
+
 /** Context passed to getOrRecover for recovery. */
 export interface RecoveryContext {
   /** MetadataClient for kernel agent/task get during recovery. */
@@ -121,6 +147,20 @@ export class SessionStore {
   get(keyId: string): SessionInitState | undefined {
     const state = this.states.get(keyId);
     if (!state) return undefined;
+
+    // Never hand a cached state to a different identity — see
+    // stateMatchesIdentity(). Checked before the ttl branch so a foreign
+    // caller cannot mutate or evict the owner's entry. The entry is left in
+    // place on purpose: the owner's L2a write-through may have failed
+    // silently, in which case L1 is the only surviving copy.
+    const bound = this.identities.get(keyId);
+    if (bound && !stateMatchesIdentity(state, bound)) {
+      console.log(
+        `[cache] session=${keyId} L1 identity mismatch (state user=${state.userId ?? state.sessionInfo?.user_id ?? "-"}, ` +
+          `space=${state.sessionInfo?.space_id || "-"}; caller user=${bound.userId || "-"}, space=${spaceOf(bound) || "-"}) → ignore`,
+      );
+      return undefined;
+    }
 
     if (state.status !== "initialized" && Date.now() - state.startedAt > this.ttlMs) {
       this.states.delete(keyId);
@@ -535,10 +575,15 @@ export class SessionStore {
     binding: SessionBinding,
     ctx: RecoveryContext,
   ): Promise<SessionInitState | undefined> {
-    // Step 4.1: user mismatch → invalidate binding
+    // Step 4.1: user mismatch → refuse the binding, but do NOT delete it.
+    //
+    // The binding belongs to the other user: same (spaceId, sessionId), just a
+    // different userId — deleting it would destroy that user's dormant-session
+    // wake-up for a key collision they did not cause. This caller simply falls
+    // through to session-init, and only overwrites the binding if it actually
+    // completes registration under its own identity.
     if (binding.userId && identity.userId && binding.userId !== identity.userId) {
-      console.log(`[session-recover] ${keyId} user mismatch (bound=${binding.userId}, current=${identity.userId}), invalidating`);
-      await this.bindingRepo?.deleteBinding(spaceOf(identity), identity.sessionId);
+      console.log(`[session-recover] ${keyId} user mismatch (bound=${binding.userId}, current=${identity.userId}), ignoring binding`);
       return undefined;
     }
 
