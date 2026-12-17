@@ -1,0 +1,161 @@
+/**
+ * SessionStore idle eviction — `cleanup()` must release *terminal* (initialized)
+ * L1 entries once they go idle, without touching the durable L2a row / L2b
+ * binding, while keeping the existing pending-TTL behaviour intact.
+ */
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { SessionStore, type SessionIdentity } from "../store.js";
+import type { SessionInitState } from "../types.js";
+import type { SessionRepo } from "../../db/sessionRepo.js";
+import type { BindingRepo } from "../../db/binding-repo.js";
+
+const TTL_MS = 30 * 60 * 1000;
+const IDLE_MS = 60 * 60 * 1000;
+const MINUTE = 60 * 1000;
+
+function makeRepo() {
+  return {
+    upsert: vi.fn().mockResolvedValue(undefined),
+    deleteBySessionId: vi.fn(),
+    getBySessionId: vi.fn().mockResolvedValue(null),
+    loadAllInitialized: vi.fn().mockResolvedValue([]),
+  };
+}
+
+function makeBindingRepo() {
+  return {
+    putBinding: vi.fn().mockResolvedValue(undefined),
+    getBinding: vi.fn().mockResolvedValue(null),
+    deleteBinding: vi.fn().mockResolvedValue(undefined),
+    touchLastSeen: vi.fn().mockResolvedValue(undefined),
+  };
+}
+
+const identity: SessionIdentity = {
+  userId: "user-1",
+  agentSource: "codebuddy",
+  sessionId: "sess-1",
+  spaceId: "space-1",
+};
+
+function initializedState(keyId: string): SessionInitState {
+  return {
+    status: "initialized",
+    keyId,
+    startedAt: Date.now(),
+    attemptCount: 0,
+    userId: "user-1",
+    sessionInfo: {
+      session_id: "sess-1",
+      team_id: "team-1",
+      agent_id: "agent-1",
+      task_id: "task-1",
+      user_id: "user-1",
+      space_id: "space-1",
+    },
+    agentDetail: null,
+    taskDetail: null,
+  };
+}
+
+function pendingState(keyId: string): SessionInitState {
+  return {
+    status: "pending_team_select",
+    keyId,
+    startedAt: Date.now(),
+    attemptCount: 0,
+    userId: "user-1",
+    cachedTeams: [],
+  };
+}
+
+describe("SessionStore idle eviction", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-17T00:00:00Z"));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("drops an idle initialized entry from L1 but keeps L2a / L2b", async () => {
+    const repo = makeRepo();
+    const bindingRepo = makeBindingRepo();
+    const store = new SessionStore(TTL_MS, repo as never, bindingRepo as never, IDLE_MS);
+    const key = "codebuddy:sess-1";
+    store.bind(key, identity);
+    await store.set(key, initializedState(key));
+    expect(store.get(key)).toBeDefined();
+
+    vi.advanceTimersByTime(IDLE_MS + MINUTE);
+    store.cleanup();
+
+    expect(store.get(key)).toBeUndefined();
+    expect(store.getBoundIdentity(key)).toBeUndefined();
+    // The durable layers must survive — they are what the next turn recovers from.
+    expect(repo.deleteBySessionId).not.toHaveBeenCalled();
+    expect(bindingRepo.deleteBinding).not.toHaveBeenCalled();
+  });
+
+  it("keeps an initialized entry that is still being read", async () => {
+    const store = new SessionStore(TTL_MS, makeRepo() as unknown as SessionRepo, makeBindingRepo() as unknown as BindingRepo, IDLE_MS);
+    const key = "codebuddy:sess-1";
+    store.bind(key, identity);
+    await store.set(key, initializedState(key));
+
+    vi.advanceTimersByTime(IDLE_MS - 10 * MINUTE);
+    expect(store.get(key)).toBeDefined(); // refreshes lastAccess
+    vi.advanceTimersByTime(20 * MINUTE);
+    store.cleanup();
+
+    expect(store.get(key)).toBeDefined();
+  });
+
+  it("does not apply the initialized idle window to pending entries", async () => {
+    const store = new SessionStore(TTL_MS, makeRepo() as unknown as SessionRepo, makeBindingRepo() as unknown as BindingRepo, IDLE_MS);
+    const key = "codebuddy:sess-1";
+    store.bind(key, identity);
+    await store.set(key, pendingState(key));
+
+    vi.advanceTimersByTime(10 * MINUTE);
+    store.cleanup();
+
+    expect(store.get(key)).toBeDefined();
+  });
+
+  it("still expires a pending entry past the ttl and deletes its L2a row", async () => {
+    const repo = makeRepo();
+    const store = new SessionStore(TTL_MS, repo as unknown as SessionRepo, makeBindingRepo() as unknown as BindingRepo, IDLE_MS);
+    const key = "codebuddy:sess-1";
+    store.bind(key, identity);
+    await store.set(key, pendingState(key));
+
+    vi.advanceTimersByTime(TTL_MS + MINUTE);
+    store.cleanup();
+
+    expect(store.get(key)).toBeUndefined();
+    expect(repo.deleteBySessionId).toHaveBeenCalledTimes(1);
+    expect(repo.deleteBySessionId).toHaveBeenCalledWith("space-1", "user-1", "codebuddy", "sess-1");
+  });
+
+  it("startAutoCleanup sweeps on the interval and stopAutoCleanup halts it", async () => {
+    const store = new SessionStore(TTL_MS, makeRepo() as unknown as SessionRepo, makeBindingRepo() as unknown as BindingRepo, IDLE_MS);
+    const key = "codebuddy:sess-1";
+    store.bind(key, identity);
+    await store.set(key, initializedState(key));
+
+    store.startAutoCleanup(5 * MINUTE);
+    store.startAutoCleanup(5 * MINUTE); // idempotent — one timer only
+
+    vi.advanceTimersByTime(IDLE_MS + 5 * MINUTE);
+    expect(store.get(key)).toBeUndefined();
+
+    store.stopAutoCleanup();
+    store.bind(key, identity);
+    await store.set(key, initializedState(key));
+    vi.advanceTimersByTime(2 * IDLE_MS);
+    expect(store.get(key)).toBeDefined();
+    store.stopAutoCleanup();
+  });
+});

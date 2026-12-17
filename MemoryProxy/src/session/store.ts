@@ -33,6 +33,17 @@ import type { PresetIdentity } from "./preset.js";
 const DEFAULT_TTL_MS = 30 * 60 * 1000; // 30 minutes
 
 /**
+ * Idle window after which a *terminal* (`initialized`) L1 entry is dropped.
+ * Durable layers are untouched: L2a keeps the full state and L2b keeps the
+ * id-group binding, so the next `getOrRecover()` promotes the state back into
+ * L1 on demand. Pending states keep the shorter {@link DEFAULT_TTL_MS} window.
+ */
+const DEFAULT_INITIALIZED_IDLE_MS = 60 * 60 * 1000; // 60 minutes
+
+/** How often the background sweep runs once the singleton store is created. */
+const DEFAULT_CLEANUP_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
+
+/**
  * Identity tuple used by every Repo call (SessionRepo / BindingRepo).
  *
  * `spaceId` 是 P4 (kernel-sts) 新增字段，用于 STS 权限按 space 隔离时的 key 拼接。
@@ -67,21 +78,32 @@ export interface RecoveryContext {
 
 export class SessionStore {
   private states = new Map<string, SessionInitState>();
+  /** keyId → last touched timestamp (get / set / bind / L2a promote) — drives idle eviction. */
+  private lastAccess = new Map<string, number>();
   /** keyId → identity map — populated via {@link bind} to keep repo/binding writes user-namespaced. */
   private identities = new Map<string, SessionIdentity>();
   private ttlMs: number;
+  private initializedIdleMs: number;
   private repo?: SessionRepo;
   private bindingRepo?: BindingRepo;
   private recoveryInFlight = new Map<string, Promise<SessionInitState | undefined>>();
+  private cleanupTimer?: ReturnType<typeof setInterval>;
 
   constructor(
     ttlMs: number = DEFAULT_TTL_MS,
     repo?: SessionRepo,
     bindingRepo?: BindingRepo,
+    initializedIdleMs: number = DEFAULT_INITIALIZED_IDLE_MS,
   ) {
     this.ttlMs = ttlMs;
     this.repo = repo;
     this.bindingRepo = bindingRepo;
+    this.initializedIdleMs = initializedIdleMs;
+  }
+
+  /** Mark a keyId as touched right now (see {@link cleanup}). */
+  private touch(keyId: string): void {
+    this.lastAccess.set(keyId, Date.now());
   }
 
   /** Attach BindingRepo late (called after Redis / storage activation). */
@@ -111,6 +133,10 @@ export class SessionStore {
    */
   bind(keyId: string, identity: SessionIdentity): void {
     this.identities.set(keyId, identity);
+    // A bind is an in-flight request marker: keeping lastAccess fresh here stops
+    // the sweeper from evicting the key while the caller awaits between bind()
+    // and the following set().
+    this.touch(keyId);
   }
 
   /** Test-only helper: expose the identity map for assertions. */
@@ -128,9 +154,14 @@ export class SessionStore {
       // 由 probeL2a 按行自身 status + startedAt 判定（zombie guard），这里
       // 只丢弃本地 L1。
       this.states.delete(keyId);
+      // Pop the access-tracking side map too (idle-eviction state), but never
+      // delete the L2a row here — its validity is decided by probeL2a's zombie
+      // guard (#2182). L1 is only this pod's stale copy.
+      this.lastAccess.delete(keyId);
       return undefined;
     }
 
+    this.touch(keyId);
     return state;
   }
 
@@ -193,6 +224,7 @@ export class SessionStore {
       }
     }
     this.states.set(keyId, state);
+    this.touch(keyId);
     const id = this.identities.get(keyId);
     if (!id) {
       // No identity bound → this keyId is L1-only (anonymous session, tests
@@ -255,6 +287,7 @@ export class SessionStore {
 
   delete(keyId: string): void {
     this.states.delete(keyId);
+    this.lastAccess.delete(keyId);
     const id = this.identities.get(keyId);
     if (!id) return;
     this.repo?.deleteBySessionId(spaceOf(id), id.userId, id.agentSource, id.sessionId);
@@ -267,14 +300,55 @@ export class SessionStore {
     return this.get(keyId)?.status ?? "uninitialized";
   }
 
+  /**
+   * Sweep the in-memory map.
+   *
+   * Two independent rules:
+   *   - pending_* entries: dropped after `ttlMs` (zombie form flows), and the
+   *     L2a row is deleted with them — they can never be resumed.
+   *   - initialized entries: dropped after `initializedIdleMs` of inactivity.
+   *     Only the L1 copy goes away; the L2a row and the L2b binding stay intact
+   *     so the next `getOrRecover()` re-promotes the state. Without this rule
+   *     the map grows by one full state per conversation and never shrinks.
+   */
   cleanup(): void {
     const now = Date.now();
     for (const [keyId, state] of this.states) {
-      if (state.status !== "initialized" && now - state.startedAt > this.ttlMs) {
-        // 同 get()：L1 pending 可能是过期副本，不能据此删 L2a 权威行。
-        this.states.delete(keyId);
+      if (state.status !== "initialized") {
+        if (now - state.startedAt > this.ttlMs) {
+          // 同 get()：L1 pending 可能是过期副本，不能据此删 L2a 权威行
+          // (#2182)；行的有效性由 probeL2a 按行自身状态判定。这里只清本地
+          // L1 与 access-tracking 副作用。
+          this.states.delete(keyId);
+          this.lastAccess.delete(keyId);
+        }
+        continue;
       }
+      const last = this.lastAccess.get(keyId) ?? state.startedAt;
+      if (now - last <= this.initializedIdleMs) continue;
+      this.states.delete(keyId);
+      this.lastAccess.delete(keyId);
+      // Identity is re-bound by the next getOrRecover(); dropping it here keeps
+      // the side map from outliving the states it was created for.
+      this.identities.delete(keyId);
     }
+  }
+
+  /**
+   * Run {@link cleanup} on an interval. Called once for the process singleton;
+   * the timer is unref'ed so it never keeps the event loop alive.
+   */
+  startAutoCleanup(intervalMs: number = DEFAULT_CLEANUP_INTERVAL_MS): void {
+    if (this.cleanupTimer) return;
+    this.cleanupTimer = setInterval(() => this.cleanup(), intervalMs);
+    this.cleanupTimer.unref?.();
+  }
+
+  /** Stop the background sweep (tests / shutdown). */
+  stopAutoCleanup(): void {
+    if (!this.cleanupTimer) return;
+    clearInterval(this.cleanupTimer);
+    this.cleanupTimer = undefined;
   }
 
   async hydrateFromDb(): Promise<number> {
@@ -290,6 +364,7 @@ export class SessionStore {
         const keyId = `${row.agentSource}:${row.sessionId}`;
         if (!this.states.has(keyId)) {
           this.states.set(keyId, row.state);
+          this.touch(keyId);
           this.identities.set(keyId, {
             userId: row.userId,
             agentSource: row.agentSource,
@@ -509,6 +584,7 @@ export class SessionStore {
 
     // Promote back to L1 so subsequent turns don't hit the repo at all.
     this.states.set(keyId, row);
+    this.touch(keyId);
     console.log(
       `[session-recover] ${keyId} L2a hit status=${row.status} (agent=${row.sessionInfo?.agent_id ?? "-"}, task=${row.sessionInfo?.task_id ?? "-"})`,
     );
@@ -649,6 +725,7 @@ export class SessionStore {
 
     // Step 4.5: write back to L1 + L2a
     this.states.set(keyId, rebuilt);
+    this.touch(keyId);
     // await write-through 与 SessionStore.set 保持一致契约（见其头注释）：
     // 让恢复出的 rebuilt 状态在返回前已落 L2a，避免同 session 后续轮次
     // 若又打到别的 pod 时再走一次 rebuildFromBinding 的开销。
@@ -819,11 +896,13 @@ export function getSessionStore(): SessionStore {
     }
     _store = new SessionStore(DEFAULT_TTL_MS, repo);
     void _store.hydrateFromDb();
+    _store.startAutoCleanup();
   }
   return _store;
 }
 
 /** Reset the singleton — tests only. */
 export function __resetSessionStoreForTests(): void {
+  _store?.stopAutoCleanup();
   _store = null;
 }
