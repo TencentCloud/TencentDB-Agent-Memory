@@ -8,7 +8,7 @@ Zcode 客户端以 **OpenAI Chat Completions** 协议接入 Memory Proxy，路�
 http://<proxy-host>:8096/zcode/<spaceId>/v1
 ```
 
-OpenAI SDK 会自动在 base URL 后拼接 `/chat/completions`，最终请求落到 `/zcode/<spaceId>/v1/chat/completions`。**不要把完整 endpoint 配成 base URL**，否则会变成 `.../v1/chat/completions/chat/completions`，白名单匹配不到。若客户端的 base URL 不带 `/v1`，也可配成 `http://<proxy-host>:8096/zcode/<spaceId>`（代理同时注册了两条路径）。
+Base URL 必须带 `/v1`。OpenAI SDK 会自动在 base URL 后拼接 `/chat/completions`，最终请求落到 `/zcode/<spaceId>/v1/chat/completions`。**不要把完整 endpoint 配成 base URL**，否则会变成 `.../v1/chat/completions/chat/completions`，白名单匹配不到；不带 `/v1` 的 base URL 也不会命中代理的白名单与路由。
 
 模型 ID 与代理的 `PROXY_UPSTREAM_MODEL` 保持一致，认证头用业务用户的 `sk-mem-...` key。
 
