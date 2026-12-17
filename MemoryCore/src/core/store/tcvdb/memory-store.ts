@@ -1123,7 +1123,7 @@ export class TcvdbMemoryStore implements IMemoryStore {
 
   private async _upsertL0Async(record: L0Record): Promise<void> {
     await this._ensureInit();
-    if (this.degraded) return;
+    if (this.degraded) throw new Error("L0 store is unavailable");
 
     const doc: Record<string, unknown> = {
       id: record.id,

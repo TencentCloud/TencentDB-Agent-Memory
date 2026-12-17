@@ -126,6 +126,10 @@ v3 接口按鉴权方式分四层（均需 `Authorization: Bearer <KERNEL_AUTH_T
 | accepted_versions | string[] | 与 accepted_ids 同序，新建固定 `v1` |
 | total_count | number | 接收总数 |
 
+**写入失败**　若未能确认全部消息已写入，接口返回 HTTP `503`（`L0_WRITE_UNCONFIRMED`），不触发 L1 抽取。服务端按本次请求生成的消息 ID 尝试回滚已写入的记录。回滚成功后，客户端可安全重试整批请求。若清理也失败，重试可能产生重复记录。
+
+MongoDB 需启用写入确认（如 `w: 1`）。本接口不支持 `w: 0`，因为写入和回滚结果都无法确认。
+
 **示例**
 
 ```json
@@ -1251,4 +1255,4 @@ InstanceUpstreamConfig v2 的 §6.D 接口：Proxy 拉该实例全量组配置�
 | 409 | PROMPT_LIMIT_EXCEEDED | 超限 |
 | 413 | Request body exceeds N bytes limit | 请求体超限（session/add 默认 32 MiB，其它 1 MiB） |
 | 422 | unknown field: extra / missing field: model / field not allowed: user | session/add 记录字段不符合 cos-format.md |
-| 503 | Store not available / Storage not available / Session storage unavailable / Metadata service not available / GENERATION_LOG_STORE_UNAVAILABLE | 依赖不可用 |
+| 503 | Store not available / Storage not available / Session storage unavailable / Metadata service not available / GENERATION_LOG_STORE_UNAVAILABLE / `L0_WRITE_UNCONFIRMED` | 依赖不可用，或 `conversation/add` 未能确认全部 L0 写入（回滚成功后可重试） |
