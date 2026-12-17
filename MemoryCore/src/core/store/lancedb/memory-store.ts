@@ -17,6 +17,7 @@ import fs from "node:fs";
 import path from "node:path";
 import * as lance from "@lancedb/lancedb";
 import type { Connection, Table } from "@lancedb/lancedb";
+import { Field, FixedSizeList, Float32 } from "apache-arrow";
 import type {
   IMemoryStore,
   MaybePromise,
@@ -60,6 +61,14 @@ const L0_TABLE = "l0_conversations";
 const PROFILE_TABLE = "profiles";
 const FTS_COLUMN = "fts_text";
 const ZERO_VEC_BUFFER = 8;
+const META_FILE = "embedding_meta.json";
+
+/** Persisted description of the embedding space used for this dataset. */
+interface LanceEmbeddingMeta {
+  provider?: string;
+  model?: string;
+  dimensions: number;
+}
 
 export interface LanceMemoryStoreOptions {
   /** Directory for the LanceDB dataset (one dataset per instance/tenant). */
@@ -207,13 +216,145 @@ export class LanceMemoryStore implements IMemoryStore {
       ? await this.conn.openTable(PROFILE_TABLE)
       : await this._createProfiles();
 
+    // Reconcile the on-disk vector column with the configured embedding space
+    // before advertising capabilities: a changed embedding requires re-indexing.
+    const embedding = await this._reconcileEmbedding(this.embeddingInfo);
+
     // Ensure FTS indices exist (idempotent-ish: check existing indices first).
     // Only advertise FTS when *both* tables have a usable index — a failed
     // index must not be overwritten by an unconditional `true` here.
     const l1Fts = await this._ensureFtsIndex(this.l1, FTS_COLUMN);
     const l0Fts = await this._ensureFtsIndex(this.l0, FTS_COLUMN);
     this.ftsAvailable = l1Fts && l0Fts;
-    return { needsReindex: false };
+    return { needsReindex: embedding.needsReindex, reason: embedding.reason };
+  }
+
+  /**
+   * Reconcile the vector column and persisted embedding metadata with the
+   * current configuration. Mirrors SQLite's `embedding_meta` handling:
+   * - dimensions changed (incl. keyword-only ↔ vector): recreate the vector
+   *   column with null vectors and ask the caller to re-embed existing rows;
+   * - provider/model changed with the same dimensions: wipe the stale vectors
+   *   so they can never be matched against a different embedding space;
+   * - a legacy dataset without metadata: treat its vectors as unverifiable and
+   *   re-embed them once.
+   */
+  private async _reconcileEmbedding(
+    providerInfo?: EmbeddingProviderInfo,
+  ): Promise<{ needsReindex: boolean; reason?: string }> {
+    const saved = this._readEmbeddingMeta();
+    const hasData = (((await this.l1?.countRows()) ?? 0) + ((await this.l0?.countRows()) ?? 0)) > 0;
+    const reasons: string[] = [];
+    let needsReindex = false;
+
+    const existingDims = await this._actualVectorDims();
+    const schemaMatches = existingDims.every((d) => d === this.dimensions);
+    if (!schemaMatches) {
+      reasons.push(`vector dimensions: [${existingDims.join(", ")}] → ${this.dimensions}`);
+      await this._migrateVectorColumns();
+      if (this.dimensions > 0 && hasData) needsReindex = true;
+    }
+
+    if (providerInfo) {
+      const sameSpace = saved !== null &&
+        saved.provider === providerInfo.provider &&
+        saved.model === providerInfo.model &&
+        saved.dimensions === this.dimensions;
+      const metaChanged = saved !== null && !sameSpace;
+      const legacy = saved === null && hasData;
+      if ((metaChanged || legacy) && this.dimensions > 0) {
+        // If the schema already changed above, the column was just recreated
+        // with null vectors — no need to clear it a second time.
+        if (schemaMatches) await this._migrateVectorColumns();
+        needsReindex = true;
+        reasons.push(metaChanged
+          ? `embedding changed: ${saved.provider ?? "?"}/${saved.model ?? "?"} → ${providerInfo.provider}/${providerInfo.model}`
+          : "legacy dataset without embedding metadata");
+      }
+      this._writeEmbeddingMeta({
+        provider: providerInfo.provider,
+        model: providerInfo.model,
+        dimensions: this.dimensions,
+      });
+    } else if (saved === null) {
+      // No provider info available (e.g. service-mode init): only remember the
+      // dimensions; never clobber a previously recorded provider/model pair.
+      this._writeEmbeddingMeta({ dimensions: this.dimensions });
+    }
+
+    return { needsReindex, reason: reasons.length > 0 ? reasons.join("; ") : undefined };
+  }
+
+  /** Width of the `vector` column in the existing tables (0 when absent). */
+  private async _actualVectorDims(): Promise<number[]> {
+    const dims: number[] = [];
+    for (const table of [this.l1, this.l0]) {
+      if (!table) continue;
+      const field = (await table.schema()).fields.find((f) => f.name === "vector");
+      if (!field) {
+        dims.push(0);
+        continue;
+      }
+      const listSize = (field.type as unknown as { listSize?: number }).listSize;
+      if (typeof listSize === "number") {
+        dims.push(listSize);
+        continue;
+      }
+      const m = /FixedSizeList\[(\d+)\]/.exec(String(field.type));
+      dims.push(m ? Number(m[1]) : 0);
+    }
+    return dims;
+  }
+
+  /**
+   * Drop the current vectors (if any) and add a fresh vector column for the
+   * configured dimensions. Re-embedding happens through `reindexAll`; until
+   * then affected rows carry null vectors and are skipped by vector search.
+   */
+  private async _migrateVectorColumns(): Promise<void> {
+    for (const table of [this.l1, this.l0]) {
+      if (!table) continue;
+      const fields = (await table.schema()).fields;
+      if (fields.some((f) => f.name === "vector")) {
+        await table.dropColumns(["vector"]);
+      }
+      if (this.dimensions > 0) {
+        const vectorType = new FixedSizeList(
+          this.dimensions,
+          new Field("item", new Float32(), true),
+        );
+        await table.addColumns(new Field("vector", vectorType, true));
+      }
+    }
+  }
+
+  private _metaPath(): string {
+    return path.join(this.uri, META_FILE);
+  }
+
+  private _readEmbeddingMeta(): LanceEmbeddingMeta | null {
+    try {
+      const raw = fs.readFileSync(this._metaPath(), "utf8");
+      const parsed = JSON.parse(raw) as Partial<LanceEmbeddingMeta> | null;
+      if (!parsed || typeof parsed.dimensions !== "number") return null;
+      return {
+        provider: typeof parsed.provider === "string" ? parsed.provider : undefined,
+        model: typeof parsed.model === "string" ? parsed.model : undefined,
+        dimensions: parsed.dimensions,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private _writeEmbeddingMeta(meta: LanceEmbeddingMeta): void {
+    try {
+      fs.writeFileSync(this._metaPath(), JSON.stringify(meta), "utf8");
+    } catch (err) {
+      this.logger?.warn?.(
+        `${TAG} failed to persist embedding metadata: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
   private _seedRow(base: Row): Row {
@@ -293,7 +434,10 @@ export class LanceMemoryStore implements IMemoryStore {
   private async _ensureFtsIndex(table: Table, column: string): Promise<boolean> {
     try {
       const indices = await table.listIndices();
-      if (indices.some((i) => (i.columns ?? []).includes(column) && i.indexType.toLowerCase() === "inverted")) return true;
+      // LanceDB reports FTS indices as `indexType: "FTS"`; accept the older
+      // "inverted" spelling too so existing datasets are recognized as well.
+      if (indices.some((i) => (i.columns ?? []).includes(column) &&
+          ["fts", "inverted"].includes((i.indexType ?? "").toLowerCase()))) return true;
       await table.createIndex(column, { config: lance.Index.fts() });
       return true;
     } catch (err) {
@@ -404,11 +548,19 @@ export class LanceMemoryStore implements IMemoryStore {
   }
 
   async deleteL1(recordId: string, filter?: IsolationFilter): Promise<boolean> {
+    if (!this.l1) return false;
     const w = whereFrom({ record_id: recordId, ...(filter ? {
       team_id: filter.teamId, user_id: filter.userId, agent_id: filter.agentId,
       session_id: filter.sessionId, task_id: filter.taskId, session_key: filter.sessionKey,
     } : {}) });
-    try { await this.l1?.delete(w); return true; } catch { return false; }
+    try {
+      // `delete()` resolves even when the predicate matched nothing, so report
+      // whether a row actually disappeared — callers use this for counts/audit.
+      const before = await this.l1.countRows(w);
+      if (before === 0) return false;
+      await this.l1.delete(w);
+      return (await this.l1.countRows(w)) < before;
+    } catch { return false; }
   }
 
   async deleteL1Batch(recordIds: string[], filter?: IsolationFilter): Promise<boolean> {
@@ -421,9 +573,20 @@ export class LanceMemoryStore implements IMemoryStore {
   async deleteL1Expired(cutoffIso: string): Promise<number> {
     if (!this.l1) return 0;
     try {
-      const before = await this.l1.countRows();
-      await this.l1.delete(`updated_time < ${lit(cutoffIso)}`);
-      return before - (await this.l1.countRows());
+      // Match SQLite: never treat an empty timestamp as expired, and refuse a
+      // single pass that would remove more than 80% of the table (bad cutoff).
+      const expiredWhere = `updated_time != '' AND updated_time < ${lit(cutoffIso)}`;
+      const expired = await this.l1.countRows(expiredWhere);
+      if (expired <= 0) return 0;
+      const total = await this.l1.countRows();
+      if (total > 0 && expired / total > 0.8) {
+        this.logger?.warn?.(
+          `${TAG} deleteL1Expired blocked: would delete ${expired}/${total} rows (>80%), cutoff=${cutoffIso}`,
+        );
+        return 0;
+      }
+      await this.l1.delete(expiredWhere);
+      return total - (await this.l1.countRows());
     } catch { return 0; }
   }
 
@@ -587,19 +750,36 @@ export class LanceMemoryStore implements IMemoryStore {
   }
 
   async deleteL0(recordId: string, filter?: IsolationFilter): Promise<boolean> {
+    if (!this.l0) return false;
     const w = whereFrom({ record_id: recordId, ...(filter ? {
       team_id: filter.teamId, user_id: filter.userId, agent_id: filter.agentId,
       session_id: filter.sessionId, task_id: filter.taskId, session_key: filter.sessionKey,
     } : {}) });
-    try { await this.l0?.delete(w); return true; } catch { return false; }
+    try {
+      const before = await this.l0.countRows(w);
+      if (before === 0) return false;
+      await this.l0.delete(w);
+      return (await this.l0.countRows(w)) < before;
+    } catch { return false; }
   }
 
   async deleteL0Expired(cutoffIso: string): Promise<number> {
     if (!this.l0) return 0;
     try {
-      const before = await this.l0.countRows();
-      await this.l0.delete(`recorded_at < ${lit(cutoffIso)}`);
-      return before - (await this.l0.countRows());
+      // Match SQLite: never treat an empty timestamp as expired, and refuse a
+      // single pass that would remove more than 80% of the table (bad cutoff).
+      const expiredWhere = `recorded_at != '' AND recorded_at < ${lit(cutoffIso)}`;
+      const expired = await this.l0.countRows(expiredWhere);
+      if (expired <= 0) return 0;
+      const total = await this.l0.countRows();
+      if (total > 0 && expired / total > 0.8) {
+        this.logger?.warn?.(
+          `${TAG} deleteL0Expired blocked: would delete ${expired}/${total} rows (>80%), cutoff=${cutoffIso}`,
+        );
+        return 0;
+      }
+      await this.l0.delete(expiredWhere);
+      return total - (await this.l0.countRows());
     } catch { return 0; }
   }
 
@@ -781,6 +961,28 @@ export class LanceMemoryStore implements IMemoryStore {
 
   async syncProfiles(records: ProfileSyncRecord[]): Promise<void> {
     if (!this.profiles || records.length === 0) return;
+
+    // Optimistic lock (same contract as Mongo / TCVDB): when the caller
+    // supplies the version it last read, reject the write if the stored row has
+    // moved on. Rows without a baseline keep the unconditional upsert behavior.
+    const locked = records.filter((r) => r.baselineVersion !== undefined);
+    if (locked.length > 0) {
+      const ids = locked.map((r) => lit(r.id)).join(", ");
+      const existing = await this.profiles.query().where(`id IN (${ids})`).toArray();
+      const currentVersions = new Map(
+        existing.map((row): [string, number] => [str(row.id), num(row.version)]),
+      );
+      for (const r of locked) {
+        const current = currentVersions.get(r.id);
+        if (current !== undefined && current !== r.baselineVersion) {
+          throw new Error(
+            `${TAG} profile optimistic-lock conflict id=${r.id} ` +
+            `baseline=${r.baselineVersion} current=${current}`,
+          );
+        }
+      }
+    }
+
     try {
       const rows = records.map((r) => ({
         id: r.id, type: r.type, filename: r.filename, content: r.content,
