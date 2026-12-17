@@ -4,15 +4,16 @@ import { TcvdbMemoryStore } from "../core/store/tcvdb/memory-store.js";
 import type { IMemoryStore, L0Record } from "../core/store/types.js";
 import { VectorStore } from "../core/store/sqlite/memory-store.js";
 import { handleConversationAdd, type V2RouterDeps } from "./v2-router.js";
-import type { V2AuthContext } from "./v2-schemas.js";
+import { resolveIsolation, type V2AuthContext } from "./v2-schemas.js";
 
-function conversation(store: IMemoryStore) {
+function conversation(store: IMemoryStore, body: { session_id?: string } = { session_id: "s" }) {
   const notifyPipeline = vi.fn();
   const warn = vi.fn();
   const deps = { getStore: () => store, getEmbedding: () => undefined, notifyPipeline,
+    requestIsolation: resolveIsolation(body, { "x-tdai-session-id": "header-session" }).ctx,
     logger: { warn } } as unknown as V2RouterDeps;
   const send = () => handleConversationAdd({
-    session_id: "s", messages: ["first", "second"].map(content => ({ role: "user", content })),
+    ...body, messages: ["first", "second"].map(content => ({ role: "user", content })),
   }, { serviceId: "test" } as V2AuthContext, "request", deps);
   return { send, notifyPipeline, warn };
 }
@@ -31,7 +32,8 @@ it.each(["single", "short batch", "throwing batch"])("removes the failed prefix 
         return 1;
       }).mockImplementation((records: L0Record[]) => records.filter(record => write(record, undefined)).length),
     });
-    const { send, notifyPipeline, warn } = conversation(db);
+    // With only a session header, the stored session defaults to "default".
+    const { send, notifyPipeline, warn } = conversation(db, {});
     expect(await send()).toMatchObject({ code: 503, message: "L0_WRITE_UNCONFIRMED" });
     if (mode === "throwing batch") {
       expect(warn).toHaveBeenCalledWith(expect.stringMatching(/confirmed=0.*attempted=2.*interrupted/));
@@ -43,6 +45,16 @@ it.each(["single", "short batch", "throwing batch"])("removes the failed prefix 
       expect(db.countL0()).toBe(count);
     }
   } finally { db.close(); }
+});
+
+it("warns when a batch throws and cleanup returns false", async () => {
+  const store = {
+    insertL0Batch: async () => { throw new Error("interrupted"); },
+    deleteL0: () => false,
+  } as unknown as IMemoryStore;
+  const { send, warn } = conversation(store);
+  expect((await send()).code).toBe(503);
+  expect(warn).toHaveBeenCalledWith(expect.stringMatching(/L0 cleanup unconfirmed.*removed=0 confirmed=0.*not removed/));
 });
 
 it("returns 503 when degraded TCVDB cannot write L0", async () => {

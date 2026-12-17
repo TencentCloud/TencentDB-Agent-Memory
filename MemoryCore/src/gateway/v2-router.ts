@@ -749,12 +749,13 @@ async function handleConversationAdd(body: unknown, auth: V2AuthContext, request
   // These IDs belong exclusively to this attempt. Never match by message
   // content: a user may intentionally send the same text twice.
   let attempted = 0;
-  let confirmed = 0;
+  let confirmed: number | undefined;
   try {
     if (store.insertL0Batch && !embedding) {
       attempted = acceptedRecords.length;
       confirmed = await store.insertL0Batch(acceptedRecords);
     } else {
+      confirmed = 0;
       for (const record of acceptedRecords) {
         let emb: Float32Array | undefined;
         if (embedding) {
@@ -767,24 +768,25 @@ async function handleConversationAdd(body: unknown, auth: V2AuthContext, request
     }
   } catch (err) {
     deps.logger.warn(
-      `${TAG} L0 write failed for request ${requestId} confirmed=${confirmed} attempted=${attempted}: ` +
+      `${TAG} L0 write failed for request ${requestId} confirmed=${confirmed ?? 0} attempted=${attempted}: ` +
       `${err instanceof Error ? err.message : String(err)}`,
     );
   }
   if (confirmed !== acceptedRecords.length) {
-    // An ordered bulk insert may throw after persisting a prefix. Clean up
-    // even when the store cannot tell us how many rows it wrote.
+    // The stored session can differ from a header-only session in iso.
+    const scope = { ...iso, sessionId: session_id };
     const cleanup = await Promise.allSettled(acceptedIds.slice(0, attempted).map(async id =>
-      store.deleteL0(id, iso)));
+      store.deleteL0(id, scope)));
     const removed = cleanup.filter(r => r.status === "fulfilled" && r.value).length;
-    if (removed < confirmed || cleanup.some(r => r.status === "rejected")) {
+    // A thrown batch leaves the persisted prefix unknown. Check every attempted ID.
+    if (removed < (confirmed ?? attempted) || cleanup.some(r => r.status === "rejected")) {
       const failures = cleanup.flatMap((result, i) => {
         if (result.status === "fulfilled" && result.value) return [];
         const reason = result.status === "rejected" ? result.reason : "not removed";
         return [`${acceptedIds[i]}: ${reason instanceof Error ? reason.message : String(reason)}`];
       });
       deps.logger.warn(
-        `${TAG} L0 cleanup unconfirmed for request ${requestId} removed=${removed} confirmed=${confirmed}: ${failures.join(", ")}`,
+        `${TAG} L0 cleanup unconfirmed for request ${requestId} removed=${removed} confirmed=${confirmed ?? 0}: ${failures.join(", ")}`,
       );
     }
     return errorEnvelope(503, "L0_WRITE_UNCONFIRMED", requestId);
