@@ -52,9 +52,10 @@ export const DEFAULT_SUPPORTED_AGENTS: SupportedAgent[] = [
   //    没有交互 form UI —— 客户端不认 proxy 伪造的 ask_followup_question tool_call,
   //    preset 失败/mismatch 场景必须 bypass 而非弹 form)。
   //    集合定义: src/session/preset.ts HEADER_ONLY_AGENTS
-  //    消费点:  handler.ts / anthropicHandler.ts session-reset pre-hook,
-  //             session/codebuddy/init.ts header-preselect 早退分支
+  //    消费点:  session/codebuddy/init.ts header-preselect 早退分支,
+  //             pipeline/stages/session-reset-pre-hook.ts
   { agent_source: "pi",          protocol: "openai-chat",      display_name: "Pi" },
+  { agent_source: "zcode",       protocol: "openai-chat",      display_name: "Zcode" },
   { agent_source: "hermes",      protocol: "anthropic",        display_name: "Hermes" },
   { agent_source: "openclaw",    protocol: "anthropic",        display_name: "OpenClaw" },
 ];
