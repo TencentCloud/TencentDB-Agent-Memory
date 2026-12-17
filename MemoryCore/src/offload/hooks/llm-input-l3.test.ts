@@ -40,7 +40,7 @@ describe("filterHeartbeatMessages token cache", () => {
     expect(live).toBe(fresh);
   });
 
-  it("drops heartbeat-only messages without leaving stale entries", () => {
+  it("invalidates the cached count when a heartbeat-only message is removed", () => {
     const messages = [
       {
         role: "assistant",
@@ -55,12 +55,23 @@ describe("filterHeartbeatMessages token cache", () => {
       },
       { role: "toolResult", toolCallId: "toolu_heartbeat_02", content: "ok" },
     ];
+    const removed = messages[0];
     buildTiktokenContextSnapshot("pre", messages, null, null);
 
     expect(filterHeartbeatMessages(messages, undefined)).toBe(2);
     expect(messages).toHaveLength(0);
-    expect(
-      buildTiktokenContextSnapshot("live", messages, null, null).totalTokens,
-    ).toBe(0);
+
+    // The host may still hold the spliced object in another array; its cache
+    // entry must not keep reporting the pre-strip count.
+    const live = buildTiktokenContextSnapshot("after", [removed], null, null)
+      .totalTokens;
+    const fresh = buildTiktokenContextSnapshot(
+      "fresh",
+      [{ role: "assistant", content: [] }],
+      null,
+      null,
+    ).totalTokens;
+
+    expect(live).toBe(fresh);
   });
 });
