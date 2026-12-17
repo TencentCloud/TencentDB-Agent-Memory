@@ -15,7 +15,10 @@
  * Replaces colons and other unsafe characters with underscores.
  */
 export function sanitizeSessionId(sessionId: string): string {
-  return sessionId.replace(/[^a-zA-Z0-9._\-]/g, "_");
+  const sanitized = sessionId.replace(/[^a-zA-Z0-9._\-]/g, "_");
+  // `.` is allowed for ids like `alice.wang`, but a dotted-only id (`.` / `..`)
+  // is a path traversal marker once it is joined into a storage path.
+  return /^\.+$/.test(sanitized) ? sanitized.replace(/\./g, "_") : sanitized;
 }
 
 /**
