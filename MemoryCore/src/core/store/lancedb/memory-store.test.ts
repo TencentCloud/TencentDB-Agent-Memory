@@ -9,6 +9,10 @@ import path from "node:path";
 import * as lance from "@lancedb/lancedb";
 import { LanceMemoryStore } from "./memory-store.js";
 import { runMemoryStoreContract } from "../__contract__/memory-store.contract.js";
+import { ProfileRowStorageBackend } from "../../storage/profile-row-backend.js";
+import { parseConfig } from "../../../config.js";
+import { createStoreBundle } from "../factory.js";
+import { StorePool } from "../store-pool.js";
 import type { IMemoryStore } from "../types.js";
 
 const tempDirs: string[] = [];
@@ -457,5 +461,207 @@ describe("LanceMemoryStore follow-up review fixes", () => {
     expect(r0.task_id).toBe("");
     expect((await store.queryL1Records({ taskId: "" })).map((r) => r.record_id)).toEqual(["l1"]);
     store.close();
+  });
+});
+
+describe("LanceMemoryStore L2ncE review regressions", () => {
+  const logger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
+
+  it("supports rowfs roundtrip when teamId (or agentId) is omitted", async () => {
+    const store = new LanceMemoryStore({ uri: freshDir(), dimensions: 0 });
+    await store.init();
+
+    const rowfs = new ProfileRowStorageBackend({
+      store,
+      isolation: { userId: "alice", agentId: "bot1" },
+    });
+    await rowfs.putObject("scene_blocks/work.md", "# Work\nhello");
+    await rowfs.putObject("persona.md", "# Persona\nalice");
+
+    expect((await rowfs.getObject("scene_blocks/work.md"))?.content.toString()).toBe("# Work\nhello");
+    expect((await rowfs.getObject("persona.md"))?.content.toString()).toBe("# Persona\nalice");
+    const listed = await rowfs.listObjects("scene_blocks/", { recursive: true });
+    expect(listed.entries.map((e) => e.key)).toEqual(["scene_blocks/work.md"]);
+
+    const [profile] = await store.pullProfiles!();
+    expect(profile.teamId).toBeUndefined();
+
+    // When both teamId and agentId are absent, lookup + listing still agree.
+    const userOnly = new ProfileRowStorageBackend({ store, isolation: { userId: "bob" } });
+    await userOnly.putObject("scene_blocks/life.md", "# Life");
+    expect((await userOnly.getObject("scene_blocks/life.md"))?.content.toString()).toBe("# Life");
+    expect((await userOnly.listObjects("scene_blocks/")).entries.map((e) => e.key)).toEqual([
+      "scene_blocks/life.md",
+    ]);
+    store.close();
+  });
+
+  it("deleteL1Batch handles empty isolation filters and rejects calls after close()", async () => {
+    const dir = freshDir();
+    const store = new LanceMemoryStore({ uri: dir, dimensions: 0 });
+    await store.init();
+    const ts = new Date().toISOString();
+
+    await store.upsertL1(l1("rec-1", ts));
+    expect(await store.deleteL1Batch(["rec-1"], {})).toBe(true);
+    expect(await store.countL1()).toBe(0);
+
+    await store.upsertL1(l1("rec-2", ts));
+    expect(await store.deleteL1Batch(["rec-2"], { teamId: undefined })).toBe(true);
+    expect(await store.countL1()).toBe(0);
+
+    await store.upsertL1(l1("rec-3", ts));
+    store.close();
+    expect(await store.deleteL1Batch(["rec-3"])).toBe(false);
+    expect(await store.deleteL1Batch([])).toBe(false);
+
+    const reopened = new LanceMemoryStore({ uri: dir, dimensions: 0 });
+    await reopened.init();
+    expect(await reopened.countL1()).toBe(1);
+    reopened.close();
+  });
+
+  it("syncProfiles serializes concurrent optimistic-lock writes and propagates write errors", async () => {
+    const store = new LanceMemoryStore({ uri: freshDir(), dimensions: 0 });
+    await store.init();
+    const base = {
+      id: "p-race", type: "l2" as const, filename: "race.md", contentMd5: "md5",
+      teamId: "team", agentId: "agent", createdAtMs: 1, updatedAtMs: 1,
+    };
+    await store.syncProfiles!([{ ...base, content: "v1", version: 1 }]);
+
+    const results = await Promise.allSettled([
+      store.syncProfiles!([{ ...base, content: "writer-a", version: 2, baselineVersion: 1 }]),
+      store.syncProfiles!([{ ...base, content: "writer-b", version: 2, baselineVersion: 1 }]),
+    ]);
+    const fulfilled = results.filter((r) => r.status === "fulfilled");
+    const rejected = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(String(rejected[0].reason)).toMatch(/conflict/i);
+
+    const probe = await lance.connect(freshDir());
+    const probeTable = await probe.createTable("probe", [{ id: "p" }], { mode: "overwrite" });
+    const proto = Object.getPrototypeOf(probeTable) as any;
+    const spy = vi.spyOn(proto, "mergeInsert").mockImplementation(() => {
+      throw new Error("disk full");
+    });
+    try {
+      await expect(
+        store.syncProfiles!([{ ...base, content: "v3", version: 3 }]),
+      ).rejects.toThrow("disk full");
+    } finally {
+      spy.mockRestore();
+      probe.close();
+    }
+    store.close();
+  });
+
+  it("updates embedding_meta.json dimensions on schema migration even without providerInfo", async () => {
+    const dir = freshDir();
+    const s1 = new LanceMemoryStore({ uri: dir, dimensions: 3 });
+    await s1.init({ provider: "openai", model: "m1" });
+    s1.close();
+
+    const s2 = new LanceMemoryStore({ uri: dir, dimensions: 4 });
+    await s2.init();
+    s2.close();
+    expect(JSON.parse(fs.readFileSync(path.join(dir, "embedding_meta.json"), "utf8"))).toEqual({
+      provider: "openai",
+      model: "m1",
+      dimensions: 4,
+    });
+
+    const s3 = new LanceMemoryStore({ uri: dir, dimensions: 0 });
+    await s3.init();
+    s3.close();
+    expect(JSON.parse(fs.readFileSync(path.join(dir, "embedding_meta.json"), "utf8"))).toEqual({
+      dimensions: 0,
+    });
+  });
+
+  it("factory and StorePool disable vectorSearch when embedding.enabled is false", async () => {
+    const dataDir = freshDir();
+    const cfg = parseConfig({
+      storeBackend: "lancedb",
+      embedding: {
+        enabled: false,
+        provider: "openai",
+        baseUrl: "https://example.invalid/v1",
+        apiKey: "test-key",
+        model: "text-embedding-3-small",
+        dimensions: 1536,
+      },
+    });
+
+    const bundle = createStoreBundle(cfg, { dataDir, logger });
+    await bundle.store.init();
+    expect(bundle.embedding).toBeUndefined();
+    expect(bundle.store.getCapabilities().vectorSearch).toBe(false);
+    bundle.store.close();
+
+    const poolDir = freshDir();
+    const pool = new StorePool({ mode: "lancedb", memoryCfg: cfg, dataDir: poolDir, logger });
+    pool.setGraceCloseDelay(0);
+    const pooled = await pool.getStore("default", null);
+    expect(pooled.store.getCapabilities().vectorSearch).toBe(false);
+    await pool.closeAll();
+  });
+
+  it("StorePool passes sendDimensions + providerInfo and triggers reindex on same-dim model change", async () => {
+    const dataDir = freshDir();
+    const fetchBodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal("fetch", async (_url: unknown, init?: RequestInit) => {
+      fetchBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      return new Response(
+        JSON.stringify({ data: [{ embedding: [0, 1, 0], index: 0 }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const makeCfg = (model: string) => parseConfig({
+      storeBackend: "lancedb",
+      embedding: {
+        enabled: true,
+        provider: "openai",
+        baseUrl: "https://example.invalid/v1",
+        apiKey: "test-key",
+        model,
+        dimensions: 3,
+        sendDimensions: false,
+      },
+    });
+
+    const pool1 = new StorePool({ mode: "lancedb", memoryCfg: makeCfg("m1"), dataDir, logger });
+    pool1.setGraceCloseDelay(0);
+    const p1 = await pool1.getStore("default", null);
+    expect(p1.needsReindex).toBeUndefined();
+    await p1.embedding.embed("hello");
+    expect(fetchBodies[0]).not.toHaveProperty("dimensions");
+
+    const ts = new Date().toISOString();
+    await p1.store.upsertL1(l1("row-1", ts, { content: "lantern" }), new Float32Array([1, 0, 0]));
+    await pool1.closeAll();
+
+    const pool2 = new StorePool({ mode: "lancedb", memoryCfg: makeCfg("m2"), dataDir, logger });
+    pool2.setGraceCloseDelay(0);
+    const p2 = await pool2.getStore("default", null);
+    expect(p2.needsReindex).toBe(true);
+    // closeAll waits for background reindex before closing the store.
+    await pool2.closeAll();
+
+    const meta = JSON.parse(fs.readFileSync(path.join(dataDir, "lance", "embedding_meta.json"), "utf8"));
+    expect(meta).toEqual({ provider: "openai", model: "m2", dimensions: 3 });
+
+    const verify = new LanceMemoryStore({ uri: path.join(dataDir, "lance"), dimensions: 3 });
+    await verify.init({ provider: "openai", model: "m2" });
+    const oldQueryHits = await verify.searchL1Vector(new Float32Array([1, 0, 0]), 5);
+    expect(oldQueryHits[0]?.score ?? 0).toBeLessThan(0.01);
+    const newQueryHits = await verify.searchL1Vector(new Float32Array([0, 1, 0]), 5);
+    expect(newQueryHits.map((r) => r.record_id)).toEqual(["row-1"]);
+    expect(newQueryHits[0].score).toBeGreaterThan(0.9);
+    expect(fetchBodies).toHaveLength(2);
+    expect(fetchBodies[1]).not.toHaveProperty("dimensions");
+    verify.close();
   });
 });

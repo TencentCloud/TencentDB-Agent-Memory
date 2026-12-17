@@ -143,7 +143,9 @@ export function createStoreBundle(
           maxInputChars: config.embedding.maxInputChars,
         }, logger);
       }
-      const dims = config.embedding.provider === "none" ? 0 : config.embedding.dimensions;
+      const dims = !config.embedding.enabled || config.embedding.provider === "none"
+        ? 0
+        : config.embedding.dimensions;
       const dbPath = path.join(options.dataDir, "lance");
       const store = new LanceMemoryStore({ uri: dbPath, dimensions: dims, logger });
 

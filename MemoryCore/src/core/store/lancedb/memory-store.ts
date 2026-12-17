@@ -15,9 +15,10 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import * as lance from "@lancedb/lancedb";
 import type { Connection, Table } from "@lancedb/lancedb";
-import { Field, FixedSizeList, Float32 } from "apache-arrow";
+
+type LanceModule = typeof import("@lancedb/lancedb");
+type ArrowModule = typeof import("apache-arrow");
 import type {
   IMemoryStore,
   MaybePromise,
@@ -181,6 +182,9 @@ export class LanceMemoryStore implements IMemoryStore {
   private ftsAvailable = false;
   private vecReady = false;
   private embeddingInfo?: EmbeddingProviderInfo;
+  private lanceMod?: LanceModule;
+  private arrowMod?: ArrowModule;
+  private profileWriteQueue: Promise<void> = Promise.resolve();
 
   constructor(opts: LanceMemoryStoreOptions) {
     this.uri = opts.uri;
@@ -191,21 +195,53 @@ export class LanceMemoryStore implements IMemoryStore {
 
   // ── Lifecycle ────────────────────────────────────────────
 
+  private async _loadDeps(): Promise<{ lance: LanceModule; arrow: ArrowModule }> {
+    if (!this.lanceMod) {
+      try {
+        this.lanceMod = await import("@lancedb/lancedb");
+      } catch (err) {
+        throw new Error(
+          `${TAG} @lancedb/lancedb is required for the "lancedb" backend (optionalDependency). ` +
+          `Install @lancedb/lancedb and apache-arrow to enable it: ` +
+          `${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    if (!this.arrowMod) {
+      try {
+        this.arrowMod = await import("apache-arrow");
+      } catch (err) {
+        throw new Error(
+          `${TAG} apache-arrow is required for the "lancedb" backend (optionalDependency). ` +
+          `Install @lancedb/lancedb and apache-arrow to enable it: ` +
+          `${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    return { lance: this.lanceMod, arrow: this.arrowMod };
+  }
+
+  private _withProfileLock<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.profileWriteQueue.then(fn, fn);
+    this.profileWriteQueue = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
   init(providerInfo?: EmbeddingProviderInfo): MaybePromise<StoreInitResult> {
     if (!this.initPromise) {
       this.embeddingInfo = providerInfo;
       this.initPromise = this._init().catch((err) => {
         this.degraded = true;
-        this.logger?.warn?.(
-          `${TAG} init failed; store degraded: ${err instanceof Error ? err.message : String(err)}`,
-        );
-        return { needsReindex: false, reason: "lancedb init failed" };
+        const msg = err instanceof Error ? err.message : String(err);
+        this.logger?.warn?.(`${TAG} init failed; store degraded: ${msg}`);
+        return { needsReindex: false, reason: `lancedb init failed: ${msg}` };
       });
     }
     return this.initPromise;
   }
 
   private async _init(): Promise<StoreInitResult> {
+    const { lance } = await this._loadDeps();
     fs.mkdirSync(this.uri, { recursive: true });
     this.conn = await lance.connect(this.uri);
     const existing = new Set(await this.conn.tableNames());
@@ -276,10 +312,15 @@ export class LanceMemoryStore implements IMemoryStore {
         model: providerInfo.model,
         dimensions: this.dimensions,
       });
-    } else if (saved === null) {
-      // No provider info available (e.g. service-mode init): only remember the
-      // dimensions; never clobber a previously recorded provider/model pair.
-      this._writeEmbeddingMeta({ dimensions: this.dimensions });
+    } else if (saved === null || saved.dimensions !== this.dimensions) {
+      // No provider info available (e.g. init() without providerInfo): still
+      // keep dimensions in sync with schema changes without clobbering a
+      // previously recorded provider/model pair unless vectors were dropped.
+      this._writeEmbeddingMeta(
+        this.dimensions > 0 && saved
+          ? { ...saved, dimensions: this.dimensions }
+          : { dimensions: this.dimensions },
+      );
     }
 
     return { needsReindex, reason: reasons.length > 0 ? reasons.join("; ") : undefined };
@@ -312,6 +353,7 @@ export class LanceMemoryStore implements IMemoryStore {
    * then affected rows carry null vectors and are skipped by vector search.
    */
   private async _migrateVectorColumns(): Promise<void> {
+    const { arrow } = await this._loadDeps();
     for (const table of [this.l1, this.l0]) {
       if (!table) continue;
       const fields = (await table.schema()).fields;
@@ -319,11 +361,11 @@ export class LanceMemoryStore implements IMemoryStore {
         await table.dropColumns(["vector"]);
       }
       if (this.dimensions > 0) {
-        const vectorType = new FixedSizeList(
+        const vectorType = new arrow.FixedSizeList(
           this.dimensions,
-          new Field("item", new Float32(), true),
+          new arrow.Field("item", new arrow.Float32(), true),
         );
-        await table.addColumns(new Field("vector", vectorType, true));
+        await table.addColumns(new arrow.Field("vector", vectorType, true));
       }
     }
   }
@@ -418,8 +460,8 @@ export class LanceMemoryStore implements IMemoryStore {
       filename: "",
       content: "",
       content_md5: "",
-      team_id: DEFAULT_ISOLATION_ID,
-      agent_id: DEFAULT_ISOLATION_ID,
+      team_id: "",
+      agent_id: "",
       user_id: "",
       session_id: "",
       version: 0,
@@ -433,6 +475,7 @@ export class LanceMemoryStore implements IMemoryStore {
 
   private async _ensureFtsIndex(table: Table, column: string): Promise<boolean> {
     try {
+      const { lance } = await this._loadDeps();
       const indices = await table.listIndices();
       // LanceDB reports FTS indices as `indexType: "FTS"`; accept the older
       // "inverted" spelling too so existing datasets are recognized as well.
@@ -575,10 +618,12 @@ export class LanceMemoryStore implements IMemoryStore {
   }
 
   async deleteL1Batch(recordIds: string[], filter?: IsolationFilter): Promise<boolean> {
+    if (!this.l1 || this.degraded) return false;
     if (recordIds.length === 0) return true;
     const ids = recordIds.map((id) => lit(id)).join(", ");
-    const iso = filter ? ` AND ${isolationWhere(filter)}` : "";
-    try { await this.l1?.delete(`record_id IN (${ids})${iso}`); return true; } catch { return false; }
+    const isoSql = filter ? isolationWhere(filter) : "";
+    const iso = isoSql ? ` AND ${isoSql}` : "";
+    try { await this.l1.delete(`record_id IN (${ids})${iso}`); return true; } catch { return false; }
   }
 
   async deleteL1Expired(cutoffIso: string): Promise<number> {
@@ -990,50 +1035,62 @@ export class LanceMemoryStore implements IMemoryStore {
   async syncProfiles(records: ProfileSyncRecord[]): Promise<void> {
     if (!this.profiles || records.length === 0) return;
 
-    // Optimistic lock (same contract as Mongo / TCVDB): when the caller
-    // supplies the version it last read, reject the write if the stored row has
-    // moved on. Rows without a baseline keep the unconditional upsert behavior.
-    const locked = records.filter((r) => r.baselineVersion !== undefined);
-    if (locked.length > 0) {
-      const ids = locked.map((r) => lit(r.id)).join(", ");
-      const existing = await this.profiles.query().where(`id IN (${ids})`).toArray();
-      const currentVersions = new Map(
-        existing.map((row): [string, number] => [str(row.id), num(row.version)]),
-      );
-      for (const r of locked) {
-        const current = currentVersions.get(r.id);
-        if (current !== undefined && current !== r.baselineVersion) {
-          throw new Error(
-            `${TAG} profile optimistic-lock conflict id=${r.id} ` +
-            `baseline=${r.baselineVersion} current=${current}`,
-          );
+    await this._withProfileLock(async () => {
+      if (!this.profiles) {
+        throw new Error(`${TAG} syncProfiles failed: store is closed`);
+      }
+
+      // Optimistic lock (same contract as Mongo / TCVDB): when the caller
+      // supplies the version it last read, reject the write if the stored row has
+      // moved on. Rows without a baseline keep the unconditional upsert behavior.
+      // Serialized via _withProfileLock so concurrent writers cannot pass the
+      // version check simultaneously and silently overwrite each other.
+      const locked = records.filter((r) => r.baselineVersion !== undefined);
+      if (locked.length > 0) {
+        const ids = locked.map((r) => lit(r.id)).join(", ");
+        const existing = await this.profiles.query().where(`id IN (${ids})`).toArray();
+        const currentVersions = new Map(
+          existing.map((row): [string, number] => [str(row.id), num(row.version)]),
+        );
+        for (const r of locked) {
+          const current = currentVersions.get(r.id);
+          if (current !== undefined && current !== r.baselineVersion) {
+            throw new Error(
+              `${TAG} profile optimistic-lock conflict id=${r.id} ` +
+              `baseline=${r.baselineVersion} current=${current}`,
+            );
+          }
         }
       }
-    }
 
-    try {
-      const rows = records.map((r) => ({
-        id: r.id, type: r.type, filename: r.filename, content: r.content,
-        content_md5: r.contentMd5, team_id: r.teamId || DEFAULT_ISOLATION_ID,
-        agent_id: r.agentId || DEFAULT_ISOLATION_ID, user_id: r.userId || "",
-        session_id: r.sessionId || "", version: num(r.version),
-        created_at_ms: num(r.createdAtMs), updated_at_ms: num(r.updatedAtMs),
-      }));
-      // Transactional replace: keep the previous rows if the new write fails.
-      await this.profiles.mergeInsert("id")
-        .whenMatchedUpdateAll()
-        .whenNotMatchedInsertAll()
-        .execute(rows);
-    } catch (err) {
-      this.logger?.warn?.(`${TAG} syncProfiles failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
+      try {
+        const rows = records.map((r) => ({
+          id: r.id, type: r.type, filename: r.filename, content: r.content,
+          content_md5: r.contentMd5, team_id: r.teamId ?? "",
+          agent_id: r.agentId ?? "", user_id: r.userId ?? "",
+          session_id: r.sessionId ?? "", version: num(r.version),
+          created_at_ms: num(r.createdAtMs), updated_at_ms: num(r.updatedAtMs),
+        }));
+        // Transactional replace: keep the previous rows if the new write fails.
+        await this.profiles.mergeInsert("id")
+          .whenMatchedUpdateAll()
+          .whenNotMatchedInsertAll()
+          .execute(rows);
+      } catch (err) {
+        this.logger?.warn?.(`${TAG} syncProfiles failed: ${err instanceof Error ? err.message : String(err)}`);
+        throw err;
+      }
+    });
   }
 
   async deleteProfiles(recordIds: string[]): Promise<void> {
     if (!this.profiles || recordIds.length === 0) return;
-    try {
-      await this.profiles.delete(`id IN (${recordIds.map((id) => lit(id)).join(", ")})`);
-    } catch { /* ignore */ }
+    await this._withProfileLock(async () => {
+      if (!this.profiles) return;
+      try {
+        await this.profiles.delete(`id IN (${recordIds.map((id) => lit(id)).join(", ")})`);
+      } catch { /* ignore */ }
+    });
   }
 
   // ── Reindex ──────────────────────────────────────────────
@@ -1042,7 +1099,7 @@ export class LanceMemoryStore implements IMemoryStore {
     embedFn: (text: string) => Promise<Float32Array>,
     onProgress?: (done: number, total: number, layer: "L1" | "L0") => void,
   ): Promise<{ l1Count: number; l0Count: number }> {
-    if (!this.vecReady) return { l1Count: 0, l0Count: 0 };
+    if (!this.conn || !this.vecReady || this.degraded) return { l1Count: 0, l0Count: 0 };
 
     const reindexTable = async (
       table: Table | undefined,
@@ -1050,10 +1107,11 @@ export class LanceMemoryStore implements IMemoryStore {
       textField: string,
       layer: "L1" | "L0",
     ): Promise<number> => {
-      if (!table) return 0;
+      if (!table || !this.conn || this.degraded) return 0;
       const all = await table.query().toArray();
       const updated: Row[] = [];
       for (let i = 0; i < all.length; i++) {
+        if (!this.conn || this.degraded) return 0;
         const row = { ...(all[i] as Row) };
         delete row._rowid;
         delete row._distance;
@@ -1064,6 +1122,7 @@ export class LanceMemoryStore implements IMemoryStore {
       }
       // One transactional merge per table: if embedding/merge fails, no row
       // has been removed from the table.
+      if (!this.conn || this.degraded) return 0;
       if (updated.length > 0) {
         await table.mergeInsert(idField)
           .whenMatchedUpdateAll()
