@@ -72,8 +72,6 @@ export interface SkillConversationExtractWorkerOptions {
   tasksMutexLockTtlMs?: number;
   /** tasks-mutex 争抢等待最长时间，默认 30000。 */
   tasksMutexWaitDeadlineMs?: number;
-  /** Notify the pool before contention sleep, while the competing owner may still be running. */
-  onLockContention?: () => void;
   /** 抢 extract-lock 失败后重入队，睡多少 ms 再 dequeue。默认 2000 + 抖动。 */
   lockContentionSleepMs?: number;
   lockContentionSleepJitterMs?: number;
@@ -258,7 +256,6 @@ export class SkillConversationExtractWorker {
       dur_ms: Date.now() - t0Lock, acquired: !!handle,
     });
     if (!handle) {
-      this.opts.onLockContention?.();
       // 2026-08-03: 原子路径下 agent 已在 List (peek 保证), 不需要 requeue;
       // 降级路径下走 v1 语义, mutex 外 requeue 保证 agent 不丢。
       if (isDowngrade) {

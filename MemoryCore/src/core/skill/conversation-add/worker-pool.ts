@@ -89,7 +89,7 @@ export class SkillWorkerPool {
   private closed = false;
   private started = false;
   private loopPromises: Promise<void>[] = [];
-  private readonly cooldowns = new Map<string, { until: number; reported: boolean; contended: boolean }>();
+  private readonly cooldowns = new Map<string, { until: number; reported: boolean }>();
   private selfHealTimer: ReturnType<typeof setInterval> | undefined;
 
   constructor(opts: SkillWorkerPoolOptions) {
@@ -249,6 +249,9 @@ export class SkillWorkerPool {
     const workerId = `${this.poolId}#${index}`;
     const blockMs = this.opts.brpopBlockMs ?? 5000;
     const suppressTtl = this.opts.suppressAgentTtlMs ?? 200;
+    // Redis probes on the first peek. Cache the strategy only after that probe.
+    const queue = this.opts.queue;
+    let strategy = typeof queue.getPeekStrategy === "function" ? undefined : "lmove";
 
     const now = () => this.opts.now?.() ?? Date.now();
 
@@ -258,7 +261,8 @@ export class SkillWorkerPool {
         // 2026-08-03 crash-recovery §4.1: 用原子 peekAgent (LMOVE 语义), 保证
         // agent 在 loop 崩溃时仍留在 List, 下一轮 peek 能重新拿到。见
         // docs/design/2026-07-21-skill-worker-crash-recovery.md §4。
-        agent = await this.opts.queue.peekAgent(blockMs);
+        agent = await queue.peekAgent(blockMs);
+        strategy ??= queue.getPeekStrategy();
       } catch (err) {
         if (this.closed) break;
         this.logger.warn(`【P2】[skill-worker-pool] ${workerId} peek error: ${(err as Error).message}`);
@@ -303,7 +307,7 @@ export class SkillWorkerPool {
       const previous = this.cooldowns.get(key);
       // Downgraded RPOP has already removed the item. It must reach the worker's
       // normal consume/requeue path, even during a local cooldown.
-      if (previous && previous.until > t && this.opts.queue.getPeekStrategy() !== "rpop_lpush_downgrade") {
+      if (previous && previous.until > t && strategy !== "rpop_lpush_downgrade") {
         // 同一退避窗口只记一次，避免同步写日志阻塞网关读请求。
         if (!previous.reported) {
           previous.reported = true;
@@ -317,26 +321,24 @@ export class SkillWorkerPool {
       if (this.cooldowns.size > 100) {
         for (const [k, v] of this.cooldowns) if (v.until <= t) this.cooldowns.delete(k);
       }
-      const attempt = { until: t + suppressTtl, reported: false, contended: false };
+      const attempt = { until: t + suppressTtl, reported: false };
       this.cooldowns.set(key, attempt);
       try {
-        const result = await this.consumeAgent(agent, workerId, () => { attempt.contended = true; });
-        if (result.lockContended) {
-          // An owner that already finished may have removed this attempt during sleep.
-          attempt.until = now() + suppressTtl;
-        } else {
-          // Only clear a newer attempt if it actually lost the lock. Never erase
-          // a newer resolver failure or an independent active owner's guard.
-          const current = this.cooldowns.get(key);
-          if (current === attempt || current?.contended) this.cooldowns.delete(key);
+        const result = await this.consumeAgent(agent, workerId);
+        if (!result.lockContended) {
+          if (this.cooldowns.get(key) === attempt) this.cooldowns.delete(key);
+          continue;
         }
       } catch (err) {
         this.logger.error(
           `【P2】[skill-worker-pool] ${workerId} consumeAgent error: ${(err as Error).message}`,
         );
-        attempt.contended = false;
-        attempt.until = now() + suppressTtl;
       }
+      // A slow resolver or contention sleep can outlive this attempt's guard.
+      // Extend the live entry without changing which worker owns it.
+      const current = this.cooldowns.get(key) ?? attempt;
+      current.until = Math.max(current.until, now() + suppressTtl);
+      this.cooldowns.set(key, current);
     }
   }
 
@@ -350,7 +352,6 @@ export class SkillWorkerPool {
   private async consumeAgent(
     agent: AgentTuple,
     workerId: string,
-    onLockContention: () => void,
   ): Promise<{ lockContended?: boolean }> {
     const instanceId = agent.instance_id;
     const [buffer, extractor, sink] = await Promise.all([
@@ -371,7 +372,6 @@ export class SkillWorkerPool {
       extractLockRenewIntervalMs: this.opts.extractLockRenewIntervalMs,
       tasksMutexLockTtlMs: this.opts.tasksMutexLockTtlMs,
       tasksMutexWaitDeadlineMs: this.opts.tasksMutexWaitDeadlineMs,
-      onLockContention,
       lockContentionSleepMs: this.opts.lockContentionSleepMs,
       lockContentionSleepJitterMs: this.opts.lockContentionSleepJitterMs,
       tasksPerRound: this.opts.tasksPerRound,
