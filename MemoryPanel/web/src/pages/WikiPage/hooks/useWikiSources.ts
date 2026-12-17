@@ -104,12 +104,24 @@ export function useWikiSources() {
   const [credConfigured, setCredConfigured] = useState(false);
   const [savingCred, setSavingCred] = useState(false);
   const [fetchingTree, setFetchingTree] = useState(false);
-  const [treeResult, setTreeResult] = useState<WikiSourceListResult | null>(null);
+  const treeRequest = useRef(0);
+  const [treeResult, setTreeResult] = useState<
+    (WikiSourceListResult & { wikiId: string; crawl: WikiCrawlOptions }) | null
+  >(null);
   const [selectedPageIds, setSelectedPageIds] = useState<string[]>([]);
   const [importing, setImporting] = useState(false);
   const [importResult, setImportResult] = useState<WikiSourceImportResult | null>(null);
   /** 外部来源流程中刚创建的 wiki_id（列树 / 导入都用它）。 */
   const [pendingWikiId, setPendingWikiId] = useState<string>('');
+
+  // 表单变化时一并作废在途请求，避免旧列表晚到后重新勾选旧页面。
+  const clearPreview = useCallback(() => {
+    treeRequest.current++;
+    setTreeResult(null);
+    setSelectedPageIds([]);
+    setFetchingTree(false);
+  }, []);
+  useEffect(clearPreview, [activeTeamId, selectedWikiId, clearPreview]);
 
   /** 打开创建弹窗时拉取已启用的 wiki 来源。 */
   const openCreate = async () => {
@@ -117,8 +129,7 @@ export function useWikiSources() {
     setFormSourceType('');
     setFormCredential({});
     setFormSourceUrl('');
-    setTreeResult(null);
-    setSelectedPageIds([]);
+    clearPreview();
     if (!activeTeamId) return;
     try {
       const items = await knowledgeApi.source.wikiProviders(activeTeamId);
@@ -128,34 +139,39 @@ export function useWikiSources() {
     }
   };
 
-  /** 拉取远端文档树。wikiId 省略 → 用新建流程的 pendingWikiId。 */
-  const fetchWikiTree = async (wikiId?: string, crawl?: WikiCrawlOptions) => {
-    const target = wikiId ?? pendingWikiId;
-    if (!activeTeamId || !formSourceType || !formSourceUrl.trim() || !target) return;
+  /** 自动预览时使用刚打开的 Wiki 的来源，表单状态要等下一次渲染才更新。 */
+  const fetchWikiTree = async (
+    wikiId = pendingWikiId,
+    sourceUrl = formSourceUrl,
+    providerId = formSourceType,
+  ) => {
+    if (!activeTeamId || !providerId || !sourceUrl.trim() || !wikiId) return;
+    clearPreview();
+    const request = treeRequest.current;
+    const crawl = { mode: crawlMode, maxDepth: CRAWL_MAX_DEPTH };
     setFetchingTree(true);
     try {
       const res = await knowledgeApi.source.wikiList({
         teamId: activeTeamId,
-        wikiId: target,
-        sourceUrl: formSourceUrl.trim(),
-        providerId: formSourceType,
-        ...(crawl ?? (crawlMode ? { crawl: { mode: crawlMode, maxDepth: CRAWL_MAX_DEPTH } } : {})),
+        wikiId,
+        sourceUrl: sourceUrl.trim(),
+        providerId,
+        crawl,
       });
-      setTreeResult(res);
-      // 默认全选非目录节点
+      if (request !== treeRequest.current) return;
+      setTreeResult({ ...res, wikiId, crawl });
       setSelectedPageIds(res.pages.filter((p) => !p.isDir).map((p) => p.externalId));
     } catch (e: unknown) {
-      tea.notify.error(e);
-      setTreeResult(null);
+      if (request === treeRequest.current) tea.notify.error(e);
     } finally {
-      setFetchingTree(false);
+      if (request === treeRequest.current) setFetchingTree(false);
     }
   };
 
   /** 导入选中的文档（拉取 + 写盘，不触发 ingest）。wikiId 省略 → 用 pendingWikiId。 */
   const importWikiPages = async (wikiId?: string) => {
     const target = wikiId ?? pendingWikiId;
-    if (!activeTeamId || !formSourceType || !formSourceUrl.trim() || !target) return;
+    if (!activeTeamId || treeResult?.wikiId !== target || !selectedPageIds.length) return;
     setImporting(true);
     try {
       const result = await knowledgeApi.source.wikiImport({
@@ -164,6 +180,7 @@ export function useWikiSources() {
         sourceUrl: formSourceUrl.trim(),
         providerId: formSourceType,
         pageIds: selectedPageIds,
+        crawl: treeResult.crawl,
       });
       setImportResult(result);
       setRawRefreshKey((k) => k + 1);
@@ -171,8 +188,7 @@ export function useWikiSources() {
       setShowCreate(false);
       setShowAddDoc(false);
       setFormSourceUrl('');
-      setTreeResult(null);
-      setSelectedPageIds([]);
+      clearPreview();
       setFormCredential({});
       setPendingWikiId('');
       fetchSources();
@@ -210,10 +226,10 @@ export function useWikiSources() {
     if (!activeTeamId) return;
     setAddDocTab('external');
     // 用落库的来源回填（可改），避免已有 wiki 让用户重填
-    if (wiki.source_type) setFormSourceType(wiki.source_type);
-    if (wiki.source_url) setFormSourceUrl(wiki.source_url);
-    setSelectedPageIds([]);
-    setTreeResult(null);
+    setFormSourceType(wiki.source_type ?? '');
+    setFormSourceUrl(wiki.source_url ?? '');
+    clearPreview();
+    const request = treeRequest.current;
     try {
       setSourceProviders(await knowledgeApi.source.wikiProviders(activeTeamId));
     } catch {
@@ -228,8 +244,8 @@ export function useWikiSources() {
       });
       setCredConfigured(!!cred);
       // 已配凭据且地址已落库 → 直接列树，跳过令牌填写
-      if (cred && wiki.source_url) {
-        await fetchWikiTree(wiki.wiki_id);
+      if (cred && wiki.source_url && request === treeRequest.current) {
+        await fetchWikiTree(wiki.wiki_id, wiki.source_url, wiki.source_type);
       }
     } catch {
       setCredConfigured(false);
@@ -251,6 +267,7 @@ export function useWikiSources() {
       tea.notify.error(t('code.register.tokenRequired'));
       return false;
     }
+    const request = treeRequest.current;
     setSavingCred(true);
     try {
       await knowledgeApi.source.credentialPut({
@@ -267,7 +284,7 @@ export function useWikiSources() {
       setCredConfigured(true);
       // 提交后立刻清空内存里的明文令牌，不留在前端状态
       setFormCredential({});
-      await fetchWikiTree(wikiId);
+      if (request === treeRequest.current) await fetchWikiTree(wikiId);
       return true;
     } catch (e: unknown) {
       tea.notify.error(e);
@@ -966,8 +983,7 @@ export function useWikiSources() {
       setShowCreate(false);
       setNewName('');
       setFormSourceUrl('');
-      setTreeResult(null);
-      setSelectedPageIds([]);
+      clearPreview();
       fetchSources();
     } catch (e: unknown) {
       tea.notify.error(e);
@@ -1031,6 +1047,7 @@ export function useWikiSources() {
   }): Promise<void> => {
     const { wikiId, mode } = params;
     if (!wikiId) return;
+    if (mode === 'external' && (treeResult?.wikiId !== wikiId || !params.page_ids?.length)) return;
 
     /**
      * 提交前抓该 wiki 行上的 `updated_at` 作为基线。
@@ -1053,6 +1070,7 @@ export function useWikiSources() {
         ...(params.source_url ? { source_url: params.source_url } : {}),
         ...(params.provider_id ? { provider_id: params.provider_id } : {}),
         ...(params.page_ids ? { page_ids: params.page_ids } : {}),
+        ...(mode === 'external' && treeResult ? { crawl: treeResult.crawl } : {}),
       });
       if (res.import_result) setImportResult(res.import_result);
 
@@ -1592,13 +1610,19 @@ export function useWikiSources() {
     handleCreate,
     // 外部来源（iWiki 等）
     formSourceType,
-    setFormSourceType,
+    setFormSourceType: (value: string) => {
+      if (value !== formSourceType) clearPreview();
+      setFormSourceType(value);
+    },
     sourceProviders,
     formCredential,
     setFormCredential,
     setCredentialField,
     formSourceUrl,
-    setFormSourceUrl,
+    setFormSourceUrl: (value: string) => {
+      if (value.trim() !== formSourceUrl.trim()) clearPreview();
+      setFormSourceUrl(value);
+    },
     treeResult,
     selectedPageIds,
     setSelectedPageIds,
@@ -1606,7 +1630,10 @@ export function useWikiSources() {
     importing,
     credConfigured,
     crawlMode,
-    setCrawlMode,
+    setCrawlMode: (value: WikiCrawlOptions['mode']) => {
+      if (value !== crawlMode) clearPreview();
+      setCrawlMode(value);
+    },
     savingCred,
     fetchWikiTree,
     importWikiPages,

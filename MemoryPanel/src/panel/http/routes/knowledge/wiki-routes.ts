@@ -26,6 +26,7 @@ import {
   readJson,
   str,
   strArray,
+  wikiCrawlSchema,
   okEnvelope,
   requireTeamMember,
   requireKnowledgeRead,
@@ -452,6 +453,8 @@ export function registerKnowledgeWikiRoutes(api: Hono, deps: PanelDeps): void {
         const providerId = str(body, 'provider_id');
         if (!sourceUrl) return respondControlError(c, 400, 'MISSING_SOURCE_URL');
         if (!providerId) return respondControlError(c, 400, 'MISSING_PROVIDER_ID');
+        const crawl = wikiCrawlSchema.safeParse(body.crawl);
+        if (!crawl.success) return respondControlError(c, 400, 'INVALID_WIKI_CRAWL');
         const pageIds = Array.isArray(body.page_ids)
           ? (body.page_ids as unknown[]).filter((x): x is string => typeof x === 'string')
           : undefined;
@@ -462,6 +465,7 @@ export function registerKnowledgeWikiRoutes(api: Hono, deps: PanelDeps): void {
           sourceUrl,
           providerId,
           pageIds,
+          crawl: crawl.data,
           actor: { teamId, userId: gate.userId },
         });
         writeMs = Date.now() - w0;

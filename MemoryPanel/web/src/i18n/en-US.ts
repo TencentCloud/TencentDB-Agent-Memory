@@ -552,7 +552,7 @@ export const enUS = {
   'wiki.register.sourcePublic': 'Local upload',
   'wiki.register.sourceUrl': 'Source URL',
   'wiki.register.sourceUrlPlaceholder': 'Paste a space or doc link (…/spaces/xxx or …/p/xxx)',
-  'wiki.register.sourceUrlExtra': 'A space URL imports the whole space; a doc URL imports that page only.',
+  'wiki.register.sourceUrlExtra': 'By default, a space URL lists the whole space and a document URL lists only that page.',
   'wiki.register.fetch': 'Fetch document list',
   'wiki.register.fetching': 'Fetching…',
   'wiki.register.saveAndFetch': 'Save token and fetch',
