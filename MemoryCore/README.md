@@ -257,6 +257,22 @@ npm run read-local-memory
 npm run seed-v2
 ```
 
+### Rebuild SQLite vector indexes
+
+If older memories only match keyword searches after an embedding model change, run the following command from `MemoryCore/` after installing dependencies. No build is required. Stop the Gateway and other writers, back up the data directory, and check the configured provider before running it. **Every run sends all L1 memories and L0 messages in this database to the embedding service and may incur charges.**
+
+```bash
+npm run reindex-local-memory -- \
+  --config ./tdai-gateway.standalone.yaml \
+  --data-dir "$HOME/.memory-tencentdb/memory-tdai"
+```
+
+- `--config` selects a standalone Gateway YAML or JSON file with embeddings enabled. The template disables embeddings by default. Set `provider`, `baseUrl`, `apiKey`, `model` and `dimensions` under `memory.embedding`. Export any referenced credentials in the current shell.
+- `--data-dir` names the directory containing the existing `vectors.db`. The command checks the database and embedding settings. It works even after the Gateway has recorded the new model and restarted.
+- If the provider, model or dimensions differ, or an existing index lacks model metadata, the command stops. Only add `--allow-model-change` after verifying the target, configuration and backup. This drops the old L0 and L1 vector tables before rebuilding them and preserves the source texts.
+
+The command reports progress and successful and failed writes for each layer. Exit code `0` means success. Exit code `1` means validation or indexing failed. Individual failures do not stop the remaining writes. Successful writes persist. Fix the problem and rerun the full rebuild before restarting the Gateway.
+
 ## Security recommendations
 
 - Always configure `TDAI_GATEWAY_API_KEY` when binding to a non-loopback address.

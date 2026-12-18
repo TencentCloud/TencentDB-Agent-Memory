@@ -2157,10 +2157,8 @@ export class VectorStore implements IMemoryStore {
   /**
    * Re-embed all existing L1 and L0 texts with a new embedding function.
    *
-   * This is called after `init()` returns `needsReindex: true` — the vector
-   * tables have already been dropped and re-created with the correct dimensions.
-   * This method reads every text from the metadata tables and writes fresh
-   * embeddings into the new vector tables.
+   * Can also be rerun after a partial rebuild. Progress counts attempts,
+   * while the returned counts only include committed vector writes.
    *
    * @param embedFn  A function that converts text → Float32Array embedding.
    * @param onProgress  Optional callback for progress reporting.
@@ -2178,6 +2176,7 @@ export class VectorStore implements IMemoryStore {
       // ── Re-embed L1 ──
       const l1Rows = this.getAllL1Texts();
       let l1Done = 0;
+      let l1Count = 0;
       for (const { record_id, content, updated_time } of l1Rows) {
         try {
           const embedding = await embedFn(content);
@@ -2187,6 +2186,7 @@ export class VectorStore implements IMemoryStore {
             this.stmtDeleteVec!.run(record_id);
             this.stmtInsertVec!.run(record_id, Buffer.from(embedding.buffer), updated_time);
             this.db.exec("COMMIT");
+            l1Count++;
           } catch (txErr) {
             try { this.db.exec("ROLLBACK"); } catch { /* ignore */ }
             throw txErr;
@@ -2203,6 +2203,7 @@ export class VectorStore implements IMemoryStore {
       // ── Re-embed L0 ──
       const l0Rows = this.getAllL0Texts();
       let l0Done = 0;
+      let l0Count = 0;
       for (const { record_id, message_text, recorded_at } of l0Rows) {
         try {
           const embedding = await embedFn(message_text);
@@ -2212,6 +2213,7 @@ export class VectorStore implements IMemoryStore {
             this.stmtL0DeleteVec!.run(record_id);
             this.stmtL0InsertVec!.run(record_id, Buffer.from(embedding.buffer), recorded_at);
             this.db.exec("COMMIT");
+            l0Count++;
           } catch (txErr) {
             try { this.db.exec("ROLLBACK"); } catch { /* ignore */ }
             throw txErr;
@@ -2226,10 +2228,10 @@ export class VectorStore implements IMemoryStore {
       }
 
       this.logger?.info(
-        `${TAG} Reindex complete: L1=${l1Done}/${l1Rows.length}, L0=${l0Done}/${l0Rows.length}`,
+        `${TAG} Reindex complete: L1=${l1Count}/${l1Rows.length}, L0=${l0Count}/${l0Rows.length}`,
       );
 
-      return { l1Count: l1Done, l0Count: l0Done };
+      return { l1Count, l0Count };
     } catch (err) {
       this.logger?.error(
         `${TAG} reindexAll failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`,
