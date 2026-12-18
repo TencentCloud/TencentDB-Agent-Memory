@@ -85,10 +85,13 @@ export const chatMemoryApi = {
     l: 'L0' | 'L1' | 'L2' | 'L3',
     limit = 50,
     offset = 0,
-    path?: string,
-    beforeTs?: string,
-    timeStart?: string,
-    timeEnd?: string,
+    { path, beforeTs, timeStart, timeEnd, view }: {
+      path?: string;
+      beforeTs?: string;
+      timeStart?: string;
+      timeEnd?: string;
+      view?: 'mine' | 'owner';
+    } = {},
   ) =>
     chatMemoryCall<{
       layer: string;
@@ -99,6 +102,7 @@ export const chatMemoryApi = {
     }>('layer', {
       block_id: blockId,
       layer: l,
+      ...(view && (l === 'L0' || l === 'L1') ? { view } : {}),
       limit,
       offset,
       ...(path ? { path } : {}),
@@ -191,6 +195,7 @@ export const chatMemoryApi = {
     query: string,
     limit = 30,
     type?: string,
+    view?: 'mine' | 'owner',
   ) =>
     chatMemoryCall<{ items: ChatMemorySearchHit[]; total: number }>('search', {
       block_id: blockId,
@@ -198,5 +203,6 @@ export const chatMemoryApi = {
       query,
       limit,
       ...(type ? { type } : {}),
+      ...(view ? { view } : {}),
     }),
 };
