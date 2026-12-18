@@ -95,6 +95,12 @@ export async function runUtilityPipeline(c: Context, config: ProxyConfig): Promi
   const startTime = new Date().toISOString();
   const requestStartMono = performance.now();
 
+  // Downstream client signal, captured before `await stageAuth` — that stage
+  // does a real auth-service fetch, and @hono/node-server only materialises
+  // the Request's AbortController on first access, so a later read can miss a
+  // disconnect that already fired. See issue #2194.
+  const clientSignal = c.req.raw.signal;
+
   const entry = matchWhitelistEndpoint(c.req.path);
   if (!entry) {
     c.header("x-request-id", traceId);
@@ -116,7 +122,7 @@ export async function runUtilityPipeline(c: Context, config: ProxyConfig): Promi
   const keyId = auth.keyId;
 
   // systemUser 短路 (utility 无 body, stage 内部 undefined)
-  const sysResp = await stageSystemUser(c, config, userId);
+  const sysResp = await stageSystemUser(c, config, userId, undefined, clientSignal);
   if (sysResp) return sysResp;
 
   // 2. body 读取 (raw bytes, 不解析 JSON, 只提 model)

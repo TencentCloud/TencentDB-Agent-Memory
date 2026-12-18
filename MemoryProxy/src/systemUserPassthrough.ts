@@ -489,11 +489,18 @@ export async function handleSystemUserPassthrough(
   config: ProxyConfig,
   match: SystemUserMatch,
   rewrittenBody?: Record<string, unknown>,
+  clientSignalInput?: AbortSignal,
 ): Promise<Response> {
   const startTime = new Date().toISOString();
   // 客户端/网关 x-request-id 作为 trace 主键，缺失才走 uuidv7。see request-id.ts。
   const traceId = readIncomingRequestId(c.req) ?? uuidv7();
   const path = c.req.path;
+  // Downstream client signal. Callers that already awaited a network round trip
+  // (utility: stageAuth) pass the signal they captured at their own entry, so a
+  // disconnect during auth is not missed. System-user traffic is the memory-core
+  // background extraction client, which abandons on its own timeout budget, so
+  // this path needs the same abort propagation (issue #2194).
+  const clientSignal = clientSignalInput ?? c.req.raw.signal;
   let upstreamUrl = joinUrl(config.upstream.url, path);
   const spaceId = extractSpaceIdFromPath(path) ?? "";
 
@@ -588,13 +595,31 @@ export async function handleSystemUserPassthrough(
       headers,
       body: rawBody,
     };
-    if (forwardTimeoutMs > 0) {
-      fetchOpts.signal = AbortSignal.timeout(forwardTimeoutMs);
-    }
+    // Bound the upstream attempt by both the forward timeout and the client's
+    // liveness, so an abandoned extraction request stops costing upstream
+    // tokens (issue #2194). Merging rather than assigning keeps the timeout
+    // behaviour intact.
+    const signals: AbortSignal[] = [];
+    if (forwardTimeoutMs > 0) signals.push(AbortSignal.timeout(forwardTimeoutMs));
+    signals.push(clientSignal);
+    fetchOpts.signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
     upstreamResp = await fetch(upstreamUrl, fetchOpts);
   } catch (err: unknown) {
     if (isRateLimitExceededError(err)) {
       return err.response;
+    }
+    // The client abandoned the request — upstream was aborted on purpose, and
+    // there is nobody left to answer. Not an upstream outage: don't log it as
+    // one or record a failure trace for it.
+    if (clientSignal.aborted) {
+      log.info("systemUser.client_aborted", {
+        requestId: traceId,
+        traceId,
+        systemUser: match.name,
+        upstreamUrl,
+        path,
+      });
+      return new Response(null, { status: 499 });
     }
     const endTime = new Date().toISOString();
     const isTimeout = err instanceof DOMException && err.name === "TimeoutError";
@@ -704,7 +729,26 @@ export async function handleSystemUserPassthrough(
   }
 
   // Non-stream: read full body, extract usage + trace, return bytes unchanged.
-  const respBuf = await upstreamResp.arrayBuffer();
+  // Guarded like the fetch above: once the client is gone the fetch aborts and
+  // this read rejects, so an abandoned extraction stops costing upstream tokens
+  // instead of running to completion (issue #2194).
+  let respBuf: ArrayBuffer;
+  try {
+    respBuf = await upstreamResp.arrayBuffer();
+  } catch (err: unknown) {
+    if (clientSignal.aborted) {
+      log.info("systemUser.client_aborted", {
+        requestId: traceId,
+        traceId,
+        systemUser: match.name,
+        upstreamUrl,
+        path,
+        stage: "body_read",
+      });
+      return new Response(null, { status: 499 });
+    }
+    throw err;
+  }
   const respText = new TextDecoder().decode(respBuf);
   const respObj = tryParseJson(respText);
   const responsePayload: unknown = respObj ?? respText;

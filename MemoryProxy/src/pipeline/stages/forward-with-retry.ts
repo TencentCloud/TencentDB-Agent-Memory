@@ -18,6 +18,38 @@ import type { createPipeline } from "../../logger.js";
 import { enforceRateLimit, isRateLimitExceededError } from "../../rate-limit/guard.js";
 import { logPipelineUpstreamError } from "../../upstream-error-log.js";
 
+/**
+ * Thrown when the downstream client went away (disconnect / abort) and we
+ * stopped the upstream request because of it.
+ *
+ * Distinct from `Error("Upstream request failed")` so callers can tell "the
+ * client abandoned us — nothing to answer" apart from "upstream is broken —
+ * answer 502". Callers must NOT retry or bill on this.
+ */
+export class ClientAbortedError extends Error {
+  constructor(reason?: unknown) {
+    super(typeof reason === "string" && reason ? reason : "Client disconnected");
+    this.name = "ClientAbortedError";
+  }
+}
+
+/** True when `signal` aborted because the downstream client disconnected. */
+export function isClientAborted(err: unknown, clientSignal?: AbortSignal): boolean {
+  if (err instanceof ClientAbortedError) return true;
+  return !!clientSignal?.aborted;
+}
+
+/**
+ * Classify a failed upstream attempt as "the client left" vs "upstream broke".
+ *
+ * An abort raised BY the stage itself is unambiguous. Anything else that merely
+ * races a disconnect stays an upstream failure: the client is gone either way,
+ * but swallowing a genuine upstream fault would hide it from failure telemetry.
+ */
+export function isPureClientAbort(err: unknown): boolean {
+  return err instanceof ClientAbortedError;
+}
+
 export interface ForwardWithRetryInput {
   target: ForwardTarget;
   upstreamHeaders: Record<string, string>;
@@ -29,6 +61,12 @@ export interface ForwardWithRetryInput {
   sessionKeyForDebug?: string;
   rateLimitContext?: { config: ProxyConfig; instanceId?: string };
   protocol: "openai" | "anthropic";
+  /**
+   * Downstream client signal (`c.req.raw.signal`). When it aborts, the upstream
+   * fetch is aborted too so an abandoned request stops burning upstream tokens.
+   * Must be captured synchronously at handler entry — see the runner call sites.
+   */
+  clientSignal?: AbortSignal;
   /**
    * retry body 构建函数. openai 版本: `{...originalBody, model: retryTarget.model}`;
    * anthropic 版本: originalBody 原样返回。
@@ -54,13 +92,36 @@ export async function stageForwardWithRetry(
   let forwardFailed = false;
   let forwardDeadline = 0;
 
+  const clientSignal = input.clientSignal;
+
+  // A client that is already gone must not cost us an upstream request at all.
+  if (clientSignal?.aborted) {
+    throw new ClientAbortedError(clientSignal.reason);
+  }
+
+  /**
+   * Attach the signal that bounds this attempt: the remaining forward-timeout
+   * budget and, when present, the downstream client signal.
+   *
+   * Previously the timeout signal was attached only when
+   * `forwardTimeoutMs > 0`, and it overwrote whatever was already on `init`.
+   * Merging keeps the timeout behaviour intact while letting a client
+   * disconnect abort the upstream request.
+   */
   const setTimeoutSignal = (init: RequestInit) => {
+    const signals: AbortSignal[] = [];
     if (input.forwardTimeoutMs > 0) {
       const remainingMs = Math.ceil(forwardDeadline - performance.now());
       if (remainingMs <= 0) {
         throw new DOMException("Upstream forward timeout budget exhausted", "TimeoutError");
       }
-      init.signal = AbortSignal.timeout(remainingMs);
+      signals.push(AbortSignal.timeout(remainingMs));
+    }
+    if (clientSignal) signals.push(clientSignal);
+    if (signals.length === 1) {
+      init.signal = signals[0];
+    } else if (signals.length > 1) {
+      init.signal = AbortSignal.any(signals);
     }
   };
 
@@ -84,6 +145,12 @@ export async function stageForwardWithRetry(
   try {
     upstreamResp = await fetch(input.target.url, primaryFetchOpts);
   } catch (err: unknown) {
+    // @hono/node-server aborts with a plain string reason, so `fetch` rejects
+    // with that raw string rather than an Error — branch on the signal itself,
+    // never on `err instanceof DOMException`.
+    if (clientSignal?.aborted) {
+      throw new ClientAbortedError(clientSignal.reason);
+    }
     if (err instanceof DOMException && err.name === "TimeoutError") {
       input.pipe.error("FORWARD", `Timeout after ${input.forwardTimeoutMs / 1000}s`);
     } else {
@@ -101,6 +168,12 @@ export async function stageForwardWithRetry(
     input.forwardTimeoutMs <= 0 || performance.now() < forwardDeadline;
   const shouldRetry = input.target.retryTarget && hasRetryBudget &&
     (forwardFailed || (upstreamResp && upstreamResp.status >= 400 && upstreamResp.status < 500));
+
+  // Never retry for a client that already left: a second upstream attempt would
+  // burn tokens nobody will read and charge the rate-limit bucket for it.
+  if (clientSignal?.aborted) {
+    throw new ClientAbortedError(clientSignal.reason);
+  }
 
   if (shouldRetry && input.target.retryTarget) {
     const retryTarget = input.target.retryTarget;
@@ -147,6 +220,9 @@ export async function stageForwardWithRetry(
       return { resp: upstreamResp, retried: true, sentBody: retryBody };
     } catch (retryErr: unknown) {
       if (isRateLimitExceededError(retryErr)) throw retryErr;
+      if (clientSignal?.aborted) {
+        throw new ClientAbortedError(clientSignal.reason);
+      }
       if (retryErr instanceof DOMException && retryErr.name === "TimeoutError") {
         input.pipe.error("RETRY_FORWARD", `Timeout after ${input.forwardTimeoutMs / 1000}s`);
       } else {
