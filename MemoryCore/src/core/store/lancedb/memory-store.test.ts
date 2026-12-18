@@ -13,6 +13,7 @@ import { ProfileRowStorageBackend } from "../../storage/profile-row-backend.js";
 import { parseConfig } from "../../../config.js";
 import { createStoreBundle } from "../factory.js";
 import { StorePool } from "../store-pool.js";
+import { VectorStore } from "../sqlite/memory-store.js";
 import type { IMemoryStore } from "../types.js";
 
 const tempDirs: string[] = [];
@@ -663,5 +664,170 @@ describe("LanceMemoryStore L2ncE review regressions", () => {
     expect(fetchBodies).toHaveLength(2);
     expect(fetchBodies[1]).not.toHaveProperty("dimensions");
     verify.close();
+  });
+});
+
+describe("LanceMemoryStore concurrent safety & pending reindex", () => {
+  const logger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
+
+  it("coalesces concurrent cold StorePool.getStore calls for lancedb", async () => {
+    const dataDir = freshDir();
+    const cfg = parseConfig({ storeBackend: "lancedb" });
+    const pool = new StorePool({ mode: "lancedb", memoryCfg: cfg, dataDir, logger });
+    pool.setGraceCloseDelay(0);
+
+    const [p1, p2] = await Promise.all([
+      pool.getStore("default", null),
+      pool.getStore("default", null),
+    ]);
+    expect(p1).toBe(p2);
+    expect(p1.store).toBe(p2.store);
+    expect(p1.store.isDegraded()).toBe(false);
+
+    const ts = new Date().toISOString();
+    expect(await p1.store.upsertL1(l1("c1", ts))).toBe(true);
+    expect(await p2.store.countL1()).toBe(1);
+    await pool.closeAll();
+  });
+
+  it("reindexAll updates only vectors and does not overwrite concurrent content updates", async () => {
+    const store = new LanceMemoryStore({ uri: freshDir(), dimensions: 3 });
+    await store.init({ provider: "openai", model: "m1" });
+    const ts = new Date().toISOString();
+    const r1 = l1("r1", ts, { content: "old" });
+    const r2 = l1("r2", ts, { content: "keep" });
+    await store.upsertL1(r1, new Float32Array([1, 0, 0]));
+    await store.upsertL1(r2, new Float32Array([1, 0, 0]));
+
+    let releaseOld!: () => void;
+    const oldGate = new Promise<void>((resolve) => { releaseOld = resolve; });
+    let oldEnteredResolve!: () => void;
+    const oldEntered = new Promise<void>((resolve) => { oldEnteredResolve = resolve; });
+
+    const reindexPromise = store.reindexAll(async (text) => {
+      if (text === "old") {
+        oldEnteredResolve();
+        await oldGate;
+      }
+      return new Float32Array([0, 1, 0]);
+    });
+
+    await oldEntered;
+    await store.upsertL1({ ...r1, content: "new" }, new Float32Array([0, 0, 1]));
+    releaseOld();
+
+    const res = await reindexPromise;
+    expect(res.l1Count).toBe(1);
+
+    const [row1] = await store.queryL1Records({ recordIds: ["r1"] });
+    expect(row1.content).toBe("new");
+    expect((await store.searchL1Vector(new Float32Array([0, 0, 1]), 1)).map((r) => r.record_id)).toEqual(["r1"]);
+    expect((await store.searchL1Vector(new Float32Array([0, 1, 0]), 1)).map((r) => r.record_id)).toEqual(["r2"]);
+    store.close();
+  });
+
+  it("persists pendingReindex across failed reindexAll attempts and retries via StorePool", async () => {
+    const dir = freshDir();
+    const s1 = new LanceMemoryStore({ uri: dir, dimensions: 3 });
+    await s1.init({ provider: "openai", model: "m1" });
+    await s1.upsertL1(l1("a", new Date().toISOString()), new Float32Array([1, 0, 0]));
+    s1.close();
+
+    const s2 = new LanceMemoryStore({ uri: dir, dimensions: 3 });
+    const info2 = await s2.init({ provider: "openai", model: "m2" });
+    expect(info2.needsReindex).toBe(true);
+    expect(JSON.parse(fs.readFileSync(path.join(dir, "embedding_meta.json"), "utf8")).pendingReindex).toBe(true);
+    await expect(s2.reindexAll(async () => { throw new Error("embed down"); })).rejects.toThrow("embed down");
+    s2.close();
+
+    // Reopen with same m2: pendingReindex must still trigger needsReindex=true.
+    const s3 = new LanceMemoryStore({ uri: dir, dimensions: 3 });
+    const info3 = await s3.init({ provider: "openai", model: "m2" });
+    expect(info3.needsReindex).toBe(true);
+    expect((await s3.reindexAll(async () => new Float32Array([0, 1, 0]))).l1Count).toBe(1);
+    expect(JSON.parse(fs.readFileSync(path.join(dir, "embedding_meta.json"), "utf8")).pendingReindex).toBeUndefined();
+    s3.close();
+
+    const s4 = new LanceMemoryStore({ uri: dir, dimensions: 3 });
+    const info4 = await s4.init({ provider: "openai", model: "m2" });
+    expect(info4.needsReindex).toBe(false);
+    expect((await s4.searchL1Vector(new Float32Array([0, 1, 0]), 5)).map((r) => r.record_id)).toEqual(["a"]);
+    s4.close();
+
+    // Same retry durability through StorePool background reindex:
+    const dataDir = freshDir();
+    const makeCfg = (model: string) => parseConfig({
+      storeBackend: "lancedb",
+      embedding: {
+        enabled: true,
+        provider: "openai",
+        baseUrl: "https://example.invalid/v1",
+        apiKey: "test-key",
+        model,
+        dimensions: 3,
+      },
+    });
+    let failEmbed = false;
+    vi.stubGlobal("fetch", async () => {
+      if (failEmbed) {
+        return new Response("bad request", { status: 400 });
+      }
+      return new Response(
+        JSON.stringify({ data: [{ embedding: [0, 1, 0], index: 0 }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const pool1 = new StorePool({ mode: "lancedb", memoryCfg: makeCfg("m1"), dataDir, logger });
+    pool1.setGraceCloseDelay(0);
+    const p1 = await pool1.getStore("default", null);
+    await p1.store.upsertL1(l1("row-p", new Date().toISOString()), new Float32Array([1, 0, 0]));
+    await pool1.closeAll();
+
+    failEmbed = true;
+    const pool2 = new StorePool({ mode: "lancedb", memoryCfg: makeCfg("m2"), dataDir, logger });
+    pool2.setGraceCloseDelay(0);
+    const p2 = await pool2.getStore("default", null);
+    expect(p2.needsReindex).toBe(true);
+    await pool2.closeAll();
+    expect(
+      JSON.parse(fs.readFileSync(path.join(dataDir, "lance", "embedding_meta.json"), "utf8")).pendingReindex,
+    ).toBe(true);
+
+    failEmbed = false;
+    const pool3 = new StorePool({ mode: "lancedb", memoryCfg: makeCfg("m2"), dataDir, logger });
+    pool3.setGraceCloseDelay(0);
+    const p3 = await pool3.getStore("default", null);
+    expect(p3.needsReindex).toBe(true);
+    await pool3.closeAll();
+    expect(
+      JSON.parse(fs.readFileSync(path.join(dataDir, "lance", "embedding_meta.json"), "utf8")).pendingReindex,
+    ).toBeUndefined();
+  });
+
+  it("StorePool keeps sqlite init() without providerInfo so legacy sqlite DBs are untouched", async () => {
+    const dataDir = freshDir();
+    const cfg = parseConfig({
+      storeBackend: "sqlite",
+      embedding: {
+        enabled: true,
+        provider: "openai",
+        baseUrl: "https://example.invalid/v1",
+        apiKey: "test-key",
+        model: "m1",
+        dimensions: 3,
+      },
+    });
+    const initSpy = vi.spyOn(VectorStore.prototype, "init");
+    const pool = new StorePool({ mode: "sqlite", memoryCfg: cfg, dataDir, logger });
+    pool.setGraceCloseDelay(0);
+    try {
+      const pooled = await pool.getStore("default", null);
+      expect(initSpy).toHaveBeenCalledWith();
+      expect(pooled.needsReindex).toBeUndefined();
+    } finally {
+      initSpy.mockRestore();
+      await pool.closeAll();
+    }
   });
 });
