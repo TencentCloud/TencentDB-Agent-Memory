@@ -120,8 +120,12 @@ export class StorePool {
    * <100ms; 异步 worker 路径 L1/L2/L3 受 maxRetries=3 + 指数退避兜底)有时间完成.
    */
   private pendingCloses = new Set<Promise<void>>();
-  /** Background reindex tasks launched by getStore() when init() reports needsReindex. */
+  /** Background reindex tasks launched by getStore() when LanceDB init() reports needsReindex. */
   private pendingReindexes = new Set<Promise<void>>();
+  /** Instances currently running background LanceDB reindex, to prevent overlapping runs. */
+  private reindexingInstances = new Set<string>();
+  /** In-flight LanceDB store creations + init() keyed by instanceId to coalesce concurrent cold misses. */
+  private lanceInflight = new Map<string, Promise<PooledStore>>();
   /** Grace period 默认 30s, 远大于同步路径墙钟 (recall ~49ms / capture ~54ms),
    *  且 worker 路径即使撞上也有 reEnqueue 重试机制 (5s/15s/45s). */
   private graceCloseDelayMs = 30_000;
@@ -203,7 +207,74 @@ export class StorePool {
     // 命中且配置未变
     if (cached && cached.configFingerprint === fingerprint) {
       cached.lastAccessedAt = now;
+      if (backend === "lancedb" && cached.pooledStore.needsReindex) {
+        this.scheduleLanceReindex(instanceId, cached.pooledStore);
+      }
       return cached.pooledStore;
+    }
+
+    if (backend === "lancedb") {
+      const existingInflight = this.lanceInflight.get(instanceId);
+      if (existingInflight) {
+        return existingInflight;
+      }
+
+      const createPromise = (async (): Promise<PooledStore> => {
+        const currentCached = this.pool.get(instanceId);
+        // 配置变了 → 关闭旧的
+        if (currentCached) {
+          this.logger.info(`${TAG} Config changed for ${instanceId}, recreating store`);
+          await this.closeEntry(instanceId, currentCached);
+        }
+
+        // LRU 淘汰
+        if (this.pool.size >= this.maxStores) {
+          await this.evictLru();
+        }
+
+        const pooledStore = await this.createLanceStore(instanceId);
+
+        // 初始化 Store (建表/检查连接) — 完成后再写入 pool，确保并发命中方拿到的总是已初始化实例
+        try {
+          const providerInfo =
+            pooledStore.embedding && !(pooledStore.embedding instanceof NoopEmbeddingService)
+              ? pooledStore.embedding.getProviderInfo()
+              : undefined;
+          const initResult = await pooledStore.store.init(providerInfo);
+          if (initResult.needsReindex) {
+            pooledStore.needsReindex = true;
+            pooledStore.reindexReason = initResult.reason;
+            this.logger.warn(
+              `${TAG} Store ${instanceId} (lancedb) requires reindex` +
+              `${initResult.reason ? `: ${initResult.reason}` : ""}`,
+            );
+            this.scheduleLanceReindex(instanceId, pooledStore);
+          }
+        } catch (e) {
+          this.logger.warn(`${TAG} Store init failed for ${instanceId}: ${e}`);
+        }
+
+        this.pool.set(instanceId, {
+          pooledStore,
+          configFingerprint: fingerprint,
+          lastAccessedAt: Date.now(),
+        });
+
+        this.logger.info(
+          `${TAG} Created lancedb store for ${instanceId}: lancedb @ ${this.getLancePath(instanceId)} (pool size: ${this.pool.size})`,
+        );
+
+        return pooledStore;
+      })();
+
+      this.lanceInflight.set(instanceId, createPromise);
+      try {
+        return await createPromise;
+      } finally {
+        if (this.lanceInflight.get(instanceId) === createPromise) {
+          this.lanceInflight.delete(instanceId);
+        }
+      }
     }
 
     // 配置变了 → 关闭旧的
@@ -217,10 +288,9 @@ export class StorePool {
       await this.evictLru();
     }
 
-    // 创建新 Store
+    // 创建新 Store (非 lancedb 保持原有同步创建 + 无参 init 语义，避免影响 SQLite 等现有后端)
     const pooledStore =
       backend === "mongodb" && mongoConfig ? this.createMongoStore(mongoConfig)
-      : backend === "lancedb" ? await this.createLanceStore(instanceId)
       : backend === "tcvdb" && vdbConfig ? this.createTcvdbStore(vdbConfig)
       : this.createSqliteStore(instanceId);
 
@@ -232,7 +302,6 @@ export class StorePool {
 
     const storeDesc =
       backend === "mongodb" && mongoConfig ? `mongodb ${mongoConfig.endpoint} / ${mongoConfig.database}`
-      : backend === "lancedb" ? `lancedb @ ${this.getLancePath(instanceId)}`
       : backend === "tcvdb" && vdbConfig ? `${vdbConfig.url} / ${vdbConfig.database}`
       : `sqlite @ ${this.getSqlitePath(instanceId)}`;
     this.logger.info(
@@ -241,43 +310,7 @@ export class StorePool {
 
     // 初始化 Store (建表/检查连接)
     try {
-      const providerInfo =
-        pooledStore.embedding && !(pooledStore.embedding instanceof NoopEmbeddingService)
-          ? pooledStore.embedding.getProviderInfo()
-          : undefined;
-      const initResult = await pooledStore.store.init(providerInfo);
-      if (initResult.needsReindex) {
-        pooledStore.needsReindex = true;
-        pooledStore.reindexReason = initResult.reason;
-        this.logger.warn(
-          `${TAG} Store ${instanceId} (${backend}) requires reindex` +
-          `${initResult.reason ? `: ${initResult.reason}` : ""}`,
-        );
-        if (
-          pooledStore.embedding &&
-          !(pooledStore.embedding instanceof NoopEmbeddingService) &&
-          pooledStore.embedding.getDimensions() > 0 &&
-          typeof pooledStore.store.reindexAll === "function"
-        ) {
-          const embedSvc = pooledStore.embedding;
-          const task = pooledStore.store
-            .reindexAll((text) => embedSvc.embed(text))
-            .then((res) => {
-              this.logger.info(
-                `${TAG} Background reindex completed for ${instanceId}: L1=${res.l1Count}, L0=${res.l0Count}`,
-              );
-            })
-            .catch((err) => {
-              this.logger.warn(
-                `${TAG} Background reindex failed for ${instanceId}: ${err instanceof Error ? err.message : String(err)}`,
-              );
-            })
-            .finally(() => {
-              this.pendingReindexes.delete(task);
-            });
-          this.pendingReindexes.add(task);
-        }
-      }
+      await pooledStore.store.init();
     } catch (e) {
       this.logger.warn(`${TAG} Store init failed for ${instanceId}: ${e}`);
     }
@@ -285,10 +318,49 @@ export class StorePool {
     return pooledStore;
   }
 
+  private scheduleLanceReindex(instanceId: string, pooledStore: PooledStore): void {
+    if (this.reindexingInstances.has(instanceId)) return;
+    if (
+      !pooledStore.embedding ||
+      pooledStore.embedding instanceof NoopEmbeddingService ||
+      pooledStore.embedding.getDimensions() <= 0 ||
+      typeof pooledStore.store.reindexAll !== "function"
+    ) {
+      return;
+    }
+
+    const embedSvc = pooledStore.embedding;
+    this.reindexingInstances.add(instanceId);
+    const task = pooledStore.store
+      .reindexAll((text) => embedSvc.embed(text))
+      .then((res) => {
+        pooledStore.needsReindex = false;
+        pooledStore.reindexReason = undefined;
+        this.logger.info(
+          `${TAG} Background reindex completed for ${instanceId}: L1=${res.l1Count}, L0=${res.l0Count}`,
+        );
+      })
+      .catch((err) => {
+        pooledStore.needsReindex = true;
+        this.logger.warn(
+          `${TAG} Background reindex failed for ${instanceId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      })
+      .finally(() => {
+        this.reindexingInstances.delete(instanceId);
+        this.pendingReindexes.delete(task);
+      });
+    this.pendingReindexes.add(task);
+  }
+
   /**
    * 移除指定实例的 Store (实例下线时调用)
    */
   async evict(instanceId: string): Promise<void> {
+    const pending = this.lanceInflight.get(instanceId);
+    if (pending) {
+      await pending.catch(() => undefined);
+    }
     const entry = this.pool.get(instanceId);
     if (entry) {
       await this.closeEntry(instanceId, entry);
@@ -305,6 +377,9 @@ export class StorePool {
    * 进程关停场景下, 调用方可以选择缩短 grace 时间避免阻塞: setGraceCloseDelay(0)
    */
   async closeAll(): Promise<void> {
+    if (this.lanceInflight.size > 0) {
+      await Promise.allSettled([...this.lanceInflight.values()]);
+    }
     if (this.pendingReindexes.size > 0) {
       await Promise.allSettled([...this.pendingReindexes]);
     }

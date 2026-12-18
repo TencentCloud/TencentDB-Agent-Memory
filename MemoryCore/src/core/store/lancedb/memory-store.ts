@@ -47,7 +47,6 @@ import type {
   ProfileFilter,
   MemoryContentClearFilter,
   MemoryContentClearResult,
-  BatchDeleteResult,
 } from "../types.js";
 import {
   DEFAULT_ISOLATION_ID,
@@ -69,6 +68,8 @@ interface LanceEmbeddingMeta {
   provider?: string;
   model?: string;
   dimensions: number;
+  pendingReindex?: boolean;
+  pendingReason?: string;
 }
 
 export interface LanceMemoryStoreOptions {
@@ -139,15 +140,18 @@ function l1WhereParts(filter?: L1CountFilter): string[] {
   return parts;
 }
 
-/** Turn an FTS5 MATCH expression into a plain token string for LanceDB FTS. */
+/** Turn an FTS5 MATCH expression (or raw query text) into a plain token string for LanceDB FTS. */
 function ftsText(ftsQuery: string): string {
-  const tokens = ftsQuery
+  const stripped = ftsQuery
     .replaceAll('"', " ")
     .split(/\s+/)
     .map((t) => t.trim())
-    .filter((t) => t && !/^(OR|AND|NOT)$/i.test(t));
-  const meaningful = tokens.length > 0 ? tokens : extractQueryTokens(ftsQuery);
-  return meaningful.join(" ");
+    .filter((t) => t && !/^(OR|AND|NOT)$/i.test(t))
+    .join(" ");
+  if (!stripped) return "";
+  const tokens = extractQueryTokens(stripped);
+  if (tokens.length > 0) return tokens.join(" ");
+  return (stripped.match(/[\p{L}\p{N}_]+/gu) ?? []).join(" ");
 }
 
 function num(v: unknown, fallback = 0): number {
@@ -159,12 +163,6 @@ function str(v: unknown, fallback = ""): string {
 }
 function json(v: unknown): string {
   return typeof v === "string" ? v : JSON.stringify(v ?? {});
-}
-function vec(v: unknown): number[] | undefined {
-  if (v == null) return undefined;
-  if (Array.isArray(v)) return Array.from(v as ArrayLike<number>);
-  if (v instanceof Float32Array) return Array.from(v);
-  return undefined;
 }
 
 export class LanceMemoryStore implements IMemoryStore {
@@ -185,6 +183,7 @@ export class LanceMemoryStore implements IMemoryStore {
   private lanceMod?: LanceModule;
   private arrowMod?: ArrowModule;
   private profileWriteQueue: Promise<void> = Promise.resolve();
+  private l0WriteQueue: Promise<void> = Promise.resolve();
 
   constructor(opts: LanceMemoryStoreOptions) {
     this.uri = opts.uri;
@@ -227,10 +226,24 @@ export class LanceMemoryStore implements IMemoryStore {
     return next;
   }
 
+  private _withL0Lock<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.l0WriteQueue.then(fn, fn);
+    this.l0WriteQueue = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
   init(providerInfo?: EmbeddingProviderInfo): MaybePromise<StoreInitResult> {
     if (!this.initPromise) {
       this.embeddingInfo = providerInfo;
       this.initPromise = this._init().catch((err) => {
+        try {
+          this.conn?.close();
+        } catch { /* already closed */ }
+        this.conn = undefined;
+        this.l1 = undefined;
+        this.l0 = undefined;
+        this.profiles = undefined;
+        this.ftsAvailable = false;
         this.degraded = true;
         const msg = err instanceof Error ? err.message : String(err);
         this.logger?.warn?.(`${TAG} init failed; store degraded: ${msg}`);
@@ -307,23 +320,46 @@ export class LanceMemoryStore implements IMemoryStore {
           ? `embedding changed: ${saved.provider ?? "?"}/${saved.model ?? "?"} → ${providerInfo.provider}/${providerInfo.model}`
           : "legacy dataset without embedding metadata");
       }
+    }
+
+    if (!needsReindex && saved?.pendingReindex && this.dimensions > 0 && hasData) {
+      needsReindex = true;
+      reasons.push(saved.pendingReason ?? "previous reindex did not complete");
+    }
+
+    const reason = reasons.length > 0 ? reasons.join("; ") : undefined;
+    const pending = needsReindex
+      ? { pendingReindex: true as const, ...(reason ? { pendingReason: reason } : {}) }
+      : {};
+
+    if (providerInfo) {
       this._writeEmbeddingMeta({
         provider: providerInfo.provider,
         model: providerInfo.model,
         dimensions: this.dimensions,
+        ...pending,
       });
-    } else if (saved === null || saved.dimensions !== this.dimensions) {
+    } else if (
+      saved === null ||
+      saved.dimensions !== this.dimensions ||
+      Boolean(saved.pendingReindex) !== needsReindex
+    ) {
       // No provider info available (e.g. init() without providerInfo): still
-      // keep dimensions in sync with schema changes without clobbering a
-      // previously recorded provider/model pair unless vectors were dropped.
+      // keep dimensions and pendingReindex aligned with schema state without
+      // clobbering a previously recorded provider/model pair unless vectors were dropped.
       this._writeEmbeddingMeta(
         this.dimensions > 0 && saved
-          ? { ...saved, dimensions: this.dimensions }
-          : { dimensions: this.dimensions },
+          ? {
+              ...(saved.provider !== undefined ? { provider: saved.provider } : {}),
+              ...(saved.model !== undefined ? { model: saved.model } : {}),
+              dimensions: this.dimensions,
+              ...pending,
+            }
+          : { dimensions: this.dimensions, ...pending },
       );
     }
 
-    return { needsReindex, reason: reasons.length > 0 ? reasons.join("; ") : undefined };
+    return { needsReindex, reason };
   }
 
   /** Width of the `vector` column in the existing tables (0 when absent). */
@@ -370,6 +406,16 @@ export class LanceMemoryStore implements IMemoryStore {
     }
   }
 
+  private _clearPendingReindex(): void {
+    const saved = this._readEmbeddingMeta();
+    if (!saved?.pendingReindex) return;
+    this._writeEmbeddingMeta({
+      ...(saved.provider !== undefined ? { provider: saved.provider } : {}),
+      ...(saved.model !== undefined ? { model: saved.model } : {}),
+      dimensions: saved.dimensions,
+    });
+  }
+
   private _metaPath(): string {
     return path.join(this.uri, META_FILE);
   }
@@ -383,6 +429,8 @@ export class LanceMemoryStore implements IMemoryStore {
         provider: typeof parsed.provider === "string" ? parsed.provider : undefined,
         model: typeof parsed.model === "string" ? parsed.model : undefined,
         dimensions: parsed.dimensions,
+        pendingReindex: parsed.pendingReindex === true ? true : undefined,
+        pendingReason: typeof parsed.pendingReason === "string" ? parsed.pendingReason : undefined,
       };
     } catch {
       return null;
@@ -555,7 +603,7 @@ export class LanceMemoryStore implements IMemoryStore {
       priority: num(record.priority, 50),
       scene_name: record.scene_name ?? "",
       session_key: record.sessionKey ?? "",
-      session_id: record.sessionId ?? "",
+      session_id: record.sessionId || DEFAULT_ISOLATION_ID,
       team_id: record.teamId || DEFAULT_ISOLATION_ID,
       task_id: record.taskId || "",
       user_id: record.userId || DEFAULT_ISOLATION_ID,
@@ -578,7 +626,7 @@ export class LanceMemoryStore implements IMemoryStore {
     const row: Row = {
       record_id: record.id,
       session_key: record.sessionKey ?? "",
-      session_id: record.sessionId ?? "",
+      session_id: record.sessionId || DEFAULT_ISOLATION_ID,
       team_id: record.teamId || DEFAULT_ISOLATION_ID,
       task_id: record.taskId || "",
       user_id: record.userId || DEFAULT_ISOLATION_ID,
@@ -672,7 +720,7 @@ export class LanceMemoryStore implements IMemoryStore {
       if (filter?.updatedAfter !== undefined) parts.push(`updated_time > ${lit(filter.updatedAfter)}`);
       let q = this.l1.query();
       if (parts.length) q = q.where(parts.join(" AND "));
-      const rows = await q.toArray();
+      const rows = await q.orderBy({ columnName: "updated_time", ascending: true }).toArray();
       return rows.map((r) => this._toL1Row(r as Row));
     } catch { return []; }
   }
@@ -787,39 +835,55 @@ export class LanceMemoryStore implements IMemoryStore {
   }
 
   async updateL0Embedding(recordId: string, embedding: Float32Array): Promise<boolean> {
-    if (!this.l0 || !this.vecReady) return false;
+    if (!this.l0 || !this.vecReady || this.degraded) return false;
     try {
-      const rows = await this.l0.query().where(`record_id = ${lit(recordId)}`).limit(1).toArray();
-      if (rows.length === 0) return false;
-      const row: Row = { ...(rows[0] as Row), vector: Array.from(embedding) };
-      delete row._rowid;
-      return await this._upsertRow(this.l0, "record_id", recordId, row);
-    } catch { return false; }
+      const res = await this.l0.update({
+        where: `record_id = ${lit(recordId)}`,
+        values: { vector: Array.from(embedding) },
+      });
+      return res.rowsUpdated > 0;
+    } catch (err) {
+      this.logger?.warn?.(
+        `${TAG} updateL0Embedding failed for ${recordId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return false;
+    }
   }
 
   async insertL0Batch(records: L0Record[]): Promise<number> {
-    if (!this.l0 || records.length === 0) return 0;
+    if (!this.l0 || this.degraded || records.length === 0) return 0;
 
-    // The interface requires duplicate ids to surface as an error (like Mongo's
-    // unique _id). LanceDB `add()` has no uniqueness constraint, so reject both
-    // duplicates inside the batch and ids that already exist.
-    const seen = new Set<string>();
-    for (const r of records) {
-      if (seen.has(r.id)) {
-        throw new Error(`${TAG} insertL0Batch duplicate record id in batch: ${r.id}`);
+    return this._withL0Lock(async () => {
+      if (!this.l0 || this.degraded) {
+        throw new Error(`${TAG} insertL0Batch failed: store is closed or degraded`);
       }
-      seen.add(r.id);
-    }
-    const ids = [...seen].map((id) => lit(id)).join(", ");
-    const existing = await this.l0.query().where(`record_id IN (${ids})`).toArray();
-    if (existing.length > 0) {
-      throw new Error(`${TAG} insertL0Batch duplicate record id: ${str(existing[0].record_id)}`);
-    }
 
-    try {
-      await this.l0.add(records.map((r) => this._l0Row(r)));
-      return records.length;
-    } catch { return 0; }
+      // The interface requires duplicate ids to surface as an error (like Mongo's
+      // unique _id). LanceDB `add()` has no uniqueness constraint, so reject both
+      // duplicates inside the batch and ids that already exist.
+      const seen = new Set<string>();
+      for (const r of records) {
+        if (seen.has(r.id)) {
+          throw new Error(`${TAG} insertL0Batch duplicate record id in batch: ${r.id}`);
+        }
+        seen.add(r.id);
+      }
+      const ids = [...seen].map((id) => lit(id)).join(", ");
+      const existing = await this.l0.query().where(`record_id IN (${ids})`).toArray();
+      if (existing.length > 0) {
+        throw new Error(`${TAG} insertL0Batch duplicate record id: ${str(existing[0].record_id)}`);
+      }
+
+      try {
+        await this.l0.add(records.map((r) => this._l0Row(r)));
+        return records.length;
+      } catch (err) {
+        this.logger?.warn?.(
+          `${TAG} insertL0Batch failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        throw err;
+      }
+    });
   }
 
   async deleteL0(recordId: string, filter?: IsolationFilter): Promise<boolean> {
@@ -1101,39 +1165,50 @@ export class LanceMemoryStore implements IMemoryStore {
   ): Promise<{ l1Count: number; l0Count: number }> {
     if (!this.conn || !this.vecReady || this.degraded) return { l1Count: 0, l0Count: 0 };
 
+    let interrupted = false;
+
     const reindexTable = async (
       table: Table | undefined,
       idField: string,
       textField: string,
       layer: "L1" | "L0",
     ): Promise<number> => {
-      if (!table || !this.conn || this.degraded) return 0;
-      const all = await table.query().toArray();
-      const updated: Row[] = [];
+      if (!table || !this.conn || this.degraded) {
+        interrupted = true;
+        return 0;
+      }
+      const all = await table.query().select([idField, textField]).toArray();
+      let done = 0;
       for (let i = 0; i < all.length; i++) {
-        if (!this.conn || this.degraded) return 0;
-        const row = { ...(all[i] as Row) };
-        delete row._rowid;
-        delete row._distance;
-        delete row._score;
-        row.vector = Array.from(await embedFn(str(row[textField])));
-        updated.push(row);
+        if (!this.conn || this.degraded) {
+          interrupted = true;
+          return done;
+        }
+        const row = all[i] as Row;
+        const id = str(row[idField]);
+        const text = str(row[textField]);
+        const vector = Array.from(await embedFn(text));
+        if (!this.conn || this.degraded) {
+          interrupted = true;
+          return done;
+        }
+        // Update ONLY the vector column conditioned on unchanged text so
+        // concurrent upsert/delete writes are never overwritten with a stale snapshot.
+        const res = await table.update({
+          where: `${idField} = ${lit(id)} AND ${textField} = ${lit(text)}`,
+          values: { vector },
+        });
+        if (res.rowsUpdated > 0) done++;
         onProgress?.(i + 1, all.length, layer);
       }
-      // One transactional merge per table: if embedding/merge fails, no row
-      // has been removed from the table.
-      if (!this.conn || this.degraded) return 0;
-      if (updated.length > 0) {
-        await table.mergeInsert(idField)
-          .whenMatchedUpdateAll()
-          .whenNotMatchedInsertAll()
-          .execute(updated);
-      }
-      return all.length;
+      return done;
     };
 
     const l1Count = await reindexTable(this.l1, "record_id", "content", "L1");
     const l0Count = await reindexTable(this.l0, "record_id", "message_text", "L0");
+    if (!interrupted && this.conn && !this.degraded) {
+      this._clearPendingReindex();
+    }
     return { l1Count, l0Count };
   }
 
@@ -1222,4 +1297,3 @@ export class LanceMemoryStore implements IMemoryStore {
 
 // Type-only alias used in a few call sites for clarity.
 export type LanceStore = LanceMemoryStore;
-export { path as __lancePath };
