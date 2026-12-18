@@ -422,6 +422,53 @@ describe("direct — client disconnect answers 499 (#2200)", () => {
     expect(events(logInfo)).toContain("direct.stream_consume_aborted");
   }, 20_000);
 
+  it("answers 499 when the client disconnects mid-upload, before any upstream request", async () => {
+    // `await c.req.arrayBuffer()` rejects with `Error: aborted` when the client
+    // leaves mid-upload; unguarded, that escapes the handler as a 500.
+    const upstream = await startUpstream();
+    cleanups.push(upstream.close);
+
+    const capture: { resp?: Response } = {};
+    const app = mount(OBSERVED_PATH, runDirectPipeline, upstream, capture);
+    const server = serve({
+      fetch: app.fetch,
+      port: 0,
+      hostname: "127.0.0.1",
+      overrideGlobalObjects: false,
+    }) as http.Server;
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          server.closeAllConnections();
+          server.close(() => resolve());
+        }),
+    );
+    await new Promise<void>((resolve) => server.once("listening", resolve));
+    const { port } = server.address() as AddressInfo;
+
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port,
+        path: OBSERVED_PATH,
+        method: "POST",
+        // Announce far more than we send, so the handler is parked reading the
+        // request body when the socket goes away.
+        headers: { "content-type": "application/json", "content-length": "4096" },
+      },
+      (res) => res.resume(),
+    );
+    req.on("error", () => { /* ECONNRESET once we destroy it */ });
+    req.write("x".repeat(10));
+
+    await settle(200);
+    req.destroy();
+
+    await waitFor(() => capture.resp !== undefined, "the handler to finish", 5_000);
+    expect(capture.resp!.status).toBe(499);
+    expect(upstream.hits()).toBe(0);
+  }, 20_000);
+
   it("aborts the upstream when the real client socket is destroyed", async () => {
     const upstream = await startUpstream();
     cleanups.push(upstream.close);

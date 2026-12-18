@@ -397,7 +397,28 @@ export async function runDirectPipeline(c: Context, config: ProxyConfig): Promis
   }
 
   // ── 分支 B: 观测 + 透传 ─────────────────────────────────────────────
-  const rawBody = await c.req.arrayBuffer();
+  // Guarded: a client that disconnects mid-upload rejects this read (verified —
+  // `Error: aborted`), and an abandoned request is not a server error. This is
+  // also the access that materialises the Request, which is why `clientSignal`
+  // has to be captured above it.
+  let rawBody: ArrayBuffer;
+  try {
+    rawBody = await c.req.arrayBuffer();
+  } catch (err: unknown) {
+    if (clientSignal.aborted) {
+      log.info("direct.client_aborted", {
+        requestId: traceId,
+        traceId,
+        method,
+        requestPath: c.req.path,
+        upstreamUrl,
+        observed: true,
+        stage: "request_body",
+      });
+      return new Response(null, { status: 499 });
+    }
+    throw err;
+  }
   const bodyText = new TextDecoder().decode(rawBody);
   let parsedBody: Record<string, unknown> | null = null;
   try {
