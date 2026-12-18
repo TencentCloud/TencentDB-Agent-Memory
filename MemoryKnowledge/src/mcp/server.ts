@@ -93,10 +93,14 @@ export function createMcpServer(httpOpts: HttpClientOptions): Server {
 if (import.meta.url === `file://${process.argv[1]}`) {
   const baseUrl = process.env.KNOWLEDGE_API_URL || "http://localhost:8421";
   const token = process.env.KNOWLEDGE_API_TOKEN;
+  const serviceId = process.env.KNOWLEDGE_SERVICE_ID || undefined;
 
-  log.info(`MCP server starting, API URL: ${baseUrl}`);
+  log.info(`MCP server starting, API URL: ${baseUrl}, service id: ${serviceId ? "configured" : "not configured"}`);
+  if (!serviceId) {
+    log.warn("KNOWLEDGE_SERVICE_ID is not set; /v3 endpoints require the x-tdai-service-id header and tool calls will fail");
+  }
 
-  const server = createMcpServer({ baseUrl, token });
+  const server = createMcpServer({ baseUrl, token, serviceId });
   const transport = new StdioServerTransport();
 
   server.connect(transport).then(() => {

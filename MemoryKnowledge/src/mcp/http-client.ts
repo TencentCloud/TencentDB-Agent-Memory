@@ -6,6 +6,7 @@
  * ApiResponseEnvelope data field (or error).
  */
 
+import { SERVICE_ID_HEADER } from "../api-helpers.js";
 import { createLogger } from "../logger.js";
 
 const log = createLogger("mcp-http");
@@ -14,6 +15,12 @@ export interface HttpClientOptions {
   baseUrl: string;
   /** Optional bearer token for auth. */
   token?: string;
+  /**
+   * Tenant identity (service_id) sent as `x-tdai-service-id`.
+   * Every /v3 endpoint requires it; when omitted the header is not sent and
+   * the request keeps the previous (400-rejected) behaviour.
+   */
+  serviceId?: string;
 }
 
 export interface ApiResponse {
@@ -36,6 +43,7 @@ export async function callApi(
   const url = `${opts.baseUrl.replace(/\/$/, "")}/v3${endpoint}`;
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (opts.token) headers["Authorization"] = `Bearer ${opts.token}`;
+  if (opts.serviceId) headers[SERVICE_ID_HEADER] = opts.serviceId;
 
   log.debug(`POST ${url}`);
 
