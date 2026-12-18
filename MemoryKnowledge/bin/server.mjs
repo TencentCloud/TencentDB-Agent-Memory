@@ -1,2 +1,4 @@
 #!/usr/bin/env node
-import "../dist/server.mjs";
+import { runServer } from "../dist/server.mjs";
+
+runServer();
