@@ -64,6 +64,7 @@ interface SceneSegment {
 export interface L1ExtractionResult {
   /** Whether extraction succeeded */
   success: boolean;
+  failureReason?: L1FailureReason;
   /** Number of memories extracted */
   extractedCount: number;
   /** Number of memories actually stored (after dedup) */
@@ -137,6 +138,7 @@ export interface L1ExtractionParams {
 
 interface PreparedL1Extraction {
   success: boolean;
+  failureReason?: L1FailureReason;
   lastSceneName?: string;
   persist(): Promise<L1ExtractionResult>;
 }
@@ -144,6 +146,7 @@ interface PreparedL1Extraction {
 function completedExtraction(result: L1ExtractionResult): PreparedL1Extraction {
   return {
     success: result.success,
+    failureReason: result.failureReason,
     lastSceneName: result.lastSceneName,
     persist: async () => result,
   };
@@ -227,7 +230,7 @@ export async function prepareL1Extraction(params: L1ExtractionParams): Promise<P
     logger?.warn?.(
       `【P1】${TAG} l1-empty reason=llm_error sessionKey=${sessionKey} msg=${err instanceof Error ? err.message.slice(0, 200) : String(err).slice(0, 200)}`,
     );
-    return completedExtraction({ success: false, extractedCount: 0, storedCount: 0, records: [], sceneNames: [] });
+    return completedExtraction({ success: false, failureReason: "llm_error", extractedCount: 0, storedCount: 0, records: [], sceneNames: [] });
   }
 
   // Flatten all memories across scenes
@@ -291,8 +294,14 @@ export async function prepareL1Extraction(params: L1ExtractionParams): Promise<P
         // 静默忽略，不影响业务逻辑
       }
     }
+    // An invalid response means the input was not processed. Only a parsed
+    // empty result (or memories filtered by existing rules) can be consumed.
+    const failureReason = finalReason === "no_json" ||
+      finalReason === "parse_fail" || finalReason === "not_array"
+      ? finalReason : undefined;
     return completedExtraction({
-      success: true,
+      success: failureReason === undefined,
+      ...(failureReason ? { failureReason } : {}),
       extractedCount: 0,
       storedCount: 0,
       records: [],
@@ -601,6 +610,8 @@ export type L1EmptyReason =
   | "not_array"      // parse succeeded but result is not an array
   | "empty_scenes";  // parse succeeded, array had 0 scenes OR all scenes had 0 memories
 
+type L1FailureReason = Exclude<L1EmptyReason, "empty_scenes">;
+
 interface ParseExtractionOutcome {
   scenes: SceneSegment[];
   /** Populated iff we ended with 0 memories across all scenes. */
@@ -650,6 +661,13 @@ function parseExtractionResult(raw: string, logger?: Logger): ParseExtractionOut
     let cleaned = stripped.trim();
     if (cleaned.startsWith("```")) {
       cleaned = cleaned.replace(/^```(?:json)?\s*\n?/, "").replace(/\n?```\s*$/, "");
+    }
+
+    // Never mistake a nested array (e.g. {"scenes":[]}) for the result.
+    // Keep accepting a top-level array wrapped in markdown or model prose.
+    if (cleaned.startsWith("{")) {
+      logger?.warn?.(`【P1】${TAG} Extraction response is not an array`);
+      return { scenes: [], emptyReason: "not_array" };
     }
 
     // Try to extract JSON array
