@@ -714,6 +714,18 @@ export async function handleSystemUserPassthrough(
           });
         })
         .catch((err: unknown) => {
+          // The upstream fetch now carries the client signal, so a disconnect
+          // mid-stream cancels the tee'd tap by design. That is not a
+          // stream-consumption failure — reporting it as one would bury real
+          // parse/IO faults under ordinary client aborts.
+          if (clientSignal.aborted) {
+            log.info("systemUser.stream_consume_aborted", {
+              ...safeTraceIds({ traceId, upstreamRequestId }),
+              systemUser: match.name,
+              error: err instanceof Error ? err.message : String(err),
+            });
+            return;
+          }
           log.warn("systemUser.stream_consume_failed", {
             ...safeTraceIds({ traceId, upstreamRequestId }),
             systemUser: match.name,

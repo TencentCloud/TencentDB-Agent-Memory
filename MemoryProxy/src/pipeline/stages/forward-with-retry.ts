@@ -28,7 +28,14 @@ import { logPipelineUpstreamError } from "../../upstream-error-log.js";
  */
 export class ClientAbortedError extends Error {
   constructor(reason?: unknown) {
-    super(typeof reason === "string" && reason ? reason : "Client disconnected");
+    super(
+      typeof reason === "string" && reason ? reason : "Client disconnected",
+      // Keep the original abort reason reachable. The signal can abort for more
+      // than one reason — @hono/node-server uses a plain string, a caller may
+      // hand us an `AbortSignal.timeout` — and `cause` is what keeps the two
+      // distinguishable in the logs once the message is normalised.
+      reason !== undefined ? { cause: reason } : undefined,
+    );
     this.name = "ClientAbortedError";
   }
 }
