@@ -208,15 +208,16 @@ describe.each(ROUTES)("$name — client disconnect answers 499 (#2194)", (route)
     expect(upstream.aborted()).toBe(true);
   }, 20_000);
 
-  it("aborts the upstream when the real client socket is destroyed", async () => {
-    // The in-process tests hand the handler a Request whose signal we own, so
-    // they cannot prove that @hono/node-server actually aborts `c.req.raw.signal`
-    // on a socket close — the chain the whole fix depends on. This one goes
-    // through the real adapter.
-    const upstream = await startUpstream();
-    cleanups.push(upstream.close);
-
-    const app = mount(route, upstream);
+  /**
+   * Serve `app` on a real socket through @hono/node-server and return a client
+   * request already sent. The in-process tests hand the handler a Request whose
+   * signal we own, so they cannot prove the adapter actually aborts
+   * `c.req.raw.signal` on a socket close — the chain the whole fix depends on.
+   */
+  async function serveAndPost(
+    app: Hono,
+    body: Record<string, unknown>,
+  ): Promise<http.ClientRequest> {
     // serve() is typed as the http/http2 union; this is a plain http server.
     const server = serve({
       fetch: app.fetch,
@@ -246,10 +247,18 @@ describe.each(ROUTES)("$name — client disconnect answers 499 (#2194)", (route)
       (res) => res.resume(),
     );
     req.on("error", () => { /* ECONNRESET once we destroy it */ });
-    req.end(JSON.stringify(route.body));
+    req.end(JSON.stringify(body));
+    return req;
+  }
 
-    // Same reasoning as the in-process tests: destroy only once the upstream
-    // has the request, so the disconnect is guaranteed to land mid-response.
+  it("aborts the upstream when the real client socket is destroyed", async () => {
+    const upstream = await startUpstream();
+    cleanups.push(upstream.close);
+
+    const req = await serveAndPost(mount(route, upstream), route.body);
+
+    // Destroy only once the upstream has the request, so the disconnect is
+    // guaranteed to land mid-response.
     await waitFor(() => upstream.hits() > 0, "the upstream request");
     req.destroy();
 
@@ -258,5 +267,22 @@ describe.each(ROUTES)("$name — client disconnect answers 499 (#2194)", (route)
     expect(upstream.completed()).toBe(false);
     // The 499 status is not observable here — the client is gone. The
     // in-process tests above assert it.
+  }, 20_000);
+
+  it("aborts the upstream stream when the real client socket is destroyed mid-stream", async () => {
+    // The anthropic runner tees the upstream body and hands the second branch
+    // to a detached consumer that never cancels it, so cancelling the client
+    // branch alone would not stop upstream — the request signal is what does.
+    const upstream = await startUpstream({ contentType: "text/event-stream" });
+    cleanups.push(upstream.close);
+
+    const req = await serveAndPost(mount(route, upstream), { ...route.body, stream: true });
+
+    await waitFor(() => upstream.hits() > 0, "the upstream request");
+    req.destroy();
+
+    await settle(800);
+    expect(upstream.aborted()).toBe(true);
+    expect(upstream.completed()).toBe(false);
   }, 20_000);
 });
