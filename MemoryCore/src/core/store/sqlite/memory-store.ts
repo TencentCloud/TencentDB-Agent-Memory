@@ -134,6 +134,8 @@ export interface L0RecordRow {
 }
 
 const TAG = "[memory-tdai][sqlite]";
+const L1_FTS_FAILURE_THRESHOLD = 2;
+const L1_FTS_RETRY_DELAY_MS = 30_000;
 
 /** Persisted metadata about the embedding provider used to generate stored vectors. */
 interface EmbeddingMeta {
@@ -280,6 +282,8 @@ export class VectorStore implements IMemoryStore {
 
   // FTS5 tables availability flag (created best-effort — may be false if fts5 is not compiled in)
   private ftsAvailable = false;
+  private l1FtsWriteFailures = 0;
+  private l1FtsRetryAt = 0;
 
   // Prepared statements — FTS5 L1 (initialized in init())
   private stmtL1FtsInsert!: StatementSync;
@@ -1190,6 +1194,62 @@ export class VectorStore implements IMemoryStore {
     this.logger?.info(`${TAG} Dropped vector tables (l1_vec, l0_vec)`);
   }
 
+  /** FTS write health is independent of the store's keyword search capability. */
+  getL1FtsWriteState(): "disabled" | "ready" | "degraded" {
+    if (!this.ftsAvailable) return "disabled";
+    return this.l1FtsRetryAt !== 0 ? "degraded" : "ready";
+  }
+
+  private isL1FtsWriteCoolingDown(): boolean {
+    return this.ftsAvailable && Date.now() < this.l1FtsRetryAt;
+  }
+
+  // Keep this scoped to normal L1 upsert and single/batch delete. Do not
+  // bypass FTS during a fault: these paths must not commit a partial index.
+  private withL1Mutation<T>(mutate: (runFts: (write: () => void) => void) => T): T {
+    let ftsAttempted = false;
+    let ftsFailed = false;
+    this.db.exec("BEGIN");
+    let result: T;
+    try {
+      result = mutate((write) => {
+        if (!this.ftsAvailable) return;
+        ftsAttempted = true;
+        try {
+          write();
+        } catch (err) {
+          ftsFailed = true;
+          throw err;
+        }
+      });
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch { /* preserve the original error */ }
+      if (ftsFailed) {
+        this.l1FtsWriteFailures = Math.min(this.l1FtsWriteFailures + 1, L1_FTS_FAILURE_THRESHOLD);
+        if (this.l1FtsWriteFailures >= L1_FTS_FAILURE_THRESHOLD) {
+          const wasDegraded = this.l1FtsRetryAt !== 0;
+          this.l1FtsRetryAt = Date.now() + L1_FTS_RETRY_DELAY_MS;
+          if (!wasDegraded) {
+            this.logger?.warn(
+              `${TAG} L1 FTS writes degraded; L1 mutations will fail fast for ${L1_FTS_RETRY_DELAY_MS}ms before the next probe`,
+            );
+          }
+        }
+      }
+      throw err;
+    }
+    if (ftsAttempted) {
+      const wasDegraded = this.l1FtsRetryAt !== 0;
+      this.l1FtsWriteFailures = 0;
+      this.l1FtsRetryAt = 0;
+      if (wasDegraded) this.logger?.info(`${TAG} L1 FTS writes recovered`);
+    }
+    return result;
+  }
+
   /**
    * Write or update a memory record (metadata + vector).
    * Uses a manual transaction for atomicity.
@@ -1210,6 +1270,7 @@ export class VectorStore implements IMemoryStore {
       this.logger?.warn(`${TAG} [L1-upsert] SKIPPED (degraded mode) id=${record.id}`);
       return false;
     }
+    if (this.isL1FtsWriteCoolingDown()) return false;
     try {
       const { id: recordId, timestamps } = record;
       const tsStr = timestamps[0] ?? "";
@@ -1234,8 +1295,7 @@ export class VectorStore implements IMemoryStore {
           : " (no embedding — metadata-only write)"),
       );
 
-      this.db.exec("BEGIN");
-      try {
+      this.withL1Mutation((runFts) => {
         // Upsert metadata (INSERT OR UPDATE).
         // user_id / agent_id appended at the end to match the prepared statement
         // column order added by the isolation migration. We tolerate undefined
@@ -1275,9 +1335,8 @@ export class VectorStore implements IMemoryStore {
 
         // Sync FTS5 (delete + re-insert to handle updates).
         // user_id / agent_id mirrored into FTS so post-recall isolation
-        // filtering doesn't require a join. An enabled index must commit
-        // with the metadata and vector, or the entire write is rolled back.
-        if (this.ftsAvailable) {
+        // filtering does not require a join.
+        runFts(() => {
           this.stmtL1FtsDelete.run(recordId);
           this.stmtL1FtsInsert.run(
             tokenizeForFts(record.content), // content — segmented for indexing
@@ -1298,15 +1357,8 @@ export class VectorStore implements IMemoryStore {
             tsEnd,
             JSON.stringify(record.metadata),
           );
-        }
-
-        this.db.exec("COMMIT");
-      } catch (err) {
-        try {
-          this.db.exec("ROLLBACK");
-        } catch { /* ignore rollback errors */ }
-        throw err;
-      }
+        });
+      });
       this.logger?.debug?.(`${TAG} [L1-upsert] OK id=${recordId}${skipVec ? " (meta-only)" : ""}`);
       return true;
     } catch (err) {
@@ -1442,28 +1494,19 @@ export class VectorStore implements IMemoryStore {
    * **Fault-tolerant**: logs a warning on failure, never throws.
    */
   deleteL1(recordId: string, filter?: IsolationFilter): boolean {
-    if (this.degraded) return false;
+    if (this.degraded || this.isL1FtsWriteCoolingDown()) return false;
     try {
       if (filter) {
         const meta = this.stmtGetMeta.get(recordId) as { user_id?: string; agent_id?: string; session_id?: string; session_key?: string } | undefined;
         if (!meta || !rowMatchesIsolation(meta, filter)) return false;
       }
-      this.db.exec("BEGIN");
-      try {
+      return this.withL1Mutation((runFts) => {
         const result = this.stmtDeleteMeta.run(recordId);
         const deleted = (result as any)?.changes > 0;
         if (this.vecTablesReady) this.stmtDeleteVec!.run(recordId);
-        if (this.ftsAvailable) {
-          this.stmtL1FtsDelete.run(recordId);
-        }
-        this.db.exec("COMMIT");
+        runFts(() => { this.stmtL1FtsDelete.run(recordId); });
         return deleted;
-      } catch (err) {
-        try {
-          this.db.exec("ROLLBACK");
-        } catch { /* ignore rollback errors */ }
-        throw err;
-      }
+      });
     } catch (err) {
       this.logger?.warn(
         `${TAG} delete failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`,
@@ -1480,10 +1523,10 @@ export class VectorStore implements IMemoryStore {
   deleteL1Batch(recordIds: string[], filter?: IsolationFilter): boolean {
     if (this.degraded) return false;
     if (recordIds.length === 0) return true;
+    if (this.isL1FtsWriteCoolingDown()) return false;
 
     try {
-      this.db.exec("BEGIN");
-      try {
+      this.withL1Mutation((runFts) => {
         for (const id of recordIds) {
           if (filter) {
             const meta = this.stmtGetMeta.get(id) as { user_id?: string; agent_id?: string; session_id?: string; session_key?: string } | undefined;
@@ -1491,17 +1534,9 @@ export class VectorStore implements IMemoryStore {
           }
           this.stmtDeleteMeta.run(id);
           if (this.vecTablesReady) this.stmtDeleteVec!.run(id);
-          if (this.ftsAvailable) {
-            this.stmtL1FtsDelete.run(id);
-          }
+          runFts(() => { this.stmtL1FtsDelete.run(id); });
         }
-        this.db.exec("COMMIT");
-      } catch (err) {
-        try {
-          this.db.exec("ROLLBACK");
-        } catch { /* ignore rollback errors */ }
-        throw err;
-      }
+      });
       return true;
     } catch (err) {
       this.logger?.warn(
