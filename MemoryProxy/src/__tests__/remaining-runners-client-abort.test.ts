@@ -1,0 +1,438 @@
+/**
+ * Handler-level regression tests for issue #2200 — the three runners that
+ * #2195 deliberately left out: `direct`, `codex` and `workbuddy`.
+ *
+ * Each still attached only `AbortSignal.timeout(forwardTimeoutMs)` to its
+ * upstream fetch, so a client that disconnected left the upstream request
+ * generating and billing tokens to completion and the response was discarded.
+ *
+ * These run the real runners on a real Hono app against a real local HTTP
+ * upstream. No `initAuth` / `initSystemUsers` / `initLangfuse` / storage init
+ * is called — leaving those module singletons uninitialised is what keeps the
+ * suite hermetic.
+ */
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import type { Context } from "hono";
+import { Hono } from "hono";
+import { serve } from "@hono/node-server";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { MockInstance } from "vitest";
+
+import { runDirectPipeline } from "../pipeline/runners/direct.js";
+import { runCodexPipeline } from "../pipeline/runners/codex.js";
+import { runWorkbuddyPipeline } from "../pipeline/runners/workbuddy.js";
+import { log } from "../report/log.js";
+import { DEFAULT_CONFIG } from "../config.js";
+import type { ProxyConfig } from "../types.js";
+import {
+  CLIENT_GONE,
+  settle,
+  startUpstream,
+  waitFor,
+  type UpstreamProbe,
+} from "./helpers/fake-upstream.js";
+
+/**
+ * `langfuseReportFailure` returns immediately while langfuse is uninitialised
+ * (`_enabled === false`), so asserting "no failure was reported" without a spy
+ * would pass vacuously.
+ */
+const { reportFailure } = vi.hoisted(() => ({ reportFailure: vi.fn() }));
+vi.mock("../langfuse.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../langfuse.js")>()),
+  langfuseReportFailure: reportFailure,
+}));
+
+/**
+ * `stageAuth` is a real auth-service round trip in production, and that round
+ * trip is precisely the window the entry-point capture of `c.req.raw.signal`
+ * exists to cover: @hono/node-server creates the request's AbortController
+ * lazily on first materialising access, and its `outgoing.on("close")` hook can
+ * only abort a controller that already exists. With auth uninitialised the
+ * real stage returns instantly, so the delay is what lets a real-socket test
+ * disconnect *during* auth.
+ */
+const authDelay = vi.hoisted(() => ({ ms: 0 }));
+vi.mock("../pipeline/stages/auth.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../pipeline/stages/auth.js")>();
+  return {
+    ...actual,
+    stageAuth: async (c: Context, mode: Parameters<typeof actual.stageAuth>[1]) => {
+      if (authDelay.ms > 0) await new Promise((resolve) => setTimeout(resolve, authDelay.ms));
+      return actual.stageAuth(c, mode);
+    },
+  };
+});
+
+function makeConfig(upstreamUrl: string): ProxyConfig {
+  const config = structuredClone(DEFAULT_CONFIG);
+  config.upstream.url = upstreamUrl;
+  // Large enough that the forward timeout is never what aborts the request.
+  config.server.forwardTimeoutMs = 60_000;
+  config.rateLimit = { tpm: 0, qpm: 0 };
+  return config;
+}
+
+function mount(
+  path: string,
+  handler: (c: Context, config: ProxyConfig) => Promise<Response>,
+  upstream: UpstreamProbe,
+  capture?: { resp?: Response },
+): Hono {
+  const config = makeConfig(upstream.url);
+  const app = new Hono();
+  app.post(path, async (c) => {
+    const resp = await handler(c, config);
+    if (capture) capture.resp = resp;
+    return resp;
+  });
+  return app;
+}
+
+function post(app: Hono, path: string, body: unknown, signal: AbortSignal): Promise<Response> {
+  return app.fetch(
+    new Request(`http://proxy.test${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    }),
+  ) as Promise<Response>;
+}
+
+const cleanups: Array<() => Promise<void>> = [];
+let stderr: MockInstance<typeof process.stderr.write>;
+let logError: MockInstance<typeof log.error>;
+let logInfo: MockInstance<typeof log.info>;
+let logWarn: MockInstance<typeof log.warn>;
+
+/**
+ * The 499 branches return a bare `Response(null, {status: 499})`, so the status
+ * alone cannot tell them apart. Each logs a distinct `CLIENT_ABORT` detail and
+ * `pipeLog` writes every pipeline line to stderr — that is what makes the
+ * coverage claim real rather than assumed.
+ */
+const logged = (): string => stderr.mock.calls.map((call) => String(call[0])).join("");
+const events = (
+  spy: MockInstance<typeof log.error> | MockInstance<typeof log.info> | MockInstance<typeof log.warn>,
+): string[] => spy.mock.calls.map((call) => String(call[0]));
+
+beforeEach(() => {
+  reportFailure.mockClear();
+  stderr = vi.spyOn(process.stderr, "write");
+  logError = vi.spyOn(log, "error");
+  logInfo = vi.spyOn(log, "info");
+  logWarn = vi.spyOn(log, "warn");
+});
+
+afterEach(async () => {
+  authDelay.ms = 0;
+  vi.restoreAllMocks();
+  while (cleanups.length) await cleanups.pop()!();
+});
+
+/** Serve `app` on a real socket and return a client request already sent. */
+async function serveAndPost(
+  app: Hono,
+  path: string,
+  body: unknown,
+): Promise<http.ClientRequest> {
+  // serve() is typed as the http/http2 union; this is a plain http server.
+  const server = serve({
+    fetch: app.fetch,
+    port: 0,
+    hostname: "127.0.0.1",
+    // Otherwise serve() redefines globalThis.Request/Response for the process.
+    overrideGlobalObjects: false,
+  }) as http.Server;
+  cleanups.push(
+    () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  );
+  await new Promise<void>((resolve) => server.once("listening", resolve));
+  const { port } = server.address() as AddressInfo;
+
+  const req = http.request(
+    {
+      host: "127.0.0.1",
+      port,
+      path,
+      method: "POST",
+      headers: { "content-type": "application/json" },
+    },
+    (res) => res.resume(),
+  );
+  req.on("error", () => { /* ECONNRESET once we destroy it */ });
+  req.end(JSON.stringify(body));
+  return req;
+}
+
+// ── codex / workbuddy ───────────────────────────────────────────────────────
+// Both forward through their own `forwardToUpstream`, both read the non-SSE
+// body with an unguarded `upstreamResp.text()`, and both report a langfuse
+// failure on the path an abandoned request used to take.
+
+interface ChatRoute {
+  name: string;
+  path: string;
+  body: Record<string, unknown>;
+  handler: (c: Context, config: ProxyConfig) => Promise<Response>;
+}
+
+const CHAT_ROUTES: ChatRoute[] = [
+  {
+    name: "codex",
+    path: "/v1/responses",
+    body: { model: "test-model", input: [{ role: "user", content: "hi" }] },
+    handler: runCodexPipeline,
+  },
+  {
+    name: "workbuddy",
+    path: "/v1/responses",
+    body: { model: "test-model", input: [{ role: "user", content: "hi" }] },
+    handler: runWorkbuddyPipeline,
+  },
+];
+
+describe.each(CHAT_ROUTES)("$name — client disconnect answers 499 (#2200)", (route) => {
+  it("answers 499, not 502, when the client disconnects during the upstream body read", async () => {
+    const upstream = await startUpstream();
+    cleanups.push(upstream.close);
+
+    const controller = new AbortController();
+    const pending = post(mount(route.path, route.handler, upstream), route.path, route.body, controller.signal);
+    pending.catch(() => { /* surfaced by the await below */ });
+
+    // Drive the abort off the response head rather than a timer: an abort that
+    // lands a few ms early falls into the stage-level branch instead.
+    await waitFor(() => logged().includes("← FORWARD status=200"), "the upstream response head");
+    controller.abort(CLIENT_GONE);
+
+    const resp = await pending;
+    expect(resp.status).toBe(499);
+    expect(resp.status).not.toBe(502);
+    expect(reportFailure).not.toHaveBeenCalled();
+    expect(logged()).toContain("during upstream body read");
+
+    await settle();
+    expect(upstream.aborted()).toBe(true);
+    expect(upstream.completed()).toBe(false);
+  }, 15_000);
+
+  it("answers 499 when the client disconnects before the upstream sends headers", async () => {
+    const upstream = await startUpstream({ headerDelayMs: 5_000 });
+    cleanups.push(upstream.close);
+
+    const controller = new AbortController();
+    const pending = post(mount(route.path, route.handler, upstream), route.path, route.body, controller.signal);
+    pending.catch(() => { /* surfaced by the await below */ });
+
+    await waitFor(() => upstream.hits() > 0, "the upstream request");
+    controller.abort(CLIENT_GONE);
+
+    const resp = await pending;
+    expect(resp.status).toBe(499);
+    expect(reportFailure).not.toHaveBeenCalled();
+    expect(logged()).toContain("upstream request aborted");
+
+    await settle();
+    expect(upstream.hits()).toBe(1);
+    expect(upstream.aborted()).toBe(true);
+    expect(upstream.completed()).toBe(false);
+  }, 15_000);
+
+  it("aborts the upstream when the real client socket is destroyed", async () => {
+    // The in-process tests hand the handler a Request whose signal we own, so
+    // they cannot prove the adapter actually aborts `c.req.raw.signal` on a
+    // socket close — the chain the whole fix depends on.
+    const upstream = await startUpstream();
+    cleanups.push(upstream.close);
+
+    const req = await serveAndPost(mount(route.path, route.handler, upstream), route.path, route.body);
+
+    await waitFor(() => upstream.hits() > 0, "the upstream request");
+    req.destroy();
+
+    await settle(800);
+    expect(upstream.aborted()).toBe(true);
+    expect(upstream.completed()).toBe(false);
+  }, 20_000);
+
+  it("does not report the stream tap as an error when the client disconnects mid-stream", async () => {
+    // The runner tees the upstream body and hands the second branch to a
+    // detached consumer that never cancels it, so cancelling the client branch
+    // alone does not stop upstream — the request signal is what does. The tap
+    // then rejects by design and must not be reported as a stream error, and
+    // must not write a usage row for a response nobody read.
+    const upstream = await startUpstream({ contentType: "text/event-stream" });
+    cleanups.push(upstream.close);
+
+    const controller = new AbortController();
+    const resp = await post(
+      mount(route.path, route.handler, upstream),
+      route.path,
+      route.body,
+      controller.signal,
+    );
+    expect(resp.status).toBe(200);
+
+    await waitFor(() => upstream.hits() > 0, "the upstream request");
+    controller.abort(CLIENT_GONE);
+
+    await settle(500);
+    expect(upstream.aborted()).toBe(true);
+    expect(upstream.completed()).toBe(false);
+    expect(logged()).not.toContain("CODEX_TAP");
+    expect(logged()).not.toContain("WORKBUDDY_STREAM_ERR");
+    expect(logged()).toContain("CLIENT_ABORT");
+    expect(reportFailure).not.toHaveBeenCalled();
+  }, 20_000);
+
+  it("still aborts when the client disconnects during stageAuth's round trip", async () => {
+    // The one case an in-process Request cannot cover: the runner reads
+    // `c.req.raw.signal` before `await stageAuth`, and only the real adapter can
+    // show what happens if that read moves below the await.
+    authDelay.ms = 600;
+    const upstream = await startUpstream();
+    cleanups.push(upstream.close);
+
+    const capture: { resp?: Response } = {};
+    const req = await serveAndPost(
+      mount(route.path, route.handler, upstream, capture),
+      route.path,
+      route.body,
+    );
+
+    // The handler is parked in stageAuth here; nothing before the forward has
+    // materialised the Request.
+    await settle(150);
+    req.destroy();
+
+    await waitFor(() => capture.resp !== undefined, "the handler to finish", 5_000);
+    expect(capture.resp!.status).toBe(499);
+    // The signal was already aborted before the forward, so no upstream request
+    // was ever issued.
+    expect(upstream.hits()).toBe(0);
+    expect(upstream.completed()).toBe(false);
+  }, 20_000);
+});
+
+// ── direct ──────────────────────────────────────────────────────────────────
+// Two independent fetch sites: an unobserved passthrough branch that forwards
+// the client's streaming request body, and an observed branch.
+
+describe("direct — client disconnect answers 499 (#2200)", () => {
+  const OBSERVED_PATH = "/direct/v1/messages";
+  const OBSERVED_BODY = { model: "test-model", max_tokens: 16, messages: [{ role: "user", content: "hi" }] };
+  const PASSTHROUGH_PATH = "/direct/v1/other";
+  const PASSTHROUGH_BODY = { anything: true };
+
+  it("answers 499 in the observed branch when the client disconnects during the body read", async () => {
+    const upstream = await startUpstream();
+    cleanups.push(upstream.close);
+
+    const controller = new AbortController();
+    const pending = post(mount(OBSERVED_PATH, runDirectPipeline, upstream), OBSERVED_PATH, OBSERVED_BODY, controller.signal);
+    pending.catch(() => { /* surfaced by the await below */ });
+
+    await waitFor(() => upstream.hits() > 0, "the upstream request");
+    controller.abort(CLIENT_GONE);
+
+    const resp = await pending;
+    expect(resp.status).toBe(499);
+    // An abandoned request is not a 【P0】 upstream outage.
+    expect(events(logError)).not.toContain("【P0】direct.forward_failed");
+    expect(events(logInfo)).toContain("direct.client_aborted");
+
+    await settle();
+    expect(upstream.aborted()).toBe(true);
+    expect(upstream.completed()).toBe(false);
+  }, 15_000);
+
+  it("answers 499 in the observed branch when the fetch is aborted before headers", async () => {
+    // The body-read case above exercises the guarded `arrayBuffer()`; this one
+    // exercises the observed branch's fetch catch, which nothing else reaches.
+    const upstream = await startUpstream({ headerDelayMs: 5_000 });
+    cleanups.push(upstream.close);
+
+    const controller = new AbortController();
+    const pending = post(mount(OBSERVED_PATH, runDirectPipeline, upstream), OBSERVED_PATH, OBSERVED_BODY, controller.signal);
+    pending.catch(() => { /* surfaced by the await below */ });
+
+    await waitFor(() => upstream.hits() > 0, "the upstream request");
+    controller.abort(CLIENT_GONE);
+
+    const resp = await pending;
+    expect(resp.status).toBe(499);
+    expect(events(logError)).not.toContain("【P0】direct.forward_failed");
+    expect(events(logInfo)).toContain("direct.client_aborted");
+
+    await settle();
+    expect(upstream.aborted()).toBe(true);
+    expect(upstream.completed()).toBe(false);
+  }, 15_000);
+
+  it("answers 499 in the unobserved passthrough branch when the fetch is aborted", async () => {
+    const upstream = await startUpstream({ headerDelayMs: 5_000 });
+    cleanups.push(upstream.close);
+
+    const controller = new AbortController();
+    const pending = post(mount(PASSTHROUGH_PATH, runDirectPipeline, upstream), PASSTHROUGH_PATH, PASSTHROUGH_BODY, controller.signal);
+    pending.catch(() => { /* surfaced by the await below */ });
+
+    await waitFor(() => upstream.hits() > 0, "the upstream request");
+    controller.abort(CLIENT_GONE);
+
+    const resp = await pending;
+    expect(resp.status).toBe(499);
+    expect(events(logError)).not.toContain("【P0】direct.forward_failed");
+    expect(events(logInfo)).toContain("direct.client_aborted");
+
+    await settle();
+    expect(upstream.aborted()).toBe(true);
+    expect(upstream.completed()).toBe(false);
+  }, 15_000);
+
+  it("does not report the stream tap as an error when the client disconnects mid-stream", async () => {
+    // Same tee hazard as the chat runners: the tap branch is handed to a
+    // detached consumer that never cancels it.
+    const upstream = await startUpstream({ contentType: "text/event-stream" });
+    cleanups.push(upstream.close);
+
+    const controller = new AbortController();
+    const resp = await post(
+      mount(OBSERVED_PATH, runDirectPipeline, upstream),
+      OBSERVED_PATH,
+      { ...OBSERVED_BODY, stream: true },
+      controller.signal,
+    );
+    expect(resp.status).toBe(200);
+
+    await waitFor(() => upstream.hits() > 0, "the upstream request");
+    controller.abort(CLIENT_GONE);
+
+    await settle(500);
+    expect(upstream.aborted()).toBe(true);
+    expect(upstream.completed()).toBe(false);
+    expect(events(logWarn)).not.toContain("direct.stream_read_failed");
+    expect(events(logInfo)).toContain("direct.stream_consume_aborted");
+  }, 20_000);
+
+  it("aborts the upstream when the real client socket is destroyed", async () => {
+    const upstream = await startUpstream();
+    cleanups.push(upstream.close);
+
+    const req = await serveAndPost(mount(OBSERVED_PATH, runDirectPipeline, upstream), OBSERVED_PATH, OBSERVED_BODY);
+
+    await waitFor(() => upstream.hits() > 0, "the upstream request");
+    req.destroy();
+
+    await settle(800);
+    expect(upstream.aborted()).toBe(true);
+    expect(upstream.completed()).toBe(false);
+  }, 20_000);
+});

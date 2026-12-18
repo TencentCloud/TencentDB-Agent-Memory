@@ -88,6 +88,12 @@ interface DirectObsContext {
   spaceId?: string;
   upstreamRequestId?: string;
   flatMessages: unknown[];
+  /**
+   * Downstream client signal. A disconnect cancels the tee'd tap by design, so
+   * the consumer must not report that as a stream read failure or record usage
+   * for a response nobody read. See issue #2200.
+   */
+  clientSignal?: AbortSignal;
 }
 
 function reportUsage(
@@ -171,6 +177,13 @@ function consumeAnthropicStreamForObs(stream: ReadableStream<Uint8Array>, ctx: D
         }
       }
     } catch (err: unknown) {
+      // The upstream fetch carries the client signal now, so a disconnect
+      // rejects the tap by design. Reporting it as a read failure would bury
+      // real parse/IO faults under ordinary client aborts.
+      if (ctx.clientSignal?.aborted) {
+        log.info("direct.stream_consume_aborted", { ...safeTraceIds(ctx), protocol: "anthropic" });
+        return;
+      }
       log.warn("direct.stream_read_failed", { ...safeTraceIds(ctx), protocol: "anthropic", error: String(err) });
     }
     if (Object.keys(usage).length === 0) return;
@@ -214,6 +227,11 @@ function consumeOpenAiStreamForObs(stream: ReadableStream<Uint8Array>, ctx: Dire
         }
       }
     } catch (err: unknown) {
+      // See the anthropic consumer above.
+      if (ctx.clientSignal?.aborted) {
+        log.info("direct.stream_consume_aborted", { ...safeTraceIds(ctx), protocol: "openai" });
+        return;
+      }
       log.warn("direct.stream_read_failed", { ...safeTraceIds(ctx), protocol: "openai", error: String(err) });
     }
     if (!lastUsage || Object.keys(lastUsage).length === 0) return;
@@ -283,10 +301,27 @@ function parseOpenAiResponse(respText: string): {
  *   - agent === null (passthrough 不绑 agent)
  */
 export async function runDirectPipeline(c: Context, config: ProxyConfig): Promise<Response> {
+  // Downstream client signal. MUST be read here, synchronously, before any
+  // await: @hono/node-server materialises the Request (and with it the
+  // AbortController that its `outgoing.on("close")` hook aborts) lazily on
+  // first access — and both `c.req.raw.body` and `c.req.arrayBuffer()` below
+  // materialise it. Reading it later can miss a disconnect that already fired
+  // and hand back a controller that will never abort. See issue #2200.
+  const clientSignal = c.req.raw.signal;
+
   // 优先采纳客户端/网关带来的 x-request-id 作为 trace 主键，让上下游日志能对齐。缺失才走 uuidv7。
   const traceId = readIncomingRequestId(c.req) ?? uuidv7();
   const startTime = new Date().toISOString();
   const forwardTimeoutMs = config.server.forwardTimeoutMs ?? 3_600_000;
+  // Bound both upstream attempts on this route by the forward timeout AND the
+  // client's liveness, so an abandoned request stops costing upstream tokens
+  // (#2200). Merging rather than spreading keeps the timeout behaviour intact —
+  // the old conditional spread was last-wins and would have clobbered a client
+  // signal. With `forwardTimeoutMs <= 0` the client signal still applies.
+  const forwardSignals: AbortSignal[] = [];
+  if (forwardTimeoutMs > 0) forwardSignals.push(AbortSignal.timeout(forwardTimeoutMs));
+  forwardSignals.push(clientSignal);
+  const forwardSignal = forwardSignals.length > 1 ? AbortSignal.any(forwardSignals) : forwardSignals[0];
 
   const stripped = stripDirectPrefix(c.req.path);
   const upstreamUrl = buildDirectUpstreamUrl(config.upstream.url, c.req.path, c.req.url);
@@ -306,9 +341,23 @@ export async function runDirectPipeline(c: Context, config: ProxyConfig): Promis
         headers,
         body,
         ...(body ? { duplex: "half" } : {}),
-        ...(forwardTimeoutMs > 0 ? { signal: AbortSignal.timeout(forwardTimeoutMs) } : {}),
+        signal: forwardSignal,
       } as RequestInit);
     } catch (err: unknown) {
+      // The client abandoned the request — upstream was aborted on purpose and
+      // there is nobody left to answer. Not an upstream outage: no 【P0】 log,
+      // no 502.
+      if (clientSignal.aborted) {
+        log.info("direct.client_aborted", {
+          requestId: traceId,
+          traceId,
+          method,
+          requestPath: c.req.path,
+          upstreamUrl,
+          observed: false,
+        });
+        return new Response(null, { status: 499 });
+      }
       log.error("【P0】direct.forward_failed",
         {
           requestId: traceId,
@@ -403,9 +452,24 @@ export async function runDirectPipeline(c: Context, config: ProxyConfig): Promis
       method,
       headers,
       body: rawBody,
-      ...(forwardTimeoutMs > 0 ? { signal: AbortSignal.timeout(forwardTimeoutMs) } : {}),
+      signal: forwardSignal,
     });
   } catch (err: unknown) {
+    // The client abandoned the request — upstream was aborted on purpose and
+    // there is nobody left to answer. Not an upstream outage: no 【P0】 log,
+    // no 502.
+    if (clientSignal.aborted) {
+      log.info("direct.client_aborted", {
+        requestId: traceId,
+        traceId,
+        method,
+        requestPath: c.req.path,
+        upstreamUrl,
+        observed: true,
+        protocol,
+      });
+      return new Response(null, { status: 499 });
+    }
     log.error("【P0】direct.forward_failed",
       {
         requestId: traceId,
@@ -468,6 +532,7 @@ export async function runDirectPipeline(c: Context, config: ProxyConfig): Promis
   const obsCtx: DirectObsContext = {
     config, protocol, traceId, keyId, projectName, sessionKey, startTime,
     upstreamUrl, modelId, spaceId, upstreamRequestId, flatMessages,
+    clientSignal,
   };
 
   // ── 流式 ──
@@ -495,7 +560,28 @@ export async function runDirectPipeline(c: Context, config: ProxyConfig): Promis
   }
 
   // ── 非流式 ──
-  const respBuf = await upstreamResp.arrayBuffer();
+  // Guarded: once the client is gone the fetch aborts and this read rejects, so
+  // an abandoned request stops costing upstream tokens instead of running to
+  // completion (#2200).
+  let respBuf: ArrayBuffer;
+  try {
+    respBuf = await upstreamResp.arrayBuffer();
+  } catch (err: unknown) {
+    if (clientSignal.aborted) {
+      log.info("direct.client_aborted", {
+        requestId: traceId,
+        traceId,
+        method,
+        requestPath: c.req.path,
+        upstreamUrl,
+        observed: true,
+        protocol,
+        stage: "body_read",
+      });
+      return new Response(null, { status: 499 });
+    }
+    throw err;
+  }
   const respText = new TextDecoder().decode(respBuf);
   const endTime = new Date().toISOString();
 

@@ -303,6 +303,14 @@ export async function runCodexPipeline(
   c: Context,
   config: ProxyConfig,
 ): Promise<Response> {
+  // Downstream client signal. MUST be read here, synchronously, before any
+  // await: @hono/node-server materialises the Request (and with it the
+  // AbortController that its `outgoing.on("close")` hook aborts) lazily on
+  // first access. Reading it later — after auth/body-parse/rate-limit — can
+  // miss a disconnect that already fired and hand back a controller that will
+  // never abort. See issue #2200.
+  const clientSignal = c.req.raw.signal;
+
   // 客户端/网关 x-request-id 作为 trace 主键，缺失才走 uuidv7。see request-id.ts。
   const traceId = readIncomingRequestId(c.req) ?? uuidv7();
   const startTime = new Date().toISOString();
@@ -436,7 +444,7 @@ export async function runCodexPipeline(
   if (isAuxiliary) {
     pipe.info("CODEX_AUX", `auxiliary request → passthrough (path=${path})`);
     // aux 不上报 langfuse（跟 CC/CB 对齐——sidequery/fork 类 aux 不算真对话轮）
-    return forwardToUpstream(c, config, body, traceId, startTime, keyId, wecomName || keyId, modelId, pipe, null);
+    return forwardToUpstream(c, config, body, traceId, startTime, keyId, wecomName || keyId, modelId, pipe, null, clientSignal);
   }
 
   // ── 6. Session ID extraction ───────────────────────────────────────────────
@@ -494,7 +502,7 @@ export async function runCodexPipeline(
   // 计费与 usage 落表照常。
   if (isLegacyProxyPath(path)) {
     pipe.info("CODEX_LEGACY_PROXY", `legacy /proxy prefix → route+compress only (path=${path})`);
-    return forwardToUpstream(c, config, body, traceId, startTime, keyId, wecomName || keyId, modelId, pipe, lf, null, {
+    return forwardToUpstream(c, config, body, traceId, startTime, keyId, wecomName || keyId, modelId, pipe, lf, clientSignal, null, {
       seed: sessionCallSeed,
       authUserId: userId,
     });
@@ -915,7 +923,7 @@ export async function runCodexPipeline(
   }
 
   // ── 11. Forward to upstream ────────────────────────────────────────────────
-  return forwardToUpstream(c, config, body, traceId, startTime, keyId, wecomName || keyId, modelId, pipe, lf, archiveCtx, {
+  return forwardToUpstream(c, config, body, traceId, startTime, keyId, wecomName || keyId, modelId, pipe, lf, clientSignal, archiveCtx, {
     seed: sessionCallSeed,
     sessionInfo,
     authUserId: userId,
@@ -1048,6 +1056,13 @@ async function forwardToUpstream(
   modelId: string,
   pipe: ReturnType<typeof createPipeline>,
   lf: LangfuseTurnContext | null,
+  /**
+   * Downstream client signal, captured by the caller at handler entry. When it
+   * aborts, the upstream request is aborted too so an abandoned request stops
+   * burning upstream tokens. Required and placed before the optional arguments
+   * so every call site has to thread it. See issue #2200.
+   */
+  clientSignal: AbortSignal,
   archiveCtx: CodexArchiveCtx | null = null,
   sessionCall: PendingSessionCall | null = null,
   /**
@@ -1212,17 +1227,34 @@ async function forwardToUpstream(
   }
 
   let upstreamResp: Response;
+  // Bound the upstream attempt by both the forward timeout and the client's
+  // liveness, so an abandoned request stops costing upstream tokens (#2200).
+  // Merging rather than assigning keeps the timeout behaviour intact — the old
+  // code overwrote `fetchOpts.signal` outright.
+  const forwardSignals: AbortSignal[] = [];
+  if (forwardTimeoutMs > 0) forwardSignals.push(AbortSignal.timeout(forwardTimeoutMs));
+  forwardSignals.push(clientSignal);
   try {
     const fetchOpts: RequestInit = {
       method: "POST",
       headers: upstreamHeaders,
       body: JSON.stringify(body),
+      signal: forwardSignals.length > 1 ? AbortSignal.any(forwardSignals) : forwardSignals[0],
     };
-    if (forwardTimeoutMs > 0) {
-      fetchOpts.signal = AbortSignal.timeout(forwardTimeoutMs);
-    }
     upstreamResp = await fetch(upstreamUrl, fetchOpts);
   } catch (err: unknown) {
+    // The client abandoned the request — upstream was aborted on purpose and
+    // there is nobody left to answer. Not an upstream outage: no failure trace,
+    // no session-call error record, no 502. The rejection detail rides along on
+    // the info line so a genuine upstream fault that merely raced the
+    // disconnect is still visible in the logs.
+    if (clientSignal.aborted) {
+      pipe.info(
+        "CLIENT_ABORT",
+        `Downstream client disconnected; upstream request aborted (${err instanceof Error ? err.message : String(err)})`,
+      );
+      return new Response(null, { status: 499 });
+    }
     if (err instanceof DOMException && err.name === "TimeoutError") {
       pipe.error("CODEX_FORWARD", `Timeout after ${forwardTimeoutMs / 1000}s`);
     } else {
@@ -1277,7 +1309,17 @@ async function forwardToUpstream(
   // codex Responses API 只有 SSE 流式响应，不区分 stream / non-stream 处理。
   if (upstreamResp.status >= 400) {
     // 4xx/5xx 通常返 JSON error（很小），完整读出来带进 langfuse 便于排查
-    const errText = await upstreamResp.text();
+    // Guarded: once the client is gone the fetch aborts and this read rejects.
+    let errText: string;
+    try {
+      errText = await upstreamResp.text();
+    } catch (err: unknown) {
+      if (clientSignal.aborted) {
+        pipe.info("CLIENT_ABORT", "Downstream client disconnected during upstream error-body read");
+        return new Response(null, { status: 499 });
+      }
+      throw err;
+    }
     submitSessionCall(sessionCallCtx, { status: upstreamResp.status, response: responseFromText(errText), model: modelId, upstreamRequestId });
     if (lf) {
       try {
@@ -1308,7 +1350,18 @@ async function forwardToUpstream(
   // 上游请求 id —— 跨系统追溯用：客户端拿到的 x-request-id → 我方 usage_logs → 上游日志。
   const contentType = upstreamResp.headers.get("content-type") ?? "";
   if (!contentType.includes("text/event-stream")) {
-    const responseText = await upstreamResp.text();
+    // Guarded like the error-body read above: an abandoned request must not
+    // keep the upstream generating until the body completes (#2200).
+    let responseText: string;
+    try {
+      responseText = await upstreamResp.text();
+    } catch (err: unknown) {
+      if (clientSignal.aborted) {
+        pipe.info("CLIENT_ABORT", "Downstream client disconnected during upstream body read");
+        return new Response(null, { status: 499 });
+      }
+      throw err;
+    }
     submitSessionCall(sessionCallCtx, { status: upstreamResp.status, response: responseFromText(responseText), model: modelId, upstreamRequestId });
     let usage: Record<string, unknown> | undefined;
     let toolCalls: UpstreamToolCall[] = [];
@@ -1470,6 +1523,7 @@ async function forwardToUpstream(
     archiveCtx,
     sessionCallCtx,
     upstreamStatus: upstreamResp.status,
+    clientSignal,
   });
 
   // CFQ 剥离排在最后：tap 走的是另一条 tee 分支，读到的仍是模型原始输出。
@@ -1550,6 +1604,12 @@ export interface CodexTapContext {
   /** Online session trace for this call; null when it is not recorded. */
   sessionCallCtx?: SessionCallContext | null;
   upstreamStatus?: number;
+  /**
+   * Downstream client signal. A disconnect cancels the tee'd tap by design, so
+   * the tap must not report that as a stream error or write a generation for a
+   * response nobody read. See issue #2200.
+   */
+  clientSignal?: AbortSignal;
 }
 
 /**
@@ -1747,6 +1807,7 @@ export function consumeCodexStream(stream: ReadableStream<Uint8Array>, ctx: Code
       pipe.streamDone(Object.keys(usage).length > 0 ? usage : null);
     }
 
+    let abandoned = false;
     try {
       const reader = stream.getReader();
       while (true) {
@@ -1800,9 +1861,19 @@ export function consumeCodexStream(stream: ReadableStream<Uint8Array>, ctx: Code
         }
       }
     } catch (err: unknown) {
-      pipe.error("CODEX_TAP", err instanceof Error ? err : new Error(String(err)));
+      // The upstream fetch carries the client signal now, so a disconnect
+      // rejects the tap by design. Reporting that as a stream error would bury
+      // real parse/IO faults under ordinary client aborts.
+      if (ctx.clientSignal?.aborted) {
+        abandoned = true;
+        pipe.info("CLIENT_ABORT", "Downstream client disconnected; stream tap stopped");
+      } else {
+        pipe.error("CODEX_TAP", err instanceof Error ? err : new Error(String(err)));
+      }
     } finally {
-      await completeStream();
+      // An abandoned request has nobody to report to: do not write a generation,
+      // a usage row or a credit report for a stream nobody read.
+      if (!abandoned) await completeStream();
     }
   })().catch((err: unknown) => pipe.error("CODEX_TAP_UNHANDLED", err));
 }

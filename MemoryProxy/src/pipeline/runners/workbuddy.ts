@@ -466,6 +466,13 @@ async function forwardToUpstream(
   modelId: string,
   pipe: ReturnType<typeof createPipeline>,
   lf: LangfuseTurnContext | null,
+  /**
+   * Downstream client signal, captured by the caller at handler entry. When it
+   * aborts, the upstream request is aborted too so an abandoned request stops
+   * burning upstream tokens. Required and placed before the optional arguments
+   * so every call site has to thread it. See issue #2200.
+   */
+  clientSignal: AbortSignal,
   archiveCtx: WorkbuddyArchiveCtx | null = null,
   sessionCall: PendingSessionCall | null = null,
   /**
@@ -641,17 +648,34 @@ async function forwardToUpstream(
   const wbForwardTimeoutMs = config.server?.forwardTimeoutMs ?? 3_600_000;
 
   let upstreamResp: Response;
+  // Bound the upstream attempt by both the forward timeout and the client's
+  // liveness, so an abandoned request stops costing upstream tokens (#2200).
+  // Merging rather than assigning keeps the timeout behaviour intact — the old
+  // code overwrote `fetchOpts.signal` outright.
+  const forwardSignals: AbortSignal[] = [];
+  if (wbForwardTimeoutMs > 0) forwardSignals.push(AbortSignal.timeout(wbForwardTimeoutMs));
+  forwardSignals.push(clientSignal);
   try {
     const fetchOpts: RequestInit = {
       method: "POST",
       headers,
       body: bodyStr,
+      signal: forwardSignals.length > 1 ? AbortSignal.any(forwardSignals) : forwardSignals[0],
     };
-    if (wbForwardTimeoutMs > 0) {
-      fetchOpts.signal = AbortSignal.timeout(wbForwardTimeoutMs);
-    }
     upstreamResp = await fetch(upstreamUrl, fetchOpts);
   } catch (err) {
+    // The client abandoned the request — upstream was aborted on purpose and
+    // there is nobody left to answer. Not an upstream outage: no failure trace,
+    // no session-call error record, no 502. The rejection detail rides along on
+    // the info line so a genuine upstream fault that merely raced the
+    // disconnect is still visible in the logs.
+    if (clientSignal.aborted) {
+      pipe.info(
+        "CLIENT_ABORT",
+        `Downstream client disconnected; upstream request aborted (${err instanceof Error ? err.message : String(err)})`,
+      );
+      return new Response(null, { status: 499 });
+    }
     if (err instanceof DOMException && err.name === "TimeoutError") {
       pipe.info("WORKBUDDY_FORWARD_ERR", `Timeout after ${wbForwardTimeoutMs / 1000}s`);
     }
@@ -722,7 +746,19 @@ async function forwardToUpstream(
   }
 
   if (!isSSE) {
-    const responseText = await upstreamResp.text();
+    // Guarded: once the client is gone the fetch aborts and this read rejects,
+    // so an abandoned request stops costing upstream tokens instead of running
+    // to completion (#2200).
+    let responseText: string;
+    try {
+      responseText = await upstreamResp.text();
+    } catch (err: unknown) {
+      if (clientSignal.aborted) {
+        pipe.info("CLIENT_ABORT", "Downstream client disconnected during upstream body read");
+        return new Response(null, { status: 499 });
+      }
+      throw err;
+    }
     submitSessionCall(sessionCallCtx, { status: upstreamResp.status, response: responseFromText(responseText), model: modelId, upstreamRequestId });
     let usage: Record<string, unknown> | undefined;
     const toolCalls = new Map<string, UpstreamToolCall>();
@@ -871,6 +907,7 @@ async function forwardToUpstream(
     upstreamUrl,
     sessionCallCtx: upstreamResp.ok ? sessionCallCtx : null,
     upstreamStatus: upstreamResp.status,
+    clientSignal,
   });
 
   // CFQ 剥离排在最后：tap 走的是另一条 tee 分支，读到的仍是模型原始输出。
@@ -933,6 +970,12 @@ interface WorkbuddyTapContext {
   /** Online session trace for this call; null when it is not recorded. */
   sessionCallCtx: SessionCallContext | null;
   upstreamStatus: number;
+  /**
+   * Downstream client signal. A disconnect cancels the tee'd tap by design, so
+   * the tap must not report that as a stream error or write a usage row, a
+   * credit report or a generation for a response nobody read. See issue #2200.
+   */
+  clientSignal?: AbortSignal;
 }
 
 /**
@@ -965,6 +1008,7 @@ async function consumeWorkbuddyStream(
   const toolCalls = new Map<string, UpstreamToolCall>();
   const replyAssembler = ctx.sessionCallCtx ? new ResponsesAssembler() : null;
 
+  let abandoned = false;
   try {
     for (;;) {
       const { done, value } = await reader.read();
@@ -1018,7 +1062,15 @@ async function consumeWorkbuddyStream(
       }
     }
   } catch (err) {
-    ctx.pipe.info("WORKBUDDY_STREAM_ERR", err instanceof Error ? err.message : String(err));
+    // The upstream fetch carries the client signal now, so a disconnect
+    // rejects the tap by design. Reporting it as a stream error would bury
+    // real parse/IO faults under ordinary client aborts.
+    if (ctx.clientSignal?.aborted) {
+      abandoned = true;
+      ctx.pipe.info("CLIENT_ABORT", "Downstream client disconnected; stream tap stopped");
+    } else {
+      ctx.pipe.info("WORKBUDDY_STREAM_ERR", err instanceof Error ? err.message : String(err));
+    }
   } finally {
     try {
       reader.releaseLock();
@@ -1026,6 +1078,10 @@ async function consumeWorkbuddyStream(
       /* noop */
     }
   }
+
+  // An abandoned request has nobody to report to: no session call, no usage
+  // row, no credit report, no generation.
+  if (abandoned) return;
 
   if (replyAssembler) {
     parseSseData(buf).forEach((evt) => replyAssembler.push(evt));
@@ -1200,6 +1256,14 @@ export async function runWorkbuddyPipeline(
   c: Context,
   config: ProxyConfig,
 ): Promise<Response> {
+  // Downstream client signal. MUST be read here, synchronously, before any
+  // await: @hono/node-server materialises the Request (and with it the
+  // AbortController that its `outgoing.on("close")` hook aborts) lazily on
+  // first access. Reading it later — after auth/body-parse/rate-limit — can
+  // miss a disconnect that already fired and hand back a controller that will
+  // never abort. See issue #2200.
+  const clientSignal = c.req.raw.signal;
+
   // 客户端/网关 x-request-id 作为 trace 主键，缺失才走 uuidv7。see request-id.ts。
   const traceId = readIncomingRequestId(c.req) ?? uuidv7();
   const startTime = new Date().toISOString();
@@ -1307,7 +1371,7 @@ export async function runWorkbuddyPipeline(
   // ── 5. Aux passthrough ───────────────────────────────────────────────────
   if (isAuxiliary) {
     pipe.info("WORKBUDDY_AUX", `auxiliary request → passthrough (path=${path})`);
-    return forwardToUpstream(c, config, body, traceId, startTime, keyId, wecomName || keyId, modelId, pipe, null, null);
+    return forwardToUpstream(c, config, body, traceId, startTime, keyId, wecomName || keyId, modelId, pipe, null, clientSignal, null);
   }
 
   // ── 6. Session ID + langfuse turn ctx ────────────────────────────────────
@@ -1756,7 +1820,7 @@ export async function runWorkbuddyPipeline(
     callerUserKey,
     assetCapabilities,
   });
-  return forwardToUpstream(c, config, body, traceId, startTime, keyId, wecomName || keyId, modelId, pipe, lf, archiveCtx, {
+  return forwardToUpstream(c, config, body, traceId, startTime, keyId, wecomName || keyId, modelId, pipe, lf, clientSignal, archiveCtx, {
     seed: sessionCallSeed,
     sessionInfo,
     authUserId: userId,
