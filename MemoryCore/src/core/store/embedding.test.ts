@@ -18,14 +18,20 @@ describe("OpenAIEmbeddingService batch response indexes", () => {
       ],
     }));
 
-    await expect(service.embedBatch(["login", "release"])).rejects.toThrow(/invalid response indexes/i);
+    await expect(service.embedBatch(["login", "release"])).rejects.toThrow(
+      /invalid response indexes \[0,0\] for 2 inputs/i,
+    );
   });
 
-  it("returns valid out-of-order results in the original input order", async () => {
+  it.each([
+    { name: "zero-based", indexes: [1, 0] },
+    { name: "one-based", indexes: [2, 1] },
+    { name: "sparse", indexes: [9, 3] },
+  ])("returns out-of-order $name results in input order", async ({ indexes }) => {
     vi.stubGlobal("fetch", async () => Response.json({
       data: [
-        { index: 1, embedding: [0, 1] },
-        { index: 0, embedding: [1, 0] },
+        { index: indexes[0], embedding: [0, 1] },
+        { index: indexes[1], embedding: [1, 0] },
       ],
     }));
 
@@ -33,5 +39,16 @@ describe("OpenAIEmbeddingService batch response indexes", () => {
       new Float32Array([1, 0]),
       new Float32Array([0, 1]),
     ]);
+  });
+
+  it.each([0.5, "1", null, undefined])("rejects a non-integer index %s", async (index) => {
+    vi.stubGlobal("fetch", async () => Response.json({
+      data: [
+        { index: 0, embedding: [1, 0] },
+        { index, embedding: [0, 1] },
+      ],
+    }));
+
+    await expect(service.embedBatch(["login", "release"])).rejects.toThrow(/invalid response indexes/i);
   });
 });
