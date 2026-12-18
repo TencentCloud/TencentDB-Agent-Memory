@@ -611,8 +611,8 @@ export function createL1Runner(opts: {
       const l1Prompts = await resolveMemoryPrompts(vectorStore, l1PromptTargets);
 
       // Groups can interleave in cursor order. Prepare the bounded slice first
-      // so a later LLM failure neither advances past its rows nor causes
-      // already-persisted earlier groups to be written again on retry.
+      // so a later model call or parse failure cannot advance the cursor
+      // or leave earlier groups persisted. This does not make persistence atomic.
       const preparedGroups: Array<{
         group: (typeof groups)[number];
         extraction: Awaited<ReturnType<typeof prepareL1Extraction>>;
@@ -655,7 +655,7 @@ export function createL1Runner(opts: {
         });
 
         if (!extraction.success) {
-          throw new Error(`L1 extraction failed for sessionId=${group.sessionId || "(empty)"}`);
+          throw new Error(`L1 extraction failed for sessionId=${group.sessionId || "(empty)"} reason=${extraction.failureReason ?? "unknown"}`);
         }
         if (extraction.lastSceneName) {
           lastSceneName = extraction.lastSceneName;

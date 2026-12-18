@@ -94,3 +94,29 @@ it("still advances past a valid empty extraction", async () => {
   expect(await cursor()).toBe(started + 1);
   expect(store.countL1()).toBe(0);
 });
+
+it.each([
+  ["no JSON", "No extraction result", "no_json"],
+  ["truncated JSON", '[{"scene_name":"beta","memories":[]', "parse_fail"],
+  ["non-array JSON containing an empty list", '{"scenes":[]}', "not_array"],
+])("keeps the cursor and all groups unpersisted on %s", async (_label, badResponse, reason) => {
+  const alpha = captureL0("alpha", 1);
+  captureL0("beta", 2);
+  captureL0("alpha", 3);
+  const run = vi.fn<(params: LLMRunParams) => Promise<string>>()
+    .mockResolvedValueOnce(extraction("alpha planning", alpha))
+    .mockResolvedValueOnce(badResponse)
+    .mockResolvedValueOnce(extraction("alpha planning", alpha))
+    .mockResolvedValueOnce("[]");
+  const runner = createRunner(run);
+
+  await expect(runner({ sessionKey })).rejects.toThrow(`reason=${reason}`);
+  expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining(`l1-empty reason=${reason}`));
+  expect(await cursor()).toBe(0);
+  expect(store.countL1()).toBe(0);
+  expect(existsSync(join(dir, "records"))).toBe(false);
+
+  await expect(runner({ sessionKey })).resolves.toMatchObject({ storedCount: 1, processedCount: 3 });
+  expect(await cursor()).toBe(started + 3);
+  expect(store.countL1()).toBe(1);
+});
