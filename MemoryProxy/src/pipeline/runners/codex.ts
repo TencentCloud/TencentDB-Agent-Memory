@@ -333,6 +333,13 @@ export async function runCodexPipeline(
   // ── 2. Read body (via shared stageParseBody) ─────────────────────────
   const parseResult = await stageParseBody(c);
   if (!parseResult.ok) {
+    // `stageParseBody` swallows every `c.req.json()` failure, including the one
+    // a client that disconnected mid-upload produces. That is not a malformed
+    // request — there is nobody left to answer. (issue #2200)
+    if (clientSignal.aborted) {
+      log.info("codex.client_aborted", { requestId: traceId, traceId, path, stage: "request_body" });
+      return new Response(null, { status: 499 });
+    }
     c.header("x-request-id", traceId);
     return c.json(withRequestId({ error: "Invalid JSON body" }, traceId), 400);
   }

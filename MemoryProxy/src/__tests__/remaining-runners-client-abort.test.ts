@@ -132,12 +132,8 @@ afterEach(async () => {
   while (cleanups.length) await cleanups.pop()!();
 });
 
-/** Serve `app` on a real socket and return a client request already sent. */
-async function serveAndPost(
-  app: Hono,
-  path: string,
-  body: unknown,
-): Promise<http.ClientRequest> {
+/** Serve `app` on a real socket through @hono/node-server and return its port. */
+async function serveApp(app: Hono): Promise<number> {
   // serve() is typed as the http/http2 union; this is a plain http server.
   const server = serve({
     fetch: app.fetch,
@@ -154,8 +150,16 @@ async function serveAndPost(
       }),
   );
   await new Promise<void>((resolve) => server.once("listening", resolve));
-  const { port } = server.address() as AddressInfo;
+  return (server.address() as AddressInfo).port;
+}
 
+/** Send a complete request over a real socket. */
+async function serveAndPost(
+  app: Hono,
+  path: string,
+  body: unknown,
+): Promise<http.ClientRequest> {
+  const port = await serveApp(app);
   const req = http.request(
     {
       host: "127.0.0.1",
@@ -168,6 +172,32 @@ async function serveAndPost(
   );
   req.on("error", () => { /* ECONNRESET once we destroy it */ });
   req.end(JSON.stringify(body));
+  return req;
+}
+
+/**
+ * Announce a 4 KiB body and send only 10 bytes, so the handler is parked
+ * reading the *request* body when the socket is destroyed. This is the shape
+ * that makes `c.req.json()` / `c.req.arrayBuffer()` reject with
+ * `Error: aborted`.
+ */
+async function serveAndPostPartial(
+  app: Hono,
+  path: string,
+): Promise<http.ClientRequest> {
+  const port = await serveApp(app);
+  const req = http.request(
+    {
+      host: "127.0.0.1",
+      port,
+      path,
+      method: "POST",
+      headers: { "content-type": "application/json", "content-length": "4096" },
+    },
+    (res) => res.resume(),
+  );
+  req.on("error", () => { /* ECONNRESET once we destroy it */ });
+  req.write("x".repeat(10));
   return req;
 }
 
@@ -290,6 +320,27 @@ describe.each(CHAT_ROUTES)("$name — client disconnect answers 499 (#2200)", (r
     expect(logged()).not.toContain("WORKBUDDY_STREAM_ERR");
     expect(logged()).toContain("CLIENT_ABORT");
     expect(reportFailure).not.toHaveBeenCalled();
+  }, 20_000);
+
+  it("answers 499 when the client disconnects mid-upload, before any upstream request", async () => {
+    // `stageParseBody` swallows every `c.req.json()` failure into
+    // `invalid_json`, so a client that left mid-upload used to be answered with
+    // a 400 "Invalid JSON body".
+    const upstream = await startUpstream();
+    cleanups.push(upstream.close);
+
+    const capture: { resp?: Response } = {};
+    const req = await serveAndPostPartial(
+      mount(route.path, route.handler, upstream, capture),
+      route.path,
+    );
+
+    await settle(200);
+    req.destroy();
+
+    await waitFor(() => capture.resp !== undefined, "the handler to finish", 5_000);
+    expect(capture.resp!.status).toBe(499);
+    expect(upstream.hits()).toBe(0);
   }, 20_000);
 
   it("still aborts when the client disconnects during stageAuth's round trip", async () => {
@@ -429,37 +480,10 @@ describe("direct — client disconnect answers 499 (#2200)", () => {
     cleanups.push(upstream.close);
 
     const capture: { resp?: Response } = {};
-    const app = mount(OBSERVED_PATH, runDirectPipeline, upstream, capture);
-    const server = serve({
-      fetch: app.fetch,
-      port: 0,
-      hostname: "127.0.0.1",
-      overrideGlobalObjects: false,
-    }) as http.Server;
-    cleanups.push(
-      () =>
-        new Promise<void>((resolve) => {
-          server.closeAllConnections();
-          server.close(() => resolve());
-        }),
+    const req = await serveAndPostPartial(
+      mount(OBSERVED_PATH, runDirectPipeline, upstream, capture),
+      OBSERVED_PATH,
     );
-    await new Promise<void>((resolve) => server.once("listening", resolve));
-    const { port } = server.address() as AddressInfo;
-
-    const req = http.request(
-      {
-        host: "127.0.0.1",
-        port,
-        path: OBSERVED_PATH,
-        method: "POST",
-        // Announce far more than we send, so the handler is parked reading the
-        // request body when the socket goes away.
-        headers: { "content-type": "application/json", "content-length": "4096" },
-      },
-      (res) => res.resume(),
-    );
-    req.on("error", () => { /* ECONNRESET once we destroy it */ });
-    req.write("x".repeat(10));
 
     await settle(200);
     req.destroy();

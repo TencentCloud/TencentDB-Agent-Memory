@@ -53,6 +53,7 @@ import {
 } from "../../common/responses-payload.js";
 import { verifyUserKey } from "../../auth.js";
 import { stageAuth } from "../stages/auth.js";
+import { log } from "../../report/log.js";
 import { stageParseBody } from "../stages/parse-body.js";
 import { stageSessionResetPreHook } from "../stages/session-reset-pre-hook.js";
 import { stageSessionResetConfirmation } from "../stages/session-reset-confirmation.js";
@@ -1284,6 +1285,12 @@ export async function runWorkbuddyPipeline(
   // ── 2. Read body (via shared stageParseBody) ─────────────────────────
   const parseResult = await stageParseBody(c);
   if (!parseResult.ok) {
+    // See codex.ts: a client that disconnected mid-upload is not a malformed
+    // request. (issue #2200)
+    if (clientSignal.aborted) {
+      log.info("workbuddy.client_aborted", { requestId: traceId, traceId, path, stage: "request_body" });
+      return new Response(null, { status: 499 });
+    }
     c.header("x-request-id", traceId);
     return c.json(withRequestId({ error: "Invalid JSON body" }, traceId), 400);
   }
