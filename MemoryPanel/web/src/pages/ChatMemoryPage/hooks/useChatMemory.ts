@@ -38,6 +38,7 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [layer, setLayer] = useState<MemoryLayer>('L1');
   const viewGeneration = useRef(0);
+  const prevSelectedIdRef = useRef<string | null>(null);
   const [memoryView, setMemoryView] = useState<'mine' | 'owner'>('mine');
   const [layerPages, setLayerPages] = useState<
     Record<string, Partial<Record<MemoryLayer, number>>>
@@ -52,6 +53,9 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
   const [layerItemLoadingId, setLayerItemLoadingId] = useState<string | null>(null);
   // 手动刷新计数：自增即重新触发当前层数据加载与四层计数拉取（effect 依赖驱动）。
   const [refreshNonce, setRefreshNonce] = useState(0);
+  // 列表整体刷新（import / 切共享范围 / allocate 后的 fetchBlocks）版本号：
+  // 选中块仍在列表中时，触发其当前层数据与四层计数重新拉取，避免详情被清空后不再请求。
+  const [blocksRevision, setBlocksRevision] = useState(0);
   // 详情页时间筛选器（仅 L0 / L1 生效），默认「前一天 ~ 当前」
   const [timeRange, setTimeRange] = useState<TimeRange>(() => defaultTimeRange());
   // 后端探测到筛选范围过大时为 true，BlockDetail 显示提示而非空态
@@ -133,6 +137,7 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
         layerCounts: { ...buildInitialLayerCounts(b.layer_counts), L0: undefined, L1: undefined },
       }));
       setBlocks(mapped);
+      setBlocksRevision((n) => n + 1);
     } catch (e: unknown) {
       if (seq !== fetchSeqRef.current) return;
       tea.notify.error((e instanceof Error ? e.message : String(e)) || t('memory.notify.loadFailed'));
@@ -217,7 +222,7 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
           // 单层计数失败不阻断其他层，静默忽略
         });
     });
-  }, [selected?.id, refreshNonce, memoryView]);
+  }, [selected?.id, refreshNonce, memoryView, blocksRevision]);
 
   // 切换记忆块时，时间筛选器重置为默认「前一天 ~ 当前」（业务确认：每次打开都重置）
   useEffect(() => {
@@ -301,7 +306,7 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
     return () => {
       cancelled = true;
     };
-  }, [selected?.id, layer, layerPage, pageSize, timeRange.start, timeRange.end, refreshNonce, memoryView, t]);
+  }, [selected?.id, layer, layerPage, pageSize, timeRange.start, timeRange.end, refreshNonce, memoryView, blocksRevision, t]);
 
   const handleLayerPageChange = useCallback(
     (nextPage: number) => {
@@ -320,8 +325,7 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
   // 原因：VDB 对大 offset 的 scan+skip 成本高，用时间戳过滤可将查询从 O(offset+limit)
   // 降为 O(limit)。数组保持后端的新→旧顺序，渲染层再反转为旧→新，追加项出现在顶部。
   const [l0MoreLoading, setL0MoreLoading] = useState(false);
-  function changeMemoryView(next: 'mine' | 'owner') {
-    if (next === memoryView) return;
+  const applyMemoryView = useCallback((next: 'mine' | 'owner') => {
     viewGeneration.current++;
     l0AutoExpandCountRef.current = 0;
     layerCountSeqRef.current++;
@@ -336,7 +340,18 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
       layerCounts: { ...block.layerCounts, L0: undefined, L1: undefined },
       l0Ended: false,
     })));
-  }
+  }, []);
+  const changeMemoryView = useCallback((next: 'mine' | 'owner') => {
+    if (next === memoryView) return;
+    applyMemoryView(next);
+  }, [memoryView, applyMemoryView]);
+  // 切换资产时恢复默认「我的记忆」视角（共享资产默认展示当前用户记录）。
+  // 若之前停在 owner 视角，同时作废旧视角下所有 block 的 L0/L1 缓存，避免计数串用。
+  useEffect(() => {
+    if (prevSelectedIdRef.current === selectedId) return;
+    prevSelectedIdRef.current = selectedId;
+    if (memoryView !== 'mine') applyMemoryView('mine');
+  }, [selectedId, memoryView, applyMemoryView]);
 
   const handleL0LoadMore = useCallback(async () => {
     const generation = viewGeneration.current;

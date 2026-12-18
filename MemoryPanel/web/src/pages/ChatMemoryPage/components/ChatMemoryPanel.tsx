@@ -179,7 +179,8 @@ export default function ChatMemoryPanel(
                 const isOwner = b.uploaded_by_user_id === currentUserId;
                 const canToggleScope = scopeTab === 'fixed' && isOwner && !!b.scope;
                 const canUnbind = scopeTab === 'fixed' && !isSelfChatMemory(b);
-                const l0Count = b.layerCounts.L0 ?? 0;
+                // 列表卡片展示资产全量 L0 计数（不随详情视角切换）；当前视角计数在详情内展示。
+                const l0Count = b.layer_counts?.L0_messages ?? 0;
                 return (
                   <div className="_memory-card">
                     {/* 第 1 行：标题（左） + 蓝色计数徽章（右） */}
