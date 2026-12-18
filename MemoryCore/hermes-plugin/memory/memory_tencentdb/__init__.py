@@ -311,29 +311,24 @@ class _GatewayStatus:
     def __init__(self, notify: Optional[Callable[[Any], None]] = None) -> None:
         self._lock = threading.Lock()
         self._notify = notify
-        self._failed: set[str] = set()
-        self._since = ""
+        self._failed_since: Dict[str, str] = {}
         self._unconfirmed = 0
 
     def observe(self, operation: Literal["gateway", "capture", "recall"], ok: bool) -> None:
         with self._lock:
             if ok:
-                # A recovered outage is distinct from a healthy Gateway that
-                # keeps rejecting writes. A green probe cannot clear the latter.
-                if operation == "gateway" and "gateway" in self._failed:
-                    self._failed.clear()
-                else:
-                    self._failed.discard(operation)
-                    self._failed.discard("gateway")
+                # A successful request proves reachability. A green health
+                # probe alone says nothing about rejected captures or recalls.
+                self._failed_since.pop("gateway", None)
+                self._failed_since.pop(operation, None)
                 return
 
             if operation == "capture":
                 # A timed-out POST may have committed. Never assert data loss.
                 self._unconfirmed += 1
-            first = not self._failed
-            self._failed.add(operation)
-            if first:
-                self._since = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
+            first = not self._failed_since
+            if operation not in self._failed_since:
+                self._failed_since[operation] = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
 
         # Some Hermes versions cache the system prompt. Also warn the host
         # once per incident, outside the status lock.
@@ -345,18 +340,20 @@ class _GatewayStatus:
                     text=f"memory-tencentdb {operation} failed. Memory may be incomplete.",
                     level="warn", kind="ttl", ttl_ms=15000,
                 ))
-            except Exception:
-                logger.debug("memory-tencentdb host notice unavailable")
+            except Exception as exc:
+                # The driver may include private session details in its error.
+                logger.warning("memory-tencentdb host notice failed (%s)", type(exc).__name__)
 
     def snapshot(self) -> Tuple[str, int]:
         with self._lock:
-            if "gateway" in self._failed:
-                reason = "Gateway health check failed."
-            elif self._failed:
-                reason = f"Memory {' and '.join(sorted(self._failed))} failed."
-            else:
-                return "", self._unconfirmed
-            return f"{reason} First observed at {self._since}.", self._unconfirmed
+            if "gateway" in self._failed_since:
+                since = self._failed_since["gateway"]
+                return f"Gateway health check failed. First observed at {since}.", self._unconfirmed
+            reasons = [
+                f"Memory {operation} failed. First observed at {since}."
+                for operation, since in self._failed_since.items()
+            ]
+            return " ".join(reasons), self._unconfirmed
 
 
 def _acknowledged(response: Any) -> bool:
@@ -724,14 +721,22 @@ class MemoryTencentdbProvider(MemoryProvider):
         effective_session = session_id or self._session_id
         try:
             # Parallel fetch: L1 memories + L3 core + L2 scene navigation
-            results: Dict[str, Any] = {}
-            errors: List[str] = []
+            successes: Dict[str, Any] = {}
+            failures: List[str] = []
+            result_lock = threading.Lock()
 
-            def _fetch(label: str, fn):
+            def _fetch(label: str, fn: Callable[[], Any]) -> None:
                 try:
-                    results[label] = fn()
+                    reply = fn()
                 except Exception as e:
-                    errors.append(f"{label}: {e}")
+                    with result_lock:
+                        failures.append(f"{label}: {type(e).__name__}")
+                    return
+                with result_lock:
+                    if _acknowledged(reply):
+                        successes[label] = reply
+                    else:
+                        failures.append(f"{label}: unsuccessful response")
 
             threads = [
                 threading.Thread(
@@ -769,8 +774,15 @@ class MemoryTencentdbProvider(MemoryProvider):
             for t in threads:
                 t.join(timeout=self._client._timeout if self._client else 10)
 
+            # A timed join can leave every request in flight. Use one snapshot
+            # for both the prompt and diagnostics, even if a worker finishes late.
+            with result_lock:
+                results = successes.copy()
+                errors = failures.copy()
+            if not results and not errors:
+                return ""
             if errors:
-                logger.warning("memory-tencentdb prefetch partial failures: %s", "; ".join(errors))
+                logger.warning("memory-tencentdb prefetch failures: %s", "; ".join(errors))
 
             # Build recall context from results
             parts: List[str] = []
@@ -812,11 +824,10 @@ class MemoryTencentdbProvider(MemoryProvider):
                     + "\n</scene-navigation>"
                 )
 
-            # Workers may still finish after the join timeout. Snapshot the
-            # completed results. One successful (even empty) reply is enough.
-            recalled = any(_acknowledged(r) for r in results.copy().values())
-            self._status.observe("recall", recalled)
-            self._record_success()
+            # One acknowledged reply, even an empty result, is enough.
+            self._status.observe("recall", bool(results))
+            if results:
+                self._record_success()
             return "\n\n".join(parts) if parts else ""
         except Exception as e:
             self._status.observe("recall", False)
