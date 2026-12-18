@@ -1638,7 +1638,7 @@ export async function runOpenaiChatPipeline(
   if (upstreamResp.ok) {
     if (!usage) pipe.info("USAGE_MISSING", "non-stream response had no usage object");
     if (tdaiClient && isExtractionAllowed(config, "tdai-memory")) {
-      await recordTdaiTurn(tdaiClient, tdaiIdentity, tdaiUserMessage, assistantContentForTdai(assistantMessage));
+      await recordTdaiTurn(tdaiClient, tdaiIdentity, tdaiUserMessage, assistantContentForTdai(assistantMessage), { turnSeq });
     } else if (tdaiClient) {
       logExtractionSkipped(config, "tdai-memory", sessionKey);
     }
@@ -2083,7 +2083,7 @@ function createUsageTapTransform(ctx: TapContext): TransformStream<Uint8Array, U
       trackWrite(
         withL0Retry(() => recordTdaiTurn(
           ctx.tdaiClient!, ctx.tdaiIdentity, ctx.tdaiUserMessage,
-          outputMessageContent(outputMessage),
+          outputMessageContent(outputMessage), { turnSeq: ctx.lf.turnSeq },
         )).catch((err: unknown) => pipe.error("TDAI_L0", err))
       );
     } else if (ctx.tdaiClient) {

@@ -47,6 +47,8 @@ interface UserDedupePartition {
 }
 
 const userDedupe = new Map<string, UserDedupePartition>();
+/** Writes currently in flight, keyed by partition + turn + content hash. */
+const userDedupeInFlight = new Map<string, Promise<boolean>>();
 
 function userDedupePartitionKey(identity: TdaiIdentity): string {
   return [identity.teamId, identity.userId, identity.agentId, identity.sessionId, identity.taskId ?? ""].join("\u0000");
@@ -54,6 +56,12 @@ function userDedupePartitionKey(identity: TdaiIdentity): string {
 
 function userContentHash(content: string): string {
   return createHash("sha256").update(content).digest("hex");
+}
+
+function userDedupeEntryKey(turnSeq: number | undefined, contentHash: string): string {
+  // The turn boundary keeps a repeated prompt such as "继续"/"ok" in a new
+  // turn from being mistaken for a tool-loop duplicate of the previous turn.
+  return `${turnSeq === undefined ? "" : String(turnSeq)}:${contentHash}`;
 }
 
 function hasRecentUserHash(partition: UserDedupePartition | undefined, hash: string, now: number): boolean {
@@ -93,6 +101,7 @@ function rememberUserHash(partitionKey: string, hash: string, now: number): void
 /** Test hook: forget every dedupe window. */
 export function resetUserDedupeForTest(): void {
   userDedupe.clear();
+  userDedupeInFlight.clear();
 }
 
 export interface RecordTdaiTurnOptions {
@@ -101,6 +110,11 @@ export interface RecordTdaiTurnOptions {
    * repeat within the window, such as a /mem command.
    */
   dedupeUser?: boolean;
+  /**
+   * Session turn sequence (stable across a turn's tool-loop requests, changes
+   * on the next human turn). Keeps identical user text in a new turn distinct.
+   */
+  turnSeq?: number;
 }
 
 export async function recordTdaiTurn(
@@ -113,9 +127,32 @@ export async function recordTdaiTurn(
   if (!identity || !userMessage) return;
   const dedupe = options.dedupeUser !== false;
   const partitionKey = dedupe ? userDedupePartitionKey(identity) : "";
-  const hash = dedupe ? userContentHash(userMessage.content) : "";
-  const now = Date.now();
-  const alreadyWritten = dedupe && hasRecentUserHash(userDedupe.get(partitionKey), hash, now);
+  const entryKey = dedupe
+    ? userDedupeEntryKey(options.turnSeq, userContentHash(userMessage.content))
+    : "";
+  const fullKey = dedupe ? `${partitionKey}\u0000${entryKey}` : "";
+
+  let alreadyWritten = dedupe && hasRecentUserHash(userDedupe.get(partitionKey), entryKey, Date.now());
+  let pendingWrite: Promise<boolean> | undefined;
+  let resolvePending: ((ok: boolean) => void) | undefined;
+
+  if (dedupe && !alreadyWritten) {
+    // A concurrent request for the same turn waits for the owner's write
+    // instead of passing the check and writing a second user entry.
+    while (true) {
+      const existing = userDedupeInFlight.get(fullKey);
+      if (!existing) break;
+      const ok = await existing.catch(() => false);
+      if (ok || hasRecentUserHash(userDedupe.get(partitionKey), entryKey, Date.now())) {
+        alreadyWritten = true;
+        break;
+      }
+    }
+    if (!alreadyWritten) {
+      pendingWrite = new Promise<boolean>((resolve) => { resolvePending = resolve; });
+      userDedupeInFlight.set(fullKey, pendingWrite);
+    }
+  }
 
   const messages: TdaiMessage[] = [];
   if (!alreadyWritten) messages.push(userMessage);
@@ -125,10 +162,22 @@ export async function recordTdaiTurn(
   // A duplicate user entry with no assistant content would write nothing.
   if (messages.length === 0) return;
 
-  await client.addConversation(identity, messages);
+  try {
+    await client.addConversation(identity, messages);
+  } catch (err) {
+    if (pendingWrite) {
+      if (userDedupeInFlight.get(fullKey) === pendingWrite) userDedupeInFlight.delete(fullKey);
+      resolvePending?.(false);
+    }
+    throw err;
+  }
   // Register only after the write succeeded: a failed write must be retried
   // with its user entry, not suppressed as already written.
-  if (dedupe) rememberUserHash(partitionKey, hash, Date.now());
+  if (dedupe) rememberUserHash(partitionKey, entryKey, Date.now());
+  if (pendingWrite) {
+    if (userDedupeInFlight.get(fullKey) === pendingWrite) userDedupeInFlight.delete(fullKey);
+    resolvePending?.(true);
+  }
 }
 
 function extractContentText(content: unknown): string {

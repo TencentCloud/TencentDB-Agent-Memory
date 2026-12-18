@@ -318,6 +318,8 @@ export interface WorkbuddyArchiveCtx {
   tdaiClient: TdaiClient | null;
   tdaiIdentity: TdaiIdentity | null;
   tdaiUserMessage: TdaiMessage | null;
+  /** Session turn sequence for scoped L0 user dedupe. */
+  turnSeq: number;
   /**
    * 资产能力开关（chat_memory / skill / ...）；用于 gate 归档 hook。
    * 与 codexHandler.CodexArchiveCtx.assetCapabilities 对齐。
@@ -348,6 +350,7 @@ function buildWorkbuddyArchiveCtx(args: {
   sessionKey: string;
   userId: string;
   callerUserKey?: string | null;
+  turnSeq: number;
   assetCapabilities?: import("../../injection/types.js").AssetCapabilityFlags;
 }): WorkbuddyArchiveCtx | null {
   const { sessionInfo, injectionSkipped } = args;
@@ -376,6 +379,7 @@ function buildWorkbuddyArchiveCtx(args: {
     tdaiClient,
     tdaiIdentity,
     tdaiUserMessage,
+    turnSeq: args.turnSeq,
     assetCapabilities: args.assetCapabilities,
   };
 }
@@ -411,6 +415,7 @@ async function triggerWorkbuddyArchiveHooks(
     tdaiClient: ctx.tdaiClient,
     tdaiIdentity: ctx.tdaiIdentity ?? undefined,
     tdaiUserMessage: ctx.tdaiUserMessage ?? undefined,
+    tdaiTurnSeq: ctx.turnSeq,
     isAuxiliary: false,
     dshHeadless: false,
     tdaiWriteMode: "fire-and-forget-tracked",
@@ -1754,6 +1759,7 @@ export async function runWorkbuddyPipeline(
     sessionKey,
     userId: userId || "",
     callerUserKey,
+    turnSeq,
     assetCapabilities,
   });
   return forwardToUpstream(c, config, body, traceId, startTime, keyId, wecomName || keyId, modelId, pipe, lf, archiveCtx, {

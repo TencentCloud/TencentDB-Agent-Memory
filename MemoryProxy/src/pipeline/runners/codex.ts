@@ -890,6 +890,7 @@ export async function runCodexPipeline(
     spaceId,
     userId,
     callerUserKey,
+    turnSeq,
     assetCapabilities,
   });
 
@@ -946,6 +947,8 @@ export interface CodexArchiveCtx {
   tdaiIdentity: TdaiIdentity | null;
   /** 从 `input[]` 抽出的最新用户提问 (extractLatestCodexUserMessage 提取)。 */
   tdaiUserMessage: TdaiMessage | null;
+  /** Session turn sequence for scoped L0 user dedupe. */
+  turnSeq: number;
   assetCapabilities?: import("../../injection/types.js").AssetCapabilityFlags;
 }
 
@@ -959,6 +962,7 @@ function buildArchiveCtx(args: {
   spaceId: string;
   userId: string;
   callerUserKey: string | null;
+  turnSeq: number;
   assetCapabilities?: import("../../injection/types.js").AssetCapabilityFlags;
 }): CodexArchiveCtx | null {
   const { sessionInfo, injectionSkipped } = args;
@@ -985,6 +989,7 @@ function buildArchiveCtx(args: {
     tdaiClient,
     tdaiIdentity,
     tdaiUserMessage,
+    turnSeq: args.turnSeq,
     assetCapabilities: args.assetCapabilities,
   };
 }
@@ -1027,6 +1032,7 @@ async function triggerCodexArchiveHooks(
     tdaiClient: ctx.tdaiClient,
     tdaiIdentity: ctx.tdaiIdentity ?? undefined,
     tdaiUserMessage: ctx.tdaiUserMessage ?? undefined,
+    tdaiTurnSeq: ctx.turnSeq,
     isAuxiliary: false,
     dshHeadless: false,
     tdaiWriteMode: "fire-and-forget-tracked",
