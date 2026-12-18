@@ -171,7 +171,7 @@ export async function stageMemCommandIntercept(
   if (tdaiClientForMem && tdaiIdentityForMem && isExtractionAllowed(config, "tdai-memory")) {
     const userMsg = { role: "user" as const, content: memCmd.rawMessage };
     try {
-      await recordTdaiTurn(tdaiClientForMem, tdaiIdentityForMem, userMsg, memResult.messageText);
+      await recordTdaiTurn(tdaiClientForMem, tdaiIdentityForMem, userMsg, memResult.messageText, { dedupeUser: false });
     } catch (err: unknown) {
       console.error("[mem-command] L0 write error:", err);
     }
