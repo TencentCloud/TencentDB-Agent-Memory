@@ -30,19 +30,27 @@ function format(level: Level, tag: string, msg: string, data?: unknown) {
   return `${prefix} ${msg}`;
 }
 
+function writeStderr(level: Level, tag: string, msg: string, data?: unknown) {
+  if (!shouldLog(level)) return;
+  // Diagnostic logs always go to stderr. The MCP stdio transport reads
+  // JSON-RPC from stdout, so any log line written there corrupts the protocol
+  // stream (see issue #766). stdout is reserved for protocol output.
+  process.stderr.write(`${format(level, tag, msg, data)}\n`);
+}
+
 export function createLogger(tag: string) {
   return {
     debug(msg: string, data?: unknown) {
-      if (shouldLog("debug")) console.log(format("debug", tag, msg, data));
+      writeStderr("debug", tag, msg, data);
     },
     info(msg: string, data?: unknown) {
-      if (shouldLog("info")) console.log(format("info", tag, msg, data));
+      writeStderr("info", tag, msg, data);
     },
     warn(msg: string, data?: unknown) {
-      if (shouldLog("warn")) console.warn(format("warn", tag, msg, data));
+      writeStderr("warn", tag, msg, data);
     },
     error(msg: string, data?: unknown) {
-      if (shouldLog("error")) console.error(format("error", tag, msg, data));
+      writeStderr("error", tag, msg, data);
     },
   };
 }

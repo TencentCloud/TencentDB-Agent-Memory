@@ -96,6 +96,16 @@ pnpm test
 pnpm build        # tsdown → dist/
 ```
 
+MCP server 启动时还需注入租户身份 `KNOWLEDGE_SERVICE_ID`，它会以 `x-tdai-service-id` 请求头发送给每个 `/v3` 端点（缺失时工具调用会被服务端以 400 拒绝）：
+
+```bash
+KNOWLEDGE_API_URL=http://localhost:8421 \
+KNOWLEDGE_SERVICE_ID=<tenant-id> \
+pnpm dev:mcp
+```
+
+MCP 走 stdio 协议，诊断日志统一写 stderr，stdout 只承载 JSON-RPC。
+
 ## 可选：ClickHouse 工具调用埋点
 
 默认关闭。设置以下环境变量后，Knowledge Service 会把 `POST /v3/tools/call` 写入与 Memory/Skill 兼容的 `tool_call_logs`；启动时会幂等建表，批写或建表失败均不阻断业务请求。
