@@ -105,7 +105,7 @@ memory:
   bm25:
     enabled: true
     language: "zh"
-  storeBackend: "sqlite"          # sqlite（standalone） 或 tcvdb（service）
+  storeBackend: "sqlite"          # sqlite / lancedb（本地向量库） / tcvdb / mongodb
   pipeline:
     everyNConversations: 5
     enableWarmup: true
@@ -230,6 +230,22 @@ memory:
     strategy: "hybrid"
     maxResults: 10
 ```
+
+#### LanceDB 后端（嵌入式向量库）
+
+LanceDB 是本地文件型向量库，同时提供向量检索与全文检索（FTS）。 embedding 在客户端计算（与 SQLite 相同）。
+
+```yaml
+memory:
+  storeBackend: "lancedb"
+  embedding:
+    enabled: true
+    provider: "openai"
+    model: "text-embedding-3-small"
+    dimensions: 1536
+```
+
+Gateway 服务模式下也可通过 `STORE_MODE=lancedb` 选择；每个 `service_id` 的数据落在 `<baseDir>/instances/<service_id>/lance/`（默认实例在 `<baseDir>/lance/`），与 SQLite 一样支持按实例的多租户隔离。
 
 #### K8s 部署
 
