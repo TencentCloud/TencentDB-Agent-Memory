@@ -9,7 +9,7 @@
  * 图谱小，查询时从 graph_edge 临时构建内存 graphology 实例做多跳 BFS（复用现有算法）。
  */
 
-import { existsSync, readFileSync, readdirSync, statSync, writeFileSync, mkdirSync } from "fs";
+import { existsSync, lstatSync, readFileSync, readdirSync, statSync, writeFileSync, mkdirSync } from "fs";
 import { join, basename, relative } from "path";
 import Graph from "graphology";
 import type DatabaseType from "better-sqlite3";
@@ -42,7 +42,7 @@ import {
 import { createLogger } from "../../logger.js";
 import { withSpan } from "../../telemetry.js";
 import { getIngestConcurrency } from "../../config.js";
-import { extractableExtensions } from "../../document-converter/format-registry.js";
+import { extractableExtensions, extOf } from "../../document-converter/format-registry.js";
 import { slugify } from "./ingest-v2/slug.js";
 import { DEFAULT_SCHEMA, DEFAULT_PURPOSE } from "./ingest-v2/template.js";
 
@@ -790,19 +790,31 @@ export async function runIngestIncremental(
  * 图片等不可抽取的格式会被排除，避免 ingest 阶段对它们强行调用解析器而报错。
  *
  * 扩展名集合取自格式注册表（单一真源），新增格式时只改注册表，
- * 扫描侧自动跟随，无需再动本函数。
+ * 扫描侧自动跟随，无需再动本函数。扩展名比较统一走 `extOf()`，
+ * 与上传侧一致，大小写不敏感（`.MD` / `.Markdown` / `.TXT` 等均命中）。
+ * 按 `extOf()` 语义，无基名的隐藏文件（如 `.md`）视为无扩展名，不会命中。
+ *
+ * raw/sources 由服务端自身写入，这里用 `lstatSync` 且不跟随符号链接：
+ * 避免损坏链接抛错或目录环路导致无限递归/越界读取。
  */
-function findSourceFiles(dir: string): string[] {
-  const exts = extractableExtensions().map((e) => `.${e}`);
+export function findSourceFiles(dir: string): string[] {
+  const exts = new Set(extractableExtensions());
   const files: string[] = [];
+  scanSourceDir(dir, exts, files);
+  return files;
+}
+
+function scanSourceDir(dir: string, exts: ReadonlySet<string>, files: string[]): void {
   for (const entry of readdirSync(dir)) {
     const full = join(dir, entry);
-    if (statSync(full).isDirectory()) files.push(...findSourceFiles(full));
-    else if (exts.some((e) => entry.endsWith(e))) {
+    const stat = lstatSync(full);
+    if (stat.isSymbolicLink()) continue;
+    if (stat.isDirectory()) {
+      scanSourceDir(full, exts, files);
+    } else if (stat.isFile() && exts.has(extOf(entry))) {
       files.push(full);
     }
   }
-  return files;
 }
 
 // ── Factory ──
