@@ -2172,11 +2172,13 @@ export class VectorStore implements IMemoryStore {
       return { l1Count: 0, l0Count: 0 };
     }
 
+    // An exception between rows cannot undo earlier per-record commits.
+    let l1Count = 0;
+    let l0Count = 0;
     try {
       // ── Re-embed L1 ──
       const l1Rows = this.getAllL1Texts();
       let l1Done = 0;
-      let l1Count = 0;
       for (const { record_id, content, updated_time } of l1Rows) {
         try {
           const embedding = await embedFn(content);
@@ -2203,7 +2205,6 @@ export class VectorStore implements IMemoryStore {
       // ── Re-embed L0 ──
       const l0Rows = this.getAllL0Texts();
       let l0Done = 0;
-      let l0Count = 0;
       for (const { record_id, message_text, recorded_at } of l0Rows) {
         try {
           const embedding = await embedFn(message_text);
@@ -2230,14 +2231,13 @@ export class VectorStore implements IMemoryStore {
       this.logger?.info(
         `${TAG} Reindex complete: L1=${l1Count}/${l1Rows.length}, L0=${l0Count}/${l0Rows.length}`,
       );
-
-      return { l1Count, l0Count };
     } catch (err) {
       this.logger?.error(
-        `${TAG} reindexAll failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`,
+        `${TAG} reindexAll failed (non-fatal): committed L1=${l1Count}, L0=${l0Count}, ` +
+        (err instanceof Error ? err.message : String(err)),
       );
-      return { l1Count: 0, l0Count: 0 };
     }
+    return { l1Count, l0Count };
   }
 
   // ── L0 query operations (for L1 runner) ──────────────────────────────────

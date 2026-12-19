@@ -152,6 +152,44 @@ describe("reindex-local-memory", () => {
     expectIndexed("new", newVector);
   });
 
+  it.each([
+    { stopAfter: "L1", l0Count: 0 },
+    { stopAfter: "L0", l0Count: 1 },
+  ])("keeps committed counts on a $stopAfter progress error", async ({ stopAfter, l0Count }) => {
+    seed();
+    const errors: string[] = [];
+    const store = new VectorStore(join(dir, "vectors.db"), newVector.length, {
+      info: () => {},
+      warn: () => {},
+      error: message => errors.push(message),
+    });
+    try {
+      store.init({ provider: "openai", model: "new" });
+      // Leave at least one message pending even when the first L0 write commits.
+      expect(store.upsertL0({
+        id: "msg-2", sessionKey: "s", sessionId: "s", role: "user", messageText: "Second message",
+        recordedAt: new Date().toISOString(), timestamp: Date.now(),
+      }, undefined)).toBe(true);
+      const counts = await store.reindexAll(
+        async () => newVector,
+        (_done, _total, layer) => {
+          if (layer === stopAfter) throw new Error("progress interrupted");
+        },
+      );
+      expect(counts).toEqual({ l1Count: 1, l0Count });
+      expect(errors).toContainEqual(expect.stringContaining(`L1=1, L0=${l0Count}, progress interrupted`));
+    } finally {
+      store.close();
+    }
+    withStore("new", reopened => {
+      expect(reopened.searchL1Vector(newVector)).toHaveLength(1);
+      expect(reopened.searchL0Vector(newVector)).toHaveLength(l0Count);
+    });
+    const { code, stdout } = await run();
+    expect(code).toBe(0);
+    expect(stdout).toContain("L0: succeeded=2 failed=0");
+  });
+
   it("counts attempts but no successful writes when SQLite rejects transactions", async () => {
     seed();
     const store = new VectorStore(join(dir, "vectors.db"), oldVector.length);
