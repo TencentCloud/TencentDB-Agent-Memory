@@ -311,12 +311,15 @@ export class SessionStore {
    * Sweep the in-memory map.
    *
    * Two independent rules:
-   *   - pending_* entries: dropped after `ttlMs` (zombie form flows), and the
-   *     L2a row is deleted with them — they can never be resumed.
+   *   - pending_* entries: dropped from L1 after `ttlMs` (zombie form flows).
+   *     The L2a row is left to `probeL2a()`'s zombie guard — this pod's stale
+   *     L1 copy is never authoritative enough to delete it (#2182).
    *   - initialized entries: dropped after `initializedIdleMs` of inactivity.
    *     Only the L1 copy goes away; the L2a row and the L2b binding stay intact
    *     so the next `getOrRecover()` re-promotes the state. Without this rule
    *     the map grows by one full state per conversation and never shrinks.
+   *     Keys with no durable backend (L1-only, no repo/bindingRepo) are left
+   *     alone — evicting those would discard the only copy of live state.
    */
   cleanup(): void {
     const now = Date.now();
@@ -333,6 +336,9 @@ export class SessionStore {
       }
       const last = this.lastAccess.get(keyId) ?? state.startedAt;
       if (now - last <= this.initializedIdleMs) continue;
+      // L1-only keys have no durable copy to recover from: evicting them would
+      // permanently discard live state. Keep them until the process ends.
+      if (!this.repo && !this.bindingRepo) continue;
       this.states.delete(keyId);
       this.lastAccess.delete(keyId);
       // Identity is re-bound by the next getOrRecover(); dropping it here keeps
