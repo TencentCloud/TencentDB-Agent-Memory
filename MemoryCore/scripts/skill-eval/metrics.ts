@@ -1,3 +1,4 @@
+import { parseSkillFile } from "../../src/core/skill/skill-format.js";
 import type { Labels, Prediction } from "./review.js";
 
 type Row = { labels: Labels; prediction: Prediction };
@@ -33,8 +34,13 @@ export function metrics(rows: Row[]) {
     const expected = labels.expected_action;
     const predicted = p.action;
     const points = write(expected) ? labels.expected_key_points : [];
-    const content = write(predicted) ? p.content ?? "" : "";
-    const covered = points.filter(point => point.length && content.includes(point)).length;
+    let body = "";
+    try {
+      if (points.length && write(predicted) && p.content) body = parseSkillFile(p.content).body;
+    } catch {
+      // Unparseable files cover no points.
+    }
+    const covered = points.filter(point => point.length && body.includes(point)).length;
     const attempts = p.attempts ?? [];
     const writes = attempts.filter(a => a.tool !== "skill_list" && a.tool !== "skill_view");
     return {

@@ -9,8 +9,8 @@ import {
   metrics, review, reviewVersions, type Labels, type Prediction, type ReviewInput,
 } from "../scripts/skill-eval/review.js";
 
-const skill = (name: string, body: string) => [
-  "---", "name: " + name, "description: Synthetic procedure", "---", "", body,
+const skill = (name: string, body: string, description = "Synthetic procedure") => [
+  "---", "name: " + name, "description: " + description, "---", "", body,
 ].join("\n");
 const existing = {
   skill_id: "skl-fixture", version: 7, name: "check-build", content: skill("check-build", "Read\nRun\nVerify"),
@@ -264,11 +264,32 @@ function row(expected_action: Labels["expected_action"], action: Prediction["act
 }
 
 describe("aggregate scores", () => {
+  it.each([
+    ["name-only rollback", "create", skill("rollback", "Check connection status."), ["rollback"], 0],
+    ["description-only rollback", "create", skill("check-build", "Check connection status.", "rollback"), ["rollback"], 0],
+    ["literal body substring", "create", skill("check-build", "Run pre-rollback-check."), ["rollback"], 1],
+    ["absent body point", "create", skill("check-build", "Check connection status."), ["rollback"], 0],
+    ["case-sensitive body point", "create", skill("check-build", "Run Rollback."), ["rollback"], 0],
+    ["partial body coverage", "update", skill("check-build", "Run rollback."), ["rollback", "verify"], 1],
+    ["metadata and body points", "patch", skill("rollback", "Check connection status."), ["rollback", "connection", "verify"], 1],
+    ["skip with body", "skip", skill("check-build", "Run rollback."), ["rollback"], 0],
+    ["invalid with body", "invalid", skill("check-build", "Run rollback."), ["rollback"], 0],
+    ["missing content", "create", undefined, ["rollback"], 0],
+    ["unparseable rollback text", "create", "rollback", ["rollback"], 0],
+  ] as const)("scores body key points: %s", (_name, action, content, points, covered) => {
+    const scores = metrics([row("create", action, [...points], { content })]);
+    expect(scores.samples).toHaveLength(1);
+    expect(scores.samples[0]).toMatchObject({ covered, points: points.length });
+    expect(scores.keyPointCoverage).toEqual({
+      numerator: covered, denominator: points.length, value: covered / points.length,
+    });
+  });
+
   it("accounts for wrong actions, wrong targets, missing points and unsafe invalid rows", () => {
     const scores = metrics([
-      row("create", "create", ["first", "missing"], { content: "first" }),
-      row("update", "patch", ["second"], { content: "second", target: existing.skill_id }),
-      row("patch", "update", ["third"], { content: "third", target: "wrong-id" }),
+      row("create", "create", ["first", "missing"], { content: skill("check-build", "first") }),
+      row("update", "patch", ["second"], { content: skill("check-build", "second"), target: existing.skill_id }),
+      row("patch", "update", ["third"], { content: skill("check-build", "third"), target: "wrong-id" }),
       row("update", "skip", ["fourth"]),
       row("skip", "skip"),
       row("skip", "create", [], { duplicate: true, forbidden: true, content: canary }),

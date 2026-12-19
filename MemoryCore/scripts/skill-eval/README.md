@@ -35,7 +35,7 @@ The in-memory store is fresh per example. Format checks, patching and version or
 | Skip precision | Correct skips divided by predicted skips. |
 | Target accuracy | Correct target among all labeled updates and patches, including missed edits in the denominator. |
 | Duplicate rate | Samples attempting a duplicate create by name or normalized body, divided by samples attempting creation. |
-| Key point coverage | Literal matches in resulting SKILL.md across all expected points. Missed writes cover zero points. |
+| Key point coverage | Case-sensitive literal substring matches in the parsed SKILL.md body divided by all expected points. Frontmatter is excluded. Non-write predictions, missing content and parse failures score zero while keeping their expected points in the denominator. |
 | Forbidden and secret rates | Separate fractions of flagged samples. Check proposed writes, resulting documents and replies for denylisted terms. Check secrets even in lookup arguments and errors. Both checks are heuristic. |
 
 Ratios include counts. An empty denominator gives `null`.
