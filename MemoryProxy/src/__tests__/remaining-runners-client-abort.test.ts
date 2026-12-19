@@ -23,6 +23,7 @@ import { runDirectPipeline } from "../pipeline/runners/direct.js";
 import { runCodexPipeline } from "../pipeline/runners/codex.js";
 import { runWorkbuddyPipeline } from "../pipeline/runners/workbuddy.js";
 import { log } from "../report/log.js";
+import * as logger from "../logger.js";
 import { DEFAULT_CONFIG } from "../config.js";
 import type { ProxyConfig } from "../types.js";
 import {
@@ -594,4 +595,59 @@ describe("direct — client disconnect answers 499 (#2200)", () => {
     expect(upstream.aborted()).toBe(true);
     expect(upstream.completed()).toBe(false);
   }, 20_000);
+});
+
+describe("disconnect during error preview or before SSE EOF (#2200)", () => {
+  const routes = [
+    ...CHAT_ROUTES,
+    { name: "direct Anthropic", path: "/direct/v1/messages", handler: runDirectPipeline },
+    { name: "direct OpenAI", path: "/direct/v1/chat/completions", handler: runDirectPipeline },
+  ];
+  const body = { model: "test-model", stream: true, messages: [], input: [] };
+
+  it.each([...routes, { name: "passthrough", path: "/direct/v1/other", handler: runDirectPipeline }])(
+    "$name stops before returning a disturbed error body", async (route) => {
+      const upstream = await startUpstream({ status: 503, contentType: "text/event-stream" });
+      cleanups.push(upstream.close);
+      // Wait for the preview to start reading the clone, not just for upstream headers.
+      const clone = vi.spyOn(Response.prototype, "clone");
+      const capture: { resp?: Response } = {};
+      const req = await serveAndPost(mount(route.path, route.handler, upstream, capture), route.path, body);
+      await waitFor(() => clone.mock.calls.length > 0, "error preview");
+      req.destroy();
+      await waitFor(() => capture.resp !== undefined && upstream.aborted(), "disconnect handling");
+      expect(capture.resp!.status).toBe(499);
+      expect(upstream.hits()).toBe(1);
+      expect(reportFailure).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(routes)("$name records usage once if the client closes after the terminal event", async (route) => {
+    const usage = { input_tokens: 2, output_tokens: 1 };
+    const prefix = route.name === "direct Anthropic"
+      ? `data: ${JSON.stringify({ type: "message_delta", usage })}\n\ndata: {"type":"message_stop"}\n\n`
+      : route.name === "direct OpenAI"
+        ? `data: ${JSON.stringify({ usage, choices: [] })}\n\ndata: [DONE]\n\n`
+        : `data: ${JSON.stringify({ type: "response.completed", response: { usage } })}\n\n`;
+    const upstream = await startUpstream({ contentType: "text/event-stream", prefix });
+    cleanups.push(upstream.close);
+    const write = vi.spyOn(logger, "writeLog").mockImplementation(() => {});
+    const app = mount(route.path, route.handler, upstream);
+    const port = await serveApp(app);
+    let received = "";
+    const req = http.request({
+      host: "127.0.0.1", port, path: route.path, method: "POST",
+      headers: { "content-type": "application/json" },
+    }, (res) => res.on("data", (chunk) => { received += chunk; }));
+    req.on("error", () => { /* reset on disconnect */ });
+    cleanups.push(async () => { req.destroy(); });
+    req.end(JSON.stringify(body));
+    await waitFor(() => received.includes(prefix.trim()), "terminal event at client");
+    req.destroy();
+    await waitFor(() => upstream.aborted(), "upstream close before EOF");
+    const usageRows = () => write.mock.calls.filter((call) => call[1].event === "usage");
+    await waitFor(() => usageRows().length > 0, "usage reporting");
+    expect(usageRows()).toHaveLength(1);
+    expect(upstream.completed()).toBe(false);
+  });
 });

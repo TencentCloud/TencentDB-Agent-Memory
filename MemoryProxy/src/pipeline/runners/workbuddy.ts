@@ -718,6 +718,7 @@ async function forwardToUpstream(
 
   pipe.forwardDone(upstreamResp.status, upstreamResp.headers.get("x-request-id") ?? undefined);
   await logPipelineUpstreamError(pipe, upstreamResp);
+  if (clientSignal.aborted) return new Response(null, { status: 499 });
 
   // 上游 4xx/5xx → langfuse failure 上报（body 已被上游消费，不重读，避免破坏流）
   if (lf && upstreamResp.status >= 400) {
@@ -1009,6 +1010,7 @@ async function consumeWorkbuddyStream(
   const toolCalls = new Map<string, UpstreamToolCall>();
   const replyAssembler = ctx.sessionCallCtx ? new ResponsesAssembler() : null;
 
+  let terminalSeen = false;
   let abandoned = false;
   try {
     for (;;) {
@@ -1028,6 +1030,7 @@ async function consumeWorkbuddyStream(
         try {
           const evt = JSON.parse(payload) as Record<string, unknown>;
           const evtType = evt.type as string | undefined;
+          if (evtType === "response.completed" || evtType === "response.incomplete" || evtType === "response.failed") terminalSeen = true;
           replyAssembler?.push(evt);
           if (evtType === "response.output_text.delta") {
             const delta = evt.delta;
@@ -1067,7 +1070,7 @@ async function consumeWorkbuddyStream(
     // rejects the tap by design. Reporting it as a stream error would bury
     // real parse/IO faults under ordinary client aborts.
     if (ctx.clientSignal?.aborted) {
-      abandoned = true;
+      abandoned = !terminalSeen;
       ctx.pipe.info("CLIENT_ABORT", "Downstream client disconnected; stream tap stopped");
     } else {
       ctx.pipe.info("WORKBUDDY_STREAM_ERR", err instanceof Error ? err.message : String(err));

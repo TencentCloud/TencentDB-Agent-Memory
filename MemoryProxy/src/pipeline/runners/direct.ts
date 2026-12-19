@@ -145,8 +145,9 @@ function consumeAnthropicStreamForObs(stream: ReadableStream<Uint8Array>, ctx: D
     let sseBuf = "";
     const usage: Record<string, unknown> = {};
     let outputText = "";
+    let terminalSeen = false;
+    const reader = stream.getReader();
     try {
-      const reader = stream.getReader();
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -164,6 +165,7 @@ function consumeAnthropicStreamForObs(stream: ReadableStream<Uint8Array>, ctx: D
           try {
             const evt = JSON.parse(dataStr) as Record<string, unknown>;
             const evtType = evt.type as string;
+            if (evtType === "message_stop") terminalSeen = true;
             if (evtType === "message_start") {
               const message = evt.message as Record<string, unknown> | undefined;
               if (message?.usage) Object.assign(usage, message.usage as Record<string, unknown>);
@@ -182,9 +184,10 @@ function consumeAnthropicStreamForObs(stream: ReadableStream<Uint8Array>, ctx: D
       // real parse/IO faults under ordinary client aborts.
       if (ctx.clientSignal?.aborted) {
         log.info("direct.stream_consume_aborted", { ...safeTraceIds(ctx), protocol: "anthropic" });
-        return;
-      }
-      log.warn("direct.stream_read_failed", { ...safeTraceIds(ctx), protocol: "anthropic", error: String(err) });
+        if (!terminalSeen) return;
+      } else log.warn("direct.stream_read_failed", { ...safeTraceIds(ctx), protocol: "anthropic", error: String(err) });
+    } finally {
+      reader.releaseLock();
     }
     if (Object.keys(usage).length === 0) return;
     reportUsage(ctx, usage, new Date().toISOString(), true,
@@ -200,8 +203,9 @@ function consumeOpenAiStreamForObs(stream: ReadableStream<Uint8Array>, ctx: Dire
     let sseBuf = "";
     let lastUsage: Record<string, unknown> | null = null;
     let outputText = "";
+    let terminalSeen = false;
+    const reader = stream.getReader();
     try {
-      const reader = stream.getReader();
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -213,6 +217,7 @@ function consumeOpenAiStreamForObs(stream: ReadableStream<Uint8Array>, ctx: Dire
             const trimmed = line.trim();
             if (!trimmed.startsWith("data:")) continue;
             const dataStr = trimmed.slice(5).trim();
+            if (dataStr === "[DONE]") terminalSeen = true;
             if (!dataStr || dataStr === "[DONE]") continue;
             try {
               const evt = JSON.parse(dataStr) as Record<string, unknown>;
@@ -230,9 +235,10 @@ function consumeOpenAiStreamForObs(stream: ReadableStream<Uint8Array>, ctx: Dire
       // See the anthropic consumer above.
       if (ctx.clientSignal?.aborted) {
         log.info("direct.stream_consume_aborted", { ...safeTraceIds(ctx), protocol: "openai" });
-        return;
-      }
-      log.warn("direct.stream_read_failed", { ...safeTraceIds(ctx), protocol: "openai", error: String(err) });
+        if (!terminalSeen) return;
+      } else log.warn("direct.stream_read_failed", { ...safeTraceIds(ctx), protocol: "openai", error: String(err) });
+    } finally {
+      reader.releaseLock();
     }
     if (!lastUsage || Object.keys(lastUsage).length === 0) return;
     reportUsage(ctx, lastUsage, new Date().toISOString(), true,
@@ -386,6 +392,7 @@ export async function runDirectPipeline(c: Context, config: ProxyConfig): Promis
       upstreamUrl,
       event: "direct.upstream_error",
     });
+    if (clientSignal.aborted) return new Response(null, { status: 499 });
     return new Response(upstreamResp.body, {
       status: upstreamResp.status,
       headers: filterResponseHeaders(upstreamResp.headers),
@@ -519,6 +526,7 @@ export async function runDirectPipeline(c: Context, config: ProxyConfig): Promis
     upstreamUrl,
     event: "direct.upstream_error",
   });
+  if (clientSignal.aborted) return new Response(null, { status: 499 });
 
   const upstreamRequestId = upstreamResp.headers.get("x-request-id") ?? "";
   const respHeaders = filterResponseHeaders(upstreamResp.headers);

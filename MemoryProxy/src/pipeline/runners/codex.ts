@@ -1299,6 +1299,7 @@ async function forwardToUpstream(
   const upstreamRequestId = upstreamResp.headers.get("x-request-id") ?? "";
   pipe.forwardDone(upstreamResp.status, upstreamResp.headers.get("x-request-id") ?? undefined);
   await logPipelineUpstreamError(pipe, upstreamResp);
+  if (clientSignal.aborted) return new Response(null, { status: 499 });
 
   // Log usage
   writeLog(config, {
@@ -1814,9 +1815,10 @@ export function consumeCodexStream(stream: ReadableStream<Uint8Array>, ctx: Code
       pipe.streamDone(Object.keys(usage).length > 0 ? usage : null);
     }
 
+    let terminalSeen = false;
     let abandoned = false;
+    const reader = stream.getReader();
     try {
-      const reader = stream.getReader();
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -1837,6 +1839,7 @@ export function consumeCodexStream(stream: ReadableStream<Uint8Array>, ctx: Code
           try {
             const evt = JSON.parse(dataStr) as Record<string, unknown>;
             const evtType = evt.type as string | undefined;
+            if (evtType === "response.completed" || evtType === "response.incomplete" || evtType === "response.failed") terminalSeen = true;
             replyAssembler?.push(evt);
 
             if (evtType === "response.output_text.delta") {
@@ -1872,12 +1875,13 @@ export function consumeCodexStream(stream: ReadableStream<Uint8Array>, ctx: Code
       // rejects the tap by design. Reporting that as a stream error would bury
       // real parse/IO faults under ordinary client aborts.
       if (ctx.clientSignal?.aborted) {
-        abandoned = true;
+        abandoned = !terminalSeen;
         pipe.info("CLIENT_ABORT", "Downstream client disconnected; stream tap stopped");
       } else {
         pipe.error("CODEX_TAP", err instanceof Error ? err : new Error(String(err)));
       }
     } finally {
+      reader.releaseLock();
       // An abandoned request has nobody to report to: do not write a generation,
       // a usage row or a credit report for a stream nobody read.
       if (!abandoned) await completeStream();
