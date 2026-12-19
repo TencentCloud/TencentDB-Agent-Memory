@@ -37,6 +37,7 @@ import { resolveSessionKey } from "../../guard-adapter.js";
 import { poolServiceRejection } from "../../pool-service.js";
 import { SKIP_REQUEST_HEADERS_WITH_INTERNAL, filterResponseHeaders } from "../../common/constants.js";
 import { withStreamIdleWarning } from "../../common/stream-idle-watchdog.js";
+import { isClientAbort, stableClientSignal } from "../../common/client-abort.js";
 import {
   stripDirectPrefix,
   buildDirectUpstreamUrl,
@@ -88,6 +89,12 @@ interface DirectObsContext {
   spaceId?: string;
   upstreamRequestId?: string;
   flatMessages: unknown[];
+  /**
+   * Downstream client signal. A disconnect cancels the tee'd tap by design, so
+   * the consumer must not report that as a stream read failure or record usage
+   * for a response nobody read. See issue #2200.
+   */
+  clientSignal?: AbortSignal;
 }
 
 function reportUsage(
@@ -139,8 +146,9 @@ function consumeAnthropicStreamForObs(stream: ReadableStream<Uint8Array>, ctx: D
     let sseBuf = "";
     const usage: Record<string, unknown> = {};
     let outputText = "";
+    let terminalSeen = false;
+    const reader = stream.getReader();
     try {
-      const reader = stream.getReader();
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -158,6 +166,7 @@ function consumeAnthropicStreamForObs(stream: ReadableStream<Uint8Array>, ctx: D
           try {
             const evt = JSON.parse(dataStr) as Record<string, unknown>;
             const evtType = evt.type as string;
+            if (evtType === "message_stop") terminalSeen = true;
             if (evtType === "message_start") {
               const message = evt.message as Record<string, unknown> | undefined;
               if (message?.usage) Object.assign(usage, message.usage as Record<string, unknown>);
@@ -171,7 +180,12 @@ function consumeAnthropicStreamForObs(stream: ReadableStream<Uint8Array>, ctx: D
         }
       }
     } catch (err: unknown) {
-      log.warn("direct.stream_read_failed", { ...safeTraceIds(ctx), protocol: "anthropic", error: String(err) });
+      if (isClientAbort(err, ctx.clientSignal)) {
+        log.info("direct.stream_consume_aborted", { ...safeTraceIds(ctx), protocol: "anthropic" });
+      } else log.warn("direct.stream_read_failed", { ...safeTraceIds(ctx), protocol: "anthropic", error: String(err) });
+      if (ctx.clientSignal?.aborted && !terminalSeen) return;
+    } finally {
+      reader.releaseLock();
     }
     if (Object.keys(usage).length === 0) return;
     reportUsage(ctx, usage, new Date().toISOString(), true,
@@ -187,8 +201,9 @@ function consumeOpenAiStreamForObs(stream: ReadableStream<Uint8Array>, ctx: Dire
     let sseBuf = "";
     let lastUsage: Record<string, unknown> | null = null;
     let outputText = "";
+    let terminalSeen = false;
+    const reader = stream.getReader();
     try {
-      const reader = stream.getReader();
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -200,6 +215,7 @@ function consumeOpenAiStreamForObs(stream: ReadableStream<Uint8Array>, ctx: Dire
             const trimmed = line.trim();
             if (!trimmed.startsWith("data:")) continue;
             const dataStr = trimmed.slice(5).trim();
+            if (dataStr === "[DONE]") terminalSeen = true;
             if (!dataStr || dataStr === "[DONE]") continue;
             try {
               const evt = JSON.parse(dataStr) as Record<string, unknown>;
@@ -214,7 +230,12 @@ function consumeOpenAiStreamForObs(stream: ReadableStream<Uint8Array>, ctx: Dire
         }
       }
     } catch (err: unknown) {
-      log.warn("direct.stream_read_failed", { ...safeTraceIds(ctx), protocol: "openai", error: String(err) });
+      if (isClientAbort(err, ctx.clientSignal)) {
+        log.info("direct.stream_consume_aborted", { ...safeTraceIds(ctx), protocol: "openai" });
+      } else log.warn("direct.stream_read_failed", { ...safeTraceIds(ctx), protocol: "openai", error: String(err) });
+      if (ctx.clientSignal?.aborted && !terminalSeen) return;
+    } finally {
+      reader.releaseLock();
     }
     if (!lastUsage || Object.keys(lastUsage).length === 0) return;
     reportUsage(ctx, lastUsage, new Date().toISOString(), true,
@@ -283,10 +304,23 @@ function parseOpenAiResponse(respText: string): {
  *   - agent === null (passthrough 不绑 agent)
  */
 export async function runDirectPipeline(c: Context, config: ProxyConfig): Promise<Response> {
+  // Downstream client signal. MUST be read here, synchronously, before any
+  // await: @hono/node-server materialises the Request (and with it the
+  // AbortController that its `outgoing.on("close")` hook aborts) lazily on
+  // first access — and both `c.req.raw.body` and `c.req.arrayBuffer()` below
+  // materialise it. Reading it later can miss a disconnect that already fired
+  // and hand back a controller that will never abort. See issue #2200.
+  const clientSignal = stableClientSignal(c.req.raw.signal);
+
   // 优先采纳客户端/网关带来的 x-request-id 作为 trace 主键，让上下游日志能对齐。缺失才走 uuidv7。
   const traceId = readIncomingRequestId(c.req) ?? uuidv7();
   const startTime = new Date().toISOString();
   const forwardTimeoutMs = config.server.forwardTimeoutMs ?? 3_600_000;
+  // Start the forward budget at each fetch, after upload and preparation.
+  // Client liveness is captured synchronously above, including with no timeout.
+  const createForwardSignal = (): AbortSignal => forwardTimeoutMs > 0
+    ? AbortSignal.any([clientSignal, AbortSignal.timeout(forwardTimeoutMs)])
+    : clientSignal;
 
   const stripped = stripDirectPrefix(c.req.path);
   const upstreamUrl = buildDirectUpstreamUrl(config.upstream.url, c.req.path, c.req.url);
@@ -306,9 +340,23 @@ export async function runDirectPipeline(c: Context, config: ProxyConfig): Promis
         headers,
         body,
         ...(body ? { duplex: "half" } : {}),
-        ...(forwardTimeoutMs > 0 ? { signal: AbortSignal.timeout(forwardTimeoutMs) } : {}),
+        signal: createForwardSignal(),
       } as RequestInit);
     } catch (err: unknown) {
+      // The client abandoned the request — upstream was aborted on purpose and
+      // there is nobody left to answer. Not an upstream outage: no 【P0】 log,
+      // no 502.
+      if (clientSignal.aborted) {
+        log.info("direct.client_aborted", {
+          requestId: traceId,
+          traceId,
+          method,
+          requestPath: c.req.path,
+          upstreamUrl,
+          observed: false,
+        });
+        return new Response(null, { status: 499 });
+      }
       log.error("【P0】direct.forward_failed",
         {
           requestId: traceId,
@@ -341,6 +389,7 @@ export async function runDirectPipeline(c: Context, config: ProxyConfig): Promis
       upstreamUrl,
       event: "direct.upstream_error",
     });
+    if (clientSignal.aborted) return new Response(null, { status: 499 });
     return new Response(upstreamResp.body, {
       status: upstreamResp.status,
       headers: filterResponseHeaders(upstreamResp.headers),
@@ -348,7 +397,28 @@ export async function runDirectPipeline(c: Context, config: ProxyConfig): Promis
   }
 
   // ── 分支 B: 观测 + 透传 ─────────────────────────────────────────────
-  const rawBody = await c.req.arrayBuffer();
+  // Guarded: a client that disconnects mid-upload rejects this read (verified —
+  // `Error: aborted`), and an abandoned request is not a server error. This is
+  // also the access that materialises the Request, which is why `clientSignal`
+  // has to be captured above it.
+  let rawBody: ArrayBuffer;
+  try {
+    rawBody = await c.req.arrayBuffer();
+  } catch (err: unknown) {
+    if (clientSignal.aborted) {
+      log.info("direct.client_aborted", {
+        requestId: traceId,
+        traceId,
+        method,
+        requestPath: c.req.path,
+        upstreamUrl,
+        observed: true,
+        stage: "request_body",
+      });
+      return new Response(null, { status: 499 });
+    }
+    throw err;
+  }
   const bodyText = new TextDecoder().decode(rawBody);
   let parsedBody: Record<string, unknown> | null = null;
   try {
@@ -403,9 +473,24 @@ export async function runDirectPipeline(c: Context, config: ProxyConfig): Promis
       method,
       headers,
       body: rawBody,
-      ...(forwardTimeoutMs > 0 ? { signal: AbortSignal.timeout(forwardTimeoutMs) } : {}),
+      signal: createForwardSignal(),
     });
   } catch (err: unknown) {
+    // The client abandoned the request — upstream was aborted on purpose and
+    // there is nobody left to answer. Not an upstream outage: no 【P0】 log,
+    // no 502.
+    if (clientSignal.aborted) {
+      log.info("direct.client_aborted", {
+        requestId: traceId,
+        traceId,
+        method,
+        requestPath: c.req.path,
+        upstreamUrl,
+        observed: true,
+        protocol,
+      });
+      return new Response(null, { status: 499 });
+    }
     log.error("【P0】direct.forward_failed",
       {
         requestId: traceId,
@@ -438,6 +523,7 @@ export async function runDirectPipeline(c: Context, config: ProxyConfig): Promis
     upstreamUrl,
     event: "direct.upstream_error",
   });
+  if (clientSignal.aborted) return new Response(null, { status: 499 });
 
   const upstreamRequestId = upstreamResp.headers.get("x-request-id") ?? "";
   const respHeaders = filterResponseHeaders(upstreamResp.headers);
@@ -468,6 +554,7 @@ export async function runDirectPipeline(c: Context, config: ProxyConfig): Promis
   const obsCtx: DirectObsContext = {
     config, protocol, traceId, keyId, projectName, sessionKey, startTime,
     upstreamUrl, modelId, spaceId, upstreamRequestId, flatMessages,
+    clientSignal,
   };
 
   // ── 流式 ──
@@ -495,7 +582,28 @@ export async function runDirectPipeline(c: Context, config: ProxyConfig): Promis
   }
 
   // ── 非流式 ──
-  const respBuf = await upstreamResp.arrayBuffer();
+  // Guarded: once the client is gone the fetch aborts and this read rejects, so
+  // an abandoned request stops costing upstream tokens instead of running to
+  // completion (#2200).
+  let respBuf: ArrayBuffer;
+  try {
+    respBuf = await upstreamResp.arrayBuffer();
+  } catch (err: unknown) {
+    if (clientSignal.aborted) {
+      log.info("direct.client_aborted", {
+        requestId: traceId,
+        traceId,
+        method,
+        requestPath: c.req.path,
+        upstreamUrl,
+        observed: true,
+        protocol,
+        stage: "body_read",
+      });
+      return new Response(null, { status: 499 });
+    }
+    throw err;
+  }
   const respText = new TextDecoder().decode(respBuf);
   const endTime = new Date().toISOString();
 
