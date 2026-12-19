@@ -42,11 +42,13 @@ const skills = z.array(z.strictObject({
   }
 })).refine(xs => unique(xs.map(s => s.name)) && unique(xs.map(s => s.skill_id)));
 
+const header = /^Procedure: [a-z0-9]+(?:-[a-z0-9]+)*$/gm;
 const sample = z.strictObject({
   ...provenance,
   transcript: z.array(z.strictObject({
     role: z.enum(["user", "assistant"]), content: text,
-  })).min(2).refine(turns => turns.at(-1)?.role === "assistant" &&
+  }).refine(t => t.role !== "assistant" || (t.content.match(header)?.length ?? 0) <= 1))
+    .min(2).refine(turns => turns.at(-1)?.role === "assistant" &&
     turns.every((t, i) => t.role === (i % 2 ? "assistant" : "user"))),
   existing_skills: skills,
   labels: z.strictObject({
@@ -101,26 +103,29 @@ export function rejection(error: unknown) {
   return { status: "rejected" as const, eligibility: { eligible: false, reason, ...(conflict && { conflict }) } };
 }
 
-const header = /^Procedure: [a-z0-9]+(?:-[a-z0-9]+)*$/m;
-function words(text: string) {
-  return new Set(text.normalize("NFKC").toLowerCase()
+type Signature = { words: Set<string>; sequence: string };
+function signature(text: string): Signature {
+  const tokens = text.normalize("NFKC").toLowerCase()
     .replace(/^procedure: [a-z0-9-]+$|^replace: /gm, " ")
     .replace(/\b(?:[usrvtfk]-\d{4}|(?:user|repo|account|session)[-_ ][a-z0-9-]+)\b/g, " ")
-    .match(/[\p{L}\p{N}]+/gu) ?? []);
+    .match(/[\p{L}\p{N}]+/gu) ?? [];
+  // Preserve order and repeated words. Padding keeps containment on token boundaries.
+  return { words: new Set(tokens), sequence: " " + tokens.join(" ") + " " };
 }
 
 // Compare every turn, the complete trajectory and steps independently of preambles.
 function signatures(row: Sample | Task) {
   const turns = "request" in row ? [row.request] : row.transcript.map(t => t.content);
-  const steps = turns.flatMap(t => t.split(header, 2).slice(1));
+  const steps = turns.flatMap(t => t.split(header).slice(1));
   if (turns.length > 1) turns.push(turns.join("\n"));
   // Ignore empty templates and one-word acknowledgements.
-  return [...turns, ...steps].map(words).filter(set => set.size >= 2);
+  return [...turns, ...steps].map(signature).filter(s => s.words.size >= 2);
 }
 
-function similar(a: Set<string>, b: Set<string>) {
-  const common = [...a].filter(w => b.has(w)).length;
-  return 2 * common >= 0.8 * (a.size + b.size);
+function similar(a: Signature, b: Signature, crossSplit: boolean) {
+  if (crossSplit && (a.sequence.includes(b.sequence) || b.sequence.includes(a.sequence))) return true;
+  const common = [...a.words].filter(w => b.words.has(w)).length;
+  return 2 * common >= 0.8 * (a.words.size + b.words.size);
 }
 
 export function validateDataset(raw: unknown): Dataset {
@@ -132,12 +137,13 @@ export function validateDataset(raw: unknown): Dataset {
   })));
   for (const [i, a] of rows.entries()) {
     for (const b of rows.slice(0, i)) {
+      const crossSplit = a.ref.split !== b.ref.split;
       for (const key of ["task_id", "session_id", "repo", "revision", "user_id", "task_family"] as const) {
-        if (a.row[key] === b.row[key] && (a.ref.split !== b.ref.split || key === "task_id" || key === "session_id")) {
+        if (a.row[key] === b.row[key] && (crossSplit || key === "task_id" || key === "session_id")) {
           throw new DatasetError("overlap_" + key, [b.ref, a.ref]);
         }
       }
-      if (a.parts.some(x => b.parts.some(y => similar(x, y)))) {
+      if (a.parts.some(x => b.parts.some(y => similar(x, y, crossSplit)))) {
         throw new DatasetError("near_duplicate", [b.ref, a.ref]);
       }
     }

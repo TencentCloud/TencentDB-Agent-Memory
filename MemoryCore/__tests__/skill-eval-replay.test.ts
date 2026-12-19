@@ -74,6 +74,42 @@ describe("synthetic manifest", () => {
     }
   });
 
+  it("rejects a second procedure in one answer", () => {
+    const data = loadDataset();
+    data.dev[0].transcript[1].content += "\n" + data.test[0].transcript[1].content;
+    expect(() => validateDataset(data)).toThrow("invalid_dataset");
+  });
+
+  it("finds complete steps and requests inside longer turns in either split order", async () => {
+    const { train, test, held_out } = loadDataset();
+    const body = (sample: dataset.Sample) => sample.transcript[1].content.split(/^Procedure: .+$/m)[1].trim();
+    for (const [index, copy, source, split] of [
+      [0, body(test[0]), test[0], "test"],
+      [0, "\nCOUNT, clues r-0042\nverify the solution!\nFinish packing", test[0], "test"],
+      [1, body(test[1]), test[1], "test"],
+      [0, test[0].transcript[0].content + " Then wrap carefully.", test[0], "test"],
+      [0, held_out[0].request, held_out[0], "held_out"],
+      [0, body(train[0]), train[0], "train"],
+    ] as const) {
+      const data = loadDataset();
+      const target = data.dev[index];
+      target.transcript[1].content += "\n" + copy;
+      const conflict = [{ task_id: target.task_id, split: "dev" }, { task_id: source.task_id, split }];
+      expect((await replay(data)).eligibility).toEqual({
+        eligible: false, reason: "near_duplicate", conflict: split === "train" ? conflict.reverse() : conflict,
+      });
+    }
+  });
+
+  it("ignores labels and partial words while retaining fuzzy turn matching", () => {
+    const data = loadDataset();
+    data.dev[0].labels.expected_key_points.push(data.held_out[0].request);
+    data.dev[0].transcript[1].content += "\nCount clues and verify the solutions.\nRecount clues verify the solutions.";
+    expect(validateDataset(data)).toEqual(data);
+    data.dev[0].transcript[0].content = data.test[0].transcript[0].content.replace("puzzle", "riddle");
+    expect(() => validateDataset(data)).toThrow("near_duplicate");
+  });
+
   it("reports only validated locators for a frozen dialogue appended to dev in the CLI", async () => {
     const data = loadDataset();
     data.dev[0].transcript.push(...data.test[0].transcript);
