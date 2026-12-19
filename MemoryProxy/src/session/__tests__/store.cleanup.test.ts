@@ -142,6 +142,37 @@ describe("SessionStore idle eviction", () => {
     expect(store.getBoundIdentity(orphan)).toBeUndefined();
   });
 
+  it("keeps the identity bound by getOrRecover while recovery is in flight", async () => {
+    const repo = makeRepo();
+    const bindingRepo = makeBindingRepo();
+    const store = new SessionStore(TTL_MS, repo as never, bindingRepo as never, IDLE_MS);
+    const key = "codebuddy:orphan";
+
+    // A bind-only key that has already aged past the orphan grace window.
+    store.bind(key, identity);
+    vi.advanceTimersByTime(IDLE_MS + MINUTE);
+
+    // Hold the L2a probe so the sweeper can interleave with the in-flight request.
+    let resolveProbe!: (row: SessionInitState | null) => void;
+    repo.getBySessionId.mockReturnValueOnce(
+      new Promise<SessionInitState | null>((resolve) => {
+        resolveProbe = resolve;
+      }),
+    );
+
+    const recovering = store.getOrRecover(key, identity, {});
+    store.cleanup(); // fires between bind and the awaited promote / set()
+    resolveProbe(initializedState(key));
+    await recovering;
+
+    // Losing this identity makes set() silently degrade to L1-only (no L2a/L2b
+    // write-through), so the recovered state would not be durable.
+    expect(store.getBoundIdentity(key)).toEqual(identity);
+    await store.set(key, initializedState(key));
+    expect(repo.upsert).toHaveBeenCalled();
+    expect(bindingRepo.putBinding).toHaveBeenCalled();
+  });
+
   it("keeps an idle L1-only entry that has no durable copy to recover from", async () => {
     // No repo and no bindingRepo → this state exists only in L1. Evicting it
     // would discard live state permanently, so the sweeper must leave it.

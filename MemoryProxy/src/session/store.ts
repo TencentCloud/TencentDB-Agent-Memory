@@ -434,6 +434,12 @@ export class SessionStore {
   ): Promise<SessionInitState | undefined> {
     // Bind identity for downstream set()/delete()/probeL2a callchain.
     this.identities.set(keyId, identity);
+    // Same in-flight marker as bind(): the orphan sweep in cleanup() uses
+    // lastAccess to decide whether an identity is stale. Marking entry here
+    // starts its grace period at this request, so a sweep landing inside the
+    // awaits below cannot delete the identity we just bound (which would make
+    // the subsequent set() silently degrade to L1-only).
+    this.touch(keyId);
 
     // Step 1: L1
     //
