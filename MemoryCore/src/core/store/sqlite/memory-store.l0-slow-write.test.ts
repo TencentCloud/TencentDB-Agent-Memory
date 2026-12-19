@@ -101,6 +101,10 @@ describe("VectorStore.upsertL0 slow-write reporting (#2111)", () => {
   });
 
   it("keeps the fast path at DEBUG with the elapsed time", () => {
+    // Avoid the lazy native jieba dictionary load (and its first-call cost) in
+    // this timing-sensitive fast-path test.
+    _setJiebaForTest({ cutForSearch: (text: string) => [text] } as never);
+
     expect(store.upsertL0(makeL0("fast-1"), undefined)).toBe(true);
 
     const ok = logger.debug.mock.calls.map((c: unknown[]) => String(c[0])).find((m: string) => m.includes("OK"));

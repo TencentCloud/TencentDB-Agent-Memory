@@ -1324,7 +1324,7 @@ export class VectorStore implements IMemoryStore {
                 tsStart,
                 tsEnd,
                 JSON.stringify(record.metadata),
-                );
+              );
             }
           } catch (ftsErr) {
             // FTS write failure is non-fatal — log and continue
