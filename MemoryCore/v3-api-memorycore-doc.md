@@ -149,6 +149,8 @@ v3 接口按鉴权方式分四层（均需 `Authorization: Bearer <KERNEL_AUTH_T
 
 **响应** `data`：`{ messages: ConversationItem[], total }`，ConversationItem = `{ id, version, role, content, timestamp?, recorded_at?, session_id?, team_id?, user_id?, agent_id? }`。
 
+**时间字段与迁移**　v2、v3 的 `conversation/query` 和 `conversation/search` 都用 `timestamp` 表示消息发生时间，用 `recorded_at` 表示入库时间。旧版曾把入库时间放在 `timestamp` 中。升级后，依赖入库时间的调用方请改读 `recorded_at`。如果历史消息的发生时间无法表示为四位年份的 UTC 时间，仅省略该条的 `timestamp`，仍返回消息和入库时间。
+
 ### POST /v3/conversation/search
 
 关键词检索 L0 消息。
@@ -156,6 +158,8 @@ v3 接口按鉴权方式分四层（均需 `Authorization: Bearer <KERNEL_AUTH_T
 **请求体**：`query`(1–2048)、`limit?`(默认5/上限100)、`session_id?`、`time_start?`、`time_end?` + 隔离字段。
 
 **响应** `data`：`{ messages: (ConversationItem & { score })[] }`。
+
+搜索命中的消息与查询结果使用相同的时间字段。例如，一条历史消息可以同时返回 `"timestamp": "2026-12-01T10:30:00.000Z"` 和 `"recorded_at": "2026-12-08T22:00:00.000Z"`。
 
 ### POST /v3/conversation/delete
 
@@ -198,6 +202,8 @@ L0 计数（**仅 v3，无 v2 入口**）。
 分页查询 L1。
 
 **请求体**：`type?`(episodic/persona/instruction)、`time_start?`、`time_end?`、`limit?`、`offset?` + 隔离字段。
+
+v2、v3 的 `atomic/query` 要求时间边界为以 `Z` 结尾的 ISO 8601 UTC 时间，格式错误返回 HTTP 400。SQLite 和网关兼容读取按更新时间筛选，包含上下界。仅当边界和记录都是含秒的合法 UTC `Z` 时间时，才校正同一秒内的小数精度差异。例如 `00Z` 和 `00.000Z` 表示同一秒的起点，`00.500Z` 晚于两者。带 `+00:00` 等偏移的旧值仍按原文比较。
 
 **响应** `data`：`{ items: AtomicDetail[], total }`。
 
@@ -252,6 +258,10 @@ L0 计数（**仅 v3，无 v2 入口**）。
 L1 计数（**仅 v3**）。
 
 **请求体**：`type?`、`time_start?`、`time_end?`。
+
+为兼容既有调用，`atomic/count` 接受任意字符串时间边界。SQLite 对每一端分别处理，空串不限制范围，合法 UTC `Z` 时间沿用上述小数秒规则，其他字符串（如 `+00:00` 偏移格式或含 NUL 的值）按原文比较，结果可能与按时刻比较不同。需要与查询对照时，请使用相同的合法 UTC `Z` 边界。
+
+如果存储缺少分页方法，网关会读取记录后再过滤。此时 Node SQLite 可能在 NUL 处截断旧记录的时间文本，而独立计数仍比较完整原文，两者的总数可能不同。默认 SQLite 分页不受此限制。
 
 **响应** `data`：`{ total: number }`。
 

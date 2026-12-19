@@ -128,6 +128,7 @@ export const conversationCountRequestSchema = z.object({
 });
 export type ConversationCountRequest = z.infer<typeof conversationCountRequestSchema>;
 
+// 保留 count 对任意字符串边界的兼容性。沿用 query 的 ISO 校验会使已有请求改为返回 400。
 export const atomicCountRequestSchema = z.object({
   type: z.string().optional(),
   time_start: z.string().optional(),
