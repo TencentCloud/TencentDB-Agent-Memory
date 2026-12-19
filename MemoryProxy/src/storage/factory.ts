@@ -23,6 +23,9 @@ import type { CosLikeBackend, KernelStsCosOptions } from "./cos-types.js";
 
 const TAG = "[storage]";
 const _require = createRequire(import.meta.url);
+// 开源构建不含私有扩展。与 guard-adapter 一致，只在运行时解析模块名。
+const COST_GUARD_MODULE = "@context-proxy/cost-guard";
+type KernelStsFactory = (opts: KernelStsCosOptions) => CosLikeBackend;
 
 /**
  * 用户配置结构 —— kernel-sts 段见
@@ -83,15 +86,14 @@ let _cosBackend: CosLikeBackend | null = null;
 /**
  * kernel-sts COS 装配入口 —— 从 cost-guard submodule dynamic import。
  * `initProxyStorage()` 时填一次，之后 tryCreate.case("cos") 用它装配。
- * null 表示 submodule 未加载或不可用 —— cos 分支会走降级链。
+ * null 表示 submodule 未加载或不可用，cos 分支会拒绝启动。
  */
-let _kernelStsFactory: ((opts: KernelStsCosOptions) => CosLikeBackend) | null = null;
+let _kernelStsFactory: KernelStsFactory | null = null;
 
 /**
  * 进程启动时调用一次 —— 做 cost-guard 的 dynamic import 后走同步 getProxyStorage。
  *
- * cost-guard 不可用（开源用户无 submodule / 内部环境镜像构建漏做 submodule update）
- * 时静默跳过 —— getProxyStorage 里 cos 分支会抛错，走降级链 (sqlite → fs → memory)。
+ * 只有 cos 需要加载 cost-guard。扩展不可用时由 getProxyStorage 统一报错，不降级。
  *
  * 见 docs/design/2026-07-11-cos-submodule-extraction-plan.md §4.2 决策 3。
  */
@@ -99,15 +101,15 @@ export async function initProxyStorage(config: StorageConfig): Promise<ProxyStor
   if (_instance) return _instance;
   if (config.backend === "cos") {
     try {
-      const mod = await import("@context-proxy/cost-guard");
+      const mod: { openKernelStsCosBackend?: KernelStsFactory } = await import(/* @vite-ignore */ COST_GUARD_MODULE);
       if (typeof mod.openKernelStsCosBackend === "function") {
-        _kernelStsFactory = mod.openKernelStsCosBackend as (opts: KernelStsCosOptions) => CosLikeBackend;
+        _kernelStsFactory = mod.openKernelStsCosBackend;
       } else {
         console.warn(`${TAG} cost-guard loaded but openKernelStsCosBackend missing (version mismatch?)`);
       }
     } catch (err) {
       console.warn(
-        `${TAG} cost-guard submodule unavailable — cos backend will fall back: ${
+        `${TAG} cost-guard submodule unavailable: ${
           err instanceof Error ? err.message : String(err)
         }`,
       );
