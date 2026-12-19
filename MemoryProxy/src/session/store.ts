@@ -37,8 +37,15 @@ const DEFAULT_TTL_MS = 30 * 60 * 1000; // 30 minutes
  * Durable layers are untouched: L2a keeps the full state and L2b keeps the
  * id-group binding, so the next `getOrRecover()` promotes the state back into
  * L1 on demand. Pending states keep the shorter {@link DEFAULT_TTL_MS} window.
+ *
+ * Kept below the effective L2a TTL: RedisSessionRepo expires L2a rows at
+ * 1800s (30 min) by default, so a longer idle window would evict the L1 copy
+ * after the L2a row was already gone — on that backend recovery would silently
+ * degrade to an L2b kernel rebuild / history scan instead of a cheap L2a read.
+ * SQLite/ProxyStorage rows do not expire, so they are unaffected. Callers that
+ * configure a shorter Redis TTL should pass a matching `initializedIdleMs`.
  */
-const DEFAULT_INITIALIZED_IDLE_MS = 60 * 60 * 1000; // 60 minutes
+const DEFAULT_INITIALIZED_IDLE_MS = 25 * 60 * 1000; // 25 minutes (< Redis L2a 30 min TTL)
 
 /** How often the background sweep runs once the singleton store is created. */
 const DEFAULT_CLEANUP_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
