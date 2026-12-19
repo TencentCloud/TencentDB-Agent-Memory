@@ -47,6 +47,7 @@ import {
   createCfqStripObserver,
   settleAndStripCfqFromResponseText,
 } from "../../common/cfq-strip.js";
+import { joinSseData } from "../../common/cfq-settle-collector.js";
 import { withStreamIdleWarning } from "../../common/stream-idle-watchdog.js";
 import {
   collectResponsesOutputText,
@@ -90,7 +91,6 @@ import {
   buildSessionCallContext,
   createSessionCallSeed,
   sessionTraceDir,
-  parseSseData,
   responseFromText,
   submitSessionCall,
   type PendingSessionCall,
@@ -1568,6 +1568,7 @@ export function consumeCodexStream(stream: ReadableStream<Uint8Array>, ctx: Code
   (async () => {
     const decoder = new TextDecoder();
     let sseBuf = "";
+    let previousChunkEndedWithCR = false;
     let usage: Record<string, unknown> = {};
     let outputText = "";
     let toolUseCount = 0;
@@ -1580,7 +1581,6 @@ export function consumeCodexStream(stream: ReadableStream<Uint8Array>, ctx: Code
       streamCompleted = true;
 
       if (replyAssembler) {
-        parseSseData(sseBuf).forEach((evt) => replyAssembler.push(evt));
         submitSessionCall(ctx.sessionCallCtx ?? null, {
           status: ctx.upstreamStatus ?? 200,
           response: replyAssembler.result(),
@@ -1751,20 +1751,20 @@ export function consumeCodexStream(stream: ReadableStream<Uint8Array>, ctx: Code
       const reader = stream.getReader();
       while (true) {
         const { done, value } = await reader.read();
-        if (done) break;
+        let chunk = done ? decoder.decode() : decoder.decode(value, { stream: true });
+        if (!done && !chunk) continue;
 
-        sseBuf += decoder.decode(value, { stream: true });
+        // 只在 tap 侧统一 CR、LF、CRLF。跨块的 CR 已算一次换行，跳过紧随其后的 LF。
+        if (previousChunkEndedWithCR && chunk.startsWith("\n")) chunk = chunk.slice(1);
+        previousChunkEndedWithCR = chunk.endsWith("\r");
+        sseBuf += chunk.replace(/\r\n?/g, "\n");
         const parts = sseBuf.split("\n\n");
+        // SSE 只在空行处派发事件。EOF 或断流时丢弃残帧，即便 data 已是完整 JSON。
         sseBuf = parts.pop() ?? "";
 
         for (const part of parts) {
-          const lines = part.split("\n");
-          let dataStr = "";
-          for (const line of lines) {
-            if (line.startsWith("data: ")) dataStr = line.slice(6);
-            else if (line.startsWith("data:")) dataStr = line.slice(5);
-          }
-          if (!dataStr) continue;
+          const dataStr = joinSseData(part);
+          if (!dataStr || dataStr === "[DONE]") continue;
 
           try {
             const evt = JSON.parse(dataStr) as Record<string, unknown>;
@@ -1798,6 +1798,7 @@ export function consumeCodexStream(stream: ReadableStream<Uint8Array>, ctx: Code
             // ignore malformed frames — 埋点级别的问题不阻塞
           }
         }
+        if (done) break;
       }
     } catch (err: unknown) {
       pipe.error("CODEX_TAP", err instanceof Error ? err : new Error(String(err)));
