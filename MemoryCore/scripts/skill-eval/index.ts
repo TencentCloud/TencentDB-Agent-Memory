@@ -1,4 +1,4 @@
-import { DatasetError, loadDataset, manifest, reviewInput, sha256 } from "./dataset.js";
+import { DatasetError, loadDataset, manifest, rejection, reviewInput, sha256 } from "./dataset.js";
 import { metrics, review, reviewVersions } from "./review.js";
 import { replay } from "./replay.js";
 
@@ -30,7 +30,6 @@ async function main(args: string[]) {
 try {
   console.log(JSON.stringify(await main(process.argv.slice(2))));
 } catch (error) {
-  const reason = error instanceof DatasetError ? error.message : "evaluation_failed";
-  console.log(JSON.stringify({ status: "rejected", eligibility: { eligible: false, reason } }));
+  console.log(JSON.stringify(rejection(error)));
   process.exitCode = 1;
 }

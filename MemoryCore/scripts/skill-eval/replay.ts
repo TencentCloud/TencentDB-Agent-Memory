@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { parseSkillFile, validateSkillFile } from "../../src/core/skill/skill-format.js";
-import { DatasetError, manifest, reviewInput, sensitive, sha256, validateDataset, type Task } from "./dataset.js";
+import { manifest, rejection, reviewInput, sensitive, sha256, validateDataset, type Task } from "./dataset.js";
 import { review } from "./review.js";
 
 const simulation = Object.freeze({
@@ -74,6 +74,11 @@ export function completePairs(tasks: Task[], rows: unknown): rows is Pair[] {
     result.data.some(p => p.applicable) && result.data.some(p => !p.applicable);
 }
 
+export function withinBudget(cost: Record<"calls" | "tokens" | "latencyMs", { delta: number }>) {
+  return cost.calls.delta <= thresholds.maxExtraCalls && cost.tokens.delta <= thresholds.maxExtraTokens &&
+    cost.latencyMs.delta <= thresholds.maxExtraLatencyMs;
+}
+
 function summarize(pairs: Pair[]) {
   const n = pairs.length;
   const selected = (p: Pair) => p.treatment.selected === "candidate";
@@ -104,11 +109,9 @@ function summarize(pairs: Pair[]) {
   };
   const harms = downstream.regressions > thresholds.maxRegressions ||
     cost.errors.treatment > thresholds.maxErrors || cost.corrections.delta > thresholds.maxExtraCorrections;
-  const withinBudget = cost.calls.delta <= thresholds.maxExtraCalls &&
-    cost.tokens.delta <= thresholds.maxExtraTokens && cost.latencyMs.delta <= thresholds.maxExtraLatencyMs;
   const improved = selection.precision !== null && selection.precision >= thresholds.minPrecision &&
     selection.recall >= thresholds.minRecall && downstream.successRateDelta >= thresholds.minSuccessRateDelta;
-  const status = harms ? "rejected" : withinBudget && improved ? "eligible" : "draft";
+  const status = harms ? "rejected" : withinBudget(cost) && improved ? "eligible" : "draft";
   return { selection, downstream, cost, status };
 }
 
@@ -146,6 +149,6 @@ export async function replay(raw: unknown) {
       thresholds, simulation, pairs, ...summarize(pairs),
     };
   } catch (error) {
-    return reject(error instanceof DatasetError ? error.message : "evaluation_failed");
+    return { ...rejection(error), pairs: [], thresholds, simulation };
   }
 }

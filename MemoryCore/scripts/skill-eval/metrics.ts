@@ -39,8 +39,9 @@ export function metrics(rows: Row[]) {
     const writes = attempts.filter(a => a.tool !== "skill_list" && a.tool !== "skill_view");
     return {
       index, expected, predicted, reply: p.reply ?? null,
-      attempts: attempts.length, errors: attempts.filter(a => !a.ok).length,
+      attempts: attempts.length, errors: attempts.filter(a => !a.ok && !a.noop).length,
       writeAttempts: writes.length, successfulWrites: writes.filter(a => a.ok).length,
+      noopWrites: writes.filter(a => a.noop).length,
       resourceAttempts: writes.filter(a => a.tool === "skill_files_write").length,
       createAttempt: predicted === "create" || p.duplicate || attempts.some(a => a.tool === "skill_create"),
       targetCorrect: edit(expected) && edit(predicted) && !!p.target && p.target === labels.expected_target_skill,

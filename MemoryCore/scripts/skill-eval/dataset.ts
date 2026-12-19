@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { z } from "zod";
 import { parseSkillFile, validateSkillFile } from "../../src/core/skill/skill-format.js";
+import { containsSecret } from "./safety.js";
 
 // Only synthetic aliases are admitted. No identities or reversible mapping are stored.
 const provenance = {
@@ -17,12 +18,11 @@ const provenance = {
 };
 
 // Defense in depth after manual redaction. This tiny corpus needs no paths or handles.
-const credential = /\b(?:sk-[\w-]+|gh[pousr]_\w+|github_pat_\w+|xox[baprs]-\S+|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[\w-]+\.[\w-]+\.|bearer\s+\S+)|-----BEGIN .*PRIVATE KEY/i;
-const assignment = /(?:^|[\W_])(?:api[ _-]?key|(?:access[ _-]?)?token|password|passwd|secret(?:[ _-](?:access[ _-])?key)?|user(?:name|_id)?|account|login)["']?\s*[:=]\s*\S+/i;
+const account = /(?:^|[\W_])(?:user(?:[ _-]?(?:name|id))?|account|login)["']?\s*[:=]\s*\S+/i;
 export function sensitive(value: string) {
   const text = value.normalize("NFKC");
   return /[@/\\\u0000-\u0009\u000b-\u001f]|\b\d{9,}\b/.test(text) ||
-    credential.test(text) || assignment.test(text);
+    account.test(text) || containsSecret(text) || /<<(?:past-[a-z]+|(?:end-of-)?transcript)>>/i.test(text);
 }
 const text = z.string().max(4096).refine(s => !!s.trim() && !sensitive(s));
 const id = z.string().regex(/^k-\d{4}$/);
@@ -89,14 +89,35 @@ export const manifest = Object.freeze({
   test: "4988ab61b499044a27af55bca1fcc0a15705ab2c5856a5f24b8805d10976e2d4",
 });
 
-export class DatasetError extends Error {}
+const splits = ["train", "dev", "test", "held_out"] as const;
+type Locator = { task_id: string; split: typeof splits[number] };
+export class DatasetError extends Error {
+  constructor(reason: string, readonly conflict?: [Locator, Locator]) {
+    super(reason);
+  }
+}
+export function rejection(error: unknown) {
+  const { message: reason, conflict } = error instanceof DatasetError ? error : new DatasetError("evaluation_failed");
+  return { status: "rejected" as const, eligibility: { eligible: false, reason, ...(conflict && { conflict }) } };
+}
+
+const header = /^Procedure: [a-z0-9]+(?:-[a-z0-9]+)*$/m;
 function words(text: string) {
   return new Set(text.normalize("NFKC").toLowerCase()
+    .replace(/^procedure: [a-z0-9-]+$|^replace: /gm, " ")
     .replace(/\b(?:[usrvtfk]-\d{4}|(?:user|repo|account|session)[-_ ][a-z0-9-]+)\b/g, " ")
     .match(/[\p{L}\p{N}]+/gu) ?? []);
 }
 
-// Conservative word-set Dice for short synthetic English requests and full trajectories.
+// Compare every turn, the complete trajectory and steps independently of preambles.
+function signatures(row: Sample | Task) {
+  const turns = "request" in row ? [row.request] : row.transcript.map(t => t.content);
+  const steps = turns.flatMap(t => t.split(header, 2).slice(1));
+  if (turns.length > 1) turns.push(turns.join("\n"));
+  // Ignore empty templates and one-word acknowledgements.
+  return [...turns, ...steps].map(words).filter(set => set.size >= 2);
+}
+
 function similar(a: Set<string>, b: Set<string>) {
   const common = [...a].filter(w => b.has(w)).length;
   return 2 * common >= 0.8 * (a.size + b.size);
@@ -105,20 +126,19 @@ function similar(a: Set<string>, b: Set<string>) {
 export function validateDataset(raw: unknown): Dataset {
   const parsed = schema.safeParse(raw);
   if (!parsed.success) throw new DatasetError("invalid_dataset");
-  const { version, train, dev, test, active, held_out } = parsed.data;
-  const rows = [train, dev, test, held_out].flatMap((split, group) => split.map(row => {
-    const turns = "request" in row ? [row.request] : row.transcript.map(t => t.content);
-    return { row, group, request: words(turns[0]), full: words(turns.join(" ")) };
-  }));
+  const { version, train, test, active, held_out } = parsed.data;
+  const rows = splits.flatMap(split => parsed.data[split].map(row => ({
+    row, ref: { task_id: row.task_id, split }, parts: signatures(row),
+  })));
   for (const [i, a] of rows.entries()) {
     for (const b of rows.slice(0, i)) {
       for (const key of ["task_id", "session_id", "repo", "revision", "user_id", "task_family"] as const) {
-        if (a.row[key] === b.row[key] && (a.group !== b.group || key === "task_id" || key === "session_id")) {
-          throw new DatasetError("overlap_" + key);
+        if (a.row[key] === b.row[key] && (a.ref.split !== b.ref.split || key === "task_id" || key === "session_id")) {
+          throw new DatasetError("overlap_" + key, [b.ref, a.ref]);
         }
       }
-      if (similar(a.request, b.request) || similar(a.full, b.full)) {
-        throw new DatasetError("near_duplicate");
+      if (a.parts.some(x => b.parts.some(y => similar(x, y)))) {
+        throw new DatasetError("near_duplicate", [b.ref, a.ref]);
       }
     }
   }

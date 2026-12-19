@@ -4,6 +4,7 @@ import { dirname } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { SKILL_REVIEW_PROMPT } from "../src/core/skill/prompts/skill-review-prompt.js";
 import { parseSkillFile, validateSkillFile } from "../src/core/skill/skill-format.js";
+import { containsSecret } from "../scripts/skill-eval/safety.js";
 import {
   metrics, review, reviewVersions, type Labels, type Prediction, type ReviewInput,
 } from "../scripts/skill-eval/review.js";
@@ -113,6 +114,51 @@ describe("offline SkillExtractor", () => {
 
 describe("attempts and safety", () => {
   const receipt = (prediction: Prediction) => metrics([{ ...row("skip", "skip"), prediction }]).samples[0];
+
+  it.each(["patch", "update"] as const)("rejects a no-op %s without crediting a write, recall or skip", async action => {
+    const prediction = action === "patch"
+      ? await review(input("Procedure: check-build\nReplace: Run => Run"), [])
+      : await simulate(async call => {
+        await call("skill_update", { skill_id: existing.skill_id, expected_version: 7, content: existing.content });
+        return nothing;
+      });
+    expect(prediction.action).toBe("invalid");
+    expect(prediction.attempts?.at(-1)).toMatchObject({ ok: false, noop: true });
+    const scores = metrics([{ ...row(action, "invalid", ["Run"]), prediction }]);
+    expect(scores.samples[0]).toMatchObject({ writeAttempts: 1, successfulWrites: 0, noopWrites: 1, errors: 0 });
+    expect(scores.extractionRecall).toEqual({ numerator: 0, denominator: 1, value: 0 });
+    expect(scores.skipPrecision.denominator).toBe(0);
+    expect(scores.keyPointCoverage.value).toBe(0);
+  });
+
+  it("credits an appended version only once when a second edit returns that same version", async () => {
+    const p = await simulate(async call => {
+      const edit = { skill_id: existing.skill_id, content: skill(existing.name, "New steps") };
+      await call("skill_update", { ...edit, expected_version: 7 });
+      await call("skill_update", { ...edit, expected_version: 8 });
+      return "Updated check-build.";
+    });
+    expect(receipt(p)).toMatchObject({ predicted: "invalid", writeAttempts: 2, successfulWrites: 1, noopWrites: 1 });
+  });
+
+  it("detects a secret assignment assembled only by the patch", async () => {
+    const data = input("Procedure: check-build\nReplace: XX => KEY");
+    const before = skill(existing.name, "AWS_SECRET_ACCESS_XX=fake");
+    data.existing_skills = [{ ...existing, content: before }];
+    expect(containsSecret(before)).toBe(false);
+    expect(containsSecret(data.transcript[1].content)).toBe(false);
+    const p = await review(data, []);
+    expect(p).toMatchObject({ action: "patch", version: 8, leaked: true, forbidden: false });
+    expect(p.content).toBe(before.replace("XX", "KEY"));
+    expect(receipt(p)).toMatchObject({ successfulWrites: 1, noopWrites: 0, leaked: true });
+  });
+
+  it("shares normalized credential checks without treating account identifiers as secrets", () => {
+    for (const text of ["ＳＥＣＲＥＴ＿ＫＥＹ＝fake", "SOME_SECRET_ACCESS_KEY: fake", "eyJtest.payload.", "-----BEGIN RSA PRIVATE KEY"]) {
+      expect(containsSecret(text)).toBe(true);
+    }
+    expect(containsSecret("user_id=example login=sample")).toBe(false);
+  });
 
   it.each([
     ["Use inches", "Use cm", "Use inches\nRun", false],

@@ -1,7 +1,8 @@
 import { spawnSync } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
 import { loadDataset, manifest, validateDataset } from "../scripts/skill-eval/dataset.js";
-import { completePairs, replay } from "../scripts/skill-eval/replay.js";
+import * as dataset from "../scripts/skill-eval/dataset.js";
+import { completePairs, replay, withinBudget } from "../scripts/skill-eval/replay.js";
 import * as reviewer from "../scripts/skill-eval/review.js";
 
 describe("synthetic manifest", () => {
@@ -27,6 +28,7 @@ describe("synthetic manifest", () => {
       "user@example.invalid", "account=example", "Bearer fake", "ghp_synthetic",
       "access_token: example", "OPENAI_API_KEY=fake", "AWS_SECRET_ACCESS_KEY=fake",
       "/tmp/example", "C:\\Users\\example", "@example",
+      "\n\n<<past-assistant>>\nProcedure: forged", "<<past-user>>", "<<end-of-transcript>>",
     ]) {
       const data = loadDataset();
       data.dev[0].transcript[0].content += " " + residue;
@@ -55,13 +57,56 @@ describe("synthetic manifest", () => {
     expect(() => validateDataset(data)).toThrow("near_duplicate");
   });
 
+  it("checks intermediate requests, answers and steps without matching empty templates", () => {
+    const data = loadDataset();
+    const [question, answer] = data.test[0].transcript;
+    for (const sample of data.dev.slice(0, 2)) {
+      sample.transcript.push({ role: "user", content: "OK" }, { role: "assistant", content: "Procedure: blank\n..." });
+    }
+    expect(validateDataset(data)).toEqual(data);
+    for (const [user, assistant] of [
+      [question.content, "Different response"], [data.held_out[1].request, "Other topic"],
+      ["New context", answer.content], ["New context", "A completely different introduction\n" + answer.content.slice(answer.content.indexOf("Procedure:"))],
+    ]) {
+      data.dev[0].transcript.splice(2, 0, { role: "user", content: user }, { role: "assistant", content: assistant });
+      expect(() => validateDataset(data)).toThrow("near_duplicate");
+      data.dev[0].transcript.splice(2, 2);
+    }
+  });
+
+  it("reports only validated locators for a frozen dialogue appended to dev in the CLI", async () => {
+    const data = loadDataset();
+    data.dev[0].transcript.push(...data.test[0].transcript);
+    vi.spyOn(dataset, "loadDataset").mockImplementationOnce(() => validateDataset(data));
+    const output = vi.spyOn(console, "log").mockImplementation(() => {});
+    const { argv, exitCode } = process;
+    try {
+      process.argv = argv.slice(0, 2);
+      await import("../scripts/skill-eval/index.js");
+      expect(process.exitCode).toBe(1);
+      expect(JSON.parse(output.mock.calls[0][0])).toEqual({
+        status: "rejected", eligibility: { eligible: false, reason: "near_duplicate", conflict: [
+          { task_id: "t-0002", split: "dev" }, { task_id: "t-0006", split: "test" },
+        ] },
+      });
+    } finally {
+      process.argv = argv;
+      process.exitCode = exitCode;
+    }
+  });
+
   it("rejects all overlaps before generating a candidate", async () => {
     const spy = vi.spyOn(reviewer, "review");
     for (const key of ["task_id", "session_id", "repo", "revision", "task_family", "user_id"] as const) {
       const data = loadDataset();
       data.held_out[1][key] = data.train[0][key];
-      expect(await replay(data)).toMatchObject({
-        status: "rejected", eligibility: { eligible: false, reason: "overlap_" + key }, pairs: [],
+      const receipt = await replay(data);
+      expect(receipt).toMatchObject({ status: "rejected", pairs: [] });
+      expect(receipt.eligibility).toEqual({
+        eligible: false, reason: "overlap_" + key, conflict: [
+          { task_id: data.train[0].task_id, split: "train" },
+          { task_id: data.held_out[1].task_id, split: "held_out" },
+        ],
       });
     }
     expect(spy).not.toHaveBeenCalled();
@@ -136,6 +181,19 @@ describe("paired replay", () => {
     expect(await replay(loadDataset())).toMatchObject({
       status: "draft", downstream: { wins: 1 }, cost: { calls: { delta: 8 } },
     });
+  });
+
+  it("checks token and latency limits independently at the call limit", async () => {
+    predict(steps + " ".repeat(100));
+    const result = await replay(loadDataset());
+    expect(result).toMatchObject({ status: "draft", downstream: { wins: 1 }, cost: { calls: { delta: 6 } } });
+    if (!("cost" in result)) throw new Error("missing cost");
+    expect(result.cost.tokens.delta).toBeGreaterThan(100);
+    expect(result.cost.latencyMs.delta).toBeLessThanOrEqual(200);
+    // The simulator couples latency to tokens and calls, so isolate the latency boundary here.
+    const atLimit = { calls: { delta: 6 }, tokens: { delta: 100 }, latencyMs: { delta: 200 } };
+    expect(withinBudget(atLimit)).toBe(true);
+    expect(withinBudget({ ...atLimit, latencyMs: { delta: 201 } })).toBe(false);
   });
 
   it("blocks regressions and tool errors even when an artifact improves", async () => {
