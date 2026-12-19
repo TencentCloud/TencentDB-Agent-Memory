@@ -37,7 +37,7 @@ import { resolveSessionKey } from "../../guard-adapter.js";
 import { poolServiceRejection } from "../../pool-service.js";
 import { SKIP_REQUEST_HEADERS_WITH_INTERNAL, filterResponseHeaders } from "../../common/constants.js";
 import { withStreamIdleWarning } from "../../common/stream-idle-watchdog.js";
-import { isClientAbort } from "../../common/client-abort.js";
+import { isClientAbort, stableClientSignal } from "../../common/client-abort.js";
 import {
   stripDirectPrefix,
   buildDirectUpstreamUrl,
@@ -310,7 +310,7 @@ export async function runDirectPipeline(c: Context, config: ProxyConfig): Promis
   // first access — and both `c.req.raw.body` and `c.req.arrayBuffer()` below
   // materialise it. Reading it later can miss a disconnect that already fired
   // and hand back a controller that will never abort. See issue #2200.
-  const clientSignal = c.req.raw.signal;
+  const clientSignal = stableClientSignal(c.req.raw.signal);
 
   // 优先采纳客户端/网关带来的 x-request-id 作为 trace 主键，让上下游日志能对齐。缺失才走 uuidv7。
   const traceId = readIncomingRequestId(c.req) ?? uuidv7();

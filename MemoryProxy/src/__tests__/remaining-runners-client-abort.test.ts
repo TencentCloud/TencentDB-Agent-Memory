@@ -24,6 +24,9 @@ import { runCodexPipeline } from "../pipeline/runners/codex.js";
 import { runWorkbuddyPipeline } from "../pipeline/runners/workbuddy.js";
 import { log } from "../report/log.js";
 import * as logger from "../logger.js";
+import * as creditStage from "../pipeline/stages/credit.js";
+import * as archiveStage from "../pipeline/stages/archive.js";
+import * as sessionInitStage from "../pipeline/stages/session-init-orchestrate.js";
 import { DEFAULT_CONFIG } from "../config.js";
 import type { ProxyConfig } from "../types.js";
 import {
@@ -659,6 +662,14 @@ describe("SSE tap error provenance (#2207)", () => {
     { name: "direct Anthropic", path: "/direct/v1/messages", handler: runDirectPipeline },
     { name: "direct OpenAI", path: "/direct/v1/chat/completions", handler: runDirectPipeline },
   ];
+  function controlledSse() {
+    let source!: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({ start(c) { source = c; } });
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(body, {
+      headers: { "content-type": "text/event-stream" },
+    }));
+    return source;
+  }
   const cases = [
     { name: "independent I/O plus disconnect", kind: "io", abort: "hono", fault: true },
     { name: "independent SyntaxError plus disconnect", kind: "syntax", abort: "hono", fault: true },
@@ -671,12 +682,83 @@ describe("SSE tap error provenance (#2207)", () => {
     { name: "SyntaxError while connected", kind: "syntax", abort: "none", fault: true },
   ];
   describe.each(routes)("$name", (route) => {
-    it.each(cases)("$name", async (scenario) => {
-      let source!: ReadableStreamDefaultController<Uint8Array>;
-      const upstream = new ReadableStream<Uint8Array>({ start(c) { source = c; } });
-      vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(upstream, {
-        headers: { "content-type": "text/event-stream" },
+    it.each([false, true])("content before terminal=%s preserves accounting boundaries", async (terminal) => {
+      const direct = route.name.startsWith("direct");
+      const write = vi.spyOn(logger, "writeLog").mockImplementation(() => {});
+      const credit = vi.spyOn(creditStage, "stageCredit").mockResolvedValue({ attempted: false, ok: false });
+      const archive = vi.spyOn(archiveStage, "stageArchive").mockResolvedValue();
+      // Empty user_id keeps capability lookup local while enabling archive context.
+      vi.spyOn(sessionInitStage, "stageSessionInitOrchestrate").mockResolvedValue({
+        proceed: true, response: null, wentThroughStateMachine: false,
+        initResult: { intercepted: false, sessionInfo: { session_id: "session-test", user_id: "", team_id: "test", agent_id: "agent" } },
+      });
+      const source = controlledSse();
+      const config = makeConfig("http://upstream.test");
+      config.sessionInit.enabled = true;
+      const app = new Hono();
+      app.post(route.path, (c) => route.handler(c, config));
+      const client = new AbortController();
+      const response = await app.fetch(new Request(`http://proxy.test${route.path}`, {
+        method: "POST", headers: { "content-type": "application/json", "session-id": "session-test" },
+        body: JSON.stringify({ model: "test-model", stream: true, messages: [], input: [] }),
+        signal: client.signal,
       }));
+      const usage = { input_tokens: 2, output_tokens: 1 };
+      const frames = route.name === "direct Anthropic"
+        ? [{ type: "content_block_delta", delta: { type: "text_delta", text: "hello" } },
+          { type: "message_delta", usage }, ...(terminal ? [{ type: "message_stop" }] : [])]
+        : route.name === "direct OpenAI"
+          ? [{ choices: [{ delta: { content: "hello" } }], usage }, ...(terminal ? ["[DONE]"] : [])]
+          : [{ type: "response.output_text.delta", delta: "hello" },
+            ...(terminal ? [{ type: "response.completed", response: { output: [], status: "completed", usage } }]
+              : route.name === "workbuddy" ? [{ type: "response.output_item.done", usage }] : [])];
+      const prefix = frames.map((frame) => `data: ${typeof frame === "string" ? frame : JSON.stringify(frame)}\n\n`).join("");
+      const reader = response.body!.getReader();
+      source.enqueue(new TextEncoder().encode(prefix));
+      expect(new TextDecoder().decode((await reader.read()).value)).toBe(prefix);
+      const fault = new Error("independent fault after hello");
+      source.error(fault);
+      client.abort(CLIENT_GONE);
+      await expect(reader.read()).rejects.toBe(fault);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (direct) {
+        expect.soft(logWarn).toHaveBeenCalledWith("direct.stream_read_failed",
+          expect.objectContaining({ error: String(fault) }));
+        expect.soft(events(logInfo)).not.toContain("direct.stream_consume_aborted");
+      } else {
+        expect.soft(logged()).toContain(route.name === "codex" ? "CODEX_TAP" : "WORKBUDDY_STREAM_ERR");
+        expect.soft(logged()).toContain(fault.message);
+        expect.soft(logged()).not.toContain("CLIENT_ABORT");
+      }
+      expect.soft(write.mock.calls.filter((call) => call[1].event === "usage")).toHaveLength(terminal ? 1 : 0);
+      expect.soft(credit).toHaveBeenCalledTimes(!direct && terminal ? 1 : 0);
+      expect.soft(archive).toHaveBeenCalledTimes(!direct && terminal ? 1 : 0);
+    });
+
+    it("real HTTP null cancellation after content", async () => {
+      const prefix = 'data: {"type":"response.output_text.delta","delta":"hello"}\n\n';
+      const upstream = await startUpstream({ contentType: "text/event-stream", prefix });
+      cleanups.push(upstream.close);
+      const client = new AbortController();
+      const response = await post(mount(route.path, route.handler, upstream), route.path,
+        { model: "test-model", stream: true, messages: [], input: [] }, client.signal);
+      const reader = response.body!.getReader();
+      expect(new TextDecoder().decode((await reader.read()).value)).toContain(prefix);
+      client.abort(null);
+      // The real upstream may have queued trickle bytes before cancellation.
+      await expect((async () => {
+        while (!(await reader.read()).done) { /* drain until rejection */ }
+      })()).rejects.toBeInstanceOf(Error);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const direct = route.name.startsWith("direct");
+      expect.soft(direct ? events(logInfo).join("\n") : logged())
+        .toContain(direct ? "direct.stream_consume_aborted" : "CLIENT_ABORT");
+      expect.soft(events(logWarn)).not.toContain("direct.stream_read_failed");
+      expect.soft(logged()).not.toMatch(/CODEX_TAP|WORKBUDDY_STREAM_ERR/);
+    });
+
+    it.each(cases)("$name", async (scenario) => {
+      const source = controlledSse();
       const app = new Hono();
       const config = makeConfig("http://upstream.test");
       app.post(route.path, (c) => route.handler(c, config));

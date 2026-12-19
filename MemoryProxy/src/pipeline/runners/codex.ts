@@ -48,7 +48,7 @@ import {
   settleAndStripCfqFromResponseText,
 } from "../../common/cfq-strip.js";
 import { withStreamIdleWarning } from "../../common/stream-idle-watchdog.js";
-import { isClientAbort } from "../../common/client-abort.js";
+import { isClientAbort, stableClientSignal } from "../../common/client-abort.js";
 import {
   collectResponsesOutputText,
   collectResponsesToolCalls,
@@ -310,7 +310,7 @@ export async function runCodexPipeline(
   // first access. Reading it later — after auth/body-parse/rate-limit — can
   // miss a disconnect that already fired and hand back a controller that will
   // never abort. See issue #2200.
-  const clientSignal = c.req.raw.signal;
+  const clientSignal = stableClientSignal(c.req.raw.signal);
 
   // 客户端/网关 x-request-id 作为 trace 主键，缺失才走 uuidv7。see request-id.ts。
   const traceId = readIncomingRequestId(c.req) ?? uuidv7();
