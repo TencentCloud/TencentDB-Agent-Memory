@@ -1,8 +1,17 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "fs";
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join, relative } from "path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { findSourceFiles } from "./manager.js";
+
+const EXPECTED = [
+  "Guide.markdown",
+  "Nested/Deep/Report.PDF",
+  "Nested/Doc.Markdown",
+  "Notes.TXT",
+  "README.MD",
+  "lower.md",
+];
 
 describe("findSourceFiles", () => {
   let root: string;
@@ -19,6 +28,8 @@ describe("findSourceFiles", () => {
       "Nested/Deep/Report.PDF",
       "ignored.log",
       "photo.PNG",
+      "README",
+      ".md",
     ]) {
       writeFileSync(join(root, file), "# content");
     }
@@ -28,22 +39,34 @@ describe("findSourceFiles", () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  it("matches registered extensions case-insensitively", () => {
-    const found = findSourceFiles(root)
+  function found(): string[] {
+    return findSourceFiles(root)
       .map((file) => relative(root, file).replace(/\\/g, "/"))
       .sort();
+  }
 
-    expect(found).toEqual([
-      "Guide.markdown",
-      "Nested/Deep/Report.PDF",
-      "Nested/Doc.Markdown",
-      "Notes.TXT",
-      "README.MD",
-      "lower.md",
-    ]);
+  it("matches registered extensions case-insensitively", () => {
+    expect(found()).toEqual(EXPECTED);
   });
 
-  it("keeps lowercase markdown working", () => {
-    expect(findSourceFiles(root).map((file) => relative(root, file))).toContain("lower.md");
+  it("excludes dotfiles named like extensions and files without an extension", () => {
+    const files = found();
+    expect(files).not.toContain(".md");
+    expect(files).not.toContain("README");
+    expect(files).not.toContain("ignored.log");
+    expect(files).not.toContain("photo.PNG");
+  });
+
+  it("skips symlinks instead of following loops or broken targets", () => {
+    try {
+      symlinkSync(root, join(root, "Nested", "loop"), "dir");
+      symlinkSync(join(root, "missing.md"), join(root, "broken.md"));
+      symlinkSync(join(root, "lower.md"), join(root, "alias.md"));
+    } catch {
+      // Symlink creation may require elevated privileges (e.g. Windows).
+      return;
+    }
+
+    expect(found()).toEqual(EXPECTED);
   });
 });
