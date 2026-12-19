@@ -345,6 +345,23 @@ export class SessionStore {
       // the side map from outliving the states it was created for.
       this.identities.delete(keyId);
     }
+
+    // bind() writes identities/lastAccess even for keys that never get a
+    // set() (callers that bind then bail out). Such keys have no entry in
+    // states, so the loop above never visits them and the two side maps would
+    // grow without bound. Drop orphans that are older than the idle window,
+    // giving an in-flight bind→set sequence the same grace period.
+    for (const [keyId, touched] of this.lastAccess) {
+      if (this.states.has(keyId)) continue;
+      if (now - touched <= this.initializedIdleMs) continue;
+      this.lastAccess.delete(keyId);
+      this.identities.delete(keyId);
+    }
+    for (const keyId of this.identities.keys()) {
+      if (this.states.has(keyId)) continue;
+      if (this.lastAccess.has(keyId)) continue; // handled above with grace
+      this.identities.delete(keyId);
+    }
   }
 
   /**
