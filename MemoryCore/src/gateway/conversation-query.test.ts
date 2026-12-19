@@ -9,6 +9,7 @@ import { handleV2Route } from "./v2-router.js";
 import {
   conversationAddDataSchema,
   conversationQueryDataSchema,
+  conversationSearchDataSchema,
   type ApiResponseEnvelope,
   type ConversationItem,
   type ConversationQueryRequest,
@@ -86,6 +87,30 @@ describe.each([
     return conversationQueryDataSchema.parse(await post("query", filter));
   }
 
+  async function search(query: string) {
+    return conversationSearchDataSchema.parse(await post("search", { query })).messages;
+  }
+
+  it("全文搜索和查询返回相同的发生时间与入库时间，保留搜索分数", async () => {
+    const recorded_at = "2026-12-08T22:00:00.000Z";
+    const historical = "2026-12-01T10:30:00.500Z";
+    const epoch = "1970-01-01T00:00:00.000Z";
+    const [a, b] = await add([
+      { role: "user", content: "archive alpha", timestamp: historical, recorded_at },
+      { role: "assistant", content: "archive beta", timestamp: epoch, recorded_at },
+    ]);
+    const { messages } = await query();
+    expect(messages).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: a, timestamp: historical, recorded_at }),
+      expect.objectContaining({ id: b, timestamp: epoch, recorded_at }),
+    ]));
+    const hits = await search("archive");
+    expect(hits).toHaveLength(2);
+    for (const message of messages) {
+      expect(hits).toContainEqual({ ...message, score: expect.any(Number) });
+    }
+  });
+
   it.each([
     "2026-12-08T22:00:00.000Z",
     "2026-12-08T10:30:00.000Z",
@@ -145,6 +170,7 @@ describe.each([
     for (const [offset, item] of expected.entries()) {
       expect(await query({ limit: 1, offset })).toStrictEqual({ total: 2, messages: [item] });
     }
+    expect(await search(legacy.content)).toStrictEqual([{ ...legacy, score: expect.any(Number) }]);
   });
 
   it.each([

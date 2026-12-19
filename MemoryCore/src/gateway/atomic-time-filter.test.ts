@@ -167,6 +167,15 @@ describe.each(["paginated", "fallback"] as const)("atomic query & count (%s)", (
     await check({ time_start: whole }, []);
   });
 
+  it("仅对 Z 结尾的同秒时间修正小数，+00:00 旧值仍按原文比较", async () => {
+    const { add, check } = await setup(mode);
+    await add("utc", half);
+    await add("offset", `${second}.500+00:00`);
+    // 两行表示同一时刻，但偏移格式的原文排在整秒的 Z 之前。
+    await check({ time_start: whole }, ["utc"]);
+    await check({ time_end: whole }, ["offset"]);
+  });
+
   it("先按时间、类型和隔离字段过滤，再计数和切页", async () => {
     const { add, check } = await setup(mode);
     await add("p", `${second}.100Z`);
@@ -225,6 +234,20 @@ describe("atomic 请求校验与兼容行为", () => {
     await add("r", half);
     expect(await post("/v3/atomic/count", { time_start: whole, time_end: "not-a-date" })).toEqual({ total: 1 });
     expect(await post("/v3/atomic/count", { time_start: "2026-12-01", time_end: whole })).toEqual({ total: 0 });
+  });
+
+  it("count 兼容带偏移或 NUL 的字符串边界，query 拒绝这些边界", async () => {
+    const { add, post } = await setup();
+    await add("r", whole);
+    for (const bound of [`${second}.500+00:00`, `${half}\0extra`]) {
+      await post("/v2/atomic/query", { time_start: bound }, 400, "time_start");
+      await post("/v3/atomic/query", { time_start: bound }, 400, "time_start");
+      // 原文中整秒的 Z 排在小数点之后，合法的 .500Z 则按时刻比较。
+      expect(await post("/v3/atomic/count", { time_start: bound })).toEqual({ total: 1 });
+      expect(await post("/v3/atomic/count", { time_end: bound })).toEqual({ total: 0 });
+    }
+    expect(await post("/v3/atomic/count", { time_start: half })).toEqual({ total: 0 });
+    expect(await post("/v3/atomic/count", { time_end: half })).toEqual({ total: 1 });
   });
 
   it("分页参数越界返回 400", async () => {

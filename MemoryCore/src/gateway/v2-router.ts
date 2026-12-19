@@ -1001,7 +1001,9 @@ async function handleConversationSearch(body: unknown, auth: V2AuthContext, requ
   }
 
   const messages: ConversationSearchHit[] = result.results.map((r) => ({
-    id: r.id, role: r.role as ConversationSearchHit["role"], content: r.content, timestamp: r.recorded_at, score: r.score,
+    id: r.id, role: r.role as ConversationSearchHit["role"], content: r.content, score: r.score,
+    ...conversationTimestampField(r.timestamp),
+    recorded_at: r.recorded_at,
   }));
 
   return successEnvelope<ConversationSearchData>({ messages }, requestId);
