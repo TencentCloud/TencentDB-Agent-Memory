@@ -81,6 +81,33 @@ function stateMatchesIdentity(
   return true;
 }
 
+/**
+ * Whether an L2b binding belongs to `identity`.
+ *
+ * BindingRepo is keyed by (spaceId, sessionId) only — `userId` and
+ * `agentSource` live inside the binding. Two identities that share a
+ * (spaceId, sessionId) but differ in either field must not consume or refresh
+ * each other's binding. Used both at the getOrRecover L2b gate and in
+ * doRebuild() step 4.1; a mismatch is ignored, never deleted — the binding
+ * belongs to the other identity.
+ */
+function bindingMatchesIdentity(
+  binding: SessionBinding,
+  identity: SessionIdentity,
+): boolean {
+  if (binding.userId && identity.userId && binding.userId !== identity.userId) {
+    return false;
+  }
+  if (
+    binding.agentSource &&
+    identity.agentSource &&
+    binding.agentSource !== identity.agentSource
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /** Context passed to getOrRecover for recovery. */
 export interface RecoveryContext {
   /** MetadataClient for kernel agent/task get during recovery. */
@@ -459,13 +486,14 @@ export class SessionStore {
     }
     console.log(`[cache] session=${keyId} L2b binding hit outcome=${binding.outcome} → rebuild`);
 
-    // L2b is keyed by (spaceId, sessionId) only — the userId lives inside the
-    // binding. Never let a colliding caller consume (or refresh) another user's
-    // binding; mirrors doRebuild()'s Step 4.1 check, but has to run here as well
-    // because the bypassed branch below never reaches doRebuild().
-    if (binding.userId && identity.userId && binding.userId !== identity.userId) {
+    // L2b is keyed by (spaceId, sessionId) only — userId/agentSource live
+    // inside the binding. Never let a colliding caller consume (or refresh)
+    // another identity's binding; mirrors doRebuild()'s Step 4.1 check, but has
+    // to run here as well because the bypassed branch below never reaches
+    // doRebuild().
+    if (!bindingMatchesIdentity(binding, identity)) {
       console.log(
-        `[session-recover] ${keyId} L2b user mismatch (bound=${binding.userId}, current=${identity.userId}) → ignore`,
+        `[session-recover] ${keyId} L2b identity mismatch (bound user=${binding.userId ?? "-"} source=${binding.agentSource ?? "-"}, current user=${identity.userId ?? "-"} source=${identity.agentSource ?? "-"}) → ignore`,
       );
       return undefined;
     }
@@ -608,15 +636,16 @@ export class SessionStore {
     binding: SessionBinding,
     ctx: RecoveryContext,
   ): Promise<SessionInitState | undefined> {
-    // Step 4.1: user mismatch → refuse the binding, but do NOT delete it.
+    // Step 4.1: identity mismatch → refuse the binding, but do NOT delete it.
     //
-    // The binding belongs to the other user: same (spaceId, sessionId), just a
-    // different userId — deleting it would destroy that user's dormant-session
-    // wake-up for a key collision they did not cause. This caller simply falls
-    // through to session-init, and only overwrites the binding if it actually
-    // completes registration under its own identity.
-    if (binding.userId && identity.userId && binding.userId !== identity.userId) {
-      console.log(`[session-recover] ${keyId} user mismatch (bound=${binding.userId}, current=${identity.userId}), ignoring binding`);
+    // The binding belongs to the other identity: same (spaceId, sessionId),
+    // but a different userId or agentSource — deleting it would destroy that
+    // identity's dormant-session wake-up for a key collision they did not
+    // cause. This caller simply falls through to session-init, and only
+    // overwrites the binding if it actually completes registration under its
+    // own identity.
+    if (!bindingMatchesIdentity(binding, identity)) {
+      console.log(`[session-recover] ${keyId} binding identity mismatch (bound user=${binding.userId ?? "-"} source=${binding.agentSource ?? "-"}, current user=${identity.userId ?? "-"} source=${identity.agentSource ?? "-"}), ignoring binding`);
       return undefined;
     }
 

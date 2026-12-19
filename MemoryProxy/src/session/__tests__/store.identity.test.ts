@@ -220,4 +220,67 @@ describe("SessionStore L2b identity ownership", () => {
     expect(a?.sessionInfo?.agent_id).toBe("agent-a");
     expect(b).toBeUndefined();
   });
+
+  it("runs a separate concurrent rebuild per identity colliding on the key", async () => {
+    // The binding carries no userId/agentSource, so BOTH identities pass the
+    // L2b gate and actually reach rebuildFromBinding() — unlike the case above,
+    // where user-b returns early at the user-mismatch check. This is what
+    // exercises the identity-scoped flightKey.
+    const bindingRepo = makeBindingRepo({
+      outcome: "initialized",
+      agentId: "agent-a",
+      taskId: "task-1",
+      // userId and agentSource intentionally absent.
+    });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const getAgent = vi.fn(async () => {
+      await gate; // hold both rebuilds open so they overlap in flight
+      return { agent_id: "agent-a", name: "Agent A", prompt: "p" };
+    });
+    const metadataClient = {
+      getAgent,
+      getTask: vi.fn(async () => ({ task_id: "task-1", title: "Task 1" })),
+    };
+    const store = new SessionStore(undefined, undefined, bindingRepo);
+    const identityB = { ...identityA, userId: "user-b" };
+    const ctx = { metadataClient: metadataClient as unknown as RecoveryContext["metadataClient"] };
+
+    const pA = store.getOrRecover(KEY, identityA, ctx);
+    const pB = store.getOrRecover(KEY, identityB, ctx);
+    await Promise.resolve(); // let both reach the in-flight gate before releasing
+    release();
+    const [a, b] = await Promise.all([pA, pB]);
+
+    // Two independent rebuilds ran — the in-flight dedup key includes identity,
+    // so the concurrent callers did NOT share one promise. If flightKey were
+    // keyed by keyId only, getAgent would be called once and B would receive
+    // A's state (or be rejected by the post-rebuild identity check).
+    expect(getAgent).toHaveBeenCalledTimes(2);
+    expect(a?.sessionInfo?.user_id).toBe("user-a");
+    expect(b?.sessionInfo?.user_id).toBe("user-b");
+    expect(a?.sessionInfo?.agent_id).toBe("agent-a");
+    expect(b?.sessionInfo?.agent_id).toBe("agent-a");
+  });
+
+  it("refuses a binding whose agentSource differs from the caller", async () => {
+    const bindingRepo = makeBindingRepo({
+      outcome: "initialized",
+      userId: "user-a",
+      agentSource: "codebuddy",
+      agentId: "agent-a",
+    });
+    const store = new SessionStore(undefined, undefined, bindingRepo);
+
+    const recovered = await store.getOrRecover(
+      KEY,
+      { ...identityA, agentSource: "claude-code" },
+      {},
+    );
+
+    expect(recovered).toBeUndefined();
+    // Same user, same sessionId, different agentSource → the binding is
+    // ignored, not deleted (it still belongs to the codebuddy caller).
+    expect(bindingRepo.deleteBinding).not.toHaveBeenCalled();
+  });
 });
