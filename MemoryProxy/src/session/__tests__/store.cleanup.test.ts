@@ -124,6 +124,20 @@ describe("SessionStore idle eviction", () => {
     expect(repo.deleteBySessionId).not.toHaveBeenCalled();
   });
 
+  it("keeps an idle L1-only entry that has no durable copy to recover from", async () => {
+    // No repo and no bindingRepo → this state exists only in L1. Evicting it
+    // would discard live state permanently, so the sweeper must leave it.
+    const store = new SessionStore(TTL_MS, undefined, undefined, IDLE_MS);
+    const key = "codebuddy:sess-1";
+    store.bind(key, identity);
+    await store.set(key, initializedState(key));
+
+    vi.advanceTimersByTime(2 * IDLE_MS);
+    store.cleanup();
+
+    expect(store.get(key)).toBeDefined();
+  });
+
   it("keeps an initialized entry that is still being read", async () => {
     const store = new SessionStore(TTL_MS, makeRepo() as unknown as SessionRepo, makeBindingRepo() as unknown as BindingRepo, IDLE_MS);
     const key = "codebuddy:sess-1";
@@ -150,7 +164,7 @@ describe("SessionStore idle eviction", () => {
     expect(store.get(key)).toBeDefined();
   });
 
-  it("still expires a pending entry past the ttl and deletes its L2a row", async () => {
+  it("expires a pending entry past the ttl without deleting its L2a row", async () => {
     const repo = makeRepo();
     const store = new SessionStore(TTL_MS, repo as unknown as SessionRepo, makeBindingRepo() as unknown as BindingRepo, IDLE_MS);
     const key = "codebuddy:sess-1";
@@ -160,9 +174,11 @@ describe("SessionStore idle eviction", () => {
     vi.advanceTimersByTime(TTL_MS + MINUTE);
     store.cleanup();
 
+    // Only the local L1 copy is dropped. The L2a row may hold a newer,
+    // authoritative state written by another pod; its validity is decided by
+    // probeL2a's zombie guard, not by this pod's stale L1 (#2182).
     expect(store.get(key)).toBeUndefined();
-    expect(repo.deleteBySessionId).toHaveBeenCalledTimes(1);
-    expect(repo.deleteBySessionId).toHaveBeenCalledWith("space-1", "user-1", "codebuddy", "sess-1");
+    expect(repo.deleteBySessionId).not.toHaveBeenCalled();
   });
 
   it("startAutoCleanup sweeps on the interval and stopAutoCleanup halts it", async () => {
