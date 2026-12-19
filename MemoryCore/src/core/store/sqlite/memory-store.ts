@@ -223,6 +223,17 @@ export interface L0FtsSearchResult {
 // VectorStore class
 // ============================
 
+/**
+ * Any single L0 upsert that takes at least this long is logged at WARN split
+ * into the tokenization step and the transactional write (metadata + vec + FTS
+ * + COMMIT). The SQLite backend is fully synchronous (node:sqlite
+ * DatabaseSync), so a slow write blocks the whole event loop and shows up in
+ * callers as multi-second/multi-minute stalls (see #2111). Without the split
+ * the tokenize step and the write are indistinguishable in the log, because
+ * START and OK bracket both.
+ */
+const L0_UPSERT_SLOW_WARN_MS = 1_000;
+
 export class VectorStore implements IMemoryStore {
   private db: DatabaseSync;
   private readonly dimensions: number;
@@ -1224,6 +1235,21 @@ export class VectorStore implements IMemoryStore {
 
       const skipVec = !embedding || embedding.every(v => v === 0) || !this.vecTablesReady;
 
+      // Tokenize before BEGIN for the same reason as upsertL0(): the lazy jieba
+      // dictionary load is native/CPU-bound and must not run while the SQLite
+      // write lock is held. Tokenization failure stays non-fatal.
+      let ftsContent: string | null = null;
+      if (this.ftsAvailable) {
+        try {
+          ftsContent = tokenizeForFts(record.content);
+        } catch (tokenizeErr) {
+          this.logger?.warn(
+            `${TAG} [L1-upsert] tokenize failed (non-fatal) id=${recordId}: ` +
+            `${tokenizeErr instanceof Error ? tokenizeErr.message : String(tokenizeErr)}`,
+          );
+        }
+      }
+
       this.logger?.debug?.(
         `${TAG} [L1-upsert] START id=${recordId}, type=${record.type}, ` +
         `content="${record.content.slice(0, 60)}..."` +
@@ -1279,25 +1305,27 @@ export class VectorStore implements IMemoryStore {
         if (this.ftsAvailable) {
           try {
             this.stmtL1FtsDelete.run(recordId);
-            this.stmtL1FtsInsert.run(
-              tokenizeForFts(record.content), // content — segmented for indexing
-              record.content,                 // content_original — raw for display
-              recordId,
-              record.type,
-              record.priority,
-              record.scene_name,
-              record.sessionKey,
-              record.sessionId || DEFAULT_ISOLATION_ID,
-              (record as MemoryRecord & { teamId?: string }).teamId || DEFAULT_ISOLATION_ID,
-              record.taskId || "",
-              (record as MemoryRecord & { userId?: string }).userId || DEFAULT_ISOLATION_ID,
-              (record as MemoryRecord & { agentId?: string }).agentId || DEFAULT_ISOLATION_ID,
-              record.version ?? 0,
-              tsStr,
-              tsStart,
-              tsEnd,
-              JSON.stringify(record.metadata),
-            );
+            if (ftsContent !== null) {
+              this.stmtL1FtsInsert.run(
+                ftsContent,                     // content — segmented for indexing
+                record.content,                 // content_original — raw for display
+                recordId,
+                record.type,
+                record.priority,
+                record.scene_name,
+                record.sessionKey,
+                record.sessionId || DEFAULT_ISOLATION_ID,
+                (record as MemoryRecord & { teamId?: string }).teamId || DEFAULT_ISOLATION_ID,
+                record.taskId || "",
+                (record as MemoryRecord & { userId?: string }).userId || DEFAULT_ISOLATION_ID,
+                (record as MemoryRecord & { agentId?: string }).agentId || DEFAULT_ISOLATION_ID,
+                record.version ?? 0,
+                tsStr,
+                tsStart,
+                tsEnd,
+                JSON.stringify(record.metadata),
+              );
+            }
           } catch (ftsErr) {
             // FTS write failure is non-fatal — log and continue
             this.logger?.warn(
@@ -1725,6 +1753,11 @@ export class VectorStore implements IMemoryStore {
       this.logger?.warn(`${TAG} [L0-upsert] SKIPPED (degraded mode) id=${record.id}`);
       return false;
     }
+    // Monotonic clock: wall-clock jumps (NTP/manual) would otherwise turn the
+    // slow-write measurement into noise or a negative number.
+    const startedAt = performance.now();
+    // Declared outside the try so the failure path can report it too.
+    let tokenizeMs = 0;
     try {
       const skipVec = !embedding || embedding.every(v => v === 0) || !this.vecTablesReady;
 
@@ -1737,6 +1770,29 @@ export class VectorStore implements IMemoryStore {
             `${skipVec ? " (ZERO VECTOR or vec tables not ready — vec write will be skipped)" : ""}`
           : " (no embedding — metadata-only write)"),
       );
+
+      // Tokenize BEFORE opening the write transaction. tokenizeForFts() lazily
+      // loads the jieba dictionary on first use (and falls back to regex
+      // splitting otherwise); doing that inside the transaction holds the
+      // SQLite write lock across a native/CPU-bound step, so every concurrent
+      // writer waits on it. FTS is derived data, so the token text can be
+      // computed up front and only the insert stays transactional.
+      // Tokenization failure must stay non-fatal, exactly as it was when the
+      // call sat inside the FTS try/catch: the metadata row still commits, only
+      // the FTS mirror for this row is skipped.
+      const tokenizeStartedAt = performance.now();
+      let ftsText: string | null = null;
+      if (this.ftsAvailable) {
+        try {
+          ftsText = tokenizeForFts(record.messageText);
+        } catch (tokenizeErr) {
+          this.logger?.warn(
+            `${TAG} [L0-upsert] tokenize failed (non-fatal) id=${record.id}: ` +
+            `${tokenizeErr instanceof Error ? tokenizeErr.message : String(tokenizeErr)}`,
+          );
+        }
+      }
+      tokenizeMs = Math.round(performance.now() - tokenizeStartedAt);
 
       this.db.exec("BEGIN");
       try {
@@ -1771,21 +1827,27 @@ export class VectorStore implements IMemoryStore {
         // filtering doesn't require a join.
         if (this.ftsAvailable) {
           try {
+            // Drop any previous FTS row first: if tokenization failed there is
+            // nothing to insert, and leaving the stale row would keep serving
+            // the pre-update text from search (rebuildFtsIndex repairs startup
+            // inconsistencies only).
             this.stmtL0FtsDelete.run(record.id);
-            this.stmtL0FtsInsert.run(
-              tokenizeForFts(record.messageText), // message_text — segmented for indexing
-              record.messageText,                 // message_text_original — raw for display
-              record.id,
-              record.sessionKey,
-              record.sessionId || DEFAULT_ISOLATION_ID,
-              (record as L0Record & { teamId?: string }).teamId || DEFAULT_ISOLATION_ID,
-              record.taskId || "",
-              (record as L0Record & { userId?: string }).userId || DEFAULT_ISOLATION_ID,
-              (record as L0Record & { agentId?: string }).agentId || DEFAULT_ISOLATION_ID,
-              record.role,
-              record.recordedAt,
-              record.timestamp,
-            );
+            if (ftsText !== null) {
+              this.stmtL0FtsInsert.run(
+                ftsText,                          // message_text — segmented for indexing
+                record.messageText,               // message_text_original — raw for display
+                record.id,
+                record.sessionKey,
+                record.sessionId || DEFAULT_ISOLATION_ID,
+                (record as L0Record & { teamId?: string }).teamId || DEFAULT_ISOLATION_ID,
+                record.taskId || "",
+                (record as L0Record & { userId?: string }).userId || DEFAULT_ISOLATION_ID,
+                (record as L0Record & { agentId?: string }).agentId || DEFAULT_ISOLATION_ID,
+                record.role,
+                record.recordedAt,
+                record.timestamp,
+              );
+            }
           } catch (ftsErr) {
             // FTS write failure is non-fatal — log and continue
             this.logger?.warn(
@@ -1801,11 +1863,25 @@ export class VectorStore implements IMemoryStore {
         } catch { /* ignore rollback errors */ }
         throw err;
       }
-      this.logger?.debug?.(`${TAG} [L0-upsert] OK id=${record.id}${skipVec ? " (meta-only)" : ""}`);
+      const totalMs = Math.round(performance.now() - startedAt);
+      if (totalMs >= L0_UPSERT_SLOW_WARN_MS) {
+        this.logger?.warn(
+          `${TAG} [L0-upsert] SLOW id=${record.id} total=${totalMs}ms tokenize=${tokenizeMs}ms ` +
+          `write=${totalMs - tokenizeMs}ms${skipVec ? " (meta-only)" : ""}`,
+        );
+      } else {
+        this.logger?.debug?.(
+          `${TAG} [L0-upsert] OK id=${record.id}${skipVec ? " (meta-only)" : ""} (${totalMs}ms)`,
+        );
+      }
       return true;
     } catch (err) {
+      // A stall that ends in a failure must still be attributable: this is the
+      // only place the elapsed time of a failed L0 upsert is observable.
       this.logger?.warn(
-        `${TAG} [L0-upsert] FAILED (non-fatal) id=${record.id}: ${err instanceof Error ? err.message : String(err)}`,
+        `${TAG} [L0-upsert] FAILED (non-fatal) id=${record.id} ` +
+        `after=${Math.round(performance.now() - startedAt)}ms tokenize=${tokenizeMs}ms: ` +
+        `${err instanceof Error ? err.message : String(err)}`,
       );
       return false;
     }
