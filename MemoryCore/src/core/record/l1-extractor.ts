@@ -41,6 +41,7 @@ import {
   buildMemoryGenerationRefId,
   type MemoryGenerationLog,
 } from "../memory-generation-log/types.js";
+import { resolveLlmTimeoutMs } from "../llm-timeout.js";
 
 const TAG = "[memory-tdai][l1-extractor]";
 
@@ -535,7 +536,7 @@ async function callLlmExtraction(params: {
       systemPrompt,
       taskId: "l1-extraction",
       instanceId,
-      timeoutMs: 180_000,
+      timeoutMs: resolveLlmTimeoutMs(),
       ...traceParams,
     });
   } else {
@@ -551,7 +552,7 @@ async function callLlmExtraction(params: {
       prompt: userPrompt,
       systemPrompt,
       taskId: "l1-extraction",
-      timeoutMs: 180_000,
+      timeoutMs: resolveLlmTimeoutMs(),
       ...traceParams,
     });
   }
