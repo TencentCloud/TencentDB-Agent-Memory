@@ -37,6 +37,7 @@ import { resolveSessionKey } from "../../guard-adapter.js";
 import { poolServiceRejection } from "../../pool-service.js";
 import { SKIP_REQUEST_HEADERS_WITH_INTERNAL, filterResponseHeaders } from "../../common/constants.js";
 import { withStreamIdleWarning } from "../../common/stream-idle-watchdog.js";
+import { isClientAbort } from "../../common/client-abort.js";
 import {
   stripDirectPrefix,
   buildDirectUpstreamUrl,
@@ -179,13 +180,10 @@ function consumeAnthropicStreamForObs(stream: ReadableStream<Uint8Array>, ctx: D
         }
       }
     } catch (err: unknown) {
-      // The upstream fetch carries the client signal now, so a disconnect
-      // rejects the tap by design. Reporting it as a read failure would bury
-      // real parse/IO faults under ordinary client aborts.
-      if (ctx.clientSignal?.aborted) {
+      if (isClientAbort(err, ctx.clientSignal)) {
         log.info("direct.stream_consume_aborted", { ...safeTraceIds(ctx), protocol: "anthropic" });
-        if (!terminalSeen) return;
       } else log.warn("direct.stream_read_failed", { ...safeTraceIds(ctx), protocol: "anthropic", error: String(err) });
+      if (ctx.clientSignal?.aborted && !terminalSeen) return;
     } finally {
       reader.releaseLock();
     }
@@ -232,11 +230,10 @@ function consumeOpenAiStreamForObs(stream: ReadableStream<Uint8Array>, ctx: Dire
         }
       }
     } catch (err: unknown) {
-      // See the anthropic consumer above.
-      if (ctx.clientSignal?.aborted) {
+      if (isClientAbort(err, ctx.clientSignal)) {
         log.info("direct.stream_consume_aborted", { ...safeTraceIds(ctx), protocol: "openai" });
-        if (!terminalSeen) return;
       } else log.warn("direct.stream_read_failed", { ...safeTraceIds(ctx), protocol: "openai", error: String(err) });
+      if (ctx.clientSignal?.aborted && !terminalSeen) return;
     } finally {
       reader.releaseLock();
     }

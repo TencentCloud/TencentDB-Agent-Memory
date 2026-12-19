@@ -47,6 +47,7 @@ import {
   settleAndStripCfqFromResponseText,
 } from "../../common/cfq-strip.js";
 import { withStreamIdleWarning } from "../../common/stream-idle-watchdog.js";
+import { isClientAbort } from "../../common/client-abort.js";
 import {
   collectResponsesOutputText,
   mergeResponsesToolCalls,
@@ -1066,11 +1067,8 @@ async function consumeWorkbuddyStream(
       }
     }
   } catch (err) {
-    // The upstream fetch carries the client signal now, so a disconnect
-    // rejects the tap by design. Reporting it as a stream error would bury
-    // real parse/IO faults under ordinary client aborts.
-    if (ctx.clientSignal?.aborted) {
-      abandoned = !terminalSeen;
+    abandoned = ctx.clientSignal?.aborted === true && !terminalSeen;
+    if (isClientAbort(err, ctx.clientSignal)) {
       ctx.pipe.info("CLIENT_ABORT", "Downstream client disconnected; stream tap stopped");
     } else {
       ctx.pipe.info("WORKBUDDY_STREAM_ERR", err instanceof Error ? err.message : String(err));

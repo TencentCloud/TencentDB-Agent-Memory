@@ -48,6 +48,7 @@ import {
   settleAndStripCfqFromResponseText,
 } from "../../common/cfq-strip.js";
 import { withStreamIdleWarning } from "../../common/stream-idle-watchdog.js";
+import { isClientAbort } from "../../common/client-abort.js";
 import {
   collectResponsesOutputText,
   collectResponsesToolCalls,
@@ -1871,11 +1872,8 @@ export function consumeCodexStream(stream: ReadableStream<Uint8Array>, ctx: Code
         }
       }
     } catch (err: unknown) {
-      // The upstream fetch carries the client signal now, so a disconnect
-      // rejects the tap by design. Reporting that as a stream error would bury
-      // real parse/IO faults under ordinary client aborts.
-      if (ctx.clientSignal?.aborted) {
-        abandoned = !terminalSeen;
+      abandoned = ctx.clientSignal?.aborted === true && !terminalSeen;
+      if (isClientAbort(err, ctx.clientSignal)) {
         pipe.info("CLIENT_ABORT", "Downstream client disconnected; stream tap stopped");
       } else {
         pipe.error("CODEX_TAP", err instanceof Error ? err : new Error(String(err)));

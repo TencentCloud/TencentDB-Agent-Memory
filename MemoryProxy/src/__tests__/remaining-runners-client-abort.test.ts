@@ -651,3 +651,92 @@ describe("disconnect during error preview or before SSE EOF (#2200)", () => {
     expect(upstream.completed()).toBe(false);
   });
 });
+
+// #2207: an aborted signal does not establish the cause of a failed tap read.
+describe("SSE tap error provenance (#2207)", () => {
+  const routes = [
+    ...CHAT_ROUTES,
+    { name: "direct Anthropic", path: "/direct/v1/messages", handler: runDirectPipeline },
+    { name: "direct OpenAI", path: "/direct/v1/chat/completions", handler: runDirectPipeline },
+  ];
+  const cases = [
+    { name: "independent I/O plus disconnect", kind: "io", abort: "hono", fault: true },
+    { name: "independent SyntaxError plus disconnect", kind: "syntax", abort: "hono", fault: true },
+    { name: "distinct same-name AbortErrors", kind: "abort", abort: "default", fault: true },
+    { name: "independent AbortError plus falsy null reason", kind: "abort", abort: "null", fault: true },
+    { name: "exact Hono string cancellation", kind: "reason", abort: "hono", fault: false },
+    { name: "exact default DOMException cancellation", kind: "reason", abort: "default", fault: false },
+    { name: "normal EOF", kind: "eof", abort: "none", fault: false },
+    { name: "I/O while connected", kind: "io", abort: "none", fault: true },
+    { name: "SyntaxError while connected", kind: "syntax", abort: "none", fault: true },
+  ];
+  describe.each(routes)("$name", (route) => {
+    it.each(cases)("$name", async (scenario) => {
+      let source!: ReadableStreamDefaultController<Uint8Array>;
+      const upstream = new ReadableStream<Uint8Array>({ start(c) { source = c; } });
+      vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(upstream, {
+        headers: { "content-type": "text/event-stream" },
+      }));
+      const app = new Hono();
+      const config = makeConfig("http://upstream.test");
+      app.post(route.path, (c) => route.handler(c, config));
+      const client = new AbortController();
+      const response = await post(app, route.path,
+        { model: "test-model", stream: true, messages: [], input: [] }, client.signal);
+      expect(response.status).toBe(200);
+      const independent = scenario.kind === "syntax" ? new SyntaxError("independent SSE syntax fault")
+        : scenario.kind === "abort" ? new DOMException("This operation was aborted", "AbortError")
+          : new TypeError("independent SSE I/O fault");
+      // No await: catch must see the read failure AND the disconnected client.
+      if (scenario.kind === "eof") {
+        source.close();
+      } else if (scenario.kind === "reason") {
+        if (scenario.abort === "hono") client.abort(CLIENT_GONE);
+        else client.abort();
+        source.error(client.signal.reason);
+      } else {
+        source.error(independent);
+        if (scenario.abort === "hono") client.abort(CLIENT_GONE);
+        else if (scenario.abort === "default") client.abort();
+        else if (scenario.abort === "null") client.abort(null);
+      }
+      if (scenario.kind === "eof") {
+        expect((await response.arrayBuffer()).byteLength).toBe(0);
+      } else {
+        await expect(response.arrayBuffer()).rejects.toBe(
+          scenario.kind === "reason" ? client.signal.reason : independent,
+        );
+      }
+      // Drain ready tap continuations after the client read settles. No timer
+      // or wait for a potentially missing expected diagnostic on the red path.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(client.signal.aborted).toBe(scenario.abort !== "none");
+      if (scenario.abort === "null") expect(client.signal.reason).toBeNull();
+      if (scenario.kind === "abort" && scenario.abort === "default") {
+        expect(client.signal.reason).toBeInstanceOf(DOMException);
+        expect(client.signal.reason.name).toBe(independent.name);
+        expect(client.signal.reason).not.toBe(independent);
+      }
+      const direct = route.name.startsWith("direct");
+      const errorTag = direct ? "direct.stream_read_failed"
+        : route.name === "codex" ? "CODEX_TAP" : "WORKBUDDY_STREAM_ERR";
+      const abortTag = direct ? "direct.stream_consume_aborted" : "CLIENT_ABORT";
+      expect.soft((direct ? events(logWarn).join("\n") : logged()).includes(errorTag)).toBe(scenario.fault);
+      expect.soft((direct ? events(logInfo).join("\n") : logged()).includes(abortTag)).toBe(scenario.kind === "reason");
+      if (scenario.fault) {
+        if (direct) {
+          expect.soft(logWarn).toHaveBeenCalledWith(errorTag, expect.objectContaining({
+            protocol: route.name === "direct Anthropic" ? "anthropic" : "openai", error: String(independent),
+          }));
+        } else {
+          expect.soft(logged()).toContain(independent.message);
+          if (route.name === "codex") expect.soft(logError).toHaveBeenCalledWith("【P0】pipeline.error",
+            expect.objectContaining({ stage: "CODEX_TAP" }), independent);
+        }
+      }
+      expect.soft(logged()).not.toContain("CODEX_TAP_UNHANDLED");
+      expect.soft(events(logWarn)).not.toContain("direct.stream_consume_failed");
+      expect.soft(reportFailure).not.toHaveBeenCalled();
+    });
+  });
+});
