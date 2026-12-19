@@ -32,6 +32,7 @@ import {
   SkillConversationExtractWorker,
   type SkillCandidatesSink,
   type SkillConversationExtractWorkerOptions,
+  type TransientFailureStreak,
 } from "./extract-worker.js";
 
 /**
@@ -89,6 +90,8 @@ export class SkillWorkerPool {
   private readonly opts: SkillWorkerPoolOptions;
   private readonly logger: ExtractorLogger;
   private readonly poolId: string;
+  // 同一任务的重试可能落到不同 loop，采样计数由池持有。
+  private readonly transientFailStreak = new Map<string, TransientFailureStreak>();
   private closed = false;
   private started = false;
   private loopPromises: Promise<void>[] = [];
@@ -194,6 +197,7 @@ export class SkillWorkerPool {
       try { await p; } catch { /* swallow */ }
     }
     this.loopPromises = [];
+    this.transientFailStreak.clear();
   }
 
   /**
@@ -352,7 +356,7 @@ export class SkillWorkerPool {
    * 构造一次性 SkillConversationExtractWorker 委托 consumeAgent 走 8 步流程。
    *
    * 这里不缓存 worker 实例 —— 每次都 new 是 O(1) 分配 + 常量字段拷贝,
-   * 相对 20-90 秒的 LLM 抽取可忽略, 换来的是 worker pool 本身完全无状态。
+   * 相对 20-90 秒的 LLM 抽取可忽略。仅跨轮次共享临时失败日志的采样计数。
    */
   private async consumeAgent(
     agent: AgentTuple,
@@ -383,6 +387,7 @@ export class SkillWorkerPool {
       failureRequeueSleepMs: this.opts.failureRequeueSleepMs,
       permanentMaxRetries: this.opts.permanentMaxRetries,
       transientLogSampleEvery: this.opts.transientLogSampleEvery,
+      transientFailStreak: this.transientFailStreak,
       now: this.opts.now,
     };
     const oneShot = new SkillConversationExtractWorker(extractWorkerOpts);
