@@ -124,6 +124,24 @@ describe("SessionStore idle eviction", () => {
     expect(repo.deleteBySessionId).not.toHaveBeenCalled();
   });
 
+  it("drops orphan bind-only keys whose side maps outlive their state", async () => {
+    const store = new SessionStore(TTL_MS, makeRepo() as never, makeBindingRepo() as never, IDLE_MS);
+    const orphan = "codebuddy:orphan";
+    // bind() without a following set() — the caller bailed out before init.
+    store.bind(orphan, identity);
+    expect(store.getBoundIdentity(orphan)).toEqual(identity);
+
+    // Before the grace window the orphan is kept (in-flight bind→set).
+    vi.advanceTimersByTime(IDLE_MS - MINUTE);
+    store.cleanup();
+    expect(store.getBoundIdentity(orphan)).toEqual(identity);
+
+    // Past the window it is reclaimed so the side maps cannot grow forever.
+    vi.advanceTimersByTime(2 * MINUTE);
+    store.cleanup();
+    expect(store.getBoundIdentity(orphan)).toBeUndefined();
+  });
+
   it("keeps an idle L1-only entry that has no durable copy to recover from", async () => {
     // No repo and no bindingRepo → this state exists only in L1. Evicting it
     // would discard live state permanently, so the sweeper must leave it.
