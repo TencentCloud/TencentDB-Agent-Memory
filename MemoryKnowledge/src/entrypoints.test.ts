@@ -7,10 +7,11 @@
  * paths from tsdown.config.ts and assert that every package entrypoint points
  * at one of them.
  */
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 
 import pkg from "../package.json";
 import tsdownConfig from "../tsdown.config.ts";
@@ -87,4 +88,100 @@ describe("Knowledge package entrypoints (#783)", () => {
       }
     }
   });
+});
+
+describe("knowledge-mcp bin launcher", () => {
+  beforeAll(() => {
+    // bin/mcp.mjs imports the built dist/ output; rebuild so the test always
+    // exercises the current sources rather than a stale dist directory.
+    execFileSync(process.platform === "win32" ? "npm.cmd" : "npm", ["run", "build"], {
+      cwd: root,
+      stdio: "pipe",
+    });
+  }, 120_000);
+
+  it("starts the stdio MCP server from bin/mcp.mjs and answers initialize", async () => {
+    const child = spawn(process.execPath, [path.join(root, "bin/mcp.mjs")], {
+      cwd: root,
+      env: { ...process.env, KNOWLEDGE_API_URL: "http://127.0.0.1:1" },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+
+    let exited: number | null | undefined;
+    child.on("exit", (code) => {
+      exited = code;
+    });
+
+    const request = {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "entrypoints-test", version: "0.0.0" },
+      },
+    };
+    child.stdin.write(`${JSON.stringify(request)}\n`);
+
+    const response = await new Promise<{ result?: { serverInfo?: { name?: string } } }>(
+      (resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(
+            new Error(
+              `MCP server did not answer initialize; exit=${String(exited)} stdout=${JSON.stringify(stdout)} stderr=${JSON.stringify(stderr)}`,
+            ),
+          );
+        }, 15_000);
+        const scan = () => {
+          for (const line of stdout.split("\n")) {
+            if (!line.trim()) continue;
+            let msg: { jsonrpc?: string; id?: unknown; result?: { serverInfo?: { name?: string } } };
+            try {
+              msg = JSON.parse(line) as typeof msg;
+            } catch {
+              continue; // ignore non-protocol output (e.g. diagnostic log lines)
+            }
+            if (msg.jsonrpc === "2.0" && msg.id === 1) {
+              clearTimeout(timer);
+              child.stdout.off("data", scan);
+              resolve(msg);
+              return;
+            }
+          }
+        };
+        child.stdout.on("data", scan);
+        child.once("exit", (code) => {
+          scan();
+          clearTimeout(timer);
+          reject(
+            new Error(
+              `bin/mcp.mjs exited with code ${String(code)} before answering initialize; stdout=${JSON.stringify(stdout)} stderr=${JSON.stringify(stderr)}`,
+            ),
+          );
+        });
+      },
+    );
+
+    expect(response.result?.serverInfo?.name).toBe("knowledge-mcp");
+    // The server must stay connected on stdio instead of exiting after startup.
+    expect(exited).toBeUndefined();
+
+    child.kill();
+    await new Promise<void>((resolve) => {
+      if (exited !== undefined) {
+        resolve();
+        return;
+      }
+      child.once("exit", () => resolve());
+    });
+  }, 20_000);
 });
