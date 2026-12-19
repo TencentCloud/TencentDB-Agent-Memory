@@ -50,6 +50,64 @@ function spaceOf(id: SessionIdentity): string {
   return id.spaceId ?? "";
 }
 
+/**
+ * Whether a cached state may be served to `identity`.
+ *
+ * L1 is keyed by `${agentSource}:${sessionKey}` only, while L2a/L2b are
+ * namespaced by `(spaceId, userId, agentSource, sessionId)` — so the same
+ * sessionKey can map to two identities (one conversation id reused against
+ * two memory instances, an API-key based session fallback shared by several
+ * users, ...). A state is only served when every non-empty identity field it
+ * carries matches the caller; legacy states without such fields stay
+ * readable.
+ *
+ * Intentionally asymmetric with `probeL2a`: that path deletes a mismatched row
+ * because the row lives under the caller's own namespace, while `get()` keeps
+ * the L1 entry — L1 is shared by every identity that collides on the key, so
+ * the owner may still need it (its L2a write-through can fail silently).
+ */
+function stateMatchesIdentity(
+  state: SessionInitState,
+  identity: SessionIdentity,
+): boolean {
+  const storedUserId = state.userId ?? state.sessionInfo?.user_id;
+  if (identity.userId && storedUserId && storedUserId !== identity.userId) {
+    return false;
+  }
+  const storedSpaceId = state.sessionInfo?.space_id;
+  if (identity.spaceId && storedSpaceId && storedSpaceId !== identity.spaceId) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Whether an L2b binding belongs to `identity`.
+ *
+ * BindingRepo is keyed by (spaceId, sessionId) only — `userId` and
+ * `agentSource` live inside the binding. Two identities that share a
+ * (spaceId, sessionId) but differ in either field must not consume or refresh
+ * each other's binding. Used both at the getOrRecover L2b gate and in
+ * doRebuild() step 4.1; a mismatch is ignored, never deleted — the binding
+ * belongs to the other identity.
+ */
+function bindingMatchesIdentity(
+  binding: SessionBinding,
+  identity: SessionIdentity,
+): boolean {
+  if (binding.userId && identity.userId && binding.userId !== identity.userId) {
+    return false;
+  }
+  if (
+    binding.agentSource &&
+    identity.agentSource &&
+    binding.agentSource !== identity.agentSource
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /** Context passed to getOrRecover for recovery. */
 export interface RecoveryContext {
   /** MetadataClient for kernel agent/task get during recovery. */
@@ -118,9 +176,30 @@ export class SessionStore {
     return this.identities.get(keyId);
   }
 
-  get(keyId: string): SessionInitState | undefined {
+  /**
+   * `identity` is the caller's tuple when known — `getOrRecover` passes it
+   * explicitly, so two requests interleaving on the same key each see their own
+   * verdict. L1-only readers (panel routes, skill/memory bridges) have no tuple
+   * and fall back to the identity bound by the latest `bind()`, which on a
+   * single pod is the request that most recently touched the key.
+   */
+  get(keyId: string, identity?: SessionIdentity): SessionInitState | undefined {
     const state = this.states.get(keyId);
     if (!state) return undefined;
+
+    // Never hand a cached state to a different identity — see
+    // stateMatchesIdentity(). Checked before the ttl branch so a foreign
+    // caller cannot mutate or evict the owner's entry. The entry is left in
+    // place on purpose: the owner's L2a write-through may have failed
+    // silently, in which case L1 is the only surviving copy.
+    const bound = identity ?? this.identities.get(keyId);
+    if (bound && !stateMatchesIdentity(state, bound)) {
+      console.log(
+        `[cache] session=${keyId} L1 identity mismatch (state user=${state.userId ?? state.sessionInfo?.user_id ?? "-"}, ` +
+          `space=${state.sessionInfo?.space_id || "-"}; caller user=${bound.userId || "-"}, space=${spaceOf(bound) || "-"}) → ignore`,
+      );
+      return undefined;
+    }
 
     if (state.status !== "initialized" && Date.now() - state.startedAt > this.ttlMs) {
       this.states.delete(keyId);
@@ -352,7 +431,7 @@ export class SessionStore {
     // 代价：每轮多一次 storage GET（~50ms COS）。
     // 多节点无状态设计：L1 仅作为 L2a miss 时的降级 fallback（COS 抖动），
     // 不作为权威源。session-reset 可能在任意 pod 执行，L1 initialized 不可信。
-    const l1 = this.get(keyId);
+    const l1 = this.get(keyId, identity);
     // 不对 initialized 做 L1 短路 —— 一律走 L2a 拿权威状态。
 
     // Step 2: L2a SessionRepo (Redis / SQLite / ProxyStorage) — full SessionInitState.
@@ -407,6 +486,18 @@ export class SessionStore {
     }
     console.log(`[cache] session=${keyId} L2b binding hit outcome=${binding.outcome} → rebuild`);
 
+    // L2b is keyed by (spaceId, sessionId) only — userId/agentSource live
+    // inside the binding. Never let a colliding caller consume (or refresh)
+    // another identity's binding; mirrors doRebuild()'s Step 4.1 check, but has
+    // to run here as well because the bypassed branch below never reaches
+    // doRebuild().
+    if (!bindingMatchesIdentity(binding, identity)) {
+      console.log(
+        `[session-recover] ${keyId} L2b identity mismatch (bound user=${binding.userId ?? "-"} source=${binding.agentSource ?? "-"}, current user=${identity.userId ?? "-"} source=${identity.agentSource ?? "-"}) → ignore`,
+      );
+      return undefined;
+    }
+
     // Async touch (refresh 30d TTL, don't await)
     void this.bindingRepo
       .touchLastSeen(spaceOf(identity), identity.sessionId)
@@ -430,6 +521,13 @@ export class SessionStore {
 
     // Step 3.2: initialized outcome → rebuild via kernel
     const rebuilt = await this.rebuildFromBinding(keyId, identity, binding, ctx);
+    // Belt and braces: the rebuild writes `binding.userId` into the state, so a
+    // shared promise (or a binding mutated mid-flight) must not hand another
+    // identity's session back to the caller.
+    if (rebuilt && !stateMatchesIdentity(rebuilt, identity)) {
+      console.log(`[session-recover] ${keyId} rebuilt state identity mismatch → ignore`);
+      return undefined;
+    }
     return rebuilt ? this.tagRecoverySource(rebuilt, "l2b") : undefined;
   }
 
@@ -514,18 +612,21 @@ export class SessionStore {
     return row;
   }
 
-  /** In-flight promise deduplication: same keyId → same rebuild promise. */
+  /** In-flight promise deduplication: same keyId + identity → same rebuild promise. */
   private rebuildFromBinding(
     keyId: string,
     identity: SessionIdentity,
     binding: SessionBinding,
     ctx: RecoveryContext,
   ): Promise<SessionInitState | undefined> {
-    const inFlight = this.recoveryInFlight.get(keyId);
+    // Scoped to the identity: two users that collide on the L1 key must not
+    // share one rebuild, or the second caller receives the first one's state.
+    const flightKey = `${keyId}\u0000${spaceOf(identity)}\u0000${identity.userId}`;
+    const inFlight = this.recoveryInFlight.get(flightKey);
     if (inFlight) return inFlight;
     const p = this.doRebuild(keyId, identity, binding, ctx)
-      .finally(() => this.recoveryInFlight.delete(keyId));
-    this.recoveryInFlight.set(keyId, p);
+      .finally(() => this.recoveryInFlight.delete(flightKey));
+    this.recoveryInFlight.set(flightKey, p);
     return p;
   }
 
@@ -535,10 +636,16 @@ export class SessionStore {
     binding: SessionBinding,
     ctx: RecoveryContext,
   ): Promise<SessionInitState | undefined> {
-    // Step 4.1: user mismatch → invalidate binding
-    if (binding.userId && identity.userId && binding.userId !== identity.userId) {
-      console.log(`[session-recover] ${keyId} user mismatch (bound=${binding.userId}, current=${identity.userId}), invalidating`);
-      await this.bindingRepo?.deleteBinding(spaceOf(identity), identity.sessionId);
+    // Step 4.1: identity mismatch → refuse the binding, but do NOT delete it.
+    //
+    // The binding belongs to the other identity: same (spaceId, sessionId),
+    // but a different userId or agentSource — deleting it would destroy that
+    // identity's dormant-session wake-up for a key collision they did not
+    // cause. This caller simply falls through to session-init, and only
+    // overwrites the binding if it actually completes registration under its
+    // own identity.
+    if (!bindingMatchesIdentity(binding, identity)) {
+      console.log(`[session-recover] ${keyId} binding identity mismatch (bound user=${binding.userId ?? "-"} source=${binding.agentSource ?? "-"}, current user=${identity.userId ?? "-"} source=${identity.agentSource ?? "-"}), ignoring binding`);
       return undefined;
     }
 
