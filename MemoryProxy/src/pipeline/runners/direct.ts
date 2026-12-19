@@ -313,15 +313,11 @@ export async function runDirectPipeline(c: Context, config: ProxyConfig): Promis
   const traceId = readIncomingRequestId(c.req) ?? uuidv7();
   const startTime = new Date().toISOString();
   const forwardTimeoutMs = config.server.forwardTimeoutMs ?? 3_600_000;
-  // Bound both upstream attempts on this route by the forward timeout AND the
-  // client's liveness, so an abandoned request stops costing upstream tokens
-  // (#2200). Merging rather than spreading keeps the timeout behaviour intact —
-  // the old conditional spread was last-wins and would have clobbered a client
-  // signal. With `forwardTimeoutMs <= 0` the client signal still applies.
-  const forwardSignals: AbortSignal[] = [];
-  if (forwardTimeoutMs > 0) forwardSignals.push(AbortSignal.timeout(forwardTimeoutMs));
-  forwardSignals.push(clientSignal);
-  const forwardSignal = forwardSignals.length > 1 ? AbortSignal.any(forwardSignals) : forwardSignals[0];
+  // Start the forward budget at each fetch, after upload and preparation.
+  // Client liveness is captured synchronously above, including with no timeout.
+  const createForwardSignal = (): AbortSignal => forwardTimeoutMs > 0
+    ? AbortSignal.any([clientSignal, AbortSignal.timeout(forwardTimeoutMs)])
+    : clientSignal;
 
   const stripped = stripDirectPrefix(c.req.path);
   const upstreamUrl = buildDirectUpstreamUrl(config.upstream.url, c.req.path, c.req.url);
@@ -341,7 +337,7 @@ export async function runDirectPipeline(c: Context, config: ProxyConfig): Promis
         headers,
         body,
         ...(body ? { duplex: "half" } : {}),
-        signal: forwardSignal,
+        signal: createForwardSignal(),
       } as RequestInit);
     } catch (err: unknown) {
       // The client abandoned the request — upstream was aborted on purpose and
@@ -473,7 +469,7 @@ export async function runDirectPipeline(c: Context, config: ProxyConfig): Promis
       method,
       headers,
       body: rawBody,
-      signal: forwardSignal,
+      signal: createForwardSignal(),
     });
   } catch (err: unknown) {
     // The client abandoned the request — upstream was aborted on purpose and

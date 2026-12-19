@@ -382,6 +382,94 @@ describe("direct — client disconnect answers 499 (#2200)", () => {
   const PASSTHROUGH_PATH = "/direct/v1/other";
   const PASSTHROUGH_BODY = { anything: true };
 
+  it("slow observed upload preserves the fetch timeout budget", async () => {
+    const upstream = await startUpstream({ bodyMs: 1 });
+    cleanups.push(upstream.close);
+    const config = makeConfig(upstream.url);
+    config.server.forwardTimeoutMs = 250;
+    let started = false;
+    const app = new Hono();
+    app.post(OBSERVED_PATH, (c) => {
+      started = true;
+      return runDirectPipeline(c, config);
+    });
+    const port = await serveApp(app);
+    const body = JSON.stringify(OBSERVED_BODY);
+    const req = http.request({
+      host: "127.0.0.1", port, path: OBSERVED_PATH, method: "POST",
+      headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body) },
+    });
+    cleanups.push(async () => { req.destroy(); });
+    const response = new Promise<number>((resolve, reject) => {
+      req.on("error", reject);
+      req.on("response", (res) => {
+        res.on("error", reject);
+        res.on("end", () => resolve(res.statusCode!));
+        res.resume();
+      });
+    });
+    response.catch(() => { /* surfaced by the await below */ });
+    req.write(body.slice(0, 1));
+    await waitFor(() => started, "the Direct handler to start");
+    // Exceed the forwarding budget while still reading the inbound request.
+    await settle(400);
+    expect(upstream.hits()).toBe(0);
+    req.end(body.slice(1));
+    expect(await response).toBe(200);
+    expect(upstream.hits()).toBe(1);
+  });
+
+  it("partial streaming passthrough disconnect tears down upstream without retry", async () => {
+    let hits = 0;
+    let received = false;
+    let aborted = false;
+    const server = http.createServer((req, res) => {
+      hits++;
+      req.on("data", () => { received = true; });
+      res.on("close", () => { aborted = !res.writableFinished; });
+      // No response: fetch must remain pending until the upload disconnects.
+    });
+    cleanups.push(() => new Promise<void>((resolve) => {
+      server.closeAllConnections();
+      server.close(() => resolve());
+    }));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const config = makeConfig(`http://127.0.0.1:${(server.address() as AddressInfo).port}`);
+    const capture: { resp?: Response } = {};
+    const app = new Hono();
+    app.post(PASSTHROUGH_PATH, async (c) => {
+      capture.resp = await runDirectPipeline(c, config);
+      return capture.resp;
+    });
+    const req = await serveAndPostPartial(app, PASSTHROUGH_PATH);
+    cleanups.push(async () => { req.destroy(); });
+    await waitFor(() => received, "partial upload bytes at upstream");
+    req.destroy();
+    await waitFor(() => capture.resp !== undefined && aborted, "handler and upstream teardown");
+    expect(capture.resp!.status).toBe(499);
+    expect(hits).toBe(1);
+    expect(events(logError)).not.toContain("【P0】direct.forward_failed");
+  });
+
+  it.each([OBSERVED_PATH, PASSTHROUGH_PATH])(
+    "real timeout still answers 502 without disconnect on %s",
+    async (path) => {
+      const upstream = await startUpstream({ headerDelayMs: 5_000 });
+      cleanups.push(upstream.close);
+      const config = makeConfig(upstream.url);
+      config.server.forwardTimeoutMs = 250;
+      const app = new Hono();
+      app.post(path, (c) => runDirectPipeline(c, config));
+      const controller = new AbortController();
+      const resp = await post(app, path, OBSERVED_BODY, controller.signal);
+      expect(resp.status).toBe(502);
+      expect(controller.signal.aborted).toBe(false);
+      await waitFor(() => upstream.aborted(), "timeout teardown");
+      expect(upstream.hits()).toBe(1);
+      expect(events(logInfo)).not.toContain("direct.client_aborted");
+    },
+  );
+
   it("answers 499 in the observed branch when the client disconnects during the body read", async () => {
     const upstream = await startUpstream();
     cleanups.push(upstream.close);
