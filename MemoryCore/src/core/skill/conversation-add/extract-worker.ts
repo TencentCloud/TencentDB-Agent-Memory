@@ -240,6 +240,7 @@ export class SkillConversationExtractWorker {
     // 兼容老观测面板按 agent_key 做过滤/聚合的 SQL。instance_id 单独作为字段带上,
     // 供后端按 instance 维度分组过滤 (对应池化重构后的排障需要)。
     const agentKey = `${agent.space_id}|${agent.user_id}|${agent.team_id}|${agent.agent_id}`;
+    // 每个实例内的 agent 只保留当前队首的采样状态。trackHead 用 taskKey 区分任务。
     const streakKey = `${instanceId}|${agentKey}`;
     // [obs] worker 段结构化事件：consume_start → acquire_lock → read_head →
     //   read_archive → extractor → apply_candidates → delete_task → consume_done。
@@ -492,7 +493,8 @@ export class SkillConversationExtractWorker {
             doc.updated_at_ms = this.opts.now?.() ?? Date.now();
             await this.opts.buffer.writeTasks(agent, doc);
           }
-          // 成功或幽灵任务已移除。写回失败仍需重试，后续队列操作失败则不再保留计数。
+          // writeTasks 抛错时暂留计数，下次重读队首再判断是否仍是同一任务。
+          // 到这里任务已移除或本就不存在，降级队列后续操作失败也不恢复计数。
           clearStreak();
           remainingTasks = doc.tasks.length;
           if (isDowngrade) {
@@ -562,14 +564,16 @@ export class SkillConversationExtractWorker {
     }
   }
 
-  // 每个 agent 只消费队首。重读同一任务时复用计数，换成同 ID 的新归档时重新计数。
+  // 其他进程完成任务后，若本地未读到空列表或新队首，重放完全相同的 taskKey
+  // 会沿用旧计数，可能略过首次 error。同 ID 换归档或入队时间则重新计数。
   private trackHead(key: string, head: SkillTaskEntry): TransientFailureStreak {
     const taskKey = JSON.stringify([
       head.task_id, head.task_ref_id, head.session_id, head.archive_key, head.archived_at_ms, head.enqueued_at_ms,
     ]);
     const previous = this.transientFailStreak.get(key);
     const streak = previous?.taskKey === taskKey ? previous : { taskKey, count: 0 };
-    // 任务可能在其他进程结束，本地看不到清理事件。按最近消费顺序淘汰旧计数。
+    // 命中也移到末尾，超限时淘汰最久未访问的采样状态。即使任务仍在抽取，
+    // 代价也只是下次重试重新采样，队列和重试次数不变。
     this.transientFailStreak.delete(key);
     this.transientFailStreak.set(key, streak);
     if (this.transientFailStreak.size > SkillConversationExtractWorker.MAX_TRANSIENT_STREAKS) {

@@ -41,7 +41,7 @@ function setup(extractLockTtlMs?: number) {
     ...common, workerId: "single", buffer, extractor, sink, brpopBlockMs: 0,
   });
   const pool = new SkillWorkerPool({
-    ...common, concurrency: 2,
+    ...common, concurrency: 2, brpopBlockMs: 10,
     resolveBuffer: async (id) => bufferFor(id),
     resolveExtractor: async () => extractor,
     resolveSink: async () => sink,
@@ -121,6 +121,37 @@ describe("Skill 抽取临时失败日志采样", () => {
     await consume();
     expect(logger.error).toHaveBeenCalledTimes(1);
     expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("(x3) task=a1: 503"));
+  });
+
+  it("两个 loop 并发消费同一 agent，只有持锁者的 503 计入采样", async () => {
+    const { pool, queue, enqueue, extract, logger } = setup();
+    const events = new EventEmitter();
+    const resume = once(events, "resume");
+    extract.mockImplementation(async () => {
+      const attempt = extract.mock.calls.length;
+      if (attempt === 1) await resume;
+      if (attempt <= 3) throw new Error(`503 attempt ${attempt}`);
+      return { candidates: [] };
+    });
+    await enqueue();
+    pool.start();
+    try {
+      // 持锁者停在第一次抽取，等另一条 loop 确实争锁失败后再放行。
+      await vi.waitFor(() => {
+        expect(logger.info).toHaveBeenCalledWith(expect.stringContaining("extract-lock contended"));
+        expect(extract).toHaveBeenCalledTimes(1);
+      }, { interval: 5 });
+      expect(logger.error).not.toHaveBeenCalled();
+      expect(logger.warn).not.toHaveBeenCalled();
+      events.emit("resume");
+      await vi.waitFor(async () => expect(await queue.scanAgentSet()).toEqual([]), { interval: 5 });
+    } finally {
+      events.emit("resume");
+      await pool.stop();
+    }
+    expect(extract).toHaveBeenCalledTimes(4);
+    expect(logger.error).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("task=a1: 503 attempt 1"));
+    expect(logger.warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("(x3) task=a1: 503 attempt 3"));
   });
 
   it.each(["success", "ghost"])("单 worker 在 %s 移除任务后复用 ID 重新计数", async (outcome) => {
