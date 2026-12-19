@@ -98,6 +98,32 @@ describe("SessionStore idle eviction", () => {
     expect(bindingRepo.deleteBinding).not.toHaveBeenCalled();
   });
 
+  it("re-promotes an evicted initialized entry from L2a with identity restored", async () => {
+    const repo = makeRepo();
+    const persisted = initializedState("codebuddy:sess-1");
+    repo.getBySessionId.mockResolvedValue(persisted);
+    const bindingRepo = makeBindingRepo();
+    const store = new SessionStore(TTL_MS, repo as never, bindingRepo as never, IDLE_MS);
+    const key = "codebuddy:sess-1";
+    store.bind(key, identity);
+    await store.set(key, persisted);
+
+    vi.advanceTimersByTime(IDLE_MS + MINUTE);
+    store.cleanup();
+    expect(store.get(key)).toBeUndefined();
+    expect(store.getBoundIdentity(key)).toBeUndefined();
+
+    // The invariant the change relies on: after eviction the durable L2a row
+    // can still restore the state and re-bind the identity. This would also
+    // pass if cleanup() had wrongly deleted the row — that is why the next
+    // turn's recovery is asserted explicitly, not just the absence of deletes.
+    const recovered = await store.getOrRecover(key, identity, {});
+    expect(recovered?.status).toBe("initialized");
+    expect(recovered?.sessionInfo?.agent_id).toBe("agent-1");
+    expect(store.getBoundIdentity(key)).toEqual(identity);
+    expect(repo.deleteBySessionId).not.toHaveBeenCalled();
+  });
+
   it("keeps an initialized entry that is still being read", async () => {
     const store = new SessionStore(TTL_MS, makeRepo() as unknown as SessionRepo, makeBindingRepo() as unknown as BindingRepo, IDLE_MS);
     const key = "codebuddy:sess-1";
