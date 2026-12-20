@@ -157,6 +157,10 @@ tsx agents/asset-import.ts --source claude-code --agent-id <id> --team-id <tid> 
 
 例如，Codex 本地请求可以使用 `/codex/default/v1/responses`。直接请求 `/v1/responses`、`/responses`，或把 `codex` 换成未注册 Responses 路由的普通 Agent 前缀（如 `dsh`），都会进入 Chat Completions 兜底处理器。
 
+Chat Completions 处理器读取 `messages`，而 Responses 的内容在 `input` 中。误走兜底的请求仍可能被转发并产生费用，压缩和 CFQ 却可能静默失效，因此不能将兜底路径当作等价入口。
+
+三个 POST 辅助端点均支持 `/codex/:spaceId`、`/workbuddy/:spaceId`（桌面）和旧版 `/proxy/:spaceId` 前缀。前缀后可加或省略 `/v1`，再拼接相对路径 `responses/compact`、`memories/trace_summarize` 或 `realtime/calls`。只有 `compact` 位于 `responses` 下。例如，`/proxy/default/memories/trace_summarize` 和 `/proxy/default/v1/memories/trace_summarize` 都会进入 Codex 处理器。
+
 ### Anthropic Messages 和 OpenAI Chat Completions
 
 | POST 路径 | 协议 / 客户端 |
