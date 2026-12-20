@@ -121,7 +121,7 @@
           "dimensions": { "type": "number", "description": "向量维度（必填，需与所选模型匹配）" },
           "sendDimensions": { "type": "boolean", "default": true, "description": "是否在请求体中携带 dimensions 字段。默认 true（兼容 OpenAI text-embedding-3-* 的 Matryoshka 截断）。当目标服务为 BGE-M3 等不支持自定义维度的固定维度模型时，请设为 false，否则会被服务端以 HTTP 400 拒绝（'does not support matryoshka representation'）。" },
           "conflictRecallTopK": { "type": "number", "default": 5, "description": "冲突检测时召回 Top-K 数" },
-          "conflictRecallMinScore": { "type": "number", "default": 0.3, "minimum": 0, "maximum": 1, "description": "冲突检测候选召回最低相似度阈值（0-1，作用于 RRF 融合前的向量余弦/归一化 BM25 分数；设 0 表示不过滤）" },
+          "conflictRecallMinScore": { "type": "number", "default": 0.3, "minimum": 0, "maximum": 1, "description": "冲突检测候选召回最低相似度阈值（0-1，作用于 RRF 融合前；设 0 表示不过滤，越界值将截断至 [0,1] 并告警；Standalone Gateway 可由环境变量 TDAI_DEDUP_MIN_SCORE 覆盖）。向量余弦与 SQLite/MongoDB BM25 为 [0,1]，TCVDB 仅 BM25（nativeBm25Search）分数压在 [0,0.33) 故默认 0.3 过滤更严（精确/高重合候选仍由词法相似度兜底保留）；TCVDB 原生混合检索（nativeHybridSearch）服务端 RRF 分数不可比，自动跳过" },
           "maxInputChars": { "type": "number", "default": 5000, "description": "Embedding 输入文本最大字符数，超出时截断并打印警告日志（默认 5000，适合大多数模型的 token 上限）" },
           "timeoutMs": { "type": "number", "default": 10000, "description": "单次 embedding API 调用超时（毫秒），超时后该次请求中止且不重试" },
           "recallTimeoutMs": { "type": "number", "description": "recall 路径 embedding 超时（毫秒），覆盖 timeoutMs。用户等待中，建议设短一些（如 3000）" },

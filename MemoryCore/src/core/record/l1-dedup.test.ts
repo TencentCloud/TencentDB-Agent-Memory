@@ -90,6 +90,7 @@ describe("batchDedup similarity threshold (#2068)", () => {
   const tempDirs: string[] = [];
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.unstubAllEnvs();
     for (const dir of tempDirs.splice(0)) {
       rmSync(dir, { recursive: true, force: true });
@@ -381,20 +382,64 @@ describe("batchDedup similarity threshold (#2068)", () => {
     expect(noiseRes[0].action).toBe("store");
   });
 
-  it("parses and validates conflictRecallMinScore across MemoryConfig, GatewayConfig, and TDAI_DEDUP_MIN_SCORE", () => {
+  it("clamps out-of-range conflictRecallMinScore in batchDedup and logs via logger.warn", async () => {
+    const store = makeStore({
+      l1Count: 25,
+      searchVec: () => [makeHit("old-mid", 0.8, "Different wording")],
+      searchFts: () => [],
+    });
+    const llmRun = vi.fn(async () => "[]");
+    const warn = vi.fn();
+
+    // 1.5 clamps to 1 (strict) rather than relaxing to 0.3, so 0.8 is filtered out
+    const res = await batchDedup({
+      memories: [makeMemory("new-1", "User preference update")],
+      config: {},
+      vectorStore: store,
+      embeddingService: makeEmbeddingService(),
+      conflictRecallMinScore: 1.5,
+      logger: { info: () => {}, warn, error: () => {}, debug: () => {} },
+      llmRunner: { run: llmRun },
+    });
+
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toContain("clamping to 1");
+    expect(llmRun).not.toHaveBeenCalled();
+    expect(res).toEqual([{ record_id: "new-1", action: "store", target_ids: [] }]);
+  });
+
+  it("parses, clamps, and warns on conflictRecallMinScore across MemoryConfig, GatewayConfig, and TDAI_DEDUP_MIN_SCORE", () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
     expect(DEFAULT_CONFLICT_RECALL_MIN_SCORE).toBe(0.3);
     expect(normalizeConflictRecallMinScore(undefined)).toBe(0.3);
+    expect(normalizeConflictRecallMinScore(null)).toBe(0.3);
     expect(normalizeConflictRecallMinScore(0)).toBe(0);
     expect(normalizeConflictRecallMinScore(1)).toBe(1);
-    expect(normalizeConflictRecallMinScore(-0.1)).toBe(0.3);
-    expect(normalizeConflictRecallMinScore(1.5)).toBe(0.3);
-    expect(normalizeConflictRecallMinScore(Number.NaN)).toBe(0.3);
+    expect(warnSpy).not.toHaveBeenCalled();
 
+    // Out-of-range finite values clamp to [0, 1] with a warning (never silently relax to 0.3)
+    expect(normalizeConflictRecallMinScore(-0.1)).toBe(0);
+    expect(warnSpy).toHaveBeenLastCalledWith(expect.stringContaining("clamping to 0"));
+    expect(normalizeConflictRecallMinScore(1.5)).toBe(1);
+    expect(warnSpy).toHaveBeenLastCalledWith(expect.stringContaining("clamping to 1"));
+
+    // Non-finite or non-numeric values fall back with a warning
+    expect(normalizeConflictRecallMinScore(Number.NaN)).toBe(0.3);
+    expect(warnSpy).toHaveBeenLastCalledWith(expect.stringContaining("falling back to 0.3"));
+    expect(normalizeConflictRecallMinScore(Number.POSITIVE_INFINITY)).toBe(0.3);
+    expect(warnSpy).toHaveBeenLastCalledWith(expect.stringContaining("falling back to 0.3"));
+
+    warnSpy.mockClear();
     expect(parseMemoryConfig({}).embedding.conflictRecallMinScore).toBe(0.3);
     expect(parseMemoryConfig({ embedding: { conflictRecallMinScore: 0 } }).embedding.conflictRecallMinScore).toBe(0);
     expect(parseMemoryConfig({ embedding: { conflictRecallMinScore: 0.65 } }).embedding.conflictRecallMinScore).toBe(0.65);
-    expect(parseMemoryConfig({ embedding: { conflictRecallMinScore: -0.5 } }).embedding.conflictRecallMinScore).toBe(0.3);
-    expect(parseMemoryConfig({ embedding: { conflictRecallMinScore: 1.2 } }).embedding.conflictRecallMinScore).toBe(0.3);
+    expect(warnSpy).not.toHaveBeenCalled();
+
+    expect(parseMemoryConfig({ embedding: { conflictRecallMinScore: -0.5 } }).embedding.conflictRecallMinScore).toBe(0);
+    expect(parseMemoryConfig({ embedding: { conflictRecallMinScore: 1.2 } }).embedding.conflictRecallMinScore).toBe(1);
+    expect(parseMemoryConfig({ embedding: { conflictRecallMinScore: "abc" } }).embedding.conflictRecallMinScore).toBe(0.3);
+    expect(warnSpy).toHaveBeenCalledTimes(3);
 
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "tdb-gw-cfg-"));
     tempDirs.push(tmpDir);
@@ -403,6 +448,7 @@ describe("batchDedup similarity threshold (#2068)", () => {
     vi.stubEnv("TDAI_DATA_DIR", tmpDir);
 
     // Default without env
+    warnSpy.mockClear();
     vi.stubEnv("TDAI_DEDUP_MIN_SCORE", "");
     expect(loadGatewayConfig().memory.embedding.conflictRecallMinScore).toBe(0.3);
 
@@ -413,20 +459,42 @@ describe("batchDedup similarity threshold (#2068)", () => {
     // Valid float via env
     vi.stubEnv("TDAI_DEDUP_MIN_SCORE", "0.55");
     expect(loadGatewayConfig().memory.embedding.conflictRecallMinScore).toBe(0.55);
+    expect(warnSpy).not.toHaveBeenCalled();
 
-    // Malformed / out-of-range env strings safely fall back
-    for (const bad of ["-0.1", "1.5", "abc", "0.5abc"]) {
+    // Out-of-range env values clamp with a warning
+    vi.stubEnv("TDAI_DEDUP_MIN_SCORE", "-0.1");
+    expect(loadGatewayConfig().memory.embedding.conflictRecallMinScore).toBe(0);
+    expect(warnSpy).toHaveBeenLastCalledWith(expect.stringContaining("TDAI_DEDUP_MIN_SCORE=-0.1"));
+
+    vi.stubEnv("TDAI_DEDUP_MIN_SCORE", "1.5");
+    expect(loadGatewayConfig().memory.embedding.conflictRecallMinScore).toBe(1);
+    expect(warnSpy).toHaveBeenLastCalledWith(expect.stringContaining("TDAI_DEDUP_MIN_SCORE=1.5"));
+
+    // Malformed / non-finite env strings warn and fall back
+    for (const bad of ["abc", "0.5abc", "Infinity"]) {
+      warnSpy.mockClear();
       vi.stubEnv("TDAI_DEDUP_MIN_SCORE", bad);
       expect(loadGatewayConfig().memory.embedding.conflictRecallMinScore).toBe(0.3);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy.mock.calls[0][0]).toContain("TDAI_DEDUP_MIN_SCORE");
     }
 
-    // Top-level embedding.conflictRecallMinScore in YAML is spliced and env still overrides it
+    // Top-level embedding.conflictRecallMinScore in YAML is spliced, clamped when out of range, and env still overrides it
     const yamlPath = path.join(tmpDir, "gateway.yaml");
     writeFileSync(yamlPath, "embedding:\n  conflictRecallMinScore: 0.45\n", "utf8");
     vi.stubEnv("TDAI_GATEWAY_CONFIG", yamlPath);
     vi.stubEnv("TDAI_DEDUP_MIN_SCORE", "");
+    warnSpy.mockClear();
     expect(loadGatewayConfig().memory.embedding.conflictRecallMinScore).toBe(0.45);
+    expect(warnSpy).not.toHaveBeenCalled();
     vi.stubEnv("TDAI_DEDUP_MIN_SCORE", "0.6");
     expect(loadGatewayConfig().memory.embedding.conflictRecallMinScore).toBe(0.6);
+
+    writeFileSync(yamlPath, "embedding:\n  conflictRecallMinScore: 1.8\n", "utf8");
+    vi.stubEnv("TDAI_DEDUP_MIN_SCORE", "");
+    warnSpy.mockClear();
+    expect(loadGatewayConfig().memory.embedding.conflictRecallMinScore).toBe(1);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(warnSpy.mock.calls[0][0]).toContain("clamping to 1");
   });
 });

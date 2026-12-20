@@ -87,6 +87,10 @@ export async function batchDedup(params: {
   const minScore = normalizeConflictRecallMinScore(
     params.conflictRecallMinScore,
     DEFAULT_CONFLICT_RECALL_MIN_SCORE,
+    {
+      source: "conflictRecallMinScore",
+      warn: (msg) => (logger?.warn ? logger.warn(msg) : console.warn(msg)),
+    },
   );
 
   if (memories.length === 0) {

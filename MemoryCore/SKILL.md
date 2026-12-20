@@ -122,7 +122,8 @@ openclaw plugins update memory-tencentdb
       "apiKey": "${EMBEDDING_API_KEY}",
       "model": "text-embedding-3-small",
       "dimensions": 1536,
-      "conflictRecallTopK": 5
+      "conflictRecallTopK": 5,
+      "conflictRecallMinScore": 0.3
     }
   }
 }
@@ -141,6 +142,9 @@ openclaw plugins update memory-tencentdb
   - `0` 表示不清理
   - 非 `0` 时建议 `>=3`
   - 若设为 `1~2`，需显式开启 `allowAggressiveCleanup`
+- `embedding.conflictRecallMinScore`（默认 `0.3`，有效范围 `[0, 1]`，Standalone Gateway 可用环境变量 `TDAI_DEDUP_MIN_SCORE` 覆盖）：
+  - 作用于 L1 冲突检测候选召回的 RRF 融合前阶段；设为 `0` 表示不过滤，越界有限值会自动截断至 `[0, 1]` 并告警
+  - 向量余弦与 SQLite/MongoDB BM25 为 `[0, 1]`；TCVDB 仅 BM25（`nativeBm25Search`）分数区间为 `[0, 0.33)`（默认 `0.3` 过滤更严，精确/高重合候选由词法相似度兜底保留）；TCVDB 原生混合检索（`nativeHybridSearch`）自动跳过该阈值过滤
 
 ### 6) 重启并验证生效
 

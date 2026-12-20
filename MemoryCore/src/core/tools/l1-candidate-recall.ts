@@ -34,13 +34,14 @@ export interface RecallL1CandidatesParams {
   /** Log prefix so search/dedup keep their existing tag in logs. */
   logTag?: string;
   /**
-   * Minimum pre-fusion similarity score in [0, 1] applied to calibrated source
-   * legs BEFORE RRF fusion. On FTS/BM25 legs, candidates pass if either their
-   * normalized BM25 score or corpus-independent lexical similarity (exact match = 1,
-   * else token Jaccard) meets `minScore`, preventing SQLite FTS5 IDF clamping on
-   * majority-document terms from dropping exact/high-overlap duplicates.
-   * Omit or set <= 0 to disable filtering. Skipped on `nativeHybridSearch` whose
-   * server-side scores are rank-only RRF.
+   * Minimum pre-fusion similarity score in [0, 1] applied to source legs BEFORE
+   * RRF fusion. Client vector cosine and SQLite/MongoDB BM25 scores are in [0, 1];
+   * TCVDB `nativeBm25Search` saturates BM25 scores into [0, 0.33). On all FTS/BM25
+   * legs, candidates pass if either their BM25 score or corpus-independent lexical
+   * similarity (exact match = 1, else token Jaccard) meets `minScore`, preventing
+   * SQLite FTS5 IDF clamping on majority-document terms (or low BM25 caps) from
+   * dropping exact/high-overlap duplicates. Omit or set <= 0 to disable filtering.
+   * Skipped on `nativeHybridSearch` whose server-side scores are rank-only RRF.
    */
   minScore?: number;
 }
@@ -71,7 +72,7 @@ export async function recallL1Candidates(
 
   const effectiveMinScore =
     typeof params.minScore === "number" && Number.isFinite(params.minScore) && params.minScore > 0
-      ? params.minScore
+      ? Math.min(params.minScore, 1)
       : 0;
 
   if (vectorStore.getCapabilities?.().nativeBm25Search) {

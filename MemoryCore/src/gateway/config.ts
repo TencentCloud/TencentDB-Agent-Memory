@@ -712,8 +712,9 @@ export function loadGatewayConfig(overrides?: GatewayConfigOverrides): GatewayCo
       sendDimensions: bool(topLevelEmbedding, "sendDimensions") ?? memory.embedding.sendDimensions,
       conflictRecallTopK: num(topLevelEmbedding, "conflictRecallTopK") ?? memory.embedding.conflictRecallTopK,
       conflictRecallMinScore: normalizeConflictRecallMinScore(
-        num(topLevelEmbedding, "conflictRecallMinScore"),
+        topLevelEmbedding["conflictRecallMinScore"],
         memory.embedding.conflictRecallMinScore,
+        { source: "embedding.conflictRecallMinScore" },
       ),
       maxInputChars: num(topLevelEmbedding, "maxInputChars") ?? memory.embedding.maxInputChars,
       timeoutMs: num(topLevelEmbedding, "timeoutMs") ?? memory.embedding.timeoutMs,
@@ -723,13 +724,17 @@ export function loadGatewayConfig(overrides?: GatewayConfigOverrides): GatewayCo
     };
   }
 
-  const envDedupMinScore = envFloat("TDAI_DEDUP_MIN_SCORE");
-  if (envDedupMinScore !== undefined) {
+  // Env override for `memory.embedding.conflictRecallMinScore`
+  // (precedence: TDAI_DEDUP_MIN_SCORE > top-level embedding > memory.embedding > default 0.3).
+  const rawEnvDedupMinScore = env("TDAI_DEDUP_MIN_SCORE");
+  if (rawEnvDedupMinScore !== undefined) {
+    const parsedEnvDedupMinScore = Number(rawEnvDedupMinScore);
     memory.embedding = {
       ...memory.embedding,
       conflictRecallMinScore: normalizeConflictRecallMinScore(
-        envDedupMinScore,
+        Number.isFinite(parsedEnvDedupMinScore) ? parsedEnvDedupMinScore : rawEnvDedupMinScore,
         memory.embedding.conflictRecallMinScore,
+        { source: "TDAI_DEDUP_MIN_SCORE" },
       ),
     };
   }
@@ -1139,13 +1144,6 @@ function envInt(key: string): number | undefined {
   const v = env(key);
   if (!v) return undefined;
   const n = parseInt(v, 10);
-  return Number.isFinite(n) ? n : undefined;
-}
-
-function envFloat(key: string): number | undefined {
-  const v = env(key);
-  if (!v) return undefined;
-  const n = Number(v);
   return Number.isFinite(n) ? n : undefined;
 }
 
