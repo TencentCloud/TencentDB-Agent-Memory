@@ -77,6 +77,7 @@ import { readIncomingRequestId, withRequestId } from "../../request-id.js";
 import { buildSafeTraceRequestBody, writeRequestLog } from "../../requestLog.js";
 import { extractSessionId, resolveSessionKeyFallback } from "../../session/session-key.js";
 import { logPipelineUpstreamError } from "../../upstream-error-log.js";
+import { responsesApiUpstreamHint } from "../../common/responses-api-hint.js";
 import {
   langfuseReportGeneration,
   langfuseReportFailure,
@@ -1260,6 +1261,10 @@ async function forwardToUpstream(
   const upstreamRequestId = upstreamResp.headers.get("x-request-id") ?? "";
   pipe.forwardDone(upstreamResp.status, upstreamResp.headers.get("x-request-id") ?? undefined);
   await logPipelineUpstreamError(pipe, upstreamResp);
+  const responsesApiHint = responsesApiUpstreamHint(upstreamResp.status);
+  if (responsesApiHint) {
+    pipe.error("CODEX_UPSTREAM_HINT", responsesApiHint);
+  }
 
   // Log usage
   writeLog(config, {
