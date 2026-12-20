@@ -145,13 +145,27 @@ tsx agents/asset-import.ts --source claude-code --agent-id <id> --team-id <tid> 
 
 ## 路由规则
 
-```
-/:agent/:spaceId/v1/messages          → Anthropic 协议 (CC, CB-Anthropic)
-/:agent/:spaceId/v1/chat/completions  → OpenAI Chat (CB, WB-web, dsh, Hermes, OpenClaw)
-/:agent/:spaceId/chat/completions     → OpenAI Chat 无 v1 前缀 (dsh)
-/:agent/:spaceId/v1/responses         → Responses API (Codex, WB-desktop)
-/:agent/:spaceId/responses            → Responses API 无 v1 前缀 (Codex, WB-desktop)
-```
+下表列出常用的 **POST** 路径。请将 `:spaceId` 替换为实际的 memory 实例 ID，本地部署通常用 `default`。
+
+### Responses API
+
+| 入口 | 带 v1 的路径 | 不带 v1 的路径 | 分发到 |
+|------|-------------|---------------|--------|
+| Codex | `/codex/:spaceId/v1/responses` | `/codex/:spaceId/responses` | Codex Responses 处理器 |
+| WorkBuddy 桌面 | `/workbuddy/:spaceId/v1/responses` | `/workbuddy/:spaceId/responses` | WorkBuddy Responses 处理器 |
+| 旧版 proxy | `/proxy/:spaceId/v1/responses` | `/proxy/:spaceId/responses` | Codex Responses 处理器（关闭记忆功能） |
+
+例如，Codex 本地请求可以使用 `/codex/default/v1/responses`。直接请求 `/v1/responses`、`/responses`，或把 `codex` 换成未注册 Responses 路由的普通 Agent 前缀（如 `dsh`），都会进入 Chat Completions 兜底处理器。
+
+### Anthropic Messages 和 OpenAI Chat Completions
+
+| POST 路径 | 协议 / 客户端 |
+|-----------|--------------|
+| `/:agent/:spaceId/v1/messages` | Anthropic Messages（CC、CB-Anthropic 等） |
+| `/:agent/:spaceId/v1/chat/completions` | OpenAI Chat Completions（CB、WorkBuddy Web、dsh、Hermes、OpenClaw 等） |
+| `/dsh/:spaceId/chat/completions` | dsh 也支持不带 `v1` 的 Chat Completions 路径 |
+
+辅助端点、可选的 `cost-guard` 和 `analyse` 路径及其开关见 [MemoryProxy 路由定义](../MemoryProxy/src/server.ts)。
 
 ---
 
