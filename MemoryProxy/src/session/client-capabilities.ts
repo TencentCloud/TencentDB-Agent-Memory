@@ -18,6 +18,10 @@
 
 /** WorkBuddy 侧用来弹卡片表单的工具名。跟 workbuddy/form.ts 里的 TOOL_NAME 保持一致。 */
 export const WB_ASK_TOOL_NAME = "AskUserQuestion";
+/** CodeBuddy 5.1.0+ 新版提问工具名。 */
+export const CB_ASK_USER_QUESTION_TOOL_NAME = "AskUserQuestion";
+
+export type CodeBuddyAskToolMode = "ask_user_question" | "ask_followup_question";
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
@@ -32,6 +36,8 @@ export interface ClientCapabilities {
    * 其他客户端一律 true（保持既有行为）。
    */
   askUserQuestion: boolean;
+  /** CodeBuddy 专用：按 body.tools 实时选择新版 AskUserQuestion 或旧版 ask_followup_question。 */
+  codeBuddyAskTool?: CodeBuddyAskToolMode;
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
@@ -69,7 +75,18 @@ export function detectClientCapabilities(
   agentSource: string,
   body: unknown,
 ): ClientCapabilities {
-  // 仅对 workbuddy 做能力判定；其他客户端一律走原路径。
+  const tools = (body as { tools?: unknown } | null | undefined)?.tools;
+
+  if (agentSource === "codebuddy") {
+    return {
+      askUserQuestion: true,
+      codeBuddyAskTool: toolsContain(tools, CB_ASK_USER_QUESTION_TOOL_NAME)
+        ? "ask_user_question"
+        : "ask_followup_question",
+    };
+  }
+
+  // 仅对 workbuddy 做降级文字模式判定；其他客户端一律走原路径。
   if (agentSource !== "workbuddy") {
     return { askUserQuestion: true };
   }
@@ -78,7 +95,6 @@ export function detectClientCapabilities(
   // - tools 非数组 / 空数组 / 缺失 → 视为**无能力**（新版 WB 就是这个形态）
   //   这样处理更保守：宁可走文字模式（体验较差但能走通），
   //   也不要走卡片模式（客户端不识别 tool → 卡死）。
-  const tools = (body as { tools?: unknown } | null | undefined)?.tools;
   const hasAskTool = toolsContain(tools, WB_ASK_TOOL_NAME);
   return { askUserQuestion: hasAskTool };
 }

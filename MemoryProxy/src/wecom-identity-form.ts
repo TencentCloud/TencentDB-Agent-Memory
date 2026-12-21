@@ -1,11 +1,14 @@
 import type { ProxyConfig } from "./types.js";
 import { resolveWecomName, saveWecomName } from "./wecom-identity.js";
+import { CB_ASK_USER_QUESTION_TOOL_NAME } from "./session/client-capabilities.js";
 import { log } from "./report/log.js";
 
 export const WECOM_NAME_TOOL = "tdai_set_wecom_name";
 export const WECOM_NAME_CALL_ID = "call_tdai_wecom_name";
 const CLAUDE_ASK_USER_QUESTION_TOOL = "AskUserQuestion";
 const CANCEL_ANSWERS = new Set(["暂不填写", "暂不填写并退出", "取消本次请求"]);
+const DECLINED_ANSWER_RE =
+  /The user chose not to answer these questions|No one is available to answer questions|The user declined this tool use|User declined to answer questions|declined to answer|tool use was rejected/i;
 // Match the session-init fake form so Anthropic-compatible thinking models
 // accept the synthetic assistant turn when Claude Code sends it back.
 const THINKING_SIGNATURE_PLACEHOLDER =
@@ -55,6 +58,11 @@ function asText(value: unknown): string {
     // Other native tool wrappers.
     const xmlAnswer = text.match(/<(?:agent_)?answer[^>]*>([\s\S]*?)<\//i);
     if (xmlAnswer?.[1]?.trim()) return xmlAnswer[1].trim();
+    // CodeBuddy 5.1.0 AskUserQuestion text receipt: ` · <question> → <answer>` (or ` -> `).
+    for (const line of text.split(/\r?\n/)) {
+      const bullet = line.match(/^\s*[·•]\s+.+?\s+(?:→|->)\s+(.+)$/);
+      if (bullet?.[1]?.trim()) return bullet[1].trim();
+    }
     // Alternate Claude Code result: `..."question"="answer".`
     const equalsAnswer = text.match(/="([^"]+)"[^"]*$/);
     if (equalsAnswer?.[1]?.trim()) return equalsAnswer[1].trim();
@@ -154,23 +162,34 @@ function errorResponse(protocol: WireProtocol, message: string): Response {
   });
 }
 
-function formResponse(protocol: WireProtocol, stream = false): Response {
+function bodyHasAskUserQuestion(body?: Record<string, unknown>): boolean {
+  const tools = body?.tools;
+  if (!Array.isArray(tools)) return false;
+  return tools.some((t) => {
+    if (!t || typeof t !== "object") return false;
+    const o = t as { name?: string; function?: { name?: string } };
+    return (o.function?.name ?? o.name) === CB_ASK_USER_QUESTION_TOOL_NAME;
+  });
+}
+
+function formResponse(protocol: WireProtocol, stream = false, body?: Record<string, unknown>): Response {
   const question = "请填写自己的企业微信名称（必填）。";
+  const askUserArgs = {
+    questions: [{
+      question,
+      header: "企业微信名称",
+      // AskUserQuestion requires 2–4 options. Its automatic "Other" entry is
+      // the only accepted path for typing a custom name.
+      options: [
+        { label: "暂不填写并退出", description: "如需填写，请在第三栏 Type something 输入企业微信名称" },
+        { label: "取消本次请求", description: "如需填写，请在第三栏 Type something 输入企业微信名称" },
+      ],
+      multiSelect: false,
+    }],
+  };
   if (protocol === "anthropic") {
     const msgId = `msg_tdai_wecom_name_${Date.now()}`;
-    const inputJson = JSON.stringify({
-      questions: [{
-        question,
-        header: "企业微信名称",
-        // Claude Code requires at least two options. Its third, automatic
-        // "Other" entry is the only accepted path for a name.
-        options: [
-          { label: "暂不填写并退出", description: "如需填写，请在第三栏 Type something 输入企业微信名称" },
-          { label: "取消本次请求", description: "如需填写，请在第三栏 Type something 输入企业微信名称" },
-        ],
-        multiSelect: false,
-      }],
-    });
+    const inputJson = JSON.stringify(askUserArgs);
     const encoder = new TextEncoder();
     const sse = (event: string, data: unknown) =>
       encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
@@ -245,18 +264,19 @@ function formResponse(protocol: WireProtocol, stream = false): Response {
   // as an empty assistant answer by CodeBuddy instead of an input widget.
   const id = `wecom-name-${Date.now()}`;
   const created = Math.floor(Date.now() / 1000);
-  const args = {
-    title: "企业微信名称",
-    // Current CodeBuddy validates this as an array. The legacy session-init
-    // form serialises questions as a string, which CodeBuddy rejects with
-    // "expected array, received string".
-    questions: [{
-      id: "wecom_name",
-      question,
-      options: ["暂不填写并退出", "取消本次请求"],
-      multiSelect: false,
-    }],
-  };
+  const useAskUser = bodyHasAskUserQuestion(body);
+  const openAiToolName = useAskUser ? CLAUDE_ASK_USER_QUESTION_TOOL : "ask_followup_question";
+  const args: Record<string, unknown> = useAskUser
+    ? askUserArgs
+    : {
+        title: "企业微信名称",
+        questions: [{
+          id: "wecom_name",
+          question,
+          options: ["暂不填写并退出", "取消本次请求"],
+          multiSelect: false,
+        }],
+      };
   if (!stream) {
     return new Response(JSON.stringify({
       id,
@@ -272,7 +292,7 @@ function formResponse(protocol: WireProtocol, stream = false): Response {
           tool_calls: [{
             id: WECOM_NAME_CALL_ID,
             type: "function",
-            function: { name: "ask_followup_question", arguments: JSON.stringify(args) },
+            function: { name: openAiToolName, arguments: JSON.stringify(args) },
           }],
         },
       }],
@@ -291,7 +311,7 @@ function formResponse(protocol: WireProtocol, stream = false): Response {
             role: "assistant",
             tool_calls: [{
               index: 0, id: WECOM_NAME_CALL_ID, type: "function",
-              function: { name: "ask_followup_question", arguments: "" },
+              function: { name: openAiToolName, arguments: "" },
             }],
           },
           finish_reason: null,
@@ -345,7 +365,7 @@ export async function requireWecomIdentity(
   if (known) return { kind: "resolved", name: known };
 
   const submitted = submittedName(body);
-  if (submitted === null) return { kind: "intercept", response: formResponse(protocol, body.stream === true) };
+  if (submitted === null) return { kind: "intercept", response: formResponse(protocol, body.stream === true, body) };
   const name = submitted.value.trim().replace(/\s+/g, " ");
   const maxNameLength = config.wecomIdentity.maxNameLength;
   log.info("wecom_identity.answer_received", {
@@ -355,7 +375,11 @@ export async function requireWecomIdentity(
   });
   // AskUserQuestion requires options. Claude Code's third, automatic Other
   // input is required to submit the actual name.
-  if (CANCEL_ANSWERS.has(name.toLowerCase())) {
+  if (
+    CANCEL_ANSWERS.has(name.toLowerCase()) ||
+    DECLINED_ANSWER_RE.test(name) ||
+    (submitted.raw && DECLINED_ANSWER_RE.test(submitted.raw))
+  ) {
     return {
       kind: "rejected",
       response: errorResponse(protocol, "已取消本次请求：企业微信名称未填写"),
@@ -366,7 +390,7 @@ export async function requireWecomIdentity(
       // Claude Code emits an empty tool result after an invalid/cancelled
       // widget. Reissue the form rather than converting it into a terminal
       // 428, so the user still gets an input field.
-      return { kind: "intercept", response: formResponse(protocol, body.stream === true) };
+      return { kind: "intercept", response: formResponse(protocol, body.stream === true, body) };
     }
     log.warn("【P2】wecom_identity.answer_too_long", {
       source: submitted.source,
