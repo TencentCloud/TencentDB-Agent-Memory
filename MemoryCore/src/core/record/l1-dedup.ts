@@ -186,7 +186,25 @@ async function runLlmJudgment(
     }
 
     const decisions = parseBatchResult(result, memories, logger);
-    return decisions;
+    if (!decisions.some((d) => d.action === "update")) return decisions;
+
+    // A late conversation must not replace a newer fact, even if the model
+    // requests an update. Only compare the chosen targets in the shared pool.
+    const eventTimes = new Map(memories.map((m) => [m.record_id, m.event_time]));
+    const timelines = new Map<string, string[]>();
+    for (const { candidates } of matches) {
+      for (const c of candidates) timelines.set(c.id, c.timestamps);
+    }
+    return decisions.map((decision): DedupDecision => {
+      if (decision.action !== "update") return decision;
+      const incoming = Date.parse(eventTimes.get(decision.record_id) ?? "");
+      if (!Number.isFinite(incoming)) return decision;
+      const hasNewerTarget = decision.target_ids.some((id) =>
+        timelines.get(id)?.some((ts) => Date.parse(ts) > incoming),
+      );
+      if (!hasNewerTarget) return decision;
+      return { record_id: decision.record_id, action: "store", target_ids: [] };
+    });
   } catch (err) {
     logger?.warn?.(
       `${TAG} Batch conflict detection failed, defaulting all to store: ${err instanceof Error ? err.message : String(err)}`,
@@ -214,7 +232,7 @@ function hitToMemoryRecord(r: L1SearchResult): MemoryRecord {
     metadata: r.metadata_json
       ? (() => { try { return JSON.parse(r.metadata_json); } catch { return {}; } })()
       : {},
-    timestamps: [r.timestamp_str].filter(Boolean),
+    timestamps: [...new Set([r.timestamp_str, r.timestamp_start, r.timestamp_end].filter(Boolean))],
     createdAt: "",
     updatedAt: "",
     sessionKey: r.session_key,
