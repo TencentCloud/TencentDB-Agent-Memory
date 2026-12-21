@@ -1,6 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { VectorStore } from "../store/sqlite/memory-store.js";
 import { batchDedup } from "./l1-dedup.js";
+import { writeMemory } from "./l1-writer.js";
 
 const monday = "2026-12-07T08:00:00.000Z";
 const wednesday = "2026-12-09T08:00:00.000Z";
@@ -33,11 +37,13 @@ describe("L1 dedup with out-of-order conversation history", () => {
 
   async function judge(eventTime: string | undefined, targets: string[], action = "update") {
     let prompt = "";
+    const warn = vi.fn();
     const [decision] = await batchDedup({
       memories: [{ ...memory, record_id: "backlog", event_time: eventTime }],
       config: {},
       vectorStore: store,
       promptMode: "code",
+      logger: { info() {}, warn, error() {} },
       llmRunner: {
         async run(request) {
           prompt = request.prompt;
@@ -51,7 +57,7 @@ describe("L1 dedup with out-of-order conversation history", () => {
     });
     expect(prompt).toContain('"plan"');
     expect(prompt).toContain('"confirmed"');
-    return { decision, prompt };
+    return { decision, prompt, warn };
   }
 
   it("shows the latest event of a previously updated candidate in the prompt", async () => {
@@ -99,8 +105,38 @@ describe("L1 dedup with out-of-order conversation history", () => {
     },
   );
 
-  it("allows a compatible merge from an earlier event", async () => {
+  it("preserves Friday's confirmation when the model merges a Wednesday backfill into it", async () => {
     const { decision } = await judge(wednesday, ["confirmed"], "merge");
+    const dir = mkdtempSync(join(tmpdir(), "l1-backfill-"));
+    try {
+      const written = await writeMemory({
+        memory: { ...memory, event_time: wednesday }, decision, baseDir: dir,
+        sessionKey: "s", sessionId: "s", vectorStore: store,
+      });
+      const rows = store.queryL1Records({ sessionKey: "s" });
+      expect(rows).toContainEqual(expect.objectContaining({
+        record_id: "confirmed", content: "Billing cutover confirmed for Friday",
+      }));
+      expect(written).toMatchObject({ content: memory.content, priority: memory.priority, timestamps: [wednesday] });
+      expect(decision).toEqual({ record_id: "backlog", action: "store", target_ids: [] });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a merge with even one newer target", async () => {
+    const { decision } = await judge(wednesday, ["plan", "confirmed"], "merge");
+    expect(decision).toEqual({ record_id: "backlog", action: "store", target_ids: [] });
+  });
+
+  it.each([friday, "2026-12-14T08:00:00Z", undefined])("retains a valid merge at %s", async (time) => {
+    const { decision } = await judge(time, ["confirmed"], "merge");
     expect(decision).toMatchObject({ action: "merge", target_ids: ["confirmed"] });
+  });
+
+  it.each(["update", "merge"])("rejects an unrecognized target for %s even without an event time", async (action) => {
+    const { decision, warn } = await judge(undefined, ["plan", "not-recalled"], action);
+    expect(decision).toEqual({ record_id: "backlog", action: "store", target_ids: [] });
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("outside the candidate pool"));
   });
 });

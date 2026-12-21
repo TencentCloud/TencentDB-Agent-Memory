@@ -16,6 +16,7 @@
 
 import type { MemoryPromptMode } from "../../config.js";
 import type { ExtractedMemory, MemoryRecord, DedupDecision, MemoryType } from "./l1-writer.js";
+import { latestTimestamp } from "./l1-writer.js";
 import { formatBatchConflictPrompt, getConflictDetectionSystemPrompt } from "../prompts/l1-dedup.js";
 import type { CandidateMatch } from "../prompts/l1-dedup.js";
 import { CleanContextRunner } from "../../utils/clean-context-runner.js";
@@ -186,21 +187,25 @@ async function runLlmJudgment(
     }
 
     const decisions = parseBatchResult(result, memories, logger);
-    if (!decisions.some((d) => d.action === "update")) return decisions;
+    if (!decisions.some((d) => d.action === "update" || d.action === "merge")) return decisions;
 
-    // A late conversation must not replace a newer fact, even if the model
-    // requests an update. Only compare the chosen targets in the shared pool.
+    // Both update and merge delete their targets. Validate the entire selection
+    // against the shared candidate pool before allowing either replacement.
     const eventTimes = new Map(memories.map((m) => [m.record_id, m.event_time]));
-    const timelines = new Map<string, string[]>();
+    const latestById = new Map<string, string | undefined>();
     for (const { candidates } of matches) {
-      for (const c of candidates) timelines.set(c.id, c.timestamps);
+      for (const c of candidates) latestById.set(c.id, latestTimestamp(c.timestamps));
     }
     return decisions.map((decision): DedupDecision => {
-      if (decision.action !== "update") return decision;
+      if (decision.action !== "update" && decision.action !== "merge") return decision;
+      if (decision.target_ids.some((id) => !latestById.has(id))) {
+        logger?.warn?.(`${TAG} ${decision.action} target outside the candidate pool, storing separately`);
+        return { record_id: decision.record_id, action: "store", target_ids: [] };
+      }
       const incoming = Date.parse(eventTimes.get(decision.record_id) ?? "");
       if (!Number.isFinite(incoming)) return decision;
       const hasNewerTarget = decision.target_ids.some((id) =>
-        timelines.get(id)?.some((ts) => Date.parse(ts) > incoming),
+        Date.parse(latestById.get(id) ?? "") > incoming,
       );
       if (!hasNewerTarget) return decision;
       return { record_id: decision.record_id, action: "store", target_ids: [] };
@@ -232,6 +237,7 @@ function hitToMemoryRecord(r: L1SearchResult): MemoryRecord {
     metadata: r.metadata_json
       ? (() => { try { return JSON.parse(r.metadata_json); } catch { return {}; } })()
       : {},
+    // Search hits expose the first timestamp and the two bounds, not the full history.
     timestamps: [...new Set([r.timestamp_str, r.timestamp_start, r.timestamp_end].filter(Boolean))],
     createdAt: "",
     updatedAt: "",
