@@ -449,6 +449,8 @@ export class TdaiCore {
    * Maps to: `tdai_memory_search` tool.
    */
   async searchMemories(params: MemorySearchParams): Promise<{ text: string; total: number; strategy: string }> {
+    await this.storeReady?.catch(() => {});
+
     const result = await executeMemorySearch({
       query: params.query,
       limit: params.limit ?? 5,
@@ -471,6 +473,8 @@ export class TdaiCore {
    * Maps to: `tdai_conversation_search` tool.
    */
   async searchConversations(params: ConversationSearchParams): Promise<{ text: string; total: number }> {
+    await this.storeReady?.catch(() => {});
+
     const result = await executeConversationSearch({
       query: params.query,
       limit: params.limit ?? 5,
