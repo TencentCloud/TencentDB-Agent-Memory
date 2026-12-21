@@ -1,9 +1,11 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { setImmediate } from "node:timers/promises";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StandaloneHostAdapter } from "../adapters/standalone/host-adapter.js";
 import { parseConfig } from "../config.js";
+import * as pipeline from "../utils/pipeline-factory.js";
 import { VectorStore } from "./store/sqlite/memory-store.js";
 import { TdaiCore } from "./tdai-core.js";
 
@@ -11,10 +13,10 @@ describe("search during store initialization", () => {
   let dataDir: string;
   let core: TdaiCore;
 
-  beforeEach(() => {
-    dataDir = mkdtempSync(join(tmpdir(), "tdai-search-"));
+  function createCore() {
     const config = parseConfig({
       embedding: { provider: "none" },
+      bm25: { enabled: false },
       extraction: { enabled: false },
       skill: { enabled: false },
     });
@@ -23,7 +25,12 @@ describe("search during store initialization", () => {
       logger: { info() {}, warn() {}, error() {} },
       llmConfig: config.llm,
     });
-    core = new TdaiCore({ hostAdapter, config });
+    return new TdaiCore({ hostAdapter, config });
+  }
+
+  beforeEach(() => {
+    dataDir = mkdtempSync(join(tmpdir(), "tdai-search-"));
+    core = createCore();
 
     // Reopen a populated database so a missing store cannot look like a valid empty result.
     const store = new VectorStore(join(dataDir, "vectors.db"), 0);
@@ -58,6 +65,7 @@ describe("search during store initialization", () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await core.destroy();
     rmSync(dataDir, { recursive: true, force: true });
   });
@@ -83,5 +91,44 @@ describe("search during store initialization", () => {
   it("serves tools invoked while initialization is still in progress", async () => {
     const initializing = core.initialize();
     await Promise.all([initializing, checkFirstSearches()]);
+  });
+
+  it.each(["success", "failure"])("waits for one shared store initialization (%s)", async (outcome) => {
+    // Hold the factory across an event loop turn without relying on SQLite's timing.
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const initStores = pipeline.initStores;
+    const init = vi.spyOn(pipeline, "initStores").mockImplementationOnce(async (...args) => {
+      await gate;
+      if (outcome === "failure") throw new Error("store unavailable");
+      return initStores(...args);
+    });
+
+    const starting = core.initialize();
+    const settled = vi.fn();
+    const query = "rollback";
+    const searches = Promise.all([
+      core.searchConversations({ query, sessionKey: "release" }).finally(settled),
+      core.searchMemories({ query, type: "instruction", scene: "release" }).finally(settled),
+      core.searchConversations({ query, sessionKey: "other" }).finally(settled),
+      core.searchMemories({ query, type: "persona" }).finally(settled),
+    ]);
+    await setImmediate();
+    const earlyResults = settled.mock.calls.length;
+    release();
+    await starting;
+    const results = await searches;
+    expect(earlyResults).toBe(0);
+    expect(init).toHaveBeenCalledTimes(1);
+    if (outcome === "failure") {
+      expect(results.map((r) => r.total)).toEqual([0, 0, 0, 0]);
+      expect(results[1].strategy).toBe("none");
+      await core.destroy();
+      core = createCore();
+      await core.initialize();
+    } else {
+      expect(results.map((r) => r.total)).toEqual([1, 1, 0, 0]);
+    }
+    await checkFirstSearches();
   });
 });
