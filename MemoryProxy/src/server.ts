@@ -1,7 +1,7 @@
 /** Hono app factory — registers all routes. */
 
 import { Hono } from "hono";
-import { accessKeyMiddleware, isConnectionWarmingRequest } from "./accessKeys.js";
+import { accessKeyMiddleware } from "./accessKeys.js";
 import { runOpenaiChatPipeline } from "./pipeline/runners/openai-chat.js";
 import { runAnthropicPipeline } from "./pipeline/runners/anthropic.js";
 import { withClientFacingModel } from "./response-model-mask.js";
@@ -25,6 +25,34 @@ import type { ConfigProvider } from "./config-runtime.js";
 const handleChatCompletions = withClientFacingModel(runOpenaiChatPipeline);
 const handleAnthropicMessages = withClientFacingModel(runAnthropicPipeline);
 
+const CLAUDE_CODE_WARMUP_PATH_RE =
+  /^(?:\/api\/hello|\/claude-code(?:\/[^/]+(?:\/(?:cost-guard(?:\/(?:pre|cheap))?|analyse))?)?\/api\/hello|\/proxy\/[^/]+\/api\/hello)$/;
+
+function hasAuthCredentials(headers?: Headers): boolean {
+  if (!headers) return false;
+  return Boolean(headers.get("authorization")?.trim() || headers.get("x-api-key")?.trim());
+}
+
+/**
+ * Claude Code sends an unauthenticated `HEAD <baseURL>/api/hello` probe on
+ * startup to warm the TCP/TLS connection before the first model call.
+ *
+ * - Explicitly matches supported Claude Code / Anthropic base URL prefixes.
+ * - For `/direct`, only matches unauthenticated `HEAD /direct/api/hello` (the
+ *   direct-mode base URL shape); any non-empty `Authorization` or `x-api-key`
+ *   header (including malformed/stale values) is intentionally treated as an
+ *   explicit client probe so `/direct/*` auth and upstream passthrough
+ *   semantics are preserved.
+ */
+export function isConnectionWarmingRequest(method: string, path: string, headers?: Headers): boolean {
+  if (method.toUpperCase() !== "HEAD") return false;
+  if (CLAUDE_CODE_WARMUP_PATH_RE.test(path)) return true;
+  if (path === "/direct/api/hello") {
+    return !hasAuthCredentials(headers);
+  }
+  return false;
+}
+
 export function createApp(
   source: ProxyConfig | ConfigProvider,
   configInfo?: () => { version: number; hash: string },
@@ -35,7 +63,7 @@ export function createApp(
   const config = getConfig();
 
   const accessKeysFile = process.env.TDAI_PROXY_ACCESS_KEYS_FILE?.trim();
-  if (accessKeysFile) app.use("*", accessKeyMiddleware(accessKeysFile));
+  if (accessKeysFile) app.use("*", accessKeyMiddleware(accessKeysFile, isConnectionWarmingRequest));
 
   // Eagerly activate storage/bindingRepo so bridge-only requests (no main
   // /v1/messages hits yet) can still recover session state via L2 fallthrough

@@ -2,11 +2,17 @@
  * Optional access keys for a proxy reachable beyond localhost.
  *
  * TDAI_PROXY_ACCESS_KEYS_FILE lists one key per line (`#` starts a comment).
- * When it is set, every route except /health needs one of those keys as
- * `Authorization: Bearer <key>` or `x-api-key: <key>`. The handlers then swap
- * the header for `upstream.apiKey`, so callers never hold the upstream key.
- * The file is re-read when its mtime changes, so keys can be added or revoked
- * without a restart.
+ * When it is set, every route except `/health` and any caller-supplied exempt
+ * routes (in `server.ts`, unauthenticated Claude Code `HEAD` connection-warming
+ * probes on `/api/hello`, `/claude-code/.../api/hello`,
+ * `/proxy/<spaceId>/api/hello`, and `/direct/api/hello`) needs one of those
+ * keys as `Authorization: Bearer <key>` or `x-api-key: <key>`. The
+ * connection-warming exemption is safe because `server.ts` short-circuits
+ * matching probes locally with an empty `200 OK` before upstream forwarding,
+ * storage lookup, or tenant validation. The handlers then swap the header for
+ * `upstream.apiKey`, so callers never hold the upstream key. The file is
+ * re-read when its mtime changes, so keys can be added or revoked without a
+ * restart.
  */
 
 import { createHash, timingSafeEqual } from "node:crypto";
@@ -38,32 +44,9 @@ export function isAllowed(presented: string[], keys: string[]): boolean {
   return ok;
 }
 
-const CLAUDE_CODE_WARMUP_PATH_RE =
-  /^(?:\/api\/hello|\/claude-code(?:\/[^/]+(?:\/(?:cost-guard(?:\/(?:pre|cheap))?|analyse))?)?\/api\/hello|\/proxy\/[^/]+\/api\/hello)$/;
+export type AccessKeyExemption = (method: string, path: string, headers: Headers) => boolean;
 
-function hasAuthCredentials(headers?: Headers): boolean {
-  if (!headers) return false;
-  return Boolean(headers.get("authorization")?.trim() || headers.get("x-api-key")?.trim());
-}
-
-/**
- * Claude Code sends an unauthenticated `HEAD <baseURL>/api/hello` probe on
- * startup to warm the TCP/TLS connection before the first model call.
- *
- * - Explicitly matches supported Claude Code / Anthropic base URL prefixes.
- * - For `/direct/*`, only matches unauthenticated probes so authenticated
- *   `HEAD /direct/.../api/hello` requests preserve upstream passthrough semantics.
- */
-export function isConnectionWarmingRequest(method: string, path: string, headers?: Headers): boolean {
-  if (method.toUpperCase() !== "HEAD") return false;
-  if (CLAUDE_CODE_WARMUP_PATH_RE.test(path)) return true;
-  if (path.startsWith("/direct/") && path.endsWith("/api/hello")) {
-    return !hasAuthCredentials(headers);
-  }
-  return false;
-}
-
-export function accessKeyMiddleware(path: string): MiddlewareHandler {
+export function accessKeyMiddleware(path: string, isExempt?: AccessKeyExemption): MiddlewareHandler {
   let mtimeMs = -1;
   let keys: string[] = [];
   const load = (): string[] => {
@@ -77,7 +60,7 @@ export function accessKeyMiddleware(path: string): MiddlewareHandler {
   load();
 
   return async (c, next) => {
-    if (c.req.path === "/health" || isConnectionWarmingRequest(c.req.method, c.req.path, c.req.raw.headers)) {
+    if (c.req.path === "/health" || isExempt?.(c.req.method, c.req.path, c.req.raw.headers)) {
       return next();
     }
     let current = keys;
