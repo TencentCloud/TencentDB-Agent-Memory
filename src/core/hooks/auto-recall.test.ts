@@ -35,6 +35,7 @@ function setupSearch(options: { fts?: L1FtsResult[]; vector?: L1SearchResult[]; 
   const embeddingService = {
     embed: vi.fn(async () => new Float32Array([1, 0])),
   } as unknown as EmbeddingService;
+  const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
   const cfg = parseConfig({});
   if (options.threshold !== undefined) cfg.recall.scoreThreshold = options.threshold;
   const recall = performAutoRecall({
@@ -45,14 +46,15 @@ function setupSearch(options: { fts?: L1FtsResult[]; vector?: L1SearchResult[]; 
     pluginDataDir: "",
     vectorStore,
     embeddingService,
+    logger,
   });
 
-  return { cfg, recall };
+  return { cfg, recall, logger };
 }
 
 describe("hybrid auto-recall score threshold", () => {
   it("uses the factory-default threshold to keep strong vectors and reject weak ones", async () => {
-    const { cfg, recall } = setupSearch({
+    const { cfg, recall, logger } = setupSearch({
       vector: [hit("strong-vector", 0.8), hit("weak-vector", 0.2)],
     });
 
@@ -60,16 +62,18 @@ describe("hybrid auto-recall score threshold", () => {
     expect(cfg.recall.scoreThreshold).toBe(0.3);
     const result = await recall;
     expect(result?.recalledL1Memories?.map((memory) => memory.content)).toEqual(["strong-vector"]);
+    expect(logger.info).toHaveBeenCalledWith(expect.stringMatching(/Recall timing:.*\bvec=\d+ms\/1hits\b/));
   });
 
   it("keeps keyword hits and gives a below-threshold duplicate no vector RRF contribution", async () => {
-    const { recall } = setupSearch({
+    const { recall, logger } = setupSearch({
       fts: [keywordHit("keyword-only", 0.9), keywordHit("shared-low-vector", 0.8)],
       vector: [hit("shared-low-vector", 0.29), hit("other-low-vector", 0.2)],
     });
 
     const contents = (await recall)?.recalledL1Memories?.map((memory) => memory.content);
     expect(contents).toEqual(["keyword-only", "shared-low-vector"]);
+    expect(logger.info).toHaveBeenCalledWith(expect.stringMatching(/Recall timing:.*\bfts=\d+ms\/2hits,vec=\d+ms\/0hits\b/));
   });
 
   it("keeps a vector candidate whose score equals the configured threshold", async () => {

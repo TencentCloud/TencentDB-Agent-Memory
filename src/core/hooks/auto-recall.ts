@@ -588,7 +588,7 @@ async function searchHybrid(
     ftsMs: keywordResult.ms,
     embeddingMs: embeddingResult.ms,
     ftsHits: keywordResults.length,
-    embeddingHits: embeddingResult.results.length,
+    embeddingHits: embeddingResults.length,
   };
 
   if (keywordResults.length === 0 && embeddingResults.length === 0) {
