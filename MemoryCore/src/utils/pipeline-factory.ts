@@ -622,8 +622,9 @@ export function createL1Runner(opts: {
           baseDir: pluginDataDir,
           config,
           options: {
-            // Every row in this group is past the cursor. If boundary alignment
-            // grew the batch, the extractor's default would demote new rows to background.
+            // Every row in this group is past the cursor. Keep aligned rows out of
+            // background. One query page (L1_BATCH_QUERY, currently 20) bounds
+            // both the new messages in the prompt and the generation log's input_refs.
             maxMessagesPerExtraction: group.messages.length,
             enableDedup: cfg.extraction.enableDedup,
             maxMemoriesPerSession: cfg.extraction.maxMemoriesPerSession,
