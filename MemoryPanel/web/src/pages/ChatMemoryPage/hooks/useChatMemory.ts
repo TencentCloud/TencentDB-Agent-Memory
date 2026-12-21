@@ -32,6 +32,13 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
     () => teamAgents.filter((a) => a.owner_user_id === currentUserId),
     [teamAgents, currentUserId],
   );
+  // Agent 资产（fixed）tab 可选择的 Agent：自己 owner 的排前面，其次是团队内
+  // 对当前用户可见的 Agent（成员可在他人 Agent 下查看自己的 L0/L1 记忆）。
+  const visibleTeamAgents = useMemo(() => {
+    const owned = teamAgents.filter((a) => a.owner_user_id === currentUserId);
+    const others = teamAgents.filter((a) => a.owner_user_id !== currentUserId);
+    return [...owned, ...others];
+  }, [teamAgents, currentUserId]);
 
   const [blocks, setBlocks] = useState<MemoryBlock[]>([]);
   const [blocksLoading, setBlocksLoading] = useState(false);
@@ -61,14 +68,14 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
   const [agentFilter, setAgentFilter] = useState<string>('');
 
   useEffect(() => {
-    if (ownedTeamAgents.length === 0) {
+    if (visibleTeamAgents.length === 0) {
       setAgentFilter('');
       return;
     }
-    if (!agentFilter || !ownedTeamAgents.some((a) => a.agent_id === agentFilter)) {
-      setAgentFilter(ownedTeamAgents[0].agent_id);
+    if (!agentFilter || !visibleTeamAgents.some((a) => a.agent_id === agentFilter)) {
+      setAgentFilter(visibleTeamAgents[0].agent_id);
     }
-  }, [ownedTeamAgents, agentFilter]);
+  }, [visibleTeamAgents, agentFilter]);
 
   // ── 数据加载 ──
   // 请求序号防竞态：快速切换 tab 时，先发的请求可能后返回，
@@ -609,6 +616,7 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
     activeTeamId,
     currentUserId,
     ownedTeamAgents,
+    visibleTeamAgents,
     teamAgents,
     scopeTabLabels,
     // state

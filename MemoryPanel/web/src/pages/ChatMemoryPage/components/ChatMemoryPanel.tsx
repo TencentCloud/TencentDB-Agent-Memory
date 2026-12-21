@@ -109,9 +109,9 @@ export default function ChatMemoryPanel(
               matchButtonWidth
               value={agentFilter}
               onChange={setAgentFilter}
-              disabled={ownedTeamAgents.length === 0}
+              disabled={store.visibleTeamAgents.length === 0}
               placeholder={t('memory.noAgent')}
-              options={ownedTeamAgents.map((agent) => ({
+              options={store.visibleTeamAgents.map((agent) => ({
                 value: agent.agent_id,
                 text: `${agent.name}（${agent.agent_id}）`,
               }))}
@@ -166,17 +166,22 @@ export default function ChatMemoryPanel(
               isItemDisabled={(b) =>
                 scopeTab === 'fixed' &&
                 b.scope === 'private' &&
-                b.uploaded_by_user_id !== currentUserId
+                b.uploaded_by_user_id !== currentUserId &&
+                // Agent 自有记忆块对可访问该 Agent 的成员始终可读（读取自己的 L0/L1）
+                !isSelfChatMemory(b)
               }
               emptyText={t('memory.empty.filtered')}
               renderItem={(b) => {
                 const isRevoked =
                   scopeTab === 'fixed' &&
                   b.scope === 'private' &&
-                  b.uploaded_by_user_id !== currentUserId;
+                  b.uploaded_by_user_id !== currentUserId &&
+                  !isSelfChatMemory(b);
                 const isOwner = b.uploaded_by_user_id === currentUserId;
                 const canToggleScope = scopeTab === 'fixed' && isOwner && !!b.scope;
-                const canUnbind = scopeTab === 'fixed' && !isSelfChatMemory(b);
+                // 解绑是 Agent owner 的操作（unbind 路由校验 agent.owner === caller）
+                const ownsFixedAgent = ownedTeamAgents.some((a) => a.agent_id === agentFilter);
+                const canUnbind = scopeTab === 'fixed' && !isSelfChatMemory(b) && ownsFixedAgent;
                 const l0Count = b.layer_counts?.L0_messages ?? 0;
                 return (
                   <div className="_memory-card">
