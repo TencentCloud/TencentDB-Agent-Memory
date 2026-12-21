@@ -3,7 +3,7 @@
  *
  * 基于 tea-component 的 `Layout` + `Menu` 组件，包含 TabBar、路由、菜单过滤等业务逻辑。
  */
-import { useEffect, useMemo, useState, useCallback } from 'react';
+import { useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { Layout, Menu } from 'tea-component';
 import { useTranslation } from 'react-i18next';
@@ -55,11 +55,22 @@ export function ConsoleLayout() {
    *     二级 tab、选中资产带到新 Team 的页面上，属于跨租户串状态。
    *
    * 同一 Team 内切页签三个维度都不变，保活逻辑不受影响。
+   *
+   * activeTeamId 为 null 的窗口（首次登录 teams 尚未加载、删除当前 Team 后
+   * 等待落到剩余第一个 Team）不能直接把空串写进 key：否则 key 会在
+   * `team-a → '' → team-b` 之间翻转两次，整份帧缓存被白白重挂两次（第一次
+   * 重挂发生在还没切到新 Team 时）。这里保留上一个非空 teamId，只有真正
+   * 切到另一个 Team 才换 key。teams 的静默刷新 / invalidate 不会清空
+   * activeTeamId，所以常规 refetch 不会触发这条路径。
    */
+  const lastTeamIdRef = useRef<string | null>(null);
+  if (activeTeamId) lastTeamIdRef.current = activeTeamId;
+  const keepAliveTeamId = activeTeamId ?? lastTeamIdRef.current;
+
   const keepAliveIdentity = buildKeepAliveKey({
     userId: auth?.user_id,
     instanceId: auth?.instance_id,
-    teamId: activeTeamId,
+    teamId: keepAliveTeamId,
   });
 
   const activePage: PageId = useMemo(
