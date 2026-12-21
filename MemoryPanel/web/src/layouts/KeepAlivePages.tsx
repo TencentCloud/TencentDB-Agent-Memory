@@ -39,13 +39,18 @@ import { PageFrameActiveContext } from '@/lib/page-active';
  *     二级 tab、选中资产，属于跨租户串状态，同样要丢弃。
  *
  * 没变的维度不会影响 key，所以同一 Team 内切页签照常保活。
+ *
+ * 用 JSON.stringify 序列化三段而不是用分隔符拼接：user_id / instance_id /
+ * team_id 在类型上只是 string，若某个 id 含分隔符（如 `:`），拼接会让两组
+ * 不同身份生成同一个 key（`a` + `b:c` 与 `a:b` + `c`）。JSON 数组转义后
+ * 每个元素边界唯一，不存在这种碰撞。
  */
 export function buildKeepAliveKey(parts: {
   userId?: string | null;
   instanceId?: string | null;
   teamId?: string | null;
 }): string {
-  return [parts.userId ?? 'anonymous', parts.instanceId ?? '', parts.teamId ?? ''].join(':');
+  return JSON.stringify([parts.userId ?? 'anonymous', parts.instanceId ?? '', parts.teamId ?? '']);
 }
 
 export interface KeepAlivePagesProps {
@@ -65,8 +70,9 @@ export interface KeepAlivePagesProps {
  * `pointer-events: none`（见 tea-override.css），**不加 aria-hidden**：
  *   - visibility:hidden 已把整棵子树移出无障碍树，无需再补 aria-hidden；
  *   - 但仅 visibility:hidden 挡不住显式 visibility:visible 的 tooltip 和
- *     position:fixed 的弹层；clip-path 负责把整帧（含 fixed 后代）裁掉，
- *     pointer-events 负责禁止隐藏帧拦截点击；
+ *     position:fixed 的弹层；clip-path 负责把整帧（含 fixed 后代）裁掉，且
+ *     同时裁剪命中测试，是隐藏帧不挡点击的关键属性；pointer-events: none 只是
+ *     纵深防御（后代若显式设 pointer-events: auto 会重新参与命中测试）；
  *   - 实测（Chrome）：给仍持有焦点的子树直接加 aria-hidden 会报
  *     "Blocked aria-hidden on an element because its descendant retained focus"。
  *     React 的 effect 在 DOM 变更之后才跑，事后补 blur 已经来不及 —— 所以

@@ -277,9 +277,18 @@ describe('buildKeepAliveKey', () => {
   });
 
   it('user_id / instance_id 缺省时退化为 anonymous，但不会与真实身份碰撞', () => {
-    expect(buildKeepAliveKey({})).toBe('anonymous::');
-    expect(buildKeepAliveKey({ userId: 'u1' })).toBe('u1::');
+    expect(buildKeepAliveKey({})).toBe(
+      buildKeepAliveKey({ userId: 'anonymous', instanceId: '', teamId: '' }),
+    );
+    expect(buildKeepAliveKey({ userId: 'u1' })).not.toBe(buildKeepAliveKey({}));
     expect(buildKeepAliveKey({ instanceId: 'i1' })).not.toBe(buildKeepAliveKey({ userId: 'i1' }));
+  });
+
+  it('id 含分隔符时不会发生身份碰撞', () => {
+    // 旧实现用 ':' 拼接，这两组不同身份都会得到 "a:b:c:d"。
+    const a = buildKeepAliveKey({ userId: 'a', instanceId: 'b:c', teamId: 'd' });
+    const b = buildKeepAliveKey({ userId: 'a:b', instanceId: 'c', teamId: 'd' });
+    expect(a).not.toBe(b);
   });
 });
 

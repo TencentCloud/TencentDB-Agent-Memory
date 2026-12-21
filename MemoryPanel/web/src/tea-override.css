@@ -143,8 +143,10 @@ body,
  * visibility: hidden 保留布局盒与所有内层滚动偏移，且自动把整帧移出 tab 焦点
  * 顺序；但组件库的 tooltip 常显式写 visibility: visible，position: fixed 的
  * Modal/Drawer 也会相对视口定位，这两种后代都能逃出 visibility: hidden。
- * clip-path 把整帧（含 fixed 后代）裁到不可见，pointer-events 再禁止隐藏帧
- * 拦截点击 —— 实测 clip-path 不影响 scrollTop 与布局盒尺寸。
+ * clip-path 把整帧（含 fixed 后代）裁到不可见，同时裁剪命中测试 —— 它才是
+ * 隐藏帧不拦截激活帧点击的关键属性。pointer-events: none 只是纵深防御：
+ * 后代若显式写 pointer-events: auto 会重新参与命中测试，不能单独依赖它。
+ * 实测 clip-path 不影响 scrollTop 与布局盒尺寸。
  * 不用 content-visibility: hidden：它会跳过内容渲染并丢失 scrollTop（实测
  * 400 → 0），正好破坏 keep-alive 的核心目标。 */
 ._memory-frames {
@@ -166,8 +168,9 @@ body,
   /* 裁掉整帧（含显式 visibility:visible 的 tooltip / fixed 弹层）。
      inset(100%) 完全不可见，但布局盒与 scrollTop 都保留。 */
   clip-path: inset(100%);
-  /* visibility:hidden 对显式 visibility:visible 的后代无效，未裁干净时
-     还可能命中测试到隐藏帧；显式封掉指针事件，避免拦截激活帧的点击。 */
+  /* visibility:hidden 对显式 visibility:visible 的后代无效；pointer-events:none
+     只作纵深防御（后代显式 auto 会失效），真正保证隐藏帧不拦截点击的是上面的
+     clip-path：它同时裁剪元素的命中测试区域。 */
   pointer-events: none;
 }
 
