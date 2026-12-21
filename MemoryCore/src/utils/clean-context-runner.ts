@@ -386,19 +386,40 @@ export function parseSessionAgentId(sessionKey: string): string | undefined {
   return owner.toLowerCase();
 }
 
-function resolveSessionAgentId(config: unknown, agentId: string | undefined, keyed: boolean): string {
+function resolveSessionAgentId(config: unknown, params: { taskId: string; agentId?: string }, keyed: boolean): string {
   const agents = (config as {
-    agents?: { entries?: Record<string, unknown>; list?: { id: string }[] };
+    agents?: {
+      ownership?: string;
+      defaults?: { systemAgent?: { agentId?: string } };
+      entries?: Record<string, { default?: boolean }>;
+      list?: { id: string; default?: boolean }[];
+    };
   } | undefined)?.agents;
-  let owner = agentId?.trim();
+  let owner = params.agentId?.trim();
   if (!owner) {
-    // A configured default is not evidence of which agent owns the input.
-    // Only file-backed hosts also treat an empty list as an implicit main.
-    const ids = agents?.entries ? Object.keys(agents.entries) : agents?.list?.map((item) => item.id);
-    if (ids && (ids.length > 1 || (keyed && ids.length === 0))) {
-      throw new Error("Cannot determine embedded run agentId from the OpenClaw agent roster");
+    const roster = agents?.entries
+      ? Object.entries(agents.entries).map(([id, entry]) => ({ id, default: entry?.default }))
+      : agents?.list;
+    // L2/L3 aggregate profiles across chats. Only these jobs can use the
+    // host's system agent or a single legacy default marker as their owner.
+    const profileJob = params.taskId === "persona-generation" || /^scene-extract-\d+$/.test(params.taskId);
+    if (keyed && profileJob) {
+      const systemId = agents?.defaults?.systemAgent?.agentId?.trim().toLowerCase();
+      if (systemId) {
+        if (roster && !roster.some((entry) => entry.id.trim().toLowerCase() === systemId)) {
+          throw new Error("OpenClaw agents.defaults.systemAgent.agentId is not in the agent roster");
+        }
+        owner = systemId;
+      } else if (agents?.ownership !== "explicit") {
+        const defaults = roster?.filter((entry) => entry.default === true);
+        if (defaults?.length === 1) owner = defaults[0].id.trim();
+      }
     }
-    owner = ids?.length ? ids[0] : "main";
+    if (!owner && roster && (roster.length > 1 || (keyed && roster.length === 0))) {
+      const hint = profileJob && roster.length > 1 ? ". Set agents.defaults.systemAgent.agentId for L2/L3" : "";
+      throw new Error(`Cannot determine embedded run agentId from the OpenClaw agent roster${hint}`);
+    }
+    owner ||= roster?.length ? roster[0].id : "main";
   }
   if (!owner || !/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(owner)) throw new Error("Invalid OpenClaw agentId");
   return owner.toLowerCase();
@@ -579,7 +600,7 @@ export class CleanContextRunner {
       // Keep that contract when the caller supplied no host identity.
       const fileOnly = !internalL1 && !params.agentId && protocol.supportsFiles;
       const keyed = protocol.keyed && !fileOnly;
-      const agentId = fileOnly ? undefined : resolveSessionAgentId(this.options.config, params.agentId, keyed);
+      const agentId = fileOnly ? undefined : resolveSessionAgentId(this.options.config, params, keyed);
       // Unlike a temporary file, the key alone must isolate concurrent runs.
       const suffix = keyed ? randomUUID() : Date.now();
       const sessionId = `memory-${params.taskId}-session-${suffix}`;

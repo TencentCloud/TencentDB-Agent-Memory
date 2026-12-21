@@ -468,14 +468,18 @@ describe("runtime registration and host version", () => {
   });
 });
 
+function profileMethod() {
+  return vi.fn(async (params: RunParams) => ({
+    payloads: [{ text: params.sessionId.includes("persona-generation") ? "# User Narrative Profile\n\nWeekly synthetic reports." : "No change" }],
+  }));
+}
+
 describe("legacy file-backed tasks without an agentId", () => {
   it.each(["2026.4.1", "2026.4.24", "2026.6.11"])("runs L2, L3 and ordinary work on %s", async (version) => {
     host(version);
     const { SceneExtractor } = await import("../core/scene/scene-extractor.js");
     const { PersonaGenerator } = await import("../core/persona/persona-generator.js");
-    const invoke = vi.fn(async (params: RunParams) => ({
-      payloads: [{ text: params.sessionId.includes("persona-generation") ? "# User Narrative Profile\n\nWeekly synthetic reports." : "No change" }],
-    }));
+    const invoke = profileMethod();
     api.setPreferredEmbeddedAgentRuntime(version === "2026.4.1"
       ? { runEmbeddedPiAgent: invoke }
       : { runEmbeddedAgent: invoke, runEmbeddedPiAgent: method() });
@@ -498,6 +502,68 @@ describe("legacy file-backed tasks without an agentId", () => {
       expect(params).not.toHaveProperty("sessionKey");
       expect(params).not.toHaveProperty("agentId");
     }
+  });
+});
+
+describe("fileless OpenClaw profile jobs", () => {
+  it.each([
+    ["2026.9.1", { list: [{ id: "main" }, { id: "profiles", default: true }] }],
+    ["2026.9.1", {
+      list: [{ id: "main", default: true }, { id: "profiles" }],
+      defaults: { systemAgent: { agentId: "profiles" } },
+    }],
+    ["2026.11.3", {
+      ownership: "explicit",
+      entries: { main: {}, profiles: {} },
+      defaults: { systemAgent: { agentId: "Profiles" } },
+    }],
+  ] as const)("runs L2 and L3 as the configured background agent on %s", async (version, agents) => {
+    const { SceneExtractor } = await import("../core/scene/scene-extractor.js");
+    const { PersonaGenerator } = await import("../core/persona/persona-generator.js");
+    const invoke = profileMethod();
+    api.setPreferredEmbeddedAgentRuntime({ runEmbeddedAgent: invoke }, version);
+    const opts = { config: { agents }, logger, dataDir: root, traceContext: { agentId: "default" } };
+    const scene = await new SceneExtractor(opts).extract([
+      { id: "sample", content: "Synthetic reports are weekly.", created_at: new Date().toISOString() },
+    ]);
+    const persona = await new PersonaGenerator(opts).generateLocalPersona();
+    expect(scene.success).toBe(true);
+    expect(persona).toBe("generated");
+    expect(fs.readFileSync(join(root, "persona.md"), "utf8")).toContain("Weekly synthetic reports");
+    expect(invoke).toHaveBeenCalledTimes(2);
+    const [[l2], [l3]] = invoke.mock.calls;
+    expect(l2.sessionId).toMatch(/^memory-scene-extract-\d+-session-/);
+    expect(l3.sessionId).toMatch(/^memory-persona-generation-session-/);
+    for (const params of [l2, l3]) {
+      expect(params).toMatchObject({ agentId: "profiles", sessionKey: `agent:profiles:${params.sessionId}` });
+      expect(params).not.toHaveProperty("sessionFile");
+    }
+  });
+
+  it("keeps explicit owners and does not route L1 or unrelated jobs to the system agent", async () => {
+    const invoke = method();
+    const runner = new api.CleanContextRunner({
+      config: { agents: { entries: { main: {}, lab: {} }, defaults: { systemAgent: { agentId: "main" } } } },
+      agentRuntime: { runEmbeddedAgent: invoke },
+    });
+    for (const taskId of ["l1-extraction", "l1-conflict-detection", "scene-extract-preview", "persona-generation-preview"]) {
+      await expect(runner.run({ ...request, taskId })).rejects.toThrow(/agentId/);
+    }
+    await runner.run({ ...request, taskId: "persona-generation", agentId: "lab" });
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(invoke.mock.calls[0][0].sessionKey).toMatch(/^agent:lab:/);
+  });
+
+  it.each([
+    { entries: { main: {}, lab: {} } },
+    { list: [{ id: "main", default: true }, { id: "lab", default: true }] },
+    { ownership: "explicit", list: [{ id: "main", default: true }, { id: "lab" }] },
+    { entries: { main: {}, lab: {} }, defaults: { systemAgent: { agentId: "missing" } } },
+  ])("rejects ambiguous or unconfigured background owners (%j)", async (agents) => {
+    const invoke = method();
+    const runner = new api.CleanContextRunner({ config: { agents }, agentRuntime: { runEmbeddedAgent: invoke } });
+    await expect(runner.run({ ...request, taskId: "scene-extract-123" })).rejects.toThrow("agents.defaults.systemAgent.agentId");
+    expect(invoke).not.toHaveBeenCalled();
   });
 });
 
