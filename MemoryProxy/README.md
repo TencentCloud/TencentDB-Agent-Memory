@@ -338,6 +338,7 @@ npm run test:watch
 - When listening on a non-loopback address or deploying multi-node, enable `auth.enabled=true` and inject `TDAI_PROXY_ADMIN_API_KEY` via env to protect ops endpoints.
 - Inject all secrets via environment variables or a Secret Manager; never commit real `apiKey` / `serviceToken` / STS credentials / billing URLs into the config repo.
 - For multi-node deployments you must use `storage.backend=cos` and explicitly set `injection.externalGatewayUrl`, otherwise each instance caches independently and causes upstream KV-cache misses.
+- Inside containers, when `injection.externalGatewayUrl` is unset and `server.host` is a wildcard or loopback address, the proxy falls back to its loopback address (`127.0.0.1` or `[::1]`); this URL must be reachable from where clients run (for example via published ports or port forwarding), otherwise set `injection.externalGatewayUrl`.
 - Do not commit generated data, local databases, logs or env files (`logs/`, `*.db`, `.env`, `dump.rdb`, `session*.json`, `*.pid`, ...).
 
 ## License
