@@ -9,14 +9,24 @@
 
 ## 安装
 
+在新的虚拟环境中安装 [PyPI 上的预发布版本](https://pypi.org/project/tencentdb-agent-memory-sdk-python-v2/1.0.1b1/#files)。
+
 ```bash
-# 从 PyPI 安装（在新的虚拟环境中）
 pip install tencentdb-agent-memory-sdk-python-v2==1.0.1b1
+```
 
-# 从本地 .whl 安装
+也可以在本地构建并安装 wheel。从仓库根目录开始执行以下命令。
+
+```bash
+cd sdk/memory-core/python
+python -m pip install build
+python -m build
 pip install ./dist/tencentdb_agent_memory_sdk_python_v2-1.0.1b1-py3-none-any.whl
+```
 
-# 验证 v3 导入（顶层客户端默认使用 v2）
+任选一种方式安装后，验证 v3 导入。顶层客户端默认使用 v2。
+
+```bash
 python -I -c "from tencentdb_agent_memory.v3 import MemoryClient; print(MemoryClient.__module__)"
 ```
 

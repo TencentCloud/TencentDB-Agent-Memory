@@ -9,14 +9,24 @@ Provides synchronous (`MemoryClient`) and asynchronous (`AsyncMemoryClient`) cli
 
 ## Install
 
+Install the [PyPI pre-release](https://pypi.org/project/tencentdb-agent-memory-sdk-python-v2/1.0.1b1/#files) in a fresh virtual environment.
+
 ```bash
-# From PyPI (in a fresh virtual environment)
 pip install tencentdb-agent-memory-sdk-python-v2==1.0.1b1
+```
 
-# From local .whl
+Alternatively, build and install the wheel locally, starting at the repository root.
+
+```bash
+cd sdk/memory-core/python
+python -m pip install build
+python -m build
 pip install ./dist/tencentdb_agent_memory_sdk_python_v2-1.0.1b1-py3-none-any.whl
+```
 
-# Verify the v3 import (top-level clients default to v2)
+Verify the v3 import after either installation. Top-level clients default to v2.
+
+```bash
 python -I -c "from tencentdb_agent_memory.v3 import MemoryClient; print(MemoryClient.__module__)"
 ```
 
