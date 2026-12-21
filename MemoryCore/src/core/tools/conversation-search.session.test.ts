@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { VectorStore } from "../store/sqlite/memory-store.js";
+import type { IMemoryStore } from "../store/types.js";
 import { executeConversationSearch } from "./conversation-search.js";
 
 describe("L0 conversation search with an explicit session key", () => {
@@ -61,11 +62,42 @@ describe("L0 conversation search with an explicit session key", () => {
     expect(result.results.map((r) => r.id)).toEqual(["decision"]);
   });
 
+  it.each(["bm25", "hybrid"])("forwards the full scope to native %s and checks returned sessions", async (mode) => {
+    // Return a higher-ranked off-session hit even when the requested scope is correct.
+    const hits = store.searchL0Fts("cutover", 10, filter);
+    expect(hits[0].session_key).toBe("storefront");
+    const fts = vi.spyOn(store, "searchL0Fts").mockReturnValue(hits);
+    const hybrid = vi.fn<NonNullable<IMemoryStore["searchL0Hybrid"]>>().mockReturnValue(hits);
+    vi.spyOn(store, "getCapabilities").mockReturnValue({
+      ...store.getCapabilities(),
+      nativeBm25Search: mode === "bm25",
+      nativeHybridSearch: mode === "hybrid",
+    });
+    const result = await executeConversationSearch({
+      query: "cutover", limit: 1, sessionKey: "billing", filter,
+      vectorStore: Object.assign(store, { searchL0Hybrid: hybrid }),
+    });
+    const scope = { ...filter, sessionKey: "billing" };
+    if (mode === "bm25") {
+      expect(fts).toHaveBeenCalledWith("cutover", expect.any(Number), scope);
+      expect(hybrid).not.toHaveBeenCalled();
+    } else {
+      expect(hybrid).toHaveBeenCalledWith(expect.objectContaining({ query: "cutover", filter: scope }));
+      expect(fts).not.toHaveBeenCalled();
+    }
+    expect(result.results.map((r) => r.id)).toEqual(["decision"]);
+  });
+
   it("never replaces a conflicting session restriction", async () => {
+    const debug = vi.fn();
+    const fts = vi.spyOn(store, "searchL0Fts");
     const result = await executeConversationSearch({
       query: "cutover", limit: 1, sessionKey: "storefront", vectorStore: store,
       filter: { ...filter, sessionKey: "billing" },
+      logger: { debug, info() {}, warn() {}, error() {} },
     });
     expect(result.results).toEqual([]);
+    expect(fts).not.toHaveBeenCalled();
+    expect(debug).toHaveBeenCalledWith(expect.stringContaining("conflicts with the session filter"));
   });
 });

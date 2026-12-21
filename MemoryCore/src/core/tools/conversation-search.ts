@@ -122,6 +122,7 @@ export async function executeConversationSearch(params: {
   // Ask the store for this session's candidates before it trims the result set.
   // A caller-supplied scope must still hold even when a different key is requested.
   if (sessionFilter && filter?.sessionKey !== undefined && filter.sessionKey !== sessionFilter) {
+    logger?.debug?.(`${TAG} Requested session conflicts with the session filter, returning empty`);
     return { results: [], total: 0, strategy: "none" };
   }
   const isolationFilter = sessionFilter ? { ...filter, sessionKey: sessionFilter } : filter;
