@@ -38,6 +38,31 @@ export function isAllowed(presented: string[], keys: string[]): boolean {
   return ok;
 }
 
+const CLAUDE_CODE_WARMUP_PATH_RE =
+  /^(?:\/api\/hello|\/claude-code(?:\/[^/]+(?:\/(?:cost-guard(?:\/(?:pre|cheap))?|analyse))?)?\/api\/hello|\/proxy\/[^/]+\/api\/hello)$/;
+
+function hasAuthCredentials(headers?: Headers): boolean {
+  if (!headers) return false;
+  return Boolean(headers.get("authorization")?.trim() || headers.get("x-api-key")?.trim());
+}
+
+/**
+ * Claude Code sends an unauthenticated `HEAD <baseURL>/api/hello` probe on
+ * startup to warm the TCP/TLS connection before the first model call.
+ *
+ * - Explicitly matches supported Claude Code / Anthropic base URL prefixes.
+ * - For `/direct/*`, only matches unauthenticated probes so authenticated
+ *   `HEAD /direct/.../api/hello` requests preserve upstream passthrough semantics.
+ */
+export function isConnectionWarmingRequest(method: string, path: string, headers?: Headers): boolean {
+  if (method.toUpperCase() !== "HEAD") return false;
+  if (CLAUDE_CODE_WARMUP_PATH_RE.test(path)) return true;
+  if (path.startsWith("/direct/") && path.endsWith("/api/hello")) {
+    return !hasAuthCredentials(headers);
+  }
+  return false;
+}
+
 export function accessKeyMiddleware(path: string): MiddlewareHandler {
   let mtimeMs = -1;
   let keys: string[] = [];
@@ -52,7 +77,9 @@ export function accessKeyMiddleware(path: string): MiddlewareHandler {
   load();
 
   return async (c, next) => {
-    if (c.req.path === "/health") return next();
+    if (c.req.path === "/health" || isConnectionWarmingRequest(c.req.method, c.req.path, c.req.raw.headers)) {
+      return next();
+    }
     let current = keys;
     try {
       current = load();

@@ -1,7 +1,7 @@
 /** Hono app factory — registers all routes. */
 
 import { Hono } from "hono";
-import { accessKeyMiddleware } from "./accessKeys.js";
+import { accessKeyMiddleware, isConnectionWarmingRequest } from "./accessKeys.js";
 import { runOpenaiChatPipeline } from "./pipeline/runners/openai-chat.js";
 import { runAnthropicPipeline } from "./pipeline/runners/anthropic.js";
 import { withClientFacingModel } from "./response-model-mask.js";
@@ -139,6 +139,18 @@ export function createApp(
 
     const keyId = apiKeyToKeyId(apiKey);
     return c.text(keyId + "\n");
+  });
+
+  // Claude Code startup connection-warming probe (`HEAD <baseURL>/api/hello`):
+  // sent asynchronously without credentials or body before the first model
+  // call. Reply locally with an empty 200 OK (registered before `/direct/*`
+  // so it never forwards upstream, triggers session/memory/usage pipelines,
+  // or pollutes 4xx metrics).
+  app.use("*", async (c, next) => {
+    if (isConnectionWarmingRequest(c.req.method, c.req.path, c.req.raw.headers)) {
+      return new Response(null, { status: 200 });
+    }
+    await next();
   });
 
   // ── /direct/* — 纯路由透传通道（必须置于所有业务路由之前） ────────────────
