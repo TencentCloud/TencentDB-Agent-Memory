@@ -1698,6 +1698,8 @@ export async function runWorkbuddyPipeline(
         sessionKey,
         turnSeq,
         requestPath: path,
+        // Synthetic Chat body is only read for injection text; it is not forwarded upstream.
+        openaiWireFormat: "chat",
         custom: {
           session: sessionInfo,
           userKey: callerUserKey ?? undefined,

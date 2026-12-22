@@ -11,6 +11,7 @@
 import type { ProxyConfig } from "../../types.js";
 import { countHumanTurns } from "../../turnSeq.js";
 import type { AssetCapabilityFlags } from "../../injection/types.js";
+import { matchWhitelistEndpoint } from "../../routes/whitelist.js";
 
 export interface InjectionRunnerInput {
   /** injection 被跳过的所有 gate 汇总 (injectedSkipped, requestKind, etc.) */
@@ -75,6 +76,9 @@ export async function stageInjectionRunner(
       : countHumanTurns(messages, protocol);
     const { getInjectionPipeline } = await import("../../injection/index.js");
     const pipeline = getInjectionPipeline(config);
+    const openaiWireFormat = protocol === "openai"
+      ? (matchWhitelistEndpoint(input.requestPath)?.upstreamEndpoint === "/responses" ? "responses" : "chat")
+      : undefined;
     const injectedBody = await pipeline.process(body, {
       protocol,
       traceId: input.traceId,
@@ -87,6 +91,7 @@ export async function stageInjectionRunner(
       sessionKey: input.sessionKey,
       turnSeq: injectionTurnSeq,
       requestPath: input.requestPath,
+      ...(openaiWireFormat ? { openaiWireFormat } : {}),
       custom: input.sessionInfo
         ? {
             session: input.sessionInfo,
