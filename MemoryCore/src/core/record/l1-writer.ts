@@ -7,8 +7,8 @@
  * Write strategy:
  * - JSONL is the append-only persistent store (source of truth for backup/recovery).
  * - VectorStore (SQLite) is the primary retrieval engine.
- * - On update/merge, old records are deleted from VectorStore in real-time;
- *   JSONL is append-only and cleaned up periodically by memory-cleaner.
+ * - On update/merge, delete old records only after VectorStore accepts the replacement.
+ *   The memory cleaner periodically reconciles the append-only JSONL files.
  *
  * Supports store (append), update, merge, and skip operations.
  *
@@ -256,10 +256,11 @@ export async function writeMemory(params: {
   // 对话发生时间；旧调用方未提供时退回写入时间（保持原行为）
   const eventTime = memory.event_time || now;
 
+  const replacing = decision.action === "update" || decision.action === "merge";
   let nextVersion = 0;
   // merge/update 时，被合并旧记忆的时间戳（由代码取并集，不信任 LLM 回填的 merged_timestamps）
   let targetTimestamps: string[] = [];
-  if ((decision.action === "update" || decision.action === "merge") && decision.target_ids.length > 0 && vectorStore) {
+  if (replacing && decision.target_ids.length > 0 && vectorStore) {
     try {
       const existing = await vectorStore.queryL1Records({ recordIds: decision.target_ids });
       const maxVersion = existing.reduce((max, row) => Math.max(max, row.version ?? 0), 0);
@@ -280,7 +281,7 @@ export async function writeMemory(params: {
   let finalPriority: number;
   let finalTimestamps: string[];
 
-  if (decision.action === "merge" || decision.action === "update") {
+  if (replacing) {
     finalContent = decision.merged_content ?? memory.content;
     finalType = decision.merged_type ?? memory.type;
     finalPriority = decision.merged_priority ?? memory.priority;
@@ -322,7 +323,7 @@ export async function writeMemory(params: {
   const shardDate = formatLocalDate(new Date());
   const recordKey = StoragePaths.record(shardDate);
 
-  // Helper: append a JSONL line
+  // Append the JSONL record for both new memories and replacements.
   // - standalone (no storage): write to local fs
   // - service (storage provided): write via StorageAdapter, no fs fallback
   //
@@ -332,7 +333,8 @@ export async function writeMemory(params: {
   // In standalone mode this warn is benign — the gateway auto-wires a
   // LocalStorageBackend at startup (server.ts:199-203), so storage should
   // normally be defined. Seeing this warn = caller forgot to pass it.
-  const appendRecord = async (line: string) => {
+  try {
+    const line = JSON.stringify(record) + "\n";
     if (storage) {
       await storage.appendFile(recordKey, line);
     } else {
@@ -348,47 +350,13 @@ export async function writeMemory(params: {
       await fs.default.mkdir(recordsDir, { recursive: true });
       await fs.default.appendFile(path.default.join(recordsDir, `${shardDate}.jsonl`), line, "utf-8");
     }
-  };
-
-  if ((decision.action === "update" || decision.action === "merge") && decision.target_ids.length > 0) {
-    // Remove target records from VectorStore (real-time deletion for retrieval accuracy).
-    // JSONL is append-only — old records remain in files and are cleaned up periodically
-    // by memory-cleaner (which reconciles against VectorStore as source of truth).
-    if (vectorStore) {
-      try {
-        const deleteFilter = teamId || userId || agentId || sessionId
-          ? { teamId, userId, agentId, sessionId: sessionId || undefined, sessionKey }
-          : undefined;
-        if (deleteFilter) {
-          await vectorStore.deleteL1Batch(decision.target_ids, deleteFilter);
-        } else {
-          await vectorStore.deleteL1Batch(decision.target_ids);
-        }
-        logger?.debug?.(`${TAG} VectorStore: deleted ${decision.target_ids.length} target record(s) for ${decision.action}`);
-      } catch (err) {
-        logger?.warn?.(
-          `${TAG} VectorStore delete failed for ${decision.action}: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-    }
-    try {
-      await appendRecord(JSON.stringify(record) + "\n");
-    } catch (err) {
-      logger?.warn?.(`${TAG} JSONL append failed (non-fatal, VDB write continues): ${err instanceof Error ? err.message : String(err)}`);
-    }
-    logger?.debug?.(`${TAG} ${decision.action} memory: removed [${decision.target_ids.join(",")}] from VectorStore → ${record.id}: ${finalContent.slice(0, 80)}...`);
-  } else {
-    // store: append a new line
-    try {
-      await appendRecord(JSON.stringify(record) + "\n");
-    } catch (err) {
-      logger?.warn?.(`${TAG} JSONL append failed (non-fatal, VDB write continues): ${err instanceof Error ? err.message : String(err)}`);
-    }
-    logger?.debug?.(`${TAG} Stored memory ${record.id}: ${finalContent.slice(0, 80)}...`);
+  } catch (err) {
+    logger?.warn?.(`${TAG} JSONL append failed (non-fatal, VDB write continues): ${err instanceof Error ? err.message : String(err)}`);
   }
 
   // === Vector Store dual-write ===
   if (vectorStore) {
+    let upsertOk = false;
     try {
       logger?.debug?.(
         `${TAG} [vec-dual-write] START id=${record.id}, contentLen=${record.content.length}, ` +
@@ -414,13 +382,33 @@ export async function writeMemory(params: {
         }
       }
 
-      const upsertOk = await vectorStore.upsertL1(record, embedding);
+      upsertOk = await vectorStore.upsertL1(record, embedding);
       logger?.debug?.(`${TAG} [vec-dual-write] upsert result=${upsertOk} id=${record.id}`);
     } catch (err) {
       // Vector write failure should NOT block the main JSONL write
       logger?.warn?.(
-        `${TAG} [vec-dual-write] FAILED (JSONL already written) id=${record.id}: ${err instanceof Error ? err.message : String(err)}`,
+        `${TAG} [vec-dual-write] FAILED id=${record.id}: ${err instanceof Error ? err.message : String(err)}`,
       );
+    }
+
+    // Keep the last searchable version if the replacement fails or is still pending.
+    if (upsertOk && replacing) {
+      const targets = decision.target_ids.filter((id) => id !== record.id);
+      if (targets.length === 0) return record;
+
+      const deleteFilter = teamId || userId || agentId || sessionId
+        ? { teamId, userId, agentId, sessionId: sessionId || undefined, sessionKey }
+        : undefined;
+      try {
+        const deleted = await vectorStore.deleteL1Batch(targets, deleteFilter);
+        if (!deleted) {
+          logger?.warn?.(`${TAG} VectorStore delete failed for ${decision.action} after writing ${record.id}`);
+        }
+      } catch (err) {
+        logger?.warn?.(
+          `${TAG} VectorStore delete failed for ${decision.action}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
     }
   } else {
     logger?.debug?.(
