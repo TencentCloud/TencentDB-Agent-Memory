@@ -166,6 +166,9 @@ paths:
         - $ref: '#/components/parameters/ServiceIdHeader'
       tags: [LLM-Wiki]
       summary: Update a wiki name or summary
+      description: >-
+        Omit summary to keep its current value. Send a string to set it or null to clear it.
+        The handler also treats any other non-string value as null, clearing the summary.
       operationId: updateWikiMeta
       requestBody:
         required: true
@@ -629,6 +632,9 @@ paths:
         - $ref: '#/components/parameters/ServiceIdHeader'
       tags: [Code-Graph]
       summary: Update a repository name or summary
+      description: >-
+        Omit summary to keep its current value. Send a string to set it or null to clear it.
+        The handler also treats any other non-string value as null, clearing the summary.
       operationId: updateCodeGraphMeta
       requestBody:
         required: true
