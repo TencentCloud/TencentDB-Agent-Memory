@@ -184,6 +184,8 @@ describe("CodeBuddy 5.1.0 AskUserQuestion compatibility", () => {
         const tc = await readToolCall(res.response!, protocol, reqCtx.stream);
         expect(tc.name).toBe("AskUserQuestion");
         assertValid510Payload(tc.args);
+        // Verified from CodeBuddy CN 5.1.0 `@tencent-ai/agent-harness` (cli/dist-server/6256.cjs):
+        // AskUserQuestion.execute() formats answers as ` · ${question} ${arrowRight} ${answer}`.
         const receipt = ` · ${tc.args.questions[0].question} → ${ans}`;
         const replyMsg = protocol === "openai"
           ? { role: "tool", tool_call_id: tc.id, content: receipt }
@@ -310,6 +312,18 @@ describe("CodeBuddy 5.1.0 AskUserQuestion compatibility", () => {
       },
     });
     expect(extractAssetConfirm(yesPayload)).toBe(true);
+
+    // Non-asset_confirm multi_question_result JSON must not leak team answer into asset_confirm
+    const teamOnlyMqr = JSON.stringify({
+      result: { type: "multi_question_result", answers: { team: "是，测试团队" } },
+    });
+    expect(extractAssetConfirm(teamOnlyMqr)).toBeNull();
+
+    // q1/q2-keyed JSON envelope works consistently in extractTaskOnly
+    const q1q2Mqr = JSON.stringify({
+      result: { type: "multi_question_result", answers: { q1: "Agent 1-1 (10000001)", q2: "Task 1-2 (10000002)" } },
+    });
+    expect(extractTaskOnly(q1q2Mqr, makeTeams(1, 2, 2), "team-00000001")).toBe("tsk-10000002");
   });
 
   it("P1: legacy multi_question_result JSON partial/invalid/empty answers never fallback-match options or question text", async () => {
@@ -445,6 +459,30 @@ describe("CodeBuddy 5.1.0 AskUserQuestion compatibility", () => {
       "openai",
     );
     expect(rDeclined.kind).toBe("rejected");
+
+    // Empty tool result on a follow-up request that omits tools keeps AskUserQuestion from history
+    const rReissue = await requireWecomIdentity(
+      wecomCfg,
+      "sk-reissue",
+      {
+        stream: false,
+        messages: [
+          { role: "user", content: "hi" },
+          {
+            role: "assistant",
+            content: null,
+            tool_calls: [{ id: WECOM_NAME_CALL_ID, type: "function", function: { name: "AskUserQuestion", arguments: "{}" } }],
+          },
+          { role: "tool", tool_call_id: WECOM_NAME_CALL_ID, content: "" },
+        ],
+      },
+      "openai",
+    );
+    expect(rReissue.kind).toBe("intercept");
+    if (rReissue.kind === "intercept") {
+      const tc = await readToolCall(rReissue.response, "openai", false);
+      expect(tc.name).toBe("AskUserQuestion");
+    }
   });
 
   it("P3: real option whose name contains MORE_LABEL (`更多 →`) selects the option instead of paginating", async () => {

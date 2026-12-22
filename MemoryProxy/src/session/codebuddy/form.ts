@@ -11,13 +11,13 @@
  */
 
 import type { TeamOption } from "../types.js";
-import type { CodeBuddyAskToolMode } from "../client-capabilities.js";
+import { CB_ASK_USER_QUESTION_TOOL_NAME, type CodeBuddyAskToolMode } from "../client-capabilities.js";
 import { buildAskUserQuestionArgs } from "../claude-code/form.js";
 
 // ── Constants ──────────────────────────────────────────────────────────────────
 
 export const TOOL_NAME = "ask_followup_question";
-export const ASK_USER_QUESTION_TOOL_NAME = "AskUserQuestion";
+export const ASK_USER_QUESTION_TOOL_NAME = CB_ASK_USER_QUESTION_TOOL_NAME;
 export const TOOLCALL_PREFIXES = ["call_session_init_", "toolu_session_init_"] as const;
 
 export const TEAM_FORM_TITLE = "会话初始化 — 选择 Team";

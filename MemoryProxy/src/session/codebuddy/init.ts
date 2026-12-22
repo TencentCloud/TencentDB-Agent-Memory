@@ -271,7 +271,7 @@ function detectWorkbuddyMorePage(
   const bulletAnswer = extractBulletQaAnswer(answerText);
   const isMore =
     bulletAnswer !== null
-      ? bulletAnswer.trim() === WB_MORE_LABEL
+      ? bulletAnswer.split(" | ").some((part) => part.trim() === WB_MORE_LABEL)
       : answerText.trim() === WB_MORE_LABEL ||
         answerText.includes(`"${WB_MORE_LABEL}"`) ||
         answerText.includes(`="${WB_MORE_LABEL}"`);

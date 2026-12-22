@@ -164,12 +164,29 @@ function errorResponse(protocol: WireProtocol, message: string): Response {
 
 function bodyHasAskUserQuestion(body?: Record<string, unknown>): boolean {
   const tools = body?.tools;
-  if (!Array.isArray(tools)) return false;
-  return tools.some((t) => {
-    if (!t || typeof t !== "object") return false;
-    const o = t as { name?: string; function?: { name?: string } };
-    return (o.function?.name ?? o.name) === CB_ASK_USER_QUESTION_TOOL_NAME;
-  });
+  if (Array.isArray(tools) && tools.length > 0) {
+    return tools.some((t) => {
+      if (!t || typeof t !== "object") return false;
+      const o = t as { name?: string; function?: { name?: string } };
+      return (o.function?.name ?? o.name) === CB_ASK_USER_QUESTION_TOOL_NAME;
+    });
+  }
+  // If a follow-up request (e.g. empty tool result triggering form reissue) omits tools,
+  // reuse the tool name from our previous assistant tool_call with WECOM_NAME_CALL_ID.
+  const messages = Array.isArray(body?.messages) ? body.messages : [];
+  for (const raw of [...messages].reverse()) {
+    if (!raw || typeof raw !== "object") continue;
+    const msg = raw as { role?: unknown; tool_calls?: unknown };
+    if (msg.role !== "assistant" || !Array.isArray(msg.tool_calls)) continue;
+    for (const tc of msg.tool_calls) {
+      if (!tc || typeof tc !== "object") continue;
+      const item = tc as { id?: unknown; function?: { name?: unknown } };
+      if (item.id === WECOM_NAME_CALL_ID) {
+        return item.function?.name === CB_ASK_USER_QUESTION_TOOL_NAME;
+      }
+    }
+  }
+  return false;
 }
 
 function formResponse(protocol: WireProtocol, stream = false, body?: Record<string, unknown>): Response {

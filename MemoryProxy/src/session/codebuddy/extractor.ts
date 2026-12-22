@@ -109,7 +109,8 @@ function extractJsonAnswer(content: string, preferredIds?: string[], strictKey =
         if (hit) return hit;
       }
     }
-    if (!strictKey) {
+    const enforceStrictKey = strictKey && envelope.type === "multi_question_result";
+    if (!enforceStrictKey) {
       for (const [k, v] of Object.entries(map)) {
         if (k.startsWith("_")) continue;
         const hit = readVal(v);
@@ -123,7 +124,7 @@ function extractJsonAnswer(content: string, preferredIds?: string[], strictKey =
       if (!q || typeof q !== "object") continue;
       const qo = q as Record<string, unknown>;
       const qid = typeof qo.id === "string" ? qo.id.trim().toLowerCase() : "";
-      if (preferredIds && ((strictKey && !preferredIds.includes(qid)) || (qid && !preferredIds.includes(qid)))) {
+      if (preferredIds && (qid ? !preferredIds.includes(qid) : strictKey)) {
         continue;
       }
       const hit = readVal(qo.answer ?? qo.answers ?? qo.selected ?? qo.selectedOption ?? qo.value);
@@ -194,7 +195,7 @@ export function extractAssetConfirm(content: string): boolean | null {
   // 1.6 旧版 CodeBuddy `multi_question_result` / `{ answers }` JSON 回执：
   // 优先取 result.answers，避免含全量 options 的整段 JSON 落入下方 includes(ASSET_CONFIRM_YES) 误判。
   if (!answer) {
-    const jsonAns = extractJsonAnswer(content, ["asset_confirm"]);
+    const jsonAns = extractJsonAnswer(content, ["asset_confirm"], true);
     if (jsonAns === "") return null;
     if (jsonAns !== null) answer = jsonAns;
   }
@@ -520,7 +521,7 @@ export function extractAgentOnly(
   const bulletAnswer = extractBulletQaAnswer(content);
   if (bulletAnswer !== null) content = bulletAnswer;
   else {
-    const jsonAns = extractJsonAnswer(content, ["agent"]);
+    const jsonAns = extractJsonAnswer(content, ["agent", "q1"]);
     if (jsonAns === "") return null;
     if (jsonAns !== null) {
       content = jsonAns;
@@ -566,7 +567,7 @@ export function extractTaskOnly(
   const bulletAnswer = extractBulletQaAnswer(content);
   if (bulletAnswer !== null) content = bulletAnswer;
   else {
-    const jsonAns = extractJsonAnswer(content, ["task"]);
+    const jsonAns = extractJsonAnswer(content, ["task", "q2"]);
     if (jsonAns === "") return null;
     if (jsonAns !== null) {
       content = jsonAns;
