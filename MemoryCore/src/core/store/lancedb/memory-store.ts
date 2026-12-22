@@ -406,6 +406,10 @@ export class LanceMemoryStore implements IMemoryStore {
     }
   }
 
+  hasPendingReindex(): boolean {
+    return this._readEmbeddingMeta()?.pendingReindex === true;
+  }
+
   private _clearPendingReindex(): void {
     const saved = this._readEmbeddingMeta();
     if (!saved?.pendingReindex) return;
@@ -1198,7 +1202,13 @@ export class LanceMemoryStore implements IMemoryStore {
           where: `${idField} = ${lit(id)} AND ${textField} = ${lit(text)}`,
           values: { vector },
         });
-        if (res.rowsUpdated > 0) done++;
+        if (res.rowsUpdated > 0) {
+          done++;
+        } else if ((await table.countRows(`${idField} = ${lit(id)}`)) > 0) {
+          // Concurrent write modified this row's text before we wrote its vector;
+          // keep pendingReindex set so a follow-up pass can refresh it.
+          interrupted = true;
+        }
         onProgress?.(i + 1, all.length, layer);
       }
       return done;

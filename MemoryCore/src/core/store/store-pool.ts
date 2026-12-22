@@ -126,6 +126,8 @@ export class StorePool {
   private reindexingInstances = new Set<string>();
   /** In-flight LanceDB store creations + init() keyed by instanceId to coalesce concurrent cold misses. */
   private lanceInflight = new Map<string, Promise<PooledStore>>();
+  /** Set while closeAll() is draining inflight creations and pooled entries. */
+  private closing = false;
   /** Grace period 默认 30s, 远大于同步路径墙钟 (recall ~49ms / capture ~54ms),
    *  且 worker 路径即使撞上也有 reEnqueue 重试机制 (5s/15s/45s). */
   private graceCloseDelayMs = 30_000;
@@ -188,6 +190,9 @@ export class StorePool {
     vdbConfig: VdbConfig | null,
     mongoConfig?: MongoConfig | null,
   ): Promise<PooledStore> {
+    if (this.closing) {
+      throw new Error(`${TAG} StorePool is closing`);
+    }
     const now = Date.now();
     // D11: backend selected per-instance from the config actually delivered —
     // mongoConfig present → mongodb; else tcvdb when in tcvdb mode with a vdb;
@@ -254,6 +259,22 @@ export class StorePool {
           this.logger.warn(`${TAG} Store init failed for ${instanceId}: ${e}`);
         }
 
+        if (this.closing) {
+          try {
+            pooledStore.store.close();
+          } catch {
+            // ignore
+          }
+          throw new Error(`${TAG} StorePool is closing`);
+        }
+
+        // 写入 pool 前复检容量，避免多个不同 instanceId 并发冷启动同时绕过 LRU 淘汰导致超出 maxStores
+        while (!this.pool.has(instanceId) && this.pool.size >= this.maxStores) {
+          const sizeBefore = this.pool.size;
+          await this.evictLru();
+          if (this.pool.size >= sizeBefore) break;
+        }
+
         this.pool.set(instanceId, {
           pooledStore,
           configFingerprint: fingerprint,
@@ -286,6 +307,10 @@ export class StorePool {
     // LRU 淘汰
     if (this.pool.size >= this.maxStores) {
       await this.evictLru();
+    }
+
+    if (this.closing) {
+      throw new Error(`${TAG} StorePool is closing`);
     }
 
     // 创建新 Store (非 lancedb 保持原有同步创建 + 无参 init 语义，避免影响 SQLite 等现有后端)
@@ -334,11 +359,21 @@ export class StorePool {
     const task = pooledStore.store
       .reindexAll((text) => embedSvc.embed(text))
       .then((res) => {
-        pooledStore.needsReindex = false;
-        pooledStore.reindexReason = undefined;
-        this.logger.info(
-          `${TAG} Background reindex completed for ${instanceId}: L1=${res.l1Count}, L0=${res.l0Count}`,
-        );
+        const stillPending =
+          typeof (pooledStore.store as { hasPendingReindex?: () => boolean }).hasPendingReindex === "function" &&
+          (pooledStore.store as { hasPendingReindex: () => boolean }).hasPendingReindex();
+        if (stillPending) {
+          pooledStore.needsReindex = true;
+          this.logger.warn(
+            `${TAG} Background reindex incomplete for ${instanceId} (concurrent writes detected); will retry`,
+          );
+        } else {
+          pooledStore.needsReindex = false;
+          pooledStore.reindexReason = undefined;
+          this.logger.info(
+            `${TAG} Background reindex completed for ${instanceId}: L1=${res.l1Count}, L0=${res.l0Count}`,
+          );
+        }
       })
       .catch((err) => {
         pooledStore.needsReindex = true;
@@ -377,48 +412,61 @@ export class StorePool {
    * 进程关停场景下, 调用方可以选择缩短 grace 时间避免阻塞: setGraceCloseDelay(0)
    */
   async closeAll(): Promise<void> {
-    if (this.lanceInflight.size > 0) {
-      await Promise.allSettled([...this.lanceInflight.values()]);
-    }
-    if (this.pendingReindexes.size > 0) {
-      await Promise.allSettled([...this.pendingReindexes]);
-    }
+    this.closing = true;
+    let closedCount = 0;
+    try {
+      while (
+        this.lanceInflight.size > 0 ||
+        this.pendingReindexes.size > 0 ||
+        this.pool.size > 0
+      ) {
+        if (this.lanceInflight.size > 0) {
+          await Promise.allSettled([...this.lanceInflight.values()]);
+        }
+        if (this.pendingReindexes.size > 0) {
+          await Promise.allSettled([...this.pendingReindexes]);
+        }
 
-    // 关闭 Memory store pool
-    const entries = [...this.pool.entries()];
-    this.pool.clear();
-    // 触发延迟关闭 (这些 promise 会自动加入 pendingCloses)
-    for (const [id, entry] of entries) {
-      await this.closeEntry(id, entry);  // closeEntry 内部不阻塞, 立即返回
-    }
-
-    // 关闭 Skill store 缓存
-    for (const [key, store] of this.skillStoreCache) {
-      try {
-        store.close();
-        this.logger.debug?.(`${TAG} Closed skill store: ${key}`);
-      } catch (e) {
-        this.logger.warn(`${TAG} Error closing skill store ${key}: ${e}`);
+        // 关闭 Memory store pool
+        const entries = [...this.pool.entries()];
+        this.pool.clear();
+        closedCount += entries.length;
+        // 触发延迟关闭 (这些 promise 会自动加入 pendingCloses)
+        for (const [id, entry] of entries) {
+          await this.closeEntry(id, entry);  // closeEntry 内部不阻塞, 立即返回
+        }
       }
-    }
-    this.skillStoreCache.clear();
-    this.skillStoreAccessTimes.clear();
 
-    // 等所有 pending close 完成 (含本次 + 之前 evict 留下的)
-    await Promise.allSettled([...this.pendingCloses]);
-
-    // 关闭共享 MongoClient 连接池 (所有 store 已释放引用后再断连)
-    if (this.mongoPool) {
-      try {
-        await this.mongoPool.closeAll();
-        this.logger.debug?.(`${TAG} Closed shared MongoClient pool`);
-      } catch (e) {
-        this.logger.warn(`${TAG} Error closing shared MongoClient pool: ${e}`);
+      // 关闭 Skill store 缓存
+      for (const [key, store] of this.skillStoreCache) {
+        try {
+          store.close();
+          this.logger.debug?.(`${TAG} Closed skill store: ${key}`);
+        } catch (e) {
+          this.logger.warn(`${TAG} Error closing skill store ${key}: ${e}`);
+        }
       }
-      this.mongoPool = undefined;
-    }
+      this.skillStoreCache.clear();
+      this.skillStoreAccessTimes.clear();
 
-    this.logger.info(`${TAG} All stores closed (${entries.length} memory + skill caches cleared)`);
+      // 等所有 pending close 完成 (含本次 + 之前 evict 留下的)
+      await Promise.allSettled([...this.pendingCloses]);
+
+      // 关闭共享 MongoClient 连接池 (所有 store 已释放引用后再断连)
+      if (this.mongoPool) {
+        try {
+          await this.mongoPool.closeAll();
+          this.logger.debug?.(`${TAG} Closed shared MongoClient pool`);
+        } catch (e) {
+          this.logger.warn(`${TAG} Error closing shared MongoClient pool: ${e}`);
+        }
+        this.mongoPool = undefined;
+      }
+
+      this.logger.info(`${TAG} All stores closed (${closedCount} memory + skill caches cleared)`);
+    } finally {
+      this.closing = false;
+    }
   }
 
   /**

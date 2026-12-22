@@ -830,4 +830,77 @@ describe("LanceMemoryStore concurrent safety & pending reindex", () => {
       await pool.closeAll();
     }
   });
+
+  it("reindexAll preserves pendingReindex when a concurrent upsert modifies row text", async () => {
+    const dir = freshDir();
+    const s1 = new LanceMemoryStore({ uri: dir, dimensions: 3 });
+    await s1.init({ provider: "openai", model: "m1" });
+    const ts = new Date().toISOString();
+    const r1 = l1("r1", ts, { content: "old" });
+    await s1.upsertL1(r1, new Float32Array([1, 0, 0]));
+    s1.close();
+
+    const s2 = new LanceMemoryStore({ uri: dir, dimensions: 3 });
+    const info = await s2.init({ provider: "openai", model: "m2" });
+    expect(info.needsReindex).toBe(true);
+
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let enteredResolve!: () => void;
+    const entered = new Promise<void>((resolve) => { enteredResolve = resolve; });
+
+    const reindexPromise = s2.reindexAll(async () => {
+      enteredResolve();
+      await gate;
+      return new Float32Array([0, 1, 0]);
+    });
+
+    await entered;
+    await s2.upsertL1({ ...r1, content: "new" });
+    release();
+
+    const res = await reindexPromise;
+    expect(res.l1Count).toBe(0);
+    expect(s2.hasPendingReindex()).toBe(true);
+    expect(JSON.parse(fs.readFileSync(path.join(dir, "embedding_meta.json"), "utf8")).pendingReindex).toBe(true);
+
+    // Follow-up pass succeeds cleanly and clears pendingReindex.
+    const res2 = await s2.reindexAll(async () => new Float32Array([0, 1, 0]));
+    expect(res2.l1Count).toBe(1);
+    expect(s2.hasPendingReindex()).toBe(false);
+    expect(JSON.parse(fs.readFileSync(path.join(dir, "embedding_meta.json"), "utf8")).pendingReindex).toBeUndefined();
+    s2.close();
+  });
+
+  it("StorePool enforces maxStores under concurrent distinct-instance LanceDB cold starts", async () => {
+    const dataDir = freshDir();
+    const cfg = parseConfig({ storeBackend: "lancedb", embedding: { enabled: false } });
+    const pool = new StorePool({ mode: "lancedb", memoryCfg: cfg, dataDir, maxStores: 1, logger });
+    pool.setGraceCloseDelay(0);
+    try {
+      await Promise.all([
+        pool.getStore("inst-a", null),
+        pool.getStore("inst-b", null),
+      ]);
+      const internalPool = (pool as unknown as { pool: Map<string, unknown> }).pool;
+      expect(internalPool.size).toBe(1);
+    } finally {
+      await pool.closeAll();
+    }
+  });
+
+  it("StorePool.closeAll rejects concurrent getStore and leaves pool empty", async () => {
+    const dataDir = freshDir();
+    const cfg = parseConfig({ storeBackend: "lancedb", embedding: { enabled: false } });
+    const pool = new StorePool({ mode: "lancedb", memoryCfg: cfg, dataDir, logger });
+    pool.setGraceCloseDelay(0);
+    await pool.getStore("inst-a", null);
+
+    const closePromise = pool.closeAll();
+    await expect(pool.getStore("inst-b", null)).rejects.toThrow(/closing/i);
+    await closePromise;
+
+    const internalPool = (pool as unknown as { pool: Map<string, unknown> }).pool;
+    expect(internalPool.size).toBe(0);
+  });
 });
