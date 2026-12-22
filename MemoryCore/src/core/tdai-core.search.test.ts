@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -89,12 +89,28 @@ describe("search during store initialization", () => {
   });
 
   it("serves tools invoked while initialization is still in progress", async () => {
+    // initialize() must publish storeReady before its first await: tools can run in the same turn.
     const initializing = core.initialize();
     await Promise.all([initializing, checkFirstSearches()]);
   });
 
+  it("reports unavailable storage when SQLite cannot open the database", async () => {
+    // The real factory catches the open error and resolves without a store.
+    const db = join(dataDir, "vectors.db");
+    rmSync(db);
+    mkdirSync(db);
+    await core.initialize();
+    const [conversation, memory] = await Promise.all([
+      core.searchConversations({ query: "rollback" }),
+      core.searchMemories({ query: "rollback" }),
+    ]);
+    const unavailable = expect.stringMatching(/storage is unavailable/i);
+    expect(conversation).toMatchObject({ total: 0, text: unavailable });
+    expect(memory).toMatchObject({ total: 0, strategy: "none", text: unavailable });
+  });
+
   it.each(["success", "failure"])("waits for one shared store initialization (%s)", async (outcome) => {
-    // Hold the factory across an event loop turn without relying on SQLite's timing.
+    // Vitest preserves the live binding, so spying on the module delays TdaiCore's call to initStores.
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
     const initStores = pipeline.initStores;
@@ -128,6 +144,8 @@ describe("search during store initialization", () => {
       await core.initialize();
     } else {
       expect(results.map((r) => r.total)).toEqual([1, 1, 0, 0]);
+      expect(results[2].text).toContain("No matching conversation messages");
+      expect(results[3].text).toContain("No matching memories");
     }
     await checkFirstSearches();
   });

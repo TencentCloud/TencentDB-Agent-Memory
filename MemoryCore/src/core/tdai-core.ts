@@ -180,6 +180,7 @@ export class TdaiCore {
    * (effectively a no-op).
    */
   private schedulerStartPromise?: Promise<void>;
+  // Search and recall wait for the same initialization. There is no overall deadline if a backend stalls.
   private storeReady?: Promise<void>;
 
   // ── Skill module (v2 redesign 2026-06-17) ──
