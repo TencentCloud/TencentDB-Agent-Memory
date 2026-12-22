@@ -23,6 +23,10 @@ require_vars \
   KNOWLEDGE_PUBLIC_BASE_URL
 check_analytics_clickhouse
 
+if [[ -n "$PUBLISH_HOST" && ! "$KNOWLEDGE_PUBLIC_BASE_URL" =~ ^https?://(127\.0\.0\.1|localhost)([:/]|$) ]]; then
+  warn "MEMORY_LOCAL_ONLY=true 时，宿主机上的 Agent 建议使用 KNOWLEDGE_PUBLIC_BASE_URL=http://127.0.0.1:${KNOWLEDGE_PORT}/v3。容器中的 Agent 请确认所填地址可达。"
+fi
+
 # 与 memory-core 保持一致的 gateway 内部凭据（默认 local，仅本地体验）
 MEMORY_CORE_GATEWAY_API_KEY="${MEMORY_CORE_GATEWAY_API_KEY:-local}"
 
