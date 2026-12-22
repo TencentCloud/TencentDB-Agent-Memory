@@ -27,7 +27,7 @@ const dockerStub = [
   'exit 42',
 ].join('\n');
 
-function launch(t, launcher, settings, expectedStatus = 42) {
+function launch(t, launcher, settings, expectedStatus = 42, platform = 'linux') {
   const dir = mkdtempSync(join(tmpdir(), 'global-images-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const envFile = join(dir, '.env');
@@ -58,7 +58,9 @@ function launch(t, launcher, settings, expectedStatus = 42) {
     .join('\n');
   writeFileSync(envFile, envContents);
   writeFileSync(join(dir, 'docker'), dockerStub, { mode: 0o755 });
-  writeFileSync(join(dir, 'hostname'), '#!/usr/bin/env bash\necho 192.0.2.10\n', { mode: 0o755 });
+  const hostname = platform === 'darwin' ? 'exit 1' : 'echo 192.0.2.10';
+  writeFileSync(join(dir, 'hostname'), '#!/bin/bash\n' + hostname, { mode: 0o755 });
+  writeFileSync(join(dir, 'ipconfig'), '#!/bin/bash\n[[ "$*" == "getifaddr en0" ]] && echo 192.0.2.20\n', { mode: 0o755 });
   const result = spawnSync('bash', [join(launchers, launcher)], {
     encoding: 'utf8',
     env: { PATH: dir + ':' + process.env.PATH, ENV_FILE: envFile, CAPTURE_PATH: capturePath },
@@ -66,7 +68,7 @@ function launch(t, launcher, settings, expectedStatus = 42) {
   assert.equal(result.status, expectedStatus, result.stdout + result.stderr);
   if (expectedStatus !== 42) return { stderr: result.stderr };
   const ports = readFileSync(capturePath + '.ports', 'utf8').trim().split('\n');
-  return { env: readFileSync(capturePath, 'utf8'), ports, dir };
+  return { env: readFileSync(capturePath, 'utf8'), ports, dir, stderr: result.stderr };
 }
 
 test('the default and explicit false keep Docker port publishing and LAN discovery', (t) => {
@@ -78,6 +80,24 @@ test('the default and explicit false keep Docker port publishing and LAN discove
     assert.deepEqual(hub.ports, ['8125:8125', '8424:8424']);
     assert.deepEqual(proxy.ports, ['8096:8096']);
     assert.match(hub.env, /^REMOTE_INSTANCE_PROXY_URL=http:\/\/192\.0\.2\.10:8096$/m);
+  }
+});
+
+test('macOS uses ipconfig for LAN discovery unless local-only is enabled', (t) => {
+  const lan = launch(t, 'start-memory-hub.sh', {}, 42, 'darwin');
+  assert.ok(lan.env.includes('REMOTE_INSTANCE_PROXY_URL=http://192.0.2.20:8096\n'));
+  const local = launch(t, 'start-memory-hub.sh', { MEMORY_LOCAL_ONLY: 'true' }, 42, 'darwin');
+  assert.ok(local.env.includes('REMOTE_INSTANCE_PROXY_URL=http://127.0.0.1:8096\n'));
+});
+
+test('local-only warns about non-loopback Knowledge URLs without overriding them', (t) => {
+  const config = { MEMORY_LOCAL_ONLY: 'true', KNOWLEDGE_PORT: '18424' };
+  for (const host of ['host.docker.internal', 'localhost', '127.0.0.1']) {
+    const url = 'http://' + host + ':18424/v3';
+    const hub = launch(t, 'start-memory-hub.sh', { ...config, KNOWLEDGE_PUBLIC_BASE_URL: url });
+    assert.ok(hub.env.includes('KNOWLEDGE_PUBLIC_BASE_URL=' + url + '\n'));
+    assert.equal(hub.stderr.includes('KNOWLEDGE_PUBLIC_BASE_URL=http://127.0.0.1:18424/v3'),
+      host === 'host.docker.internal');
   }
 });
 

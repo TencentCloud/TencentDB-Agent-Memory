@@ -30,6 +30,7 @@ load_env() {
   set +a
 
   # 只限制 Docker 的宿主机端口，不改变容器内监听地址。显式空值或拼写错误应在替换旧容器前报错。
+  # verify.sh 也在这里提前退出，避免对无法启动的配置继续做健康检查。
   case "${MEMORY_LOCAL_ONLY-false}" in
     true)  PUBLISH_HOST=127.0.0.1 ;;
     false) PUBLISH_HOST="" ;;
