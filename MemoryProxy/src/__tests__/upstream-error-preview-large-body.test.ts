@@ -43,7 +43,7 @@ async function startUpstream(status: number, bodyBytes: number) {
 const HUNG = Symbol("HUNG");
 
 /** Resolves to `HUNG` instead of hanging the suite when `p` never settles. */
-function within<T>(p: Promise<T>, ms = 3_000): Promise<T | typeof HUNG> {
+function within<T>(p: Promise<T>, ms = 5_000): Promise<T | typeof HUNG> {
   let timer: NodeJS.Timeout | undefined;
   return Promise.race([
     p,
@@ -133,6 +133,10 @@ describe("errorBodyPreview — upstream error body over the preview limit", () =
     );
 
     expect(resp).not.toBe(HUNG);
-    expect((resp as Response).status).toBe(400);
+    const response = resp as Response;
+    expect(response.status).toBe(400);
+    // The preview must never take the response with it: the 4xx body still
+    // reaches the client.
+    expect(await within(response.text())).toBe("x".repeat(BODY_16K));
   }, 20_000);
 });

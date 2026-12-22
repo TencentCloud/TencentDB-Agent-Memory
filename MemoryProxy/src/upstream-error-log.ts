@@ -30,9 +30,9 @@ async function errorBodyPreview(response: Response): Promise<string> {
         // body's tee only settles once the *sibling* branch has been drained —
         // a plain ReadableStream.tee() resolves immediately, undici's does not —
         // so awaiting it here, before the caller has read `response`, deadlocks
-        // and stalls the whole handler for the rest of the request. The cancel
-        // still takes effect synchronously (the branch stops buffering), and the
-        // promise settles on its own once the caller finishes with the response.
+        // and stalls the whole handler for the rest of the request. The branch
+        // is no longer read and its buffer is released once the caller drains
+        // the response; the cancel promise settles on its own then.
         void reader.cancel("upstream error preview limit").catch(() => {});
         break;
       }
