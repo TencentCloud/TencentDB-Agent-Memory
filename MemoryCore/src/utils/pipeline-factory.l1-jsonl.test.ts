@@ -99,4 +99,14 @@ describe("L1 extraction from a JSONL backlog", () => {
     const groups = await readConversationMessagesGroupedBySessionId(sessionKey, dir, undefined, logger, 2);
     expect(groups.flatMap((group) => group.messages.map((m) => m.id)).sort()).toEqual(["turn-4", "turn-5"]);
   });
+
+  it("applies the recording cursor before selecting the newest events across daily files", async () => {
+    seed(13, true);
+    // After turn-7, turns 8–10 are the newest events even though 11 and 12 were recorded later.
+    const groups = await readConversationMessagesGroupedBySessionId(sessionKey, dir, start + 7, logger, 3);
+    expect(groups).toMatchObject([
+      { sessionId: "first", messages: [{ id: "turn-10" }, { id: "turn-8" }] },
+      { sessionId: "second", messages: [{ id: "turn-9" }] },
+    ]);
+  });
 });
