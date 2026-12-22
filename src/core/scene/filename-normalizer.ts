@@ -89,7 +89,7 @@ export async function resolveUniqueScenePath(
   excludePath?: string,
 ): Promise<string> {
   const target = path.join(dir, desired);
-  if (!(await pathExists(target)) || target === excludePath) return target;
+  if (!(await pathExists(target)) || (await isSameFile(target, excludePath))) return target;
 
   const ext = ".md";
   const stem = desired.endsWith(ext) ? desired.slice(0, -ext.length) : desired;
@@ -98,13 +98,27 @@ export async function resolveUniqueScenePath(
   // colliding names; if they do, surface the failure rather than spin).
   for (let i = 2; i < 1000; i++) {
     const candidate = path.join(dir, `${stem}-${i}${ext}`);
-    if (!(await pathExists(candidate)) || candidate === excludePath) {
+    if (!(await pathExists(candidate)) || (await isSameFile(candidate, excludePath))) {
       return candidate;
     }
   }
   throw new Error(
     `resolveUniqueScenePath: could not find a free slot for ${desired} in ${dir} after 1000 attempts`,
   );
+}
+
+async function isSameFile(a: string, b?: string): Promise<boolean> {
+  if (!b) return false;
+  if (a === b) return true;
+  try {
+    const [sa, sb] = await Promise.all([
+      fs.stat(a, { bigint: true }),
+      fs.stat(b, { bigint: true }),
+    ]);
+    return sa.dev === sb.dev && sa.ino === sb.ino;
+  } catch {
+    return false;
+  }
 }
 
 async function pathExists(p: string): Promise<boolean> {
@@ -148,7 +162,7 @@ export async function normalizeSceneFilenames(
 
   let entries: string[];
   try {
-    entries = (await fs.readdir(blocksDir)).filter((f) => f.endsWith(".md"));
+    entries = (await fs.readdir(blocksDir)).filter((f) => f.toLowerCase().endsWith(".md"));
   } catch {
     return result;
   }
