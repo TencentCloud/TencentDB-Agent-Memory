@@ -155,20 +155,21 @@ describe("runOpenaiChatPipeline non-stream L0 writes", () => {
       responseDone: vi.fn(),
       ids: vi.fn(() => []),
     };
-    logger.createPipeline.mockReturnValue(pipe);
-    authStage.stageAuth.mockResolvedValue({
+    vi.mocked(logger.createPipeline).mockReturnValue(pipe as unknown as ReturnType<typeof logger.createPipeline>);
+    vi.mocked(authStage.stageAuth).mockResolvedValue({
       apiKey: "test-key",
+      keyId: "key-id",
       spaceId: "space-1",
       userId: "user-1",
       rejected: false,
     });
-    parseStage.stageParseBody.mockResolvedValue({
+    vi.mocked(parseStage.stageParseBody).mockResolvedValue({
       ok: true,
       body: { model: "gpt-test", messages: [{ role: "user", content: "hello" }], stream: false },
     });
-    pool.applyPoolService.mockReturnValue({ routed: false, clientFacingModel: null });
-    mainModel.applyMainModel.mockReturnValue(null);
-    agentStrategy.resolveAgentStrategy.mockReturnValue({
+    vi.mocked(pool.applyPoolService).mockReturnValue({ routed: false, clientFacingModel: null });
+    vi.mocked(mainModel.applyMainModel).mockReturnValue(null);
+    vi.mocked(agentStrategy.resolveAgentStrategy).mockReturnValue({
       stageGates: {
         modelGate: false,
         systemUser: false,
@@ -178,28 +179,30 @@ describe("runOpenaiChatPipeline non-stream L0 writes", () => {
         modelIntentTelemetry: false,
         writeLogUsage: false,
         creditReport: false,
+        forwardTimeout: false,
+        forwardRetry: false,
       },
-    });
-    instanceEarly.stageInstanceUpstreamEarly.mockResolvedValue({
+    } as any);
+    vi.mocked(instanceEarly.stageInstanceUpstreamEarly).mockResolvedValue({
       blockedResp: null,
       agent: "claude-code",
       legacyProxy: false,
-      earlyConvResolution: null,
+      earlyConvResolution: null as any,
       earlyExtractRow: null,
       earlySysMatch: null,
       isCustomUpstream: false,
     });
-    pricing.resolveModelId.mockReturnValue("gpt-test");
-    guard.resolveSessionKey.mockReturnValue("session-key");
-    resolveUserId.stageResolveUserId.mockReturnValue("user-1");
-    teamSwitch.stageTeamMemorySwitch.mockResolvedValue(true);
-    resetPreHook.stageSessionResetPreHook.mockResolvedValue(null);
-    memStage.stageMemCommandIntercept.mockResolvedValue(null);
-    tdaiClientModule.buildTdaiClientForRequest.mockReturnValue({} as any);
-    tdaiIdentity.deriveTdaiIdentity.mockReturnValue({ userId: "user-1", sessionKey: "session-key" } as any);
-    tdaiRecorder.extractLatestUserMessage.mockReturnValue({ role: "user", content: "hello" } as any);
-    injectionStage.stageInjectionRunner.mockImplementation(async ({ body, messages }: any) => ({ body, messages }));
-    resolveTarget.stageResolveTargetFull.mockResolvedValue({
+    vi.mocked(pricing.resolveModelId).mockReturnValue("gpt-test");
+    vi.mocked(guard.resolveSessionKey).mockReturnValue("session-key");
+    vi.mocked(resolveUserId.stageResolveUserId).mockReturnValue("user-1");
+    vi.mocked(teamSwitch.stageTeamMemorySwitch).mockResolvedValue(true);
+    vi.mocked(resetPreHook.stageSessionResetPreHook).mockResolvedValue(null);
+    vi.mocked(memStage.stageMemCommandIntercept).mockResolvedValue(null);
+    vi.mocked(tdaiClientModule.buildTdaiClientForRequest).mockReturnValue({} as any);
+    vi.mocked(tdaiIdentity.deriveTdaiIdentity).mockReturnValue({ userId: "user-1", sessionKey: "session-key" } as any);
+    vi.mocked(tdaiRecorder.extractLatestUserMessage).mockReturnValue({ role: "user", content: "hello" } as any);
+    vi.mocked(injectionStage.stageInjectionRunner).mockImplementation(async ({ body, messages }: any) => ({ body, messages }));
+    vi.mocked(resolveTarget.stageResolveTargetFull).mockResolvedValue({
       target: {
         url: "https://upstream.test/v1/chat/completions",
         model: "gpt-test",
@@ -210,8 +213,15 @@ describe("runOpenaiChatPipeline non-stream L0 writes", () => {
       forwardEndpoint: "https://upstream.test/v1/chat/completions",
       costGuardMode: "cheap",
     } as any);
-    instanceOverride.stageInstanceUpstreamOverride.mockReturnValue({ applied: false, skipCreditReport: false });
-    observability.stageBuildLangfuseTurnContext.mockResolvedValue({
+    vi.mocked(instanceOverride.stageInstanceUpstreamOverride).mockReturnValue({
+      applied: false,
+      newTargetUrl: "",
+      newEffectiveApiKey: "",
+      newModelId: "",
+      bodyModelUpdated: false,
+      skipCreditReport: false,
+    });
+    vi.mocked(observability.stageBuildLangfuseTurnContext).mockResolvedValue({
       turnSeq: 1,
       lf: {
         traceId: "lf-trace-1",
@@ -224,16 +234,16 @@ describe("runOpenaiChatPipeline non-stream L0 writes", () => {
         turnSeq: 1,
       },
     } as any);
-    sessionTrace.createSessionCallSeed.mockReturnValue(null);
-    sessionTrace.sessionTraceDir.mockReturnValue(undefined);
-    sessionTrace.buildSessionCallContext.mockReturnValue(null);
-    requestPrepare.prepareUpstreamRequest.mockResolvedValue(undefined);
-    cfqStrip.settleAndStripCfqFromResponseText.mockImplementation(async (_p: string, text: string) => text);
-    cfqStrip.createCfqStripObserver.mockReturnValue({} as any);
-    opik.extractBearerToken.mockReturnValue("test-key");
-    opik.apiKeyToKeyId.mockReturnValue("key-id");
-    extractionGate.isExtractionAllowed.mockImplementation((_config: unknown, kind: unknown) => kind === "tdai-memory");
-    forwardRetry.stageForwardWithRetry.mockImplementation(async () => ({
+    vi.mocked(sessionTrace.createSessionCallSeed).mockReturnValue(null);
+    vi.mocked(sessionTrace.sessionTraceDir).mockReturnValue(undefined);
+    vi.mocked(sessionTrace.buildSessionCallContext).mockReturnValue(null);
+    vi.mocked(requestPrepare.prepareUpstreamRequest).mockResolvedValue(null);
+    vi.mocked(cfqStrip.settleAndStripCfqFromResponseText).mockImplementation(async (_p: string, text: string) => text);
+    vi.mocked(cfqStrip.createCfqStripObserver).mockReturnValue({} as any);
+    vi.mocked(opik.extractBearerToken).mockReturnValue("test-key");
+    vi.mocked(opik.apiKeyToKeyId).mockReturnValue("key-id");
+    vi.mocked(extractionGate.isExtractionAllowed).mockImplementation((_config: unknown, kind: unknown) => kind === "tdai-memory");
+    vi.mocked(forwardRetry.stageForwardWithRetry).mockImplementation(async () => ({
       resp: new Response(upstreamText, { status: 200, headers: { "content-type": "application/json" } }),
       retried: false,
       sentBody: { model: "gpt-test" },
@@ -241,7 +251,7 @@ describe("runOpenaiChatPipeline non-stream L0 writes", () => {
   });
 
   it("retries a transient L0 failure in the background without changing the 200 response", async () => {
-    tdaiRecorder.recordTdaiTurn.mockRejectedValueOnce(
+    vi.mocked(tdaiRecorder.recordTdaiTurn).mockRejectedValueOnce(
       new Error("tdai POST /v3/conversation/add HTTP 503: temporarily unavailable"),
     ).mockResolvedValueOnce(undefined);
 
@@ -257,7 +267,7 @@ describe("runOpenaiChatPipeline non-stream L0 writes", () => {
 
   it("logs a permanent L0 failure and still returns the upstream 200 body", async () => {
     const failure = new Error("tdai POST /v3/conversation/add HTTP 400: invalid payload");
-    tdaiRecorder.recordTdaiTurn.mockRejectedValue(failure);
+    vi.mocked(tdaiRecorder.recordTdaiTurn).mockRejectedValue(failure);
 
     const response = await runOpenaiChatPipeline(makeContext() as any, config);
 
@@ -272,12 +282,13 @@ describe("runOpenaiChatPipeline non-stream L0 writes", () => {
   it("does not wait for a slow L0 write before returning the upstream response", async () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
-    tdaiRecorder.recordTdaiTurn.mockImplementation(() => gate);
+    vi.mocked(tdaiRecorder.recordTdaiTurn).mockImplementation(() => gate);
 
     const response = await runOpenaiChatPipeline(makeContext() as any, config);
     expect(response.status).toBe(200);
     expect(await response.text()).toBe(upstreamText);
     expect(tdaiRecorder.recordTdaiTurn).toHaveBeenCalledTimes(1);
+    expect(pendingWrites.pendingWriteCount()).toBe(1);
 
     release();
     await pendingWrites.flushPendingWrites(1000);
