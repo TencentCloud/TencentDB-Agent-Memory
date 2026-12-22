@@ -13,8 +13,8 @@ const downloads = `${import.meta.env.BASE_URL}downloads/`;
 const safeId = /^[a-zA-Z0-9_][a-zA-Z0-9_.:-]*$/;
 const conversationId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
-async function releaseVersion() {
-  const manifest = await fetch(`${downloads}tdam.json`, { cache: 'no-cache' });
+async function releaseVersion(signal: AbortSignal) {
+  const manifest = await fetch(`${downloads}tdam.json`, { cache: 'no-cache', signal });
   if (!manifest.ok) return null;
   const { version, bytes } = await manifest.json();
   if (
@@ -25,36 +25,37 @@ async function releaseVersion() {
   )
     return null;
   // A missing asset can return the SPA fallback with a successful status.
-  const zip = await fetch(`${downloads}tdam-${version}.zip`, { method: 'HEAD', cache: 'no-cache' });
-  const size = zip.headers.get('content-length');
-  if (
-    !zip.ok ||
-    zip.headers.get('content-type')?.includes('text/html') ||
-    (size && +size !== bytes)
-  ) {
-    return null;
+  const url = `${downloads}tdam-${version}.zip`;
+  let zip = await fetch(url, { method: 'HEAD', cache: 'no-cache', signal });
+  if (zip.status === 405) {
+    zip = await fetch(url, { headers: { Range: 'bytes=0-0' }, cache: 'no-cache', signal });
+    // Stop the download if the server ignores Range and sends the whole archive.
+    void zip.body?.cancel();
   }
-  return version;
+  if (!zip.ok || zip.headers.get('content-type')?.includes('text/html')) return null;
+  if (zip.status === 206) {
+    return zip.headers.get('content-range') === `bytes 0-0/${bytes}` ? version : null;
+  }
+  const size = zip.headers.get('content-length');
+  return size && +size !== bytes ? null : version;
 }
 
 function Download() {
   const { t } = useTranslation();
   const [version, setVersion] = useState<string | null>();
   useEffect(() => {
-    let active = true;
-    releaseVersion()
+    const controller = new AbortController();
+    releaseVersion(controller.signal)
       .catch(() => null)
       .then((value) => {
-        if (active) setVersion(value);
+        if (!controller.signal.aborted) setVersion(value);
       });
-    return () => {
-      active = false;
-    };
+    return () => controller.abort();
   }, []);
   return (
     <div className="guide-package-download">
       <div>
-        <b>Antigravity · tdam {version}</b>
+        <b>{t('guide.agy.package', { version: version ?? '—' })}</b>
         <small>{t('guide.agy.requirements')}</small>
       </div>
       {version ? (
@@ -156,21 +157,30 @@ function Target({ scope, history }: GuideTarget) {
     instance: string;
     agent: string;
   }>();
-  const agent =
+  const selectedAgent =
     selected && selected.user === user && selected.team === team && selected.instance === instance
-      ? own.find((a) => a.agent_id === selected.agent)?.agent_id || ''
+      ? selected.agent
       : '';
+  const agent = own.find((a) => a.agent_id === selectedAgent)?.agent_id || '';
   const { origin, hostname, protocol } = window.location;
   const secure =
     protocol === 'https:' ||
     (protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(hostname));
   const valid = [instance, team, agent].every((id) => safeId.test(id));
+  let notice = '';
+  if (!instance || !user) notice = t('guide.agy.missingSession');
+  else if (!teamsLoading && !loading) {
+    if (!team) notice = t('guide.agy.missingTeam');
+    else if (selectedAgent && !agent) notice = t('guide.agy.agentUnavailable');
+    else if (!own.length) notice = t('guide.agy.noAgents');
+    else if (agent && !valid) notice = t('guide.agy.invalidId');
+  }
 
   return (
     <>
       <div className="guide-prepare">
         <div className="guide-prepare-row">
-          <b>Panel URL</b>
+          <b>{t('guide.agy.panelUrl')}</b>
           <code className="guide-prepare-value">{origin}</code>
           <b>{t('guide.agy.instance')}</b>
           <code className="guide-prepare-value">{instance || '—'}</code>
@@ -216,9 +226,9 @@ function Target({ scope, history }: GuideTarget) {
             {t('guide.agy.https')}
           </small>
         )}
-        {agent && !valid && (
+        {notice && (
           <small className="guide-mode-notice" role="alert">
-            {t('guide.agy.invalidId')}
+            {notice}
           </small>
         )}
       </div>
@@ -230,7 +240,7 @@ function Target({ scope, history }: GuideTarget) {
             team={team}
             scope={scope}
             history={history}
-            target={`--panel ${origin} --service ${instance} --team ${team} --agent ${agent}`}
+            target={`--panel "${origin}" --service ${instance} --team ${team} --agent ${agent}`}
           />
           {!history && (
             <div className="guide-verify">
@@ -266,9 +276,9 @@ function History({ scope, destination }: { scope: string; destination: string })
         <label>
           {t('guide.agy.channel')}
           <select value={mode} onChange={(e) => setMode(e.target.value)}>
-            <option value="memory">Chat Memory</option>
-            <option value="skill">Skill</option>
-            <option value="both">Chat Memory + Skill</option>
+            <option value="memory">{t('guide.agy.channel.memory')}</option>
+            <option value="skill">{t('guide.agy.channel.skill')}</option>
+            <option value="both">{t('guide.agy.channel.both')}</option>
           </select>
         </label>
       </div>

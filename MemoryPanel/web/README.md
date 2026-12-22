@@ -79,7 +79,7 @@ API 对接以仓库 `docs/api/` 下的公开契约为准；未列入公开契约
 
 ## Antigravity 插件下载
 
-普通前端开发和构建只需要 Node.js 环境。在需要提供下载的发行版中，先从仓库根目录运行独立打包命令。需要 Python 3.9 或更高版本，Windows 上可将 `python3` 换成 `python`。
+普通前端开发和构建只需要 Node.js 环境。要提供插件下载，请确认当前提交已包含 [#2153](https://github.com/TencentCloud/TencentDB-Agent-Memory/pull/2153) 的插件和打包脚本，再从仓库根目录执行以下命令。需要 Python 3.9 或更高版本，Windows 上可将 `python3` 换成 `python`。
 
 ```sh
 python3 adapters/antigravity/package.py --update-panel
@@ -87,4 +87,6 @@ python3 adapters/antigravity/package.py dist --check-panel
 npm run build --prefix MemoryPanel/web
 ```
 
-默认从当前 Git 提交生成 `public/downloads/tdam.json` 和 `tdam-<版本>.zip`。本地试用尚未提交的插件时可以运行 `python3 adapters/antigravity/package.py --worktree --update-panel`。生成文件由 Git 忽略。Vite 将静态文件复制到 `dist/downloads/`，两种 Docker 前端构建沿用同一目录结构。缺少下载文件时，界面提示联系管理员，已安装的用户仍可查看配置和导入步骤。
+`--update-panel` 默认从当前 Git 提交生成 `public/downloads/tdam.json` 和 `tdam-<版本>.zip`。`dist --check-panel` 将插件另行打包到 `dist/`，并逐字节核对面板中的 ZIP 和清单。本地试用尚未提交的插件时可以运行 `python3 adapters/antigravity/package.py --worktree --update-panel`。
+
+生成文件由 Git 忽略。Vite 将静态文件复制到 `dist/downloads/`，两种 Docker 前端构建沿用同一目录结构。缺少下载文件时，界面提示联系管理员，已安装的用户仍可查看配置和导入步骤。

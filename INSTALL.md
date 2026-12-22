@@ -403,7 +403,9 @@ Open [http://localhost:8125](http://localhost:8125).
 
 ## Native Google Antigravity integration
 
-Back up the data, then upgrade MemoryCore and the MemoryPanel backend to native protocol 1. To offer a download, run `python3 adapters/antigravity/package.py --update-panel` from the full repository before building the web UI. Wiki and CodeGraph also require MemoryKnowledge.
+Back up the data, then upgrade MemoryCore and the MemoryPanel backend to native protocol 1. Wiki and CodeGraph also require MemoryKnowledge.
+
+To offer the plugin download in Panel, use a checkout that includes the plugin and packager from [#2153](https://github.com/TencentCloud/TencentDB-Agent-Memory/pull/2153). Before building the web UI, run `python3 adapters/antigravity/package.py --update-panel` from the repository root to generate the ZIP and manifest.
 
 Users need Node.js 22.16 or later and `agy`. In Panel, go to **Getting Started → Quick Setup → Native plugin (Antigravity)** and follow the [setup guide](./agents/antigravity/README.md). Use HTTPS for remote access. Check that sending questions and visible replies to the team service is permitted before enabling capture.
 

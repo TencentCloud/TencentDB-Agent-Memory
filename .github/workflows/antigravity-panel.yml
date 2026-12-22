@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version: '22'
       - name: Install locked Panel dependencies from the public registry
         working-directory: MemoryPanel/web
         run: |
@@ -41,10 +41,13 @@ jobs:
           npm run build --prefix MemoryPanel/web
           npm test --prefix MemoryPanel/web -- --maxWorkers=2 --minWorkers=1
       - name: Install the verified CLI for the guide command test
-        if: hashFiles('adapters/antigravity/plugin.json') != ''
-        run: python3 adapters/antigravity/test/ci-agy.py
-      - name: Verify optional downloads in the guide and both Docker contexts
-        if: hashFiles('adapters/antigravity/plugin.json') != ''
+        run: |
+          if [[ ! -f adapters/antigravity/package.py || ! -f adapters/antigravity/plugin.json ]]; then
+            echo "::error::The guide integration test requires the Antigravity plugin and packager from #2153."
+            exit 1
+          fi
+          python3 adapters/antigravity/test/ci-agy.py
+      - name: Verify the guide commands and downloads in both Docker contexts
         env:
           TDAI_TEST_CANDIDATE_DIR: ${{ runner.temp }}/candidate
         run: |

@@ -16,6 +16,7 @@ import { GuidePage } from '../index';
 
 const mock = vi.hoisted(() => ({
   user: 'alice',
+  instance: 'my-instance',
   team: 'team-a',
   agents: [
     { team_id: 'team-a', agent_id: 'agent-a', owner_user_id: 'alice', name: 'Alpha' },
@@ -32,7 +33,7 @@ vi.mock('@/services', () => ({
 }));
 vi.mock('@/stores/auth', () => ({
   useAuthStore: (selector: (s: unknown) => unknown) =>
-    selector({ auth: { user_id: mock.user, instance_id: 'my-instance' } }),
+    selector({ auth: { user_id: mock.user, instance_id: mock.instance } }),
 }));
 vi.mock('@/layouts/OnboardingGuide', () => ({ resetOnboarding: vi.fn() }));
 vi.mock('@/lib/teamApi', () => ({
@@ -53,6 +54,7 @@ const page = (
 );
 const click = (name: RegExp) => fireEvent.click(screen.getByRole('button', { name }));
 const cli = 'node src/manage.mjs';
+const agents = mock.agents;
 const uuid = '00000000-1234-4567-8567-000000000001';
 
 function serveRelease({ version = '1.2.3', bytes = 1234 } = {}) {
@@ -76,6 +78,8 @@ beforeEach(async () => {
   serveRelease();
   await i18n.changeLanguage('en-US');
   mock.user = 'alice';
+  mock.instance = 'my-instance';
+  mock.agents = agents;
   mock.team = 'team-a';
   mock.listTasks.mockResolvedValue([
     { task_id: 'task-1', team_id: 'team-a', title: 'Release' },
@@ -91,6 +95,7 @@ describe('Antigravity guide', () => {
     const { container } = render(page);
     expect(screen.getByRole('button', { name: /Memory Proxy/ })).toHaveAttribute('aria-pressed', 'true');
     click(/Native plugin.*Antigravity/);
+    expect(screen.getByText(/tdam —/)).toBeInTheDocument();
     expect(await screen.findByRole('link', { name: /ZIP/ })).toHaveAttribute(
       'href',
       '/downloads/tdam-1.2.3.zip',
@@ -105,7 +110,7 @@ describe('Antigravity guide', () => {
     expect(screen.queryByText(/Beta|Other team/)).toBeNull();
     expect(screen.queryByText(/manage.mjs setup/)).toBeNull();
     fireEvent.change(screen.getByRole('combobox'), { target: { value: 'agent-a' } });
-    const destination = `--panel ${location.origin} --service my-instance --team team-a --agent agent-a`;
+    const destination = `--panel "${location.origin}" --service my-instance --team team-a --agent agent-a`;
     const setup = `${cli} setup${scope} ${destination}`;
     const command = screen.getByText(setup);
     fireEvent.click(command.parentElement!.querySelector('button')!);
@@ -164,6 +169,59 @@ describe('Antigravity guide', () => {
     },
   );
 
+  it('checks the total ZIP size with a range request when HEAD is rejected', async () => {
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(Response.json({ version: '1.2.3', bytes: 1234 }))
+      .mockResolvedValueOnce(new Response(null, { status: 405 }))
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 206,
+          headers: { 'content-range': 'bytes 0-0/1234', 'content-length': '1' },
+        }),
+      );
+    const { unmount } = render(page);
+    click(/Antigravity/);
+    expect(await screen.findByRole('link', { name: /ZIP/ })).toBeInTheDocument();
+    const calls = vi.mocked(fetch).mock.calls;
+    expect(calls[2][1]?.headers).toEqual({ Range: 'bytes=0-0' });
+    unmount();
+    for (const [, options] of calls) expect(options?.signal?.aborted).toBe(true);
+  });
+
+  it.each([
+    ['', 'team-a', /Sign in to Panel/],
+    ['my-instance', '', /Select or create a team/],
+    ['my-instance', 'team-c', /Create an Agent/],
+  ])(
+    'explains missing setup requirements for instance "%s" and team "%s"',
+    async (instance, team, message) => {
+      mock.instance = instance;
+      mock.team = team;
+      render(page);
+      click(/Antigravity/);
+      click(/Choose an Agent/);
+      expect(await screen.findByRole('alert')).toHaveTextContent(message);
+      expect(screen.queryByText(/manage.mjs setup/)).toBeNull();
+    },
+  );
+
+  it('explains why commands disappear when the selected Agent is removed', async () => {
+    const { rerender } = render(page);
+    click(/Antigravity/);
+    click(/Choose an Agent/);
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'agent-a' } });
+    await screen.findByRole('option', { name: /Release/ });
+    expect(screen.getByText(/manage.mjs setup/)).toBeInTheDocument();
+    mock.agents = [];
+    rerender(
+      <MemoryRouter>
+        <GuidePage />
+      </MemoryRouter>,
+    );
+    expect(screen.getByRole('alert')).toHaveTextContent(/Agent is no longer available/);
+    expect(screen.queryByText(/manage.mjs setup/)).toBeNull();
+  });
+
   it('offers only current-team tasks, validates IDs and clears the choice when changing Agents', async () => {
     const { container } = render(page);
     click(/Antigravity/);
@@ -202,6 +260,7 @@ describe('Antigravity guide', () => {
     const { rerender, container } = render(page);
     fireEvent.click(await screen.findByRole('button', { name: /Antigravity/ }));
     click(/选择 Agent 并验证绑定/);
+    expect(screen.getByText('Panel 地址')).toBeInTheDocument();
     fireEvent.change(screen.getByRole('combobox'), { target: { value: 'agent-a' } });
     expect(screen.getByText(/manage.mjs setup/)).toHaveTextContent('--agent agent-a');
     expect(container).toHaveTextContent('显示包内容');
@@ -230,6 +289,7 @@ describe('Antigravity guide', () => {
     expect(screen.queryByRole('textbox')).toBeNull();
     fireEvent.change(screen.getByRole('combobox'), { target: { value: 'agent-b' } });
     await screen.findByRole('option', { name: /Release/ });
+    expect(screen.getByRole('option', { name: '对话记忆 + 技能' })).toBeInTheDocument();
     fireEvent.change(screen.getByRole('textbox'), { target: { value: uuid } });
     expect(screen.getByText(/--dry-run/)).toHaveTextContent('--agent agent-b');
   });
@@ -370,7 +430,9 @@ it.skipIf(!candidate)(
         await act(async () => {
           fireEvent.click(command.parentElement!.querySelector('button')!);
           const copied: string = mock.copy.mock.lastCall![0];
-          const [node, entry, ...args] = copied.split(' ');
+          const [node, entry, ...args] = copied
+            .replace(`"${location.origin}"`, location.origin)
+            .split(' ');
           expect([node, entry]).toEqual(['node', 'src/manage.mjs']);
           const { stdout } = await promisify(execFile)(
             process.execPath,
