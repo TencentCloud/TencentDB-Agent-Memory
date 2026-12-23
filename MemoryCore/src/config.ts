@@ -298,6 +298,10 @@ export interface StandaloneLLMOverrideConfig {
    * 等待完整文本",给只接受流式的兼容后端做兼容层用。
    */
   stream?: boolean;
+  /** Max UTF-8 bytes returned by one tool `read` call (default 64 KiB). */
+  readMaxBytes?: number;
+  /** Cumulative byte budget for `read` results in one LLM run (default 256 KiB). */
+  readBudgetBytes?: number;
 }
 
 /** Context Offload settings — controls multi-layer context compression. */
@@ -788,6 +792,8 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
         timeoutMs: num(llmGroup, "timeoutMs") ?? 120_000,
         provider,
         stream: bool(llmGroup, "stream") ?? false,
+        readMaxBytes: positiveNum(llmGroup, "readMaxBytes"),
+        readBudgetBytes: positiveNum(llmGroup, "readBudgetBytes"),
         proxy: {
           // 默认 true：走 proxy 时用 memory 系统用户 key 作为 Authorization。
           useMemorySystemUserKey: bool(proxyGroup, "useMemorySystemUserKey") ?? true,
@@ -838,6 +844,11 @@ function resolveExactEnvReference(value: string): string {
 function num(src: Record<string, unknown>, key: string): number | undefined {
   const v = src[key];
   return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+}
+
+function positiveNum(src: Record<string, unknown>, key: string): number | undefined {
+  const v = num(src, key);
+  return v !== undefined && v > 0 ? Math.floor(v) : undefined;
 }
 
 function bool(src: Record<string, unknown>, key: string): boolean | undefined {

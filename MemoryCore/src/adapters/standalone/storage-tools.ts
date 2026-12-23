@@ -11,6 +11,7 @@
 
 import { tool, jsonSchema } from "ai";
 import type { StorageAdapter } from "../../core/storage/adapter.js";
+import { ReadLimiter, type ReadToolOptions } from "./read-limit.js";
 
 const TAG = "[memory-tdai] [storage-tools]";
 
@@ -57,10 +58,17 @@ export function createStorageTools(
   storage: StorageAdapter,
   prefix: string,
   logger?: Logger,
+  options?: ReadToolOptions,
 ) {
+  const readLimiter = new ReadLimiter({
+    maxBytes: options?.readMaxBytes,
+    totalBudgetBytes: options?.readBudgetBytes,
+  });
   return {
     read: tool({
-      description: "Read the contents of a file at the given relative path.",
+      description:
+        `Read the contents of a file at the given relative path. ` +
+        `Output is capped at ${readLimiter.maxBytes} bytes; oversized files are truncated with a marker.`,
       inputSchema: jsonSchema<{ path: string }>({
         type: "object",
         properties: {
@@ -77,8 +85,18 @@ export function createStorageTools(
             logger?.debug?.(`${TAG} read: "${args.path}" → not found`);
             return JSON.stringify({ error: `File not found: ${args.path}` });
           }
-          logger?.debug?.(`${TAG} read: "${args.path}" → ${content.length} chars`);
-          return content;
+          const result = readLimiter.read(content);
+          if (result.budgetExhausted) {
+            logger?.warn(
+              `${TAG} read: "${args.path}" skipped — read budget exhausted (${readLimiter.used}/${readLimiter.totalBudgetBytes} bytes used)`,
+            );
+          } else if (result.truncated) {
+            logger?.debug?.(
+              `${TAG} read: "${args.path}" truncated to ${result.returnedBytes}/${result.bytes} bytes`,
+            );
+          }
+          logger?.debug?.(`${TAG} read: "${args.path}" → ${result.content.length} chars`);
+          return result.content;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           logger?.warn(`${TAG} read failed (key=${key}): ${msg}`);
@@ -175,7 +193,8 @@ export function createStorageReadOnlyTools(
   storage: StorageAdapter,
   prefix: string,
   logger?: Logger,
+  options?: ReadToolOptions,
 ) {
-  const all = createStorageTools(storage, prefix, logger);
+  const all = createStorageTools(storage, prefix, logger, options);
   return { read: all.read };
 }

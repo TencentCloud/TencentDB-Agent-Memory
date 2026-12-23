@@ -29,6 +29,7 @@ import type {
   Logger,
 } from "../../core/types.js";
 import type { LLMUsage } from "../../core/report/metric-tracking-runner.js";
+import { ReadLimiter, type ReadToolOptions } from "./read-limit.js";
 
 const TAG = "[memory-tdai] [standalone-runner]";
 
@@ -109,6 +110,18 @@ export interface StandaloneLLMConfig {
    * 透传给调用方,只是"以流式协议请求上游后等待完整文本"的兼容层。
    */
   stream?: boolean;
+  /**
+   * Max UTF-8 bytes returned by one tool `read` call (default 64 KiB).
+   * Oversized files are truncated with a marker instead of being injected
+   * verbatim, which otherwise wedges the tool loop in 400
+   * context_length_exceeded errors (#1997).
+   */
+  readMaxBytes?: number;
+  /**
+   * Cumulative byte budget for `read` results within one LLM run
+   * (default 256 KiB). Bounds a loop that reads several large files.
+   */
+  readBudgetBytes?: number;
 }
 
 // ============================
@@ -127,10 +140,16 @@ function resolveSandboxedPath(workspaceDir: string, relativePath: string): strin
 // Tool definitions (Vercel AI SDK `tool()` format)
 // ============================
 
-function createSandboxedTools(workspaceDir: string, logger?: Logger) {
+function createSandboxedTools(workspaceDir: string, logger?: Logger, options?: ReadToolOptions) {
+  const readLimiter = new ReadLimiter({
+    maxBytes: options?.readMaxBytes,
+    totalBudgetBytes: options?.readBudgetBytes,
+  });
   return {
     read: tool({
-      description: "Read the contents of a file at the given relative path.",
+      description:
+        `Read the contents of a file at the given relative path. ` +
+        `Output is capped at ${readLimiter.maxBytes} bytes; oversized files are truncated with a marker.`,
       inputSchema: jsonSchema<{ path: string }>({
         type: "object",
         properties: {
@@ -143,8 +162,18 @@ function createSandboxedTools(workspaceDir: string, logger?: Logger) {
         if (!resolved) return JSON.stringify({ error: `Path "${args.path}" escapes workspace boundary.` });
         try {
           const content = await fsPromises.readFile(resolved, "utf-8");
-          logger?.debug?.(`${TAG} read: "${args.path}" → ${content.length} chars`);
-          return content;
+          const result = readLimiter.read(content);
+          if (result.budgetExhausted) {
+            logger?.warn?.(
+              `${TAG} read: "${args.path}" skipped — read budget exhausted (${readLimiter.used}/${readLimiter.totalBudgetBytes} bytes used)`,
+            );
+          } else if (result.truncated) {
+            logger?.debug?.(
+              `${TAG} read: "${args.path}" truncated to ${result.returnedBytes}/${result.bytes} bytes`,
+            );
+          }
+          logger?.debug?.(`${TAG} read: "${args.path}" → ${result.content.length} chars`);
+          return result.content;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           logger?.warn?.(`${TAG} read failed: ${msg}`);
@@ -314,16 +343,20 @@ export class StandaloneLLMRunner implements LLMRunner {
     // enableTools=false: omit tools entirely so the model cannot hallucinate calls.
     // Caller-provided tools (params.tools) override the defaults — used by
     // SkillExtractor to inject domain-specific tools (skill_list, etc.).
+    const readToolOptions: ReadToolOptions = {
+      readMaxBytes: this.config.readMaxBytes,
+      readBudgetBytes: this.config.readBudgetBytes,
+    };
     let tools: Record<string, unknown> | undefined;
     if (callerProvidedTools && effectiveEnableTools) {
       tools = params.tools;
       this.logger?.debug?.(`${tag} Using caller-provided tools: [${Object.keys(tools!).join(", ")}]`);
     } else if (effectiveEnableTools && params.storage) {
       const { createStorageTools } = await import("./storage-tools.js");
-      tools = createStorageTools(params.storage, params.storagePrefix ?? "", this.logger);
+      tools = createStorageTools(params.storage, params.storagePrefix ?? "", this.logger, readToolOptions);
       this.logger?.debug?.(`${tag} Using storage-backed tools (prefix="${params.storagePrefix ?? ""}")`);
     } else if (effectiveEnableTools) {
-      tools = createSandboxedTools(workspaceDir, this.logger);
+      tools = createSandboxedTools(workspaceDir, this.logger, readToolOptions);
     } else {
       tools = undefined; // pure-text task — never expose any tool to the model
     }
