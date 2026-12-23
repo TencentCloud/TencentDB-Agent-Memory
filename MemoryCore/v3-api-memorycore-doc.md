@@ -84,7 +84,7 @@ v3 接口按鉴权方式分四层（均需 `Authorization: Bearer <KERNEL_AUTH_T
 
 | 模块 | 接口数 | 前缀 |
 |---|---|---|
-| L0–L3 数据面 | 19 | `/v3/conversation·atomic·scenario·core/*`、`/v3/session/add` |
+| L0–L3 数据面 | 20 | `/v3/conversation·atomic·scenario·core/*`、`/v3/session/add` |
 | Skill | 17 | `/v3/skill/*` |
 | Knowledge 明细 | 5 | `/v3/knowledge/*` |
 | Chat-Memory | 1 | `/v3/chat-memory/*` |
@@ -94,13 +94,13 @@ v3 接口按鉴权方式分四层（均需 `Authorization: Bearer <KERNEL_AUTH_T
 | Internal Meta | 4 | `/v3/internal/meta/*` |
 | Instance Destroy | 1 | `/v3/instance/destroy` |
 
-**合计 109 个接口。**
+**合计 110 个接口。**
 
 ---
 
 ## 3. 接口明细
 
-## 3.1 L0–L3 数据面（19）
+## 3.1 L0–L3 数据面（20）
 
 > 记忆分层：L0 原始对话（conversation）、L1 记忆原子（atomic，含 episodic/persona/instruction 三类）、L2 场景文件（scenario）、L3 核心人格（core）。
 > 全部接口接受 4 ID 隔离字段（`team_id/agent_id/user_id/task_id`，body 或 Header）。
@@ -324,6 +324,16 @@ L3 计数（**仅 v3**）。
 **请求体**：`{}`（空对象）。
 
 **响应** `data`：`{ total: number }`。
+
+### POST /v3/core/delete
+
+删除当前三元组的 L3 核心记忆（persona.md）——**投影删除（projection delete），非持久遗忘**。
+
+**请求体**：`{}`（空对象）+ 隔离字段。
+
+**响应** `data`：`{ deleted_count: number, paths: string[] }`。无 persona 时返回 200 `{ deleted_count: 0, paths: [] }`；命中返回 `{ deleted_count: 1, paths: ["persona.md"] }`。
+
+> 语义：L3 是派生状态，可由 L2 场景输入重新生成；本接口只删除当前三元组的 persona 文件与 VDB 中同步的 L3 剖面，并追加一条 `L3`/`delete` 审计记录（生成溯源保留）。不阻止后续 L3 再生，也不触及 L0/L1/L2 及其它三元组。
 
 ### POST /v3/session/add
 
@@ -1205,7 +1215,7 @@ InstanceUpstreamConfig v2 的 §6.D 接口：Proxy 拉该实例全量组配置�
 | 类别 | 路径 | 说明 |
 |---|---|---|
 | v1 旧版 | `POST /recall`、`/capture`、`/search/memories`、`/search/conversations`、`/session/end`、`/seed` | 已被 v3 数据面拆分替代（hermes 迁移文档已列映射） |
-| v2 数据面 | `/v2/conversation·atomic·scenario·core/*`（14 条） | 与 v3 同一 handler 双入口；无 count 接口；isolation 校验较松（team 可选、可走 legacyCompat） |
+| v2 数据面 | `/v2/conversation·atomic·scenario·core/*`（15 条） | 与 v3 同一 handler 双入口；无 count 接口；isolation 校验较松（team 可选、可走 legacyCompat） |
 | v2 entity | `/v2/team·user·agent·task/*`（16 条） | @deprecated，改用 `/v3/meta/*`，计划删除 |
 | v2 运维 | `/v2/pipeline/status`、`/v2/instance/destroy` | instance/destroy 有 v3 版本；pipeline/status 仅 v2 |
 
