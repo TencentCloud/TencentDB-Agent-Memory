@@ -22,6 +22,13 @@ describe("decodeSecret", () => {
     expect(decodeSecret("AGEA")).toBe("\u0000a\u0000");
   });
 
+  it("preserves a plaintext that legitimately contains U+FFFD", () => {
+    // U+FFFD inside the plaintext is valid: it round-trips byte-exactly.
+    // The re-encode check must only reject rows where U+FFFD arose from
+    // substitution on malformed input, not every row containing it.
+    expect(decodeSecret("77+9")).toBe("\uFFFD");
+  });
+
   it("rejects null, empty and structurally invalid input", () => {
     expect(decodeSecret(null)).toBeNull();
     expect(decodeSecret(undefined)).toBeNull();
