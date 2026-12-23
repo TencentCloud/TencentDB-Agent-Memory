@@ -125,7 +125,12 @@ export async function recordTdaiTurn(
   options: RecordTdaiTurnOptions = {},
 ): Promise<void> {
   if (!identity || !userMessage) return;
-  const dedupe = options.dedupeUser !== false;
+  // A missing or non-positive turnSeq means the caller could not identify the
+  // turn boundary (for example prompts whose first human turn is counted as 0).
+  // Deduping there would suppress legitimate repeated prompts across turns, so
+  // skip user dedupe and always write the user entry.
+  const hasTurnBoundary = typeof options.turnSeq === "number" && Number.isFinite(options.turnSeq) && options.turnSeq > 0;
+  const dedupe = options.dedupeUser !== false && hasTurnBoundary;
   const partitionKey = dedupe ? userDedupePartitionKey(identity) : "";
   const entryKey = dedupe
     ? userDedupeEntryKey(options.turnSeq, userContentHash(userMessage.content))

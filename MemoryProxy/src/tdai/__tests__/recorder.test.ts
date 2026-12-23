@@ -137,6 +137,21 @@ describe("recordTdaiTurn user dedupe", () => {
     expect(calls[1]).toEqual([user, { role: "assistant", content: "second" }]);
   });
 
+  it("skips user dedupe when turnSeq is missing or non-positive", async () => {
+    const { client, calls } = fakeClient();
+
+    await recordTdaiTurn(client, identity, user, "first", {});
+    await recordTdaiTurn(client, identity, user, "second", {});
+    await recordTdaiTurn(client, identity, user, "third", { turnSeq: 0 });
+    await recordTdaiTurn(client, identity, user, "fourth", { turnSeq: 0 });
+    await recordTdaiTurn(client, identity, user, "fifth", { turnSeq: -1 });
+
+    expect(calls).toHaveLength(5);
+    for (const call of calls) {
+      expect(call[0]).toEqual(user);
+    }
+  });
+
   it("dedupes concurrent requests within the same turn", async () => {
     const calls: TdaiMessage[][] = [];
     let release!: () => void;
