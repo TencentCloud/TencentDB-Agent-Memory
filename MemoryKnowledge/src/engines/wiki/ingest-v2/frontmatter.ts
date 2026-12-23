@@ -79,10 +79,14 @@ export function readSources(content: string): string[] {
  * 把 frontmatter + 正文拼成合规页内容。
  *
  * - `type` 必填；缺失时填 "other"（OKF：consumer 容忍未知 type）。
- * - 永不写 `locked` 字段（仅 page/write 注入；自研产出页不带 locked）。
+ * - 默认生成新页时移除 `locked` 并整理正文；仅更新已有页的元数据时保留编辑锁和原文。
  * - 字段顺序固定（type→title→description→sources→tags→timestamp→其它），可读性更稳。
  */
-export function buildPage(frontmatter: PageFrontmatter, body: string): string {
+export function buildPage(
+  frontmatter: PageFrontmatter,
+  body: string,
+  mode: "generated" | "existing" = "generated",
+): string {
   const fm: Record<string, unknown> = {};
   fm.type = (frontmatter.type ?? "other").toString();
   if (frontmatter.title != null) fm.title = frontmatter.title;
@@ -94,6 +98,11 @@ export function buildPage(frontmatter: PageFrontmatter, body: string): string {
   for (const [k, v] of Object.entries(frontmatter)) {
     if (["type", "title", "description", "sources", "tags", "timestamp", "locked"].includes(k)) continue;
     if (v != null) fm[k] = v;
+  }
+
+  if (mode === "existing") {
+    if (frontmatter.locked != null) fm.locked = frontmatter.locked;
+    return `---\n${stringifyYaml(fm)}---\n${body}`;
   }
 
   const yamlText = stringifyYaml(fm).trimEnd();
