@@ -40,7 +40,7 @@ export interface PersonaJevConfig {
 export interface CaptureConfig {
   /** Enable auto-capture (default: true) */
   enabled: boolean;
-  /** Glob patterns to exclude agents (e.g. "bench-judge-*"); matched agents are fully ignored */
+  /** Exclude patterns with `*` as the only wildcard (e.g. "bench-judge-*"); matched agents are fully ignored. `?` and other regex metacharacters are literal. */
   excludeAgents: string[];
   /**
    * L0/L1 local file retention days used as TTL switch.

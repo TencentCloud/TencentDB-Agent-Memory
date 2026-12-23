@@ -6,6 +6,9 @@ import { SessionFilter, isNonInteractiveTrigger } from "./session-filter.js";
  * The exclusion patterns only support `*` as a wildcard. Every other regex
  * metacharacter must reach `new RegExp()` escaped, otherwise a configured
  * pattern either matches too broadly or fails to compile at startup.
+ *
+ * Matching is unanchored: a pattern matches when it hits anywhere in the
+ * session key, not only as an exact match.
  */
 describe("SessionFilter glob patterns", () => {
   it("treats '?' as a literal character instead of a quantifier", () => {
@@ -46,7 +49,9 @@ describe("SessionFilter glob patterns", () => {
       ["a+b", "a+b", "aaab"],
       ["x(y)", "x(y)", "xy"],
       ["x[y]", "x[y]", "xy"],
-      ["a\\b", "a\\b", "ab"],
+      // If `\` were NOT escaped, `a\d` would compile to a digit class and
+      // wrongly match "a5"; asserting it does not proves the escape happens.
+      ["a\\d", "a\\d", "a5"],
     ];
     for (const [pattern, matches, doesNotMatch] of cases) {
       const filter = new SessionFilter([pattern]);
