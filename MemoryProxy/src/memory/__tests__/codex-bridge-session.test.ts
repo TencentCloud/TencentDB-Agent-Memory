@@ -22,7 +22,10 @@ const config = {
     timeoutMs: 1_000,
   },
   tdai: {
+    endpoint: "http://memory-core.test:8420",
+    apiKey: "test-key",
     serviceId: "space-test",
+    memory: { timeoutMs: 1_000 },
   },
   redis: {
     enabled: false,
@@ -70,72 +73,62 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   __resetSessionStoreForTests();
 });
 
-describe("Codex-prefixed bridge sessions", () => {
-  it("resolves a bare Codex conversation id for the memory bridge", async () => {
+describe.each([
+  { bridge: "memory", path: "/memory-bridge/v3/atomic/search", handler: createMemoryBridgeHandler, body: { query: "needle" } },
+  { bridge: "skill", path: "/skill-bridge/v3/skill/get", handler: createSkillBridgeHandler, body: { skill_id: "skill-test" } },
+])("Codex-prefixed sessions on the $bridge bridge", ({ path, handler, body }) => {
+  async function request(enabled: boolean) {
     await seedCodexSession();
+    // The team switch uses global fetch. The injected fetcher only handles the bridge request.
+    const configFetch = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+      code: 0,
+      data: { items: [{ param_name: "enabled", effective_value: enabled ? "1" : "0" }] },
+    }));
+    vi.stubGlobal("fetch", configFetch);
     const fetcher = okFetcher();
     const app = new Hono();
-    app.post(
-      "/memory-bridge/v3/atomic/search",
-      createMemoryBridgeHandler(config, { fetcher: fetcher as unknown as typeof fetch }),
-    );
+    app.post(path, handler(config, { fetcher }));
 
-    const response = await app.request(
-      "http://proxy.test/memory-bridge/v3/atomic/search",
-      {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-conversation-id": CONVERSATION_ID,
-          "x-tdai-service-id": "space-test",
-        },
-        body: JSON.stringify({ query: "needle" }),
+    const response = await app.request(path, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-conversation-id": CONVERSATION_ID,
+        "x-tdai-service-id": "space-test",
       },
-    );
+      body: JSON.stringify(body),
+    });
 
+    expect(configFetch).toHaveBeenCalledWith(
+      "http://memory-core.test:8420/v3/meta/config/user/get",
+      expect.objectContaining({ method: "POST" }),
+    );
+    expect(JSON.parse(String(configFetch.mock.calls[0][1]?.body))).toMatchObject({
+      user_id: "user-test", module: "team_memory", param_name: "enabled",
+    });
+    return { response, fetcher };
+  }
+
+  it("resolves a bare Codex conversation id and forwards the bound identity", async () => {
+    const { response, fetcher } = await request(true);
     expect(response.status).toBe(200);
     expect(fetcher).toHaveBeenCalledOnce();
-    const body = JSON.parse(String(await fetcher.mock.calls[0]?.[1]?.body));
-    expect(body).toMatchObject({
+    expect(JSON.parse(String(fetcher.mock.calls[0][1]?.body))).toMatchObject({
+      ...body,
       user_id: "user-test",
       team_id: "team-test",
       agent_id: "agent-test",
     });
   });
 
-  it("resolves a bare Codex conversation id for the skill bridge", async () => {
-    await seedCodexSession();
-    const fetcher = okFetcher();
-    const app = new Hono();
-    app.post(
-      "/skill-bridge/v3/skill/get",
-      createSkillBridgeHandler(config, { fetcher: fetcher as unknown as typeof fetch }),
-    );
-
-    const response = await app.request(
-      "http://proxy.test/skill-bridge/v3/skill/get",
-      {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-conversation-id": CONVERSATION_ID,
-          "x-tdai-service-id": "space-test",
-        },
-        body: JSON.stringify({ skill_id: "skill-test" }),
-      },
-    );
-
-    expect(response.status).toBe(200);
-    expect(fetcher).toHaveBeenCalledOnce();
-    const body = JSON.parse(String(await fetcher.mock.calls[0]?.[1]?.body));
-    expect(body).toMatchObject({
-      skill_id: "skill-test",
-      user_id: "user-test",
-      team_id: "team-test",
-      agent_id: "agent-test",
-    });
+  it("does not forward the request when team memory is disabled", async () => {
+    const { response, fetcher } = await request(false);
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ code: 50301 });
+    expect(fetcher).not.toHaveBeenCalled();
   });
 });
