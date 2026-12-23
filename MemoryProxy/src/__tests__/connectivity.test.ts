@@ -43,7 +43,7 @@ describe("startup HTTP connectivity probe", () => {
     await check;
 
     expect(settled).toBe(true);
-    expect(warn).toHaveBeenCalledWith("connectivity.check", expect.objectContaining({
+    expect(warn).toHaveBeenCalledWith("【P1】connectivity.check", expect.objectContaining({
       result: "some_failed",
       upstream: expect.stringMatching(/^FAIL:/),
     }));
@@ -59,7 +59,7 @@ describe("startup HTTP connectivity probe", () => {
     await checkConnectivity(makeConfig());
 
     expect(info).not.toHaveBeenCalled();
-    expect(warn).toHaveBeenCalledWith("connectivity.check", expect.objectContaining({
+    expect(warn).toHaveBeenCalledWith("【P1】connectivity.check", expect.objectContaining({
       result: "some_failed",
       upstream: "FAIL: body read failed",
     }));
@@ -86,7 +86,7 @@ describe("startup HTTP connectivity probe", () => {
 
     await checkConnectivity(makeConfig());
 
-    expect(warn).toHaveBeenCalledWith("connectivity.check", expect.objectContaining({
+    expect(warn).toHaveBeenCalledWith("【P1】connectivity.check", expect.objectContaining({
       upstream: "FAIL: connection refused",
     }));
     expect(vi.getTimerCount()).toBe(0);
@@ -118,7 +118,7 @@ describe("startup HTTP connectivity probe", () => {
     await check;
 
     expect(settled).toBe(true);
-    expect(warn).toHaveBeenCalledWith("connectivity.check", expect.objectContaining({
+    expect(warn).toHaveBeenCalledWith("【P1】connectivity.check", expect.objectContaining({
       result: "some_failed",
       upstream: expect.stringMatching(/^ok \(/),
       opik: expect.stringMatching(/^FAIL:/),
