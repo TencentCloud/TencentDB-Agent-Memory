@@ -115,7 +115,12 @@ async function isSameFile(a: string, b?: string): Promise<boolean> {
       fs.stat(a, { bigint: true }),
       fs.stat(b, { bigint: true }),
     ]);
-    return sa.dev === sb.dev && sa.ino === sb.ino;
+    if (sa.ino !== 0n && sb.ino !== 0n) {
+      return sa.dev === sb.dev && sa.ino === sb.ino;
+    }
+
+    const [realA, realB] = await Promise.all([fs.realpath(a), fs.realpath(b)]);
+    return realA === realB;
   } catch {
     return false;
   }
