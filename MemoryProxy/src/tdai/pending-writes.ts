@@ -69,7 +69,7 @@ export async function flushPendingWrites(deadlineMs: number = 10_000): Promise<{
  * 总最长 ~3.5s，pod SIGTERM grace period 一般是 30s，flushPendingWrites
  * 默认 10s 兜底，够跑完 3 次重试。
  *
- * 只重试"值得重试"的错误（网络、5xx、408、429）；4xx 客户端错误直接抛。
+ * 只重试网络错误、5xx、408、429 和明确可重试的并发写入冲突。
  */
 export async function withL0Retry<T>(
   fn: () => Promise<T>,
@@ -92,9 +92,8 @@ export async function withL0Retry<T>(
 }
 
 /**
- * 简单判定：网络错、5xx、408/429 值得重试；其它（400/401/403/404/422）直接放弃。
- * TdaiClient 的错误目前是 `throw new Error(\`tdai POST ... HTTP <code>: <body>\`)`
- * 形式，用正则捞状态码。捞不到（网络断/timeout）默认 retry。
+ * TdaiClient 只在错误文本中保留 HTTP 状态码，409 的重试标记单独传递。
+ * 旧客户端的错误文本可能包含并发冲突提示。
  */
 function isRetryable(err: unknown): boolean {
   if (!err) return false;
@@ -106,6 +105,7 @@ function isRetryable(err: unknown): boolean {
   if (!m) return true; // 无状态码信息 → 保守 retry
   const code = Number(m[1]);
   if (code === 409) {
+    if (err instanceof Error && "retryable" in err) return err.retryable === true;
     return /concurrent[\s\S]*conflict|conflict[\s\S]*retry/i.test(msg);
   }
   return code >= 500 || code === 408 || code === 429;
