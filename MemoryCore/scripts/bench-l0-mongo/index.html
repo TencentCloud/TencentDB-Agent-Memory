@@ -209,7 +209,7 @@
     <figcaption>
       图：一亿条写入过程中的吞吐衰减。X 轴 = 累计写入时长（小时），Y 轴 = 写入吞吐（docs/s）。
       两条曲线分别为每分钟瞬时速率与自开始起的累计平均。1276 个采样点降采样为 48 点（分桶取均值）。
-      数据源：<a href="reports/l0-bench-100M-FULL-merged.json">l0-bench-100M-FULL-merged.json</a>。
+      数据源：<code>l0-bench-100M-FULL-merged.json</code>。
     </figcaption>
   </figure>
 
@@ -323,7 +323,7 @@
 </section>
 
 <div class="meta">
-  原始数据：<a href="reports/index.json">reports/index.json</a> ·
+  原始数据：<code>reports/index.json</code> ·
   交互式 JSON 查看器：<a href="view-report.html">view-report.html</a><br />
   全部数字均为实测，无估算。压测脚本：<code>MemoryCore/scripts/bench-l0-mongo/</code>
 </div>
