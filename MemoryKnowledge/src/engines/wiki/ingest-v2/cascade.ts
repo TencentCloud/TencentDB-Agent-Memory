@@ -11,7 +11,8 @@
 
 import { readFileSync, writeFileSync, existsSync, rmSync, readdirSync, statSync } from "node:fs";
 import { join, basename, relative } from "node:path";
-import { parseFrontmatter, buildPage } from "./frontmatter.js";
+import { stringify as stringifyYaml } from "yaml";
+import { parseFrontmatter } from "./frontmatter.js";
 import { slugify } from "./slug.js";
 
 export interface DeleteSourceFilesResult {
@@ -116,7 +117,9 @@ export async function deleteSourceFiles(
     } else {
       // 共享 → 重写去掉被删源
       try {
-        const rewritten = buildPage({ ...parsed.frontmatter, sources: remaining }, parsed.body);
+        // 只更新已有页的来源。生成页用的 buildPage 会过滤编辑锁并裁剪正文缩进。
+        const metadata = stringifyYaml({ ...parsed.frontmatter, sources: remaining });
+        const rewritten = `---\n${metadata}---\n${parsed.body}`;
         writeFileSync(pagePath, rewritten, "utf-8");
         rewrittenSourcePages++;
       } catch {
