@@ -264,6 +264,7 @@ export class VectorStore implements IMemoryStore {
 
   // Prepared statements — L0 (initialized in init())
   private stmtL0UpsertMeta!: StatementSync;
+  private stmtL0InsertMeta!: StatementSync;
   private stmtL0DeleteVec?: StatementSync;   // optional — only set when vecTablesReady
   private stmtL0InsertVec?: StatementSync;   // optional — only set when vecTablesReady
   private stmtL0DeleteMeta!: StatementSync;
@@ -685,6 +686,16 @@ export class VectorStore implements IMemoryStore {
         task_id=excluded.task_id,
         user_id=excluded.user_id,
         agent_id=excluded.agent_id
+    `);
+
+    // Batch insert for freshly-generated L0 ids: plain INSERT so a duplicate
+    // record_id fails the statement and rolls back the whole batch instead of
+    // silently overwriting an existing message (see IMemoryStore.insertL0Batch).
+    this.stmtL0InsertMeta = this.db.prepare(`
+      INSERT INTO l0_conversations (
+        record_id, session_key, session_id, team_id, task_id, role, message_text, recorded_at, timestamp,
+        user_id, agent_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     if (this.dimensions > 0) {
@@ -1705,6 +1716,84 @@ export class VectorStore implements IMemoryStore {
   }
 
   // ── L0 operations ──────────────────────────────────
+
+  /**
+   * Insert a whole `/conversation/add` group in one transaction.
+   *
+   * Every record is expected to carry a freshly-generated id. A plain INSERT is
+   * used (no upsert) so a duplicate id aborts the batch and rolls back all rows
+   * rather than silently overwriting an existing message.
+   *
+   * Avoids the per-record `DELETE FROM l0_fts WHERE record_id = ?` used by
+   * `upsertL0()`: `record_id` is UNINDEXED in the FTS5 table, so each DELETE
+   * scans the whole `l0_fts` table even when the id is brand new.
+   *
+   * Only metadata + FTS are written; callers use this path when no embedding is
+   * required (same as `upsertL0(record, undefined)`).
+   *
+   * Throws on failure (constraint violation, I/O error) after rolling back the
+   * whole batch.
+   */
+  insertL0Batch(records: L0Record[]): number {
+    if (records.length === 0) return 0;
+    if (this.degraded) {
+      this.logger?.warn(`${TAG} [L0-insertBatch] SKIPPED (degraded mode) count=${records.length}`);
+      return 0;
+    }
+
+    this.db.exec("BEGIN");
+    try {
+      for (const record of records) {
+        const sessionId = record.sessionId || DEFAULT_ISOLATION_ID;
+        const teamId = record.teamId || DEFAULT_ISOLATION_ID;
+        const taskId = record.taskId || "";
+        const userId = record.userId || DEFAULT_ISOLATION_ID;
+        const agentId = record.agentId || DEFAULT_ISOLATION_ID;
+
+        this.stmtL0InsertMeta.run(
+          record.id,
+          record.sessionKey,
+          sessionId,
+          teamId,
+          taskId,
+          record.role,
+          record.messageText,
+          record.recordedAt,
+          record.timestamp,
+          userId,
+          agentId,
+        );
+
+        if (this.ftsAvailable) {
+          this.stmtL0FtsInsert.run(
+            tokenizeForFts(record.messageText),
+            record.messageText,
+            record.id,
+            record.sessionKey,
+            sessionId,
+            teamId,
+            taskId,
+            userId,
+            agentId,
+            record.role,
+            record.recordedAt,
+            record.timestamp,
+          );
+        }
+      }
+      this.db.exec("COMMIT");
+      this.logger?.debug?.(`${TAG} [L0-insertBatch] OK count=${records.length}`);
+      return records.length;
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch { /* ignore rollback errors */ }
+      this.logger?.warn(
+        `${TAG} [L0-insertBatch] FAILED (rolled back ${records.length} record(s)): ${err instanceof Error ? err.message : String(err)}`,
+      );
+      throw err;
+    }
+  }
 
   /**
    * Write or update an L0 single-message record (metadata + vector).
