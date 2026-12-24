@@ -43,6 +43,7 @@ exec docker run -d \
   --name "$CONTAINER" \
   -p "${HOST_PORT}:8421" \
   -v "${VOLUME}:/app/data" \
+  -e KNOWLEDGE_GITHUB_SUBMODULES \
   --restart unless-stopped \
   "$IMAGE" \
   "$@"
