@@ -66,6 +66,13 @@
   overflow-y: auto;
 }
 
+/* ===== 底部固定区（分页器等） ===== */
+._alp-footer {
+  flex-shrink: 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--tea-color-border-secondary-default);
+}
+
 /* ===== 空态 ===== */
 ._alp-empty {
   padding: 48px 12px;

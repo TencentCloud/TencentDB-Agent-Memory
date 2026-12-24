@@ -38,6 +38,8 @@ interface AssetListPanelProps<T> {
   isItemDisabled?: (item: T) => boolean;
   /** 空态文本 */
   emptyText?: ReactNode;
+  /** 面板底部固定区（如分页器），不随列表滚动 */
+  footer?: ReactNode;
 }
 
 export function AssetListPanel<T>({
@@ -51,6 +53,7 @@ export function AssetListPanel<T>({
   renderItem,
   isItemDisabled,
   emptyText,
+  footer,
 }: AssetListPanelProps<T>) {
   return (
     <div className="_alp">
@@ -100,6 +103,7 @@ export function AssetListPanel<T>({
           })}
         </ul>
       )}
+      {footer != null && <div className="_alp-footer">{footer}</div>}
     </div>
   );
 }
