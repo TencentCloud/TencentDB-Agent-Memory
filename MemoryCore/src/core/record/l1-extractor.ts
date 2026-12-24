@@ -522,41 +522,60 @@ async function callLlmExtraction(params: {
     `${TAG} [l1-debug] ENTRY taskId=l1-extraction, promptMode=${promptMode}, newMsgs=${newMessages.length}, bgMsgs=${backgroundMessages.length}, userPromptLen=${userPrompt.length}, sysPromptLen=${systemPrompt.length}, model=${model ?? "(default)"}, previousSceneName=${previousSceneName ? JSON.stringify(previousSceneName) : "(none)"}, runnerKind=${llmRunner ? "llmRunner" : "CleanContextRunner"}`,
   );
 
-  let result: string;
-
   // langfuse trace 语义：让此次 L1 抽取在 UI 有稳定 name / 顶级 user/session 列
   // / 可筛选 tags。避免所有记忆抽取都显示为 Unnamed trace。
   const traceParams = buildTraceParams("memory.l1-extract", traceContext);
 
-  if (llmRunner) {
-    // Use the host-neutral LLMRunner interface
-    result = await llmRunner.run({
-      prompt: userPrompt,
-      systemPrompt,
-      taskId: "l1-extraction",
-      instanceId,
-      timeoutMs: 180_000,
-      ...traceParams,
-    });
-  } else {
-    // Fallback: create CleanContextRunner (OpenClaw path)
-    const runner = new CleanContextRunner({
+  let runner: CleanContextRunner | undefined;
+  const runAttempt = async (attempt: "initial" | "retry"): Promise<string> => {
+    const retrySuffix = "\n\nPrevious output was not valid JSON. Return only the required JSON array, with no markdown or explanation.";
+    const attemptSystemPrompt = attempt === "retry" ? `${systemPrompt}${retrySuffix}` : systemPrompt;
+    const taskId = attempt === "retry" ? "l1-extraction-retry" : "l1-extraction";
+
+    if (llmRunner) {
+      // Use the host-neutral LLMRunner interface
+      return llmRunner.run({
+        prompt: userPrompt,
+        systemPrompt: attemptSystemPrompt,
+        taskId,
+        instanceId,
+        timeoutMs: 180_000,
+        ...traceParams,
+      });
+    }
+
+    // Fallback: create CleanContextRunner (OpenClaw path) once, reuse for retry.
+    runner ??= new CleanContextRunner({
       config,
       modelRef: model,
       enableTools: false,
       logger,
     });
 
-    result = await runner.run({
+    return runner.run({
       prompt: userPrompt,
-      systemPrompt,
-      taskId: "l1-extraction",
+      systemPrompt: attemptSystemPrompt,
+      taskId,
       timeoutMs: 180_000,
       ...traceParams,
     });
-  }
+  };
 
-  return parseExtractionResult(result, logger);
+  const outcome = parseExtractionResult(await runAttempt("initial"), logger);
+  if (!isUnparsableExtraction(outcome)) return outcome;
+
+  // Non-OpenAI models occasionally emit structurally broken JSON. Retry once with
+  // an explicit JSON-only instruction; valid empty results ("[]") are not retried.
+  logger?.warn?.(`${TAG} L1 extraction output was unparsable (${outcome.emptyReason}); retrying once`);
+  return parseExtractionResult(await runAttempt("retry"), logger);
+}
+
+function isUnparsableExtraction(outcome: ParseExtractionOutcome): boolean {
+  return (
+    outcome.emptyReason === "no_json" ||
+    outcome.emptyReason === "parse_fail" ||
+    outcome.emptyReason === "not_array"
+  );
 }
 
 /**
