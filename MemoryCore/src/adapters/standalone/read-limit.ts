@@ -21,16 +21,26 @@ export const DEFAULT_READ_MAX_BYTES = 64 * 1024;
 /** Default cumulative cap for all reads within one LLM run. */
 export const DEFAULT_READ_BUDGET_BYTES = 256 * 1024;
 
+export type ReadRefusalKind = "too-large" | "budget-exhausted";
+
 export interface ReadToolOptions {
   /** Max bytes returned by a single read call. */
   readMaxBytes?: number;
   /** Max bytes returned across all reads in one runner invocation. */
   readBudgetBytes?: number;
+  /**
+   * Called when a read is refused. The runner uses this to fail the `run()`
+   * instead of letting the refusal disappear as an ordinary tool result —
+   * otherwise SceneExtractor sees success and advances the L2 cursor past
+   * records that were never processed.
+   */
+  onReadRefused?: (kind: ReadRefusalKind, totalBytes: number) => void;
 }
 
 export interface ReadLimiterOptions {
   maxBytes?: number;
   totalBudgetBytes?: number;
+  onReadRefused?: (kind: ReadRefusalKind, totalBytes: number) => void;
 }
 
 export interface ReadLimitResult {
@@ -45,7 +55,7 @@ export interface ReadLimitResult {
   /** True when the per-run budget is already spent. */
   budgetExhausted: boolean;
   /** Set when the read was refused; `content` is then a JSON error payload. */
-  error?: "too-large" | "budget-exhausted";
+  error?: ReadRefusalKind;
 }
 
 function normalizePositive(value: number | undefined, fallback: number): number {
@@ -63,6 +73,7 @@ export class ReadLimiter {
   readonly maxBytes: number;
   readonly totalBudgetBytes: number;
   private usedBytes = 0;
+  private readonly onReadRefused?: (kind: ReadRefusalKind, totalBytes: number) => void;
 
   constructor(options: ReadLimiterOptions = {}) {
     this.maxBytes = normalizePositive(options.maxBytes, DEFAULT_READ_MAX_BYTES);
@@ -70,6 +81,7 @@ export class ReadLimiter {
       options.totalBudgetBytes,
       Math.max(DEFAULT_READ_BUDGET_BYTES, this.maxBytes),
     );
+    this.onReadRefused = options.onReadRefused;
   }
 
   get used(): number {
@@ -80,7 +92,8 @@ export class ReadLimiter {
     return Math.max(0, this.totalBudgetBytes - this.usedBytes);
   }
 
-  private refuse(kind: "too-large" | "budget-exhausted", totalBytes: number, message: string): ReadLimitResult {
+  private refuse(kind: ReadRefusalKind, totalBytes: number, message: string): ReadLimitResult {
+    this.onReadRefused?.(kind, totalBytes);
     return {
       content: JSON.stringify({ error: message }),
       bytes: totalBytes,

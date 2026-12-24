@@ -29,7 +29,7 @@ import type {
   Logger,
 } from "../../core/types.js";
 import type { LLMUsage } from "../../core/report/metric-tracking-runner.js";
-import { ReadLimiter, type ReadToolOptions } from "./read-limit.js";
+import { ReadLimiter, type ReadRefusalKind, type ReadToolOptions } from "./read-limit.js";
 
 const TAG = "[memory-tdai] [standalone-runner]";
 
@@ -144,6 +144,7 @@ function createSandboxedTools(workspaceDir: string, logger?: Logger, options?: R
   const readLimiter = new ReadLimiter({
     maxBytes: options?.readMaxBytes,
     totalBudgetBytes: options?.readBudgetBytes,
+    onReadRefused: options?.onReadRefused,
   });
   return {
     read: tool({
@@ -339,9 +340,13 @@ export class StandaloneLLMRunner implements LLMRunner {
     // enableTools=false: omit tools entirely so the model cannot hallucinate calls.
     // Caller-provided tools (params.tools) override the defaults — used by
     // SkillExtractor to inject domain-specific tools (skill_list, etc.).
+    let readRefusal: { kind: ReadRefusalKind; totalBytes: number } | undefined;
     const readToolOptions: ReadToolOptions = {
       readMaxBytes: this.config.readMaxBytes,
       readBudgetBytes: this.config.readBudgetBytes,
+      onReadRefused: (kind, totalBytes) => {
+        readRefusal ??= { kind, totalBytes };
+      },
     };
     let tools: Record<string, unknown> | undefined;
     if (callerProvidedTools && effectiveEnableTools) {
@@ -450,6 +455,16 @@ export class StandaloneLLMRunner implements LLMRunner {
             `${tag} step[${step.stepNumber}] empty (no tools, no text), finishReason=${step.finishReason}`,
           );
         }
+      }
+
+      // A refused read must not be swallowed as an ordinary tool result:
+      // SceneExtractor would see success and the L2 cursor would advance past
+      // records that were never processed. Surface it as a failed run.
+      if (readRefusal) {
+        throw new Error(
+          `read tool refused a file (${readRefusal.kind}, ${readRefusal.totalBytes} bytes): ` +
+          `the tool loop could not complete, so this batch must not be treated as processed`,
+        );
       }
 
       // Metric

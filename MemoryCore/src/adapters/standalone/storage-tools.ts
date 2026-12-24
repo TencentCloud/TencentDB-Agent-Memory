@@ -63,6 +63,7 @@ export function createStorageTools(
   const readLimiter = new ReadLimiter({
     maxBytes: options?.readMaxBytes,
     totalBudgetBytes: options?.readBudgetBytes,
+    onReadRefused: options?.onReadRefused,
   });
   return {
     read: tool({

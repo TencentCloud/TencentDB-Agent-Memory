@@ -38,6 +38,17 @@ describe("ReadLimiter", () => {
     expect(limiter.used).toBe(0);
   });
 
+  it("notifies onReadRefused when a read is refused (so the runner can fail the run)", () => {
+    const calls: Array<[string, number]> = [];
+    const limiter = new ReadLimiter({
+      maxBytes: 10,
+      onReadRefused: (kind, totalBytes) => calls.push([kind, totalBytes]),
+    });
+    limiter.read("0123456789abcdef");
+    limiter.read("0123456789"); // exact cap: not refused
+    expect(calls).toEqual([["too-large", 16]]);
+  });
+
   it("refuses without splitting a multi-byte character", () => {
     const limiter = new ReadLimiter({ maxBytes: 4 });
     const result = limiter.read("你好世界");
