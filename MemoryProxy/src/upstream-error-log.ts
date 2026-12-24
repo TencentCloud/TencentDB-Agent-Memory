@@ -26,7 +26,14 @@ async function errorBodyPreview(response: Response): Promise<string> {
       bytes += value.byteLength;
       text += decoder.decode(value, { stream: true });
       if (bytes >= ERROR_BODY_PREVIEW_BYTES) {
-        await reader.cancel("upstream error preview limit").catch(() => {});
+        // Deliberately not awaited. Cancelling one branch of an undici response
+        // body's tee only settles once the *sibling* branch has been drained —
+        // a plain ReadableStream.tee() resolves immediately, undici's does not —
+        // so awaiting it here, before the caller has read `response`, deadlocks
+        // and stalls the whole handler for the rest of the request. The branch
+        // is no longer read and its buffer is released once the caller drains
+        // the response; the cancel promise settles on its own then.
+        void reader.cancel("upstream error preview limit").catch(() => {});
         break;
       }
     }
