@@ -302,6 +302,42 @@ export function compressNonCurrentToolUseBlocks(
   invalidateTokenCache(msg);
 }
 
+/**
+ * Remove deleted tool_use blocks from a mixed assistant message in place.
+ *
+ * The per-message token cache is keyed on object identity, so any in-place
+ * content mutation must invalidate it. Callers cannot rely on the following
+ * `compressNonCurrentToolUseBlocks()` call to do that: once the last tool_use
+ * block is stripped, `isAssistantMessageWithToolUse()` is false and the
+ * compression branch is skipped, leaving a stale (pre-strip) count that later
+ * snapshots and token guards would read.
+ *
+ * @returns number of blocks removed
+ */
+export function stripDeletedToolUseBlocks(
+  msg: any,
+  deletedIds: Set<string>,
+): number {
+  const content = getMessageContent(msg);
+  if (!Array.isArray(content)) return 0;
+
+  let removed = 0;
+  for (let j = content.length - 1; j >= 0; j--) {
+    const block = content[j] as any;
+    if (!isToolUseBlock(block) || !block.id) continue;
+    if (
+      deletedIds.has(block.id) ||
+      deletedIds.has(normalizeToolCallIdForLookup(block.id))
+    ) {
+      content.splice(j, 1);
+      removed++;
+    }
+  }
+
+  if (removed > 0) invalidateTokenCache(msg);
+  return removed;
+}
+
 /** Get the set of node_ids belonging to the current active task */
 export async function getCurrentTaskNodeIds(
   stateManager: OffloadStateManager,
