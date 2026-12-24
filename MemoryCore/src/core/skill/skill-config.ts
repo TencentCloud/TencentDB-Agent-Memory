@@ -14,7 +14,6 @@
  * - routing.mode: "bm25"
  * - routing.hybridAlpha: 0.3
  * - routing.searchTopK: 20
- * - routing.charBudgetPercent: 0.01
  * - routing.fastPathMinNameLength: 4
  * - extraction.enabled: false
  * - extraction.maxIterations: 16
@@ -230,7 +229,6 @@ export function resolveSkillConfig(
       mode: routingMode,
       hybridAlpha: input.routing?.hybridAlpha ?? 0.3,
       searchTopK: input.routing?.searchTopK ?? 20,
-      charBudgetPercent: input.routing?.charBudgetPercent ?? 0.01,
       fastPathMinNameLength: input.routing?.fastPathMinNameLength ?? 4,
     },
     extraction: {
