@@ -100,7 +100,8 @@ export {
 
 // ── Pipeline Factory ──────────────────────────────────────────────────────────
 
-import os from "os";
+import fs from "node:fs";
+import os from "node:os";
 import type { ProxyConfig, SelectionConfig } from "../types.js";
 import { DEFAULT_CONFIG } from "../config.js";
 import { ClientToolDelivery } from "../skill/selection/delivery/client-tool.js";
@@ -248,6 +249,97 @@ function tryLoadHookCacheRepo(): HookCacheRepo | undefined {
   }
 }
 
+function isRegularFile(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Detect whether the proxy process runs inside a container.
+ *
+ * Checks Docker `/.dockerenv`, Podman `/run/.containerenv`, systemd's
+ * `/run/systemd/container`, `KUBERNETES_SERVICE_HOST` (Kubernetes cgroup v2),
+ * and runtime names in `/proc/1/cgroup` (docker|kubepods|containerd|libpod|lxc).
+ * Hosts without these markers return false.
+ */
+function isRunningInContainer(): boolean {
+  if (isRegularFile("/.dockerenv") || isRegularFile("/run/.containerenv")) return true;
+  if ((process.env.KUBERNETES_SERVICE_HOST ?? "").trim().length > 0) return true;
+  if (isRegularFile("/run/systemd/container")) {
+    try {
+      if (fs.readFileSync("/run/systemd/container", "utf8").trim().length > 0) return true;
+    } catch {
+      // Ignore unreadable marker and keep probing other markers.
+    }
+  }
+  try {
+    const cgroup = fs.readFileSync("/proc/1/cgroup", "utf8");
+    return /docker|kubepods|containerd|libpod|lxc/.test(cgroup);
+  } catch {
+    return false;
+  }
+}
+
+interface FallbackProxyBaseUrl {
+  url: string;
+  usedContainerLoopback: boolean;
+}
+
+/**
+ * Resolve the fallback proxy base URL when `injection.externalGatewayUrl` is unset.
+ *
+ * Inside a container, wildcard/loopback bind hosts resolve to loopback for the
+ * matching address family (`127.0.0.1` for IPv4, `[::1]` for IPv6) instead of
+ * enumerating NICs: container bridge IPs (e.g. 172.19.0.4) are unreachable from
+ * clients outside the container. Bare-metal keeps the first non-internal IPv4
+ * behavior for IPv4 wildcards, and maps IPv6 wildcards/loopback to `[::1]` so
+ * the URL works even with `net.ipv6.bindv6only=1`.
+ */
+function resolveFallbackProxyBaseUrl(server: { host: string; port: number }): FallbackProxyBaseUrl {
+  let bareHost = server.host.trim().replace(/^\[(.*)\]$/, "$1");
+  if (bareHost.includes(":")) {
+    try {
+      const canonical = new URL(`http://[${bareHost}]/`).hostname;
+      bareHost = canonical.startsWith("[") && canonical.endsWith("]") ? canonical.slice(1, -1) : canonical;
+    } catch {
+      // Keep raw host when WHATWG URL parsing rejects it.
+    }
+  }
+  if (bareHost === "") bareHost = "0.0.0.0";
+  let hostIp = bareHost;
+  let usedContainerLoopback = false;
+  const isIPv4WildcardOrLoopback = bareHost === "0.0.0.0" || bareHost === "127.0.0.1";
+  const isIPv6WildcardOrLoopback = bareHost === "::" || bareHost === "::1";
+  if (isIPv4WildcardOrLoopback || isIPv6WildcardOrLoopback) {
+    if (isRunningInContainer()) {
+      hostIp = isIPv6WildcardOrLoopback ? "::1" : "127.0.0.1";
+      usedContainerLoopback = true;
+    } else if (isIPv6WildcardOrLoopback) {
+      hostIp = "::1";
+    } else {
+      const interfaces = os.networkInterfaces();
+      let foundIp = "";
+      for (const name of Object.keys(interfaces)) {
+        const iface = interfaces[name];
+        if (!iface) continue;
+        for (const entry of iface) {
+          if (entry.family === "IPv4" && !entry.internal) {
+            foundIp = entry.address;
+            break;
+          }
+        }
+        if (foundIp) break;
+      }
+      hostIp = foundIp || "127.0.0.1";
+    }
+  }
+  const urlHost = hostIp.includes(":") ? `[${hostIp}]` : hostIp;
+  return { url: `http://${urlHost}:${server.port}`, usedContainerLoopback };
+}
+
 function buildPipelineBundle(config: ProxyConfig): PipelineBundle {
   const registry = new HookRegistryImpl();
   const adapters = new Map<string, ProtocolAdapter>();
@@ -281,29 +373,17 @@ function buildPipelineBundle(config: ProxyConfig): PipelineBundle {
       proxyBaseUrl = externalBase.replace(/\/$/, "");
       console.log(`[injection] proxyBaseUrl (from injection.externalGatewayUrl) = ${proxyBaseUrl}`);
     } else {
-      let hostIp = config.server.host;
-      if (hostIp === "0.0.0.0" || hostIp === "127.0.0.1") {
-        const interfaces = os.networkInterfaces();
-        let foundIp = "";
-        for (const name of Object.keys(interfaces)) {
-          const iface = interfaces[name];
-          if (!iface) continue;
-          for (const entry of iface) {
-            if (entry.family === "IPv4" && !entry.internal) {
-              foundIp = entry.address;
-              break;
-            }
-          }
-          if (foundIp) break;
-        }
-        hostIp = foundIp || "127.0.0.1";
-      }
-      proxyBaseUrl = `http://${hostIp}:${config.server.port}`;
+      const resolved = resolveFallbackProxyBaseUrl(config.server);
+      proxyBaseUrl = resolved.url;
+      const containerHint = resolved.usedContainerLoopback
+        ? ` Running in a container: container bridge IPs are unreachable from clients outside this container; ` +
+          `this loopback address requires port publishing/forwarding for those clients.`
+        : "";
       console.warn(
-        `[injection] injection.externalGatewayUrl not set — falling back to ` +
-        `${proxyBaseUrl}. This causes hook cache thrashing + upstream KV-cache misses ` +
-        `in multi-node deployments; set injection.externalGatewayUrl to the shared ` +
-        `gateway domain (e.g. https://gateway.example.com).`,
+        `[injection] injection.externalGatewayUrl not set — falling back to ${proxyBaseUrl}. ` +
+        `Clients call this URL directly, so it must be reachable from where clients run.${containerHint} ` +
+        `Sibling-container, remote, and multi-node clients should set injection.externalGatewayUrl to the shared gateway domain ` +
+        `(e.g. https://gateway.example.com); multi-node deployments also suffer hook cache thrashing + upstream KV-cache misses.`,
       );
     }
   }
