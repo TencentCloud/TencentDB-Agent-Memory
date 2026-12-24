@@ -182,12 +182,67 @@ const WIKI_TOOL_NAMES = new Set(WIKI_TOOLS.map((t) => t.name));
 const CODE_GRAPH_TOOL_NAMES = new Set(CODE_GRAPH_TOOLS.map((t) => t.name));
 
 // ═══════════════════════════════════════════════════════════════════════
+//  Parameter validation
+// ═══════════════════════════════════════════════════════════════════════
+
+/** 判断一个已提供的值是否符合 tools/list 声明的参数类型。 */
+function matchesParamType(type: HttpToolParam["type"], value: unknown): boolean {
+  switch (type) {
+    case "string":
+      return typeof value === "string";
+    case "integer":
+      return typeof value === "number" && Number.isInteger(value);
+    case "boolean":
+      return typeof value === "boolean";
+    case "array":
+      return Array.isArray(value);
+  }
+}
+
+/** 供错误信息使用的值描述（不 echo 原值，避免把大对象写进响应）。 */
+function describeParamValue(value: unknown): string {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "array";
+  return typeof value;
+}
+
+/**
+ * 按 tools/list 已声明的 schema 校验 tools/call 的 params。
+ * 返回 null 表示通过，否则返回回给调用方的错误文案。
+ * 只校验已声明的字段：未声明的多余字段依旧忽略，保持向后兼容。
+ */
+export function validateToolParams(def: HttpToolDef, params: Record<string, unknown>): string | null {
+  for (const [name, spec] of Object.entries(def.params)) {
+    const value = params[name];
+    if (value === undefined || value === null) {
+      if (spec.required) {
+        return `params.${name} is required (${spec.type})`;
+      }
+      continue;
+    }
+    if (!matchesParamType(spec.type, value)) {
+      return `params.${name} must be ${spec.type}, got ${describeParamValue(value)}`;
+    }
+    if (spec.enum && !spec.enum.includes(value as string)) {
+      return `params.${name} must be one of: ${spec.enum.join(", ")}`;
+    }
+  }
+  return null;
+}
+
+// ═══════════════════════════════════════════════════════════════════════
 //  Route Factory
 // ═══════════════════════════════════════════════════════════════════════
 
 export function createToolsRoutes(deps: ToolsRouteDeps): Hono {
   const app = new Hono();
   const { wikiService, wikiMgr, cgService, instancePool } = deps;
+
+  const validateOrRespond = (def: HttpToolDef | undefined, params: Record<string, unknown>): Response | null => {
+    if (!def) return null;
+    const invalid = validateToolParams(def, params);
+    return invalid ? Response.json(wrapError(400, invalid), { status: 400 }) : null;
+  };
 
   // ── POST /tools/list ──
 
@@ -271,6 +326,10 @@ export function createToolsRoutes(deps: ToolsRouteDeps): Hono {
         return c.json(wrapError(403, `unknown tool: '${toolName}' for wiki resource '${knowledgeId}'. Use tools/list to discover available tools.`), 403);
       }
 
+      // Validate params against the schema tools/list advertises
+      const invalidWiki = validateOrRespond(WIKI_TOOLS.find((t) => t.name === toolName), toolParams);
+      if (invalidWiki) return invalidWiki;
+
       const row = wikiService.getById(serviceId, knowledgeId);
       if (!row) return c.json(wrapError(404, "wiki not found"), 404);
 
@@ -282,6 +341,10 @@ export function createToolsRoutes(deps: ToolsRouteDeps): Hono {
       if (!CODE_GRAPH_TOOL_NAMES.has(toolName)) {
         return c.json(wrapError(403, `unknown tool: '${toolName}' for code-graph resource '${knowledgeId}'. Use tools/list to discover available tools.`), 403);
       }
+
+      // Validate params against the schema tools/list advertises
+      const invalidCodeGraph = validateOrRespond(CODE_GRAPH_TOOLS.find((t) => t.name === toolName), toolParams);
+      if (invalidCodeGraph) return invalidCodeGraph;
 
       const row = cgService.getById(serviceId, knowledgeId);
       if (!row) return c.json(wrapError(404, "code graph not found"), 404);
