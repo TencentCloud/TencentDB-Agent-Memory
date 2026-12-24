@@ -1,0 +1,17 @@
+{
+  "name": "tencentdb-agent-memory",
+  "displayName": "TencentDB Agent Memory",
+  "description": "Team-level memory hub for Google Antigravity (App 2.0 / IDE / CLI). Connects directly to MemoryCore and MemoryKnowledge via Lifecycle Hooks and MCP for Chat Memory (L0-L3), Skills, Wiki, and CodeGraph without a model proxy.",
+  "version": "0.1.0",
+  "author": {
+    "name": "TencentDB Agent Memory",
+    "url": "https://github.com/TencentCloud/TencentDB-Agent-Memory"
+  },
+  "homepage": "https://github.com/TencentCloud/TencentDB-Agent-Memory",
+  "repository": "https://github.com/TencentCloud/TencentDB-Agent-Memory",
+  "suggestedPrompts": [
+    "Check my TencentDB Agent Memory connection and bound team/agent resources",
+    "Search our team memory and wiki for deployment and architecture conventions",
+    "Use CodeGraph to explore the callers and impact of a symbol before refactoring"
+  ]
+}

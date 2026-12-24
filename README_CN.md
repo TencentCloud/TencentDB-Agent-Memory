@@ -77,7 +77,7 @@ MongoDB 存储后端为**试验特性**（默认关闭），见
 
 各客户端具体配置步骤见上表或[接入总览](./agents/README.md)。
 
-OpenCode 提供[现成的适配配置](./adapters/opencode/README.md)，Pi 需加载 [`pi-plugin` 扩展](./MemoryCore/pi-plugin/README.md)，通过 OpenAI Chat Completions 协议接入。完成会话绑定后，可以保存常用的 Team、Agent 和 Task 组合，供新会话直接使用。
+OpenCode 提供[现成的适配配置](./adapters/opencode/README.md)，Pi 需加载 [`pi-plugin` 扩展](./MemoryCore/pi-plugin/README.md)，通过 OpenAI Chat Completions 协议接入；Google Antigravity（App 2.0 / IDE / CLI）提供免模型代理的[原生 Hooks + MCP 插件](./adapters/antigravity/README_CN.md)。完成会话绑定后，可以保存常用的 Team、Agent 和 Task 组合，供新会话直接使用。
 
 没看到你常用的 Agent？[新客户端适配指南](./agents/adapter-agent-development.md) 可以试试自己动手适配——也欢迎直接提 PR 为它加上原生支持，参见 [**CONTRIBUTING_CN.md**](./CONTRIBUTING_CN.md)。
 
