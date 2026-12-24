@@ -37,6 +37,8 @@ export interface IUserSessionDefaultService {
   get(callerId: string, userId: string): Promise<UserSessionDefaultEntity | null>;
   set(callerId: string, input: SetUserSessionDefaultInput): Promise<UserSessionDefaultEntity>;
   delete(callerId: string, userId: string): Promise<{ ok: true }>;
+  /** 列出把指定 agent 设为默认的用户绑定；仅 agent owner 或所属 team admin 可查。 */
+  listByAgent(callerId: string, agentId: string): Promise<UserSessionDefaultEntity[]>;
 }
 
 export class UserSessionDefaultService implements IUserSessionDefaultService {
@@ -47,7 +49,12 @@ export class UserSessionDefaultService implements IUserSessionDefaultService {
 
   async get(callerId: string, userId: string): Promise<UserSessionDefaultEntity | null> {
     this.metaService.assertCallerIsOwner(userId, callerId);
-    return (await this.store.getUserSessionDefault(userId)) ?? null;
+    const found = (await this.store.getUserSessionDefault(userId)) ?? null;
+    console.log(
+      `[user-session-default] get user=${userId} by=${callerId} found=${found ? "true" : "false"}` +
+        (found ? ` team=${found.team_id} agent=${found.agent_id} task=${found.task_id}` : ""),
+    );
+    return found;
   }
 
   async set(callerId: string, input: SetUserSessionDefaultInput): Promise<UserSessionDefaultEntity> {
@@ -161,10 +168,12 @@ export class UserSessionDefaultService implements IUserSessionDefaultService {
     };
 
     const saved = await this.store.upsertUserSessionDefault(payload);
+    const shared = agent.owner_user_id !== input.user_id;
     console.log(
       `[user-session-default] set user=${input.user_id} ` +
         `${existed ? "overwrite" : "create"} ` +
-        `team=${input.team_id} agent=${input.agent_id} task=${input.task_id}`,
+        `team=${input.team_id} agent=${input.agent_id} agent_owner=${agent.owner_user_id} ` +
+        `shared=${shared} task=${input.task_id}`,
     );
     return saved;
   }
@@ -175,10 +184,35 @@ export class UserSessionDefaultService implements IUserSessionDefaultService {
     // 排查"用户反馈解除无效"类问题。
     const existed = await this.store.getUserSessionDefault(userId);
     console.log(
-      `[user-session-default] delete user=${userId} ` +
-        `${existed ? "removed" : "no-op (not set)"}`,
+      `[user-session-default] delete user=${userId} by=${callerId} ` +
+        (existed
+          ? `removed team=${existed.team_id} agent=${existed.agent_id} task=${existed.task_id}`
+          : "no-op (not set)"),
     );
     await this.store.deleteUserSessionDefault(userId);
     return { ok: true };
+  }
+
+  async listByAgent(callerId: string, agentId: string): Promise<UserSessionDefaultEntity[]> {
+    const agent = await this.store.getAgentById(agentId);
+    if (!agent) {
+      throw new MetadataError("entity_not_found", `agent not found: ${agentId}`);
+    }
+    // 归属维度鉴权：agent owner 可查自己的 agent 被谁设为默认；沿用
+    // MetadataService.assertCallerIsAgentOwnerOrTeamAdmin 先例，放通 team admin。
+    if (agent.owner_user_id !== callerId) {
+      const member = await this.store.getTeamMember(agent.team_id, callerId);
+      if (!member || member.status !== "active" || member.role !== "admin") {
+        throw new MetadataError(
+          "permission_denied",
+          `caller ${callerId} is not owner or team admin of agent ${agentId}`,
+        );
+      }
+    }
+    const rows = await this.store.listUserSessionDefaultsByAgent(agentId);
+    console.log(
+      `[user-session-default] list-by-agent agent=${agentId} by=${callerId} count=${rows.length}`,
+    );
+    return rows;
   }
 }

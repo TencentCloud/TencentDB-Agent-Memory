@@ -380,6 +380,13 @@ const routeTable: Record<string, Handler> = {
       return s.userSessionDefault.delete(c.userId!, d.user_id);
     },
   ),
+  // 归属维度审计：agent owner（或所属 team admin）查询谁把该 agent 设为默认。
+  [`${V3_PREFIX}/user-session-default/list-by-agent`]: bind(
+    S.userSessionDefaultListByAgentSchema,
+    async (d, c, s) => {
+      return s.userSessionDefault.listByAgent(c.userId!, d.agent_id);
+    },
+  ),
 
   // InstanceUpstreamConfig v2 (see docs/design/2026-08-25-instance-upstream-config.md §6)
   //
