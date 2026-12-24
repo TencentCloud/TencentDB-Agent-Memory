@@ -11,6 +11,7 @@
 
 import { readFileSync, writeFileSync, existsSync, rmSync, readdirSync, statSync } from "node:fs";
 import { join, basename, relative } from "node:path";
+import { splitCodeFences } from "../code-fences.js";
 import { parseFrontmatter, buildPage } from "./frontmatter.js";
 import { slugify } from "./slug.js";
 
@@ -149,12 +150,6 @@ function linkAliasesFor(pagePath: string, content: string): Set<string> {
   return aliases;
 }
 
-/** 归一化一个 wikilink 目标（去 |label、trim、小写）。 */
-function normalizeLinkTarget(raw: string): string {
-  const target = raw.split("|")[0].trim();
-  return target.toLowerCase();
-}
-
 /**
  * 删除 wiki page 文件，并清理其它 page 正文中指向已删页的 [[wikilink]]。
  *
@@ -196,6 +191,11 @@ export async function cascadeDeleteWikiPagesWithRefs(
   // 清理剩余 page 中指向已删页的 [[wikilink]]：把 [[X]] / [[X|label]] 替换为其展示文本。
   let rewrittenFiles = 0;
   const linkRe = /\[\[([^\]]+?)\]\]/g;
+  const unlinkDeleted = (whole: string, inner: string) => {
+    const [target, label] = inner.split("|");
+    if (!deletedAliases.has(target.trim().toLowerCase())) return whole;
+    return (label ?? target).trim();
+  };
   for (const pagePath of collectWikiPages(wikiDir)) {
     if (toDelete.has(pagePath)) continue;
     let content: string;
@@ -204,18 +204,11 @@ export async function cascadeDeleteWikiPagesWithRefs(
     } catch {
       continue;
     }
-    let changed = false;
-    const next = content.replace(linkRe, (whole, inner: string) => {
-      const target = normalizeLinkTarget(inner);
-      if (deletedAliases.has(target)) {
-        changed = true;
-        // 保留可读文本：有 |label 用 label，否则用原目标名。
-        const parts = String(inner).split("|");
-        return (parts[1] ?? parts[0]).trim();
-      }
-      return whole;
-    });
-    if (changed) {
+    let next = "";
+    for (const { text, code } of splitCodeFences(content)) {
+      next += code ? text : text.replace(linkRe, unlinkDeleted);
+    }
+    if (next !== content) {
       try {
         writeFileSync(pagePath, next, "utf-8");
         rewrittenFiles++;
