@@ -213,7 +213,7 @@ export function renderL1TemplateSlot(ctx: TemplateRenderContext, promptMode: Mem
   return `### 任务一 / 任务二：情境切分与记忆提取规则（租户自定义）
 
 #### 系统固定约束（不可被下方规则覆盖）
-- 必须完成情境切分：每段对话输出一个或多个情境，scene_name 为单句、约 30-50 字符、全局唯一。
+- 必须完成情境切分：每段对话输出一个或多个情境，scene_name 为单句、约 30-50 字符${promptMode === "code" ? "、全局唯一" : ""}。
 - 只从【待提取的新消息】中提取；背景消息仅作上下文。不提取 AI 助手自身的行为或输出。
 - 记忆的 type 只能取：${types.join(" / ")}；priority 为 -1 或 0-100 的整数。
 - 记忆必须独立完整、脱离对话依然成立；宁缺毋滥。
