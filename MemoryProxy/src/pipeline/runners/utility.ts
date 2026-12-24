@@ -95,6 +95,12 @@ export async function runUtilityPipeline(c: Context, config: ProxyConfig): Promi
   const startTime = new Date().toISOString();
   const requestStartMono = performance.now();
 
+  // Downstream client signal, captured before `await stageAuth` — that stage
+  // does a real auth-service fetch, and @hono/node-server only materialises
+  // the Request's AbortController on first access, so a later read can miss a
+  // disconnect that already fired. See issue #2194.
+  const clientSignal = c.req.raw.signal;
+
   const entry = matchWhitelistEndpoint(c.req.path);
   if (!entry) {
     c.header("x-request-id", traceId);
@@ -116,7 +122,7 @@ export async function runUtilityPipeline(c: Context, config: ProxyConfig): Promi
   const keyId = auth.keyId;
 
   // systemUser 短路 (utility 无 body, stage 内部 undefined)
-  const sysResp = await stageSystemUser(c, config, userId);
+  const sysResp = await stageSystemUser(c, config, userId, undefined, clientSignal);
   if (sysResp) return sysResp;
 
   // 2. body 读取 (raw bytes, 不解析 JSON, 只提 model)
@@ -164,14 +170,32 @@ export async function runUtilityPipeline(c: Context, config: ProxyConfig): Promi
 
   let upstreamResp: Response;
   const forwardTimeoutMs = config.server.forwardTimeoutMs ?? 3_600_000;
+  // Bound the upstream attempt by both the forward timeout and the client's
+  // liveness, so an abandoned auxiliary request stops costing upstream tokens
+  // (issue #2194). Merging rather than assigning keeps the timeout behaviour
+  // intact — same shape as systemUserPassthrough.
+  const forwardSignals: AbortSignal[] = [];
+  if (forwardTimeoutMs > 0) forwardSignals.push(AbortSignal.timeout(forwardTimeoutMs));
+  forwardSignals.push(clientSignal);
   try {
     upstreamResp = await fetch(upstreamUrl, {
       method: "POST",
       headers: upstreamHeaders,
       body: rawBody,
-      ...(forwardTimeoutMs > 0 ? { signal: AbortSignal.timeout(forwardTimeoutMs) } : {}),
+      signal: forwardSignals.length > 1 ? AbortSignal.any(forwardSignals) : forwardSignals[0],
     });
   } catch (err: unknown) {
+    // The client abandoned the request — upstream was aborted on purpose and
+    // there is nobody left to answer. Not an upstream outage, so no 502. The
+    // rejection detail rides along on the info line so a genuine upstream fault
+    // that merely raced the disconnect is still visible in the logs.
+    if (clientSignal.aborted) {
+      pipe.info(
+        "CLIENT_ABORT",
+        `Downstream client disconnected; upstream request aborted (${err instanceof Error ? err.message : String(err)})`,
+      );
+      return new Response(null, { status: 499 });
+    }
     pipe.error("AUX_FORWARD", err instanceof Error ? err : new Error(String(err)));
     c.header("x-request-id", traceId);
     return c.json(withRequestId({
@@ -205,7 +229,19 @@ export async function runUtilityPipeline(c: Context, config: ProxyConfig): Promi
     });
   }
 
-  const respBuf = await upstreamResp.arrayBuffer();
+  // Guarded like the fetch above: once the client is gone the fetch aborts and
+  // this read rejects, so an abandoned auxiliary request stops costing upstream
+  // tokens instead of running to completion (issue #2194).
+  let respBuf: ArrayBuffer;
+  try {
+    respBuf = await upstreamResp.arrayBuffer();
+  } catch (err: unknown) {
+    if (clientSignal.aborted) {
+      pipe.info("CLIENT_ABORT", "Downstream client disconnected during upstream body read");
+      return new Response(null, { status: 499 });
+    }
+    throw err;
+  }
   const respText = new TextDecoder().decode(respBuf);
   const usage = extractUsageFromResponse(respText, entry);
 

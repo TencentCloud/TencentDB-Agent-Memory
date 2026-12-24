@@ -79,7 +79,7 @@ import { stageInstanceUpstreamEarly } from "../stages/instance-upstream-early.js
 import { stageInstanceUpstreamOverride } from "../stages/instance-upstream-override.js";
 import { stageResolveTargetFull } from "../stages/resolve-target-full.js";
 import { stageResolveUserId } from "../stages/resolve-user-id.js";
-import { stageForwardWithRetry, type ForwardWithRetryResult } from "../stages/forward-with-retry.js";
+import { stageForwardWithRetry, isClientAborted, isPureClientAbort, type ForwardWithRetryResult } from "../stages/forward-with-retry.js";
 import {
   prependNoticeToOpenAIStream,
   prependNoticeToOpenAIJson,
@@ -344,6 +344,7 @@ async function forwardWithRetry(
   forwardTimeoutMs: number,
   sessionKeyForDebug?: string,
   rateLimitContext?: { config: ProxyConfig; instanceId?: string },
+  clientSignal?: AbortSignal,
 ): Promise<ForwardWithRetryResult> {
   // ── Optional full-body dump (dev only) ── PROXY_DEBUG_DUMP_BODY=/tmp/xxx
   if (process.env.PROXY_DEBUG_DUMP_BODY) {
@@ -381,7 +382,7 @@ async function forwardWithRetry(
 
   return stageForwardWithRetry({
     target, upstreamHeaders, upstreamBody, originalBody, originalHeaders,
-    pipe, forwardTimeoutMs, sessionKeyForDebug, rateLimitContext,
+    pipe, forwardTimeoutMs, sessionKeyForDebug, rateLimitContext, clientSignal,
     protocol: "openai",
     buildRetryBody: (orig, retryModel) => ({ ...orig, model: retryModel }),
   });
@@ -396,6 +397,14 @@ export async function runOpenaiChatPipeline(
   const requestStartMono = performance.now();
   // 客户端/网关 x-request-id 作为 trace 主键，缺失才走 uuidv7。see request-id.ts。
   const traceId = readIncomingRequestId(c.req) ?? uuidv7();
+
+  // Downstream client signal. MUST be read here, synchronously, before any
+  // await: @hono/node-server materialises the Request (and with it the
+  // AbortController that its `outgoing.on("close")` hook aborts) lazily on
+  // first access. Reading it later — after auth/body-parse/rate-limit — can
+  // miss a disconnect that already fired and hand back a controller that will
+  // never abort. See issue #2194.
+  const clientSignal = c.req.raw.signal;
 
   // ── Early auth (via shared stageAuth) ────────────────────────────────────
   // Verify BEFORE parsing the body so a rejected caller never triggers body
@@ -583,7 +592,7 @@ export async function runOpenaiChatPipeline(
   // upstream sees the canonical model_id, aligning internal traffic with
   // external.
   if (_gates.systemUser) {
-    const sysResp = await stageSystemUser(c, config, earlyVerify.userId, body);
+    const sysResp = await stageSystemUser(c, config, earlyVerify.userId, body, clientSignal);
     if (sysResp) return sysResp;
   }
 
@@ -1291,6 +1300,7 @@ export async function runOpenaiChatPipeline(
       pipe, forwardTimeoutMs,
       sessionKey,
       rateLimitContext,
+      clientSignal,
     );
     upstreamResp = result.resp;
     retried = result.retried;
@@ -1299,6 +1309,18 @@ export async function runOpenaiChatPipeline(
     if (isRateLimitExceededError(err)) {
       pipe.info("RATE_LIMIT", "TPM/QPM exceeded");
       return err.response;
+    }
+    // The client is gone — there is nobody to answer, and the upstream request
+    // was aborted on purpose. Not an upstream failure: don't report it as one.
+    if (isClientAborted(err, clientSignal)) {
+      pipe.info("CLIENT_ABORT", "Downstream client disconnected; upstream request aborted");
+      // An abort raised by the stage is expected. Anything else that merely
+      // races the disconnect is a real upstream fault — keep it in the log
+      // instead of hiding it behind the client-abort line.
+      if (!isPureClientAbort(err)) {
+        pipe.error("CLIENT_ABORT", err);
+      }
+      return new Response(null, { status: 499 });
     }
     const statusMessage = err instanceof Error ? err.message : "Upstream request failed";
     langfuseReportFailure({
@@ -1354,7 +1376,18 @@ export async function runOpenaiChatPipeline(
     // Log upstream error body for 4xx responses
     if (!retried && upstreamResp.status >= 400 && upstreamResp.status < 500) {
       const [errBodyStream, clientPassStream] = upstreamResp.body.tee();
-      const errText = await new Response(errBodyStream).text();
+      // Same reasoning as the non-stream read below: a client that left
+      // mid-read aborts the fetch, and this await rejects with it.
+      let errText: string;
+      try {
+        errText = await new Response(errBodyStream).text();
+      } catch (err: unknown) {
+        if (isClientAborted(err, clientSignal)) {
+          pipe.info("CLIENT_ABORT", "Downstream client disconnected during upstream error-body read");
+          return new Response(null, { status: 499 });
+        }
+        throw err;
+      }
       submitSessionCall(sessionCallCtx, { status: upstreamResp.status, response: responseFromText(errText), model: effectiveModel, upstreamRequestId });
       writeLog(config, {
         timestamp: new Date().toISOString(),
@@ -1462,7 +1495,20 @@ export async function runOpenaiChatPipeline(
   }
 
   // ── Non-streaming response ───────────────────────────────────────────────
-  const respText = await upstreamResp.text();
+  // The upstream body read must not outlive the client: once the downstream
+  // signal aborts, the fetch aborts with it and this read rejects. Without the
+  // guard below an abandoned request kept the upstream generating until the
+  // body completed (issue #2194).
+  let respText: string;
+  try {
+    respText = await upstreamResp.text();
+  } catch (err: unknown) {
+    if (isClientAborted(err, clientSignal)) {
+      pipe.info("CLIENT_ABORT", "Downstream client disconnected during upstream body read");
+      return new Response(null, { status: 499 });
+    }
+    throw err;
+  }
   const endTime = new Date().toISOString();
   submitSessionCall(sessionCallCtx, {
     status: upstreamResp.status,
