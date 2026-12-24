@@ -12,7 +12,7 @@
  *   lib 层 cascadeDeleteWikiPagesWithRefs 做引用级联。
  */
 
-import { join, resolve, normalize, dirname } from "node:path";
+import { join, resolve, normalize, dirname, sep } from "node:path";
 import {
   rmSync,
   mkdirSync,
@@ -263,6 +263,24 @@ const PAGE_FORBIDDEN_REFS = new Set([
   "wiki/schema",
   "wiki/purpose",
 ]);
+
+// Windows 设备名加上扩展名仍然保留，COM 和 LPT 还接受上标数字 ¹、²、³。
+const WINDOWS_DEVICE = /^(?:CON|PRN|AUX|NUL|(?:COM|LPT)[1-9¹²³]) *(?:\.|$)/i;
+
+/** 页面引用是跨平台 ID，统一以正斜杠分段。即使在 POSIX 上也不接受反斜杠。 */
+export function isValidPageRef(ref: string, separator: typeof sep): boolean {
+  if (!ref || ref.startsWith("/") || ref.includes("\\") || ref.includes("\0")) return false;
+  return ref.split("/").every(part => {
+    if (part === "." || part === "..") return false;
+    if (separator !== "\\") return true;
+    return part.length > 0 && !part.includes(":") && !/[. ]$/.test(part) && !WINDOWS_DEVICE.test(part);
+  });
+}
+
+export function isForbiddenPageRef(ref: string, separator: typeof sep): boolean {
+  const key = (separator === "\\" ? ref.toLowerCase() : ref).replace(/^wiki\//, "").replace(/\.md$/, "");
+  return PAGE_FORBIDDEN_REFS.has(key) || PAGE_FORBIDDEN_REFS.has(`wiki/${key}`);
+}
 
 export class WikiService {
   private readonly store: IKnowledgeStore;
@@ -1043,7 +1061,7 @@ export class WikiService {
     const size = Buffer.byteLength(content, "utf-8");
     if (size > PAGE_WRITE_MAX_BYTES) return "too_large";
 
-    if (this.isForbiddenPageRef(ref)) return "forbidden_path";
+    if (isForbiddenPageRef(ref, sep)) return "forbidden_path";
 
     const projectPath = this.dirFor(serviceId, teamId, wikiId);
     const safe = this.resolvePageRef(projectPath, ref, { allowMissing: true });
@@ -1086,7 +1104,7 @@ export class WikiService {
     const plans: Plan[] = [];
     for (const { ref, content } of pages) {
       if (typeof content !== "string") return "invalid_path";
-      if (this.isForbiddenPageRef(ref)) return "forbidden_path";
+      if (isForbiddenPageRef(ref, sep)) return "forbidden_path";
       const size = Buffer.byteLength(content, "utf-8");
       if (size > PAGE_WRITE_MAX_BYTES) return "too_large";
       const safe = this.resolvePageRef(projectPath, ref, { allowMissing: true });
@@ -1150,7 +1168,7 @@ export class WikiService {
     const projectPath = this.dirFor(serviceId, teamId, wikiId);
     const fullPaths: string[] = [];
     for (const r of refs) {
-      if (this.isForbiddenPageRef(r)) return "forbidden_path";
+      if (isForbiddenPageRef(r, sep)) return "forbidden_path";
       const safe = this.resolvePageRef(projectPath, r);
       if (!safe) return "invalid_path";
       fullPaths.push(safe);
@@ -1246,7 +1264,7 @@ export class WikiService {
   }
 
   /**
-   * 解析 page ref（id 或 relPath）→ 绝对路径。要求落在 wiki/ 子树下。
+   * 将以正斜杠分段的页面引用解析为宿主绝对路径，要求落在 wiki/ 子树下。
    * - allowMissing=true 用于 write，路径不存在仍允许
    * - allowMissing=false 用于 read/rm，要求文件已存在
    */
@@ -1255,13 +1273,12 @@ export class WikiService {
     ref: string,
     opts: { allowMissing?: boolean } = {},
   ): string | null {
-    if (!ref || ref.includes("..") || ref.startsWith("/")) return null;
+    if (!isValidPageRef(ref, sep)) return null;
     const cleanRef = ref.replace(/^wiki\//, "");
-    if (cleanRef.includes("..")) return null;
 
     // resolve 成绝对路径，避免 projectPath 是相对路径时比较失败。
     const wikiDir = resolve(projectPath, "wiki");
-    const wikiDirSep = wikiDir.endsWith("/") ? wikiDir : wikiDir + "/";
+    const wikiDirSep = wikiDir.endsWith(sep) ? wikiDir : wikiDir + sep;
 
     // 先按原样尝试，再尝试补 .md 扩展。
     const candidates = cleanRef.endsWith(".md") ? [cleanRef] : [cleanRef + ".md", cleanRef];
@@ -1286,14 +1303,9 @@ export class WikiService {
   /** 把 wiki/.../page.md 绝对路径转换回 ref（如 "concepts/redis"）。 */
   private absToPageRef(projectPath: string, abs: string): string {
     const wikiDir = resolve(projectPath, "wiki");
-    const prefix = wikiDir.endsWith("/") ? wikiDir : wikiDir + "/";
+    const prefix = wikiDir.endsWith(sep) ? wikiDir : wikiDir + sep;
     if (!abs.startsWith(prefix)) return abs;
-    return abs.slice(prefix.length).replace(/\.md$/, "");
-  }
-
-  private isForbiddenPageRef(ref: string): boolean {
-    const cleanRef = ref.replace(/^wiki\//, "").replace(/\.md$/, "");
-    return PAGE_FORBIDDEN_REFS.has(cleanRef) || PAGE_FORBIDDEN_REFS.has(`wiki/${cleanRef}`);
+    return abs.slice(prefix.length).split(sep).join("/").replace(/\.md$/, "");
   }
 
   private scanPagesRecursive(
