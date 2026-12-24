@@ -110,6 +110,33 @@ describe("mem:context", () => {
     expect(rows).toHaveLength(3);
   });
 
+  it("does not claim a cache miss is absent, because the pipeline injects it live", async () => {
+    repo.seed("skill-injector", [text("SKILL-CATALOG", { skillCount: 1 })]);
+    const config = makeConfig(["skill"]);
+    const { messageText, data } = await run(makeCtx({ config }));
+    expect(repo.writes).toBe(0);
+
+    const body = await getInjectionPipeline(config).process(
+      { model: "m", system: "BASE", messages: [{ role: "user", content: "hi" }] },
+      {
+        protocol: "anthropic", traceId: "t", keyId: "k", modelId: "m", stream: false,
+        agentSource: "claude-code", userId: "u1", spaceId: "sp1", custom: { session: SESSION },
+      },
+    );
+    expect(JSON.stringify(body)).toContain("<skill_tools>");
+
+    expect(data!.missing).toEqual(["skill-tools-injector"]);
+    expect(messageText).toContain("| Skill 工具说明 | 实时生成 / 无法确认 | 未知 | 未知 | — |");
+    expect(messageText).toContain("已缓存部分合计");
+  });
+
+  it("treats a cached empty result as confirmed absent, unlike a miss", () => {
+    const { text: out, missing } = buildContextReceipt([{ hookId: "knowledge-tools-injector", blocks: [] }]);
+    expect(missing).toEqual([]);
+    expect(out).toContain("没有注入任何");
+    expect(out).not.toContain("实时生成");
+  });
+
   it("ignores cached leftovers of a hook that is no longer enabled", async () => {
     repo.seed("knowledge-tools-injector", [text("STALE")]);
     const result = await run(makeCtx({ config: makeConfig(["skill"]) }));
@@ -120,7 +147,9 @@ describe("mem:context", () => {
     repo.seed("skill-injector", [text("someone else's")], "u2");
     const result = await run();
     expect(result.data!.rows).toEqual([]);
-    expect(result.messageText).toContain("没有缓存记录");
+    expect(result.messageText).toContain("不代表没有注入");
+    expect(result.messageText).toContain("先发送一条普通消息");
+    expect(result.messageText).toContain("缓存不可用");
     expect(repo.writes).toBe(0);
   });
 

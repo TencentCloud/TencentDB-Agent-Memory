@@ -4,6 +4,9 @@
  * 只读：不访问 kernel、不触发 prewarm、不写缓存。数据取自注入管线读的同一份
  * hook 缓存（见 injection/index.ts 的 inspectSessionInjection）。
  *
+ * 缓存 miss ≠ 未注入：管线 miss 时会 execute() 实时生成并照常注入。这里不代跑
+ * execute()（会访问 kernel），只标明"实时生成 / 无法确认"，且不计入合计。
+ *
  * 只输出元信息（数量 / 知识库名称 / 体积），不回显记忆正文：回复会留在客户端
  * 对话历史里随后续请求重复发送，回显正文等于把同一份内容再付一次 token。
  * 同理结果标记 skipCapture，避免"关于记忆的报告"又被抽取成记忆。
@@ -97,14 +100,15 @@ export function buildContextReceipt(hooks: InspectedHook[]): {
   const missing: string[] = [];
 
   for (const { hookId, blocks } of hooks) {
-    const text = (blocks ?? []).filter((b) => b.type === "text").map((b) => b.content).join("\n");
-    if (!text) {
+    if (blocks === null) {
       missing.push(hookId);
       continue;
     }
+    const text = blocks.filter((b) => b.type === "text").map((b) => b.content).join("\n");
+    if (!text) continue; // 命中空缓存：管线直接采用，确定没有注入
     rows.push({
       hookId,
-      detail: describe(hookId, blocks!, text),
+      detail: describe(hookId, blocks, text),
       chars: [...text].length,
       tokens: estimateTokens(text),
     });
@@ -117,7 +121,13 @@ export function buildContextReceipt(hooks: InspectedHook[]): {
     return { text: lines.join("\n"), rows, missing };
   }
 
-  if (rows.length > 0) {
+  if (rows.length === 0 && missing.length === 0) {
+    lines.push("本会话没有注入任何按会话缓存的资产。");
+    return { text: lines.join("\n"), rows, missing };
+  }
+  if (rows.length === 0) {
+    lines.push("暂时没有可统计的缓存，**不代表没有注入**。会话刚绑定时属正常现象：先发送一条普通消息，再执行 `mem:context`；若仍为空，可能是没有绑定资产，或缓存不可用。", "");
+  } else {
     const totalTokens = rows.reduce((s, r) => s + r.tokens, 0);
     const totalChars = rows.reduce((s, r) => s + r.chars, 0);
     lines.push("| 资产 | 内容 | 字符 | 估算 token | 占比 |", "|------|------|-----:|-----:|-----:|");
@@ -125,16 +135,19 @@ export function buildContextReceipt(hooks: InspectedHook[]): {
       const share = Math.round((r.tokens / totalTokens) * 100);
       lines.push(`| ${labelOf(r.hookId)} | ${r.detail} | ${fmt(r.chars)} | ≈ ${fmt(r.tokens)} | ${share}% |`);
     }
-    lines.push(`| **合计** | | ${fmt(totalChars)} | **≈ ${fmt(totalTokens)}** | |`, "");
+    for (const hookId of missing) {
+      lines.push(`| ${labelOf(hookId)} | 实时生成 / 无法确认 | 未知 | 未知 | — |`);
+    }
+    lines.push(`| **${missing.length > 0 ? "已缓存部分合计" : "合计"}** | | ${fmt(totalChars)} | **≈ ${fmt(totalTokens)}** | |`, "");
   }
   if (missing.length > 0) {
     lines.push(
-      `ℹ️ 没有缓存记录：${missing.map(labelOf).join("、")}。可能是未绑定资产、仍在加载，或缓存已过期 / 不可用。`,
+      `ℹ️ 无法确认：${missing.map(labelOf).join("、")}。没有缓存时，Proxy 会在请求中实时生成并注入（若有绑定的资产），因此实际占用可能高于上面的统计。`,
       "",
     );
   }
   lines.push(
-    "> 这些内容会加入本会话的每次主对话请求。token 为粗略估算，不等于计费值。",
+    "> 注入的内容会加入本会话的每次主对话请求。token 为粗略估算，不等于计费值。",
     "> 资产有变更时用 `mem:sync` 刷新。",
   );
   return { text: lines.join("\n"), rows, missing };

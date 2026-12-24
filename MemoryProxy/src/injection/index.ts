@@ -579,7 +579,10 @@ export async function prewarmFromConfig(
 
 export interface InspectedHook {
   hookId: string;
-  /** `null` = no cached entry (nothing bound, still prewarming, expired, or cache unavailable). */
+  /**
+   * `null` = cache miss, which does NOT mean "not injected": the pipeline falls
+   * back to `execute()` on a miss and injects whatever that returns.
+   */
   blocks: ContextBlock[] | null;
 }
 
