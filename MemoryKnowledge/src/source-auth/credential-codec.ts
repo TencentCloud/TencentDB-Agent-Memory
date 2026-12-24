@@ -19,5 +19,9 @@ export function encodeSecret(plain: string): string {
 /** base64 → UTF-8。非法输入返回 null（不抛异常）。 */
 export function decodeSecret(b64: string | null | undefined): string | null {
   if (!b64 || b64.length % 4 !== 0 || !B64_RE.test(b64)) return null;
-  return Buffer.from(b64, "base64").toString("utf8");
+  const bytes = Buffer.from(b64, "base64");
+  // 规范化校验: Node 解码器忽略 padding 字节中的非零位（`YR==` 同样解出 "a"），
+  // 故回写 base64 必须与输入一致，否则视为损坏/手工构造的非法输入。
+  if (bytes.toString("base64") !== b64) return null;
+  return bytes.toString("utf8");
 }
