@@ -18,6 +18,8 @@
 
 /** WorkBuddy 侧用来弹卡片表单的工具名。跟 workbuddy/form.ts 里的 TOOL_NAME 保持一致。 */
 export const WB_ASK_TOOL_NAME = "AskUserQuestion";
+/** Hermes 原生交互提问工具名。跟 hermes/form.ts 里的 TOOL_NAME 保持一致。 */
+export const HERMES_CLARIFY_TOOL_NAME = "clarify";
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
@@ -81,4 +83,16 @@ export function detectClientCapabilities(
   const tools = (body as { tools?: unknown } | null | undefined)?.tools;
   const hasAskTool = toolsContain(tools, WB_ASK_TOOL_NAME);
   return { askUserQuestion: hasAskTool };
+}
+
+/**
+ * True when a Hermes request does not advertise the `clarify` tool
+ * (e.g. api-server / acp / subagent / non-interactive runtimes), so Proxy must
+ * fall back to header-only behavior instead of emitting a fake `clarify` call.
+ * Supports both OpenAI (`{ function: { name } }`) and Anthropic (`{ name }`) tool shapes.
+ */
+export function isHermesHeadless(agentSource: string, body: unknown): boolean {
+  if (agentSource !== "hermes") return false;
+  const tools = (body as { tools?: unknown } | null | undefined)?.tools;
+  return !toolsContain(tools, HERMES_CLARIFY_TOOL_NAME);
 }

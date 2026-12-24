@@ -108,6 +108,7 @@ import type { CcRequestKind } from "../../common/cc-request-classifier.js";
 import { buildRequestDebugMetadata } from "../../common/langfuse-debug.js";
 import { resolveAgentAdapter } from "../../agent-adapters/index.js";
 import { resolveAgentStrategy } from "../strategies/agent/index.js";
+import { isHermesHeadless } from "../../session/client-capabilities.js";
 import {
   enforceRateLimit,
   isRateLimitExceededError,
@@ -712,9 +713,15 @@ export async function runAnthropicPipeline(
   // anthropic 用 memoryTurn 作 gate (requestKind=main && !legacyProxy).
   // header-only agent 拒绝分支 + 主 reset 流程都收敛在 stage 内部。
   // a08d67e9 dsh SSE tail fix 在 stage 内部的 header-only 拒绝响应处套 wrapper。
+  // hermes 无 clarify 时不短路 stageSessionInitOrchestrate，也不把 !_hermesHeadless 放进
+  // enabled：这样既能对 mem:session-reset 返回明确提示，又能继续命中账户默认/header 预选/L2b 恢复。
+  const _hermesHeadless = isHermesHeadless(agentSource, body);
+  if (_hermesHeadless) {
+    console.log(`[request-classify] session=${sessionKey} agent=hermes headless (no clarify tool) → header-only fallback`);
+  }
   const _resetResp = await stageSessionResetPreHook({
     c, config, body, agentSource, sessionKey, spaceId, userId,
-    isAuxiliary: false, dshHeadless: false, isStream,
+    isAuxiliary: false, dshHeadless: false, hermesHeadless: _hermesHeadless, isStream,
     protocol: "anthropic", enabled: memoryTurn && teamMemoryEnabled,
   });
   if (_resetResp) return stageResponseTailFix(_resetResp, agentSource, isStream);
@@ -768,7 +775,7 @@ export async function runAnthropicPipeline(
           return { messages: inMsgs as Record<string, unknown>[], systemAppend };
         },
         buildReqCtx: () => ({
-          stream: isStream, modelId: modelId as string, protocol: "anthropic",
+          stream: isStream, modelId: modelId as string, protocol: "anthropic", hermesHeadless: _hermesHeadless,
         }),
         buildInterceptResponse: (initResult) => initResult.response ?? null,
         forkPassthroughHook: (recovered) => {
