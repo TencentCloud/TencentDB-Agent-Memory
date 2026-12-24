@@ -169,6 +169,13 @@ export interface WikiSourceManager {
 
 /** 图谱中不参与建边/展示的页类型（如内部 query 页）。 */
 const HIDDEN_TYPES = new Set(["query"]);
+/** 韩文（Hangul）：slugify 会丢弃，需按原始标题单独建索引（#2000）。 */
+const HANGUL_RE = /\p{Script=Hangul}/u;
+
+/** 标题匹配用的归一化：NFC 合并兼容字母，折叠空白，拉丁部分按 slugify 惯例小写。 */
+function normalizeTitleForMatch(title: string): string {
+  return title.normalize("NFC").replace(/\s+/g, " ").trim().toLowerCase();
+}
 
 // ── 图谱缓存结构（读时从 index.db 的 graph_edge 临时构建） ──
 
@@ -206,15 +213,22 @@ function resolveEdges(pages: WikiPage[]): Array<{ source: string; target: string
   const nodeIds = new Set(visible.map((p) => p.id));
   // title 的 slug → page id 映射：支持 wikilink 以页面标题（而非文件名）引用。
   const titleSlugToId = new Map<string, string>();
+  // Hangul 标题 → page id：slugify 会丢掉韩文，改按归一化后的完整标题匹配；
+  // value 为 null 表示多个可见页共享同一标题（有歧义），不随意挑一页。
+  const hangulTitleToId = new Map<string, string | null>();
   for (const p of visible) {
     const ts = slugify(p.title);
     if (ts && !titleSlugToId.has(ts)) titleSlugToId.set(ts, p.id);
+    if (HANGUL_RE.test(p.title)) {
+      const key = normalizeTitleForMatch(p.title);
+      hangulTitleToId.set(key, hangulTitleToId.has(key) ? null : p.id);
+    }
   }
 
   const seen = new Set<string>();
   for (const page of visible) {
     for (const targetRaw of page.links) {
-      const targetId = resolveTarget(targetRaw, nodeIds, titleSlugToId);
+      const targetId = resolveTarget(targetRaw, nodeIds, titleSlugToId, hangulTitleToId);
       if (!targetId || targetId === page.id) continue;
       const key = `${page.id}\u0000${targetId}`;
       if (seen.has(key)) continue;
@@ -282,14 +296,24 @@ function resolveTarget(
   raw: string,
   nodeIds: Set<string>,
   titleSlugToId: Map<string, string>,
+  hangulTitleToId: Map<string, string | null>,
 ): string | null {
   if (nodeIds.has(raw)) return raw;
+
+  const rawNoExt = raw.replace(/\.md$/i, "");
+  // slugify 会丢掉 Hangul：韩文标题 wikilink 必须在 slug 比对之前按原始标题命中，
+  // 否则 [[복리 계산]] 归一为空 slug 无边，[[Redis 운영]] 会被压成 redis 命中无关页。
+  // 标题有歧义时直接放弃该链接，不再回落到 slug（可能命中更短的无关标题）。
+  if (hangulTitleToId.size > 0 && HANGUL_RE.test(rawNoExt)) {
+    const byHangulTitle = hangulTitleToId.get(normalizeTitleForMatch(rawNoExt));
+    if (byHangulTitle !== undefined) return byHangulTitle;
+  }
 
   // wikilink 目标可能是各种花式写法（带 .md 后缀、带斜杠路径、中英混合、大小写不一）。
   // 统一用与文件名同源的 slugify 归一后比对 page id 的 basename（单一事实源，
   // 避免在此重复造一套归一逻辑）。slugify 把 `/`、空格、标点都当段边界，
   // 故 "/v3/wiki/create 接口" 与 "v3-wiki-create-接口" 归一后一致。
-  const target = slugify(raw.replace(/\.md$/i, ""));
+  const target = slugify(rawNoExt);
   if (!target) return null;
 
   const rawLower = raw.toLowerCase();
