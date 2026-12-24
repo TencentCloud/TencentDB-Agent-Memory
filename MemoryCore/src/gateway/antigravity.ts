@@ -148,6 +148,9 @@ export async function nativeCapture(operation: Operation, body: unknown,
           if (await state.replaceNativeState(storageKey, held, fresh && !retryable ? null : claim(0)))
             return errorEnvelope(error.code, error.message, requestId, { retryable });
         }
+        // An unexpected reply (e.g. Skill 50001 or missing L0 accepted_ids)
+        // may follow a successful write. Leave the lease intact so a retry
+        // cannot re-enter the writer until the last renewal expires.
         throw error;
       }
       if (!valid(result)) return invalid();
@@ -159,7 +162,8 @@ export async function nativeCapture(operation: Operation, body: unknown,
     }
   };
   if (!batch) return capture(messages[0]);
-  // Preserve transcript order. Only the acknowledged prefix may be checkpointed.
+  // Keep each single-event envelope, including the first failure and its
+  // request_id. Outer success alone does not acknowledge the whole batch.
   const results = [];
   for (const msg of messages) {
     const result = await capture(msg);

@@ -4,7 +4,7 @@ import { loadDefaultRegistry } from "../metadata/config/param-registry.js";
 import { MetadataService } from "../metadata/service/metadata-service.js";
 import { ConfigParamService } from "../metadata/service/config-param-service.js";
 import { SqliteMetadataStore } from "../metadata/store/sqlite-adapter.js";
-import { handleV2Route, type V2RouterDeps } from "./v2-router.js";
+import * as router from "./v2-router.js";
 
 const caller = { session_id: "agy-" + randomUUID(), team_id: "team", agent_id: "agent" };
 const event = (step: number) => ({ step, fragment: 0, role: "user", content: "text " + step });
@@ -25,7 +25,8 @@ describe("native agent permissions and capture", () => {
   };
   const write = vi.fn(async (_record: { id: string }) => true);
   const read = vi.fn(async () => []);
-  const skill = vi.fn(async () => ({ code: 0, data: { count: 1 } }));
+  const skill = vi.fn<NonNullable<router.V2RouterDeps["appendNativeSkill"]>>(async (_body, _auth, requestId) =>
+    router.successEnvelope({ count: 1 }, requestId));
   const quota = vi.fn(async () => ({ allowed: true }));
   const queue = vi.fn(() => true);
   const deps = {
@@ -35,11 +36,11 @@ describe("native agent permissions and capture", () => {
     isNativeSkillAvailable: queue, appendNativeSkill: skill, flushNativeSkill: skill,
     getStorage: vi.fn(), getEmbedding: vi.fn(), notifyPipeline: vi.fn(async () => {}),
     logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-  } as unknown as V2RouterDeps;
+  } as unknown as router.V2RouterDeps;
   const request = async (path: string, extra: object = {}, key = "local") => {
     const send = vi.fn();
     const body = { ...caller, ...extra };
-    await handleV2Route({ headers: { ...headers, "x-tdai-user-key": key } } as never,
+    await router.handleV2Route({ headers: { ...headers, "x-tdai-user-key": key } } as never,
       {} as never, "/v3/native/antigravity/" + path, "POST", async <T>() => body as T, send, deps);
     return send.mock.calls[0][2];
   };
@@ -132,15 +133,18 @@ describe("native agent permissions and capture", () => {
     const first = await request(append, { events });
     expect(metadata.verifyAuth).toHaveBeenCalledTimes(1);
     expect(metadata.canCaptureNativeSession).toHaveBeenCalledTimes(1);
+    expect(first).toMatchObject({ code: 0, message: "ok", request_id: expect.any(String) });
     expect(first.data.results).toMatchObject([
-      { code: 0, data: { duplicate: false } },
-      { code: 4291, message: "MEMORY_LIMIT_EXCEEDED", data: { retryable: false } },
+      { code: 0, message: "ok", request_id: first.request_id,
+        data: { event_id: caller.session_id + ":0:0", receipt: expect.any(String), duplicate: false } },
+      { code: 4291, message: "MEMORY_LIMIT_EXCEEDED", request_id: first.request_id, data: { retryable: false } },
     ]);
     expect(write).toHaveBeenCalledTimes(1);
     const retry = await request(append, { events });
-    expect(retry.data.results).toMatchObject([
-      { data: { duplicate: true } }, { data: { duplicate: false } }, { data: { duplicate: false } },
-    ]);
+    expect(retry.data.results).toMatchObject(events.map(({ step }) => ({
+      code: 0, message: "ok", request_id: retry.request_id,
+      data: { event_id: caller.session_id + ":" + step + ":0", duplicate: step === 0 },
+    })));
     expect(write).toHaveBeenCalledTimes(3);
     expect((await request(append, { events: [event(3), {}] })).code).toBe(400);
     expect(write).toHaveBeenCalledTimes(3);
@@ -149,17 +153,42 @@ describe("native agent permissions and capture", () => {
   it("reuses the same native L0 ID on retry and counts only confirmed writes", async () => {
     write.mockResolvedValueOnce(false);
     const input = { event: event(8) };
-    expect(await request(append, input)).toMatchObject({ code: 503, data: { retryable: true } });
+    expect(await request(append, input)).toMatchObject({ code: 503, message: "STORE_UNAVAILABLE", data: { retryable: true } });
     expect(await request(append, { event: { ...input.event, content: "changed" } }))
       .toMatchObject({ code: 409, message: "EVENT_CONFLICT" });
     expect(deps.notifyPipeline).not.toHaveBeenCalled();
     expect(deps.quotaManager!.reportMemoryAdded).not.toHaveBeenCalled();
-    expect(await request(append, input)).toMatchObject({ code: 0, data: { duplicate: false } });
+    expect(await request(append, input)).toMatchObject({
+      code: 0, message: "ok", request_id: expect.any(String),
+      data: { event_id: caller.session_id + ":8:0", receipt: expect.any(String), duplicate: false },
+    });
     expect(await request(append, input)).toMatchObject({ code: 0, data: { duplicate: true } });
     expect(write).toHaveBeenCalledTimes(2);
     expect(write.mock.calls[0][0].id).toBe(write.mock.calls[1][0].id);
     expect(deps.notifyPipeline).toHaveBeenCalledTimes(1);
     expect(deps.quotaManager!.reportMemoryAdded).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["skill", "chat"])("retains the lease after an ambiguous %s response", async channel => {
+    const input = { channel, event: event(7) };
+    if (channel === "skill") {
+      skill.mockResolvedValueOnce(router.errorEnvelope(50001, "internal error", "skill"));
+    } else {
+      vi.spyOn(router, "handleConversationAdd").mockResolvedValueOnce(router.successEnvelope({}, "chat"));
+    }
+    expect(await request(append, input)).toMatchObject({
+      code: 503, message: "CAPTURE_UNCONFIRMED", data: { retryable: true },
+    });
+    expect(await request(append, input)).toMatchObject({
+      code: 409, message: "IN_PROGRESS", data: { retryable: true, retry_after_ms: expect.any(Number) },
+    });
+    expect(await request(append, { channel, event: { ...input.event, content: "changed" } }))
+      .toMatchObject({ code: 409, message: "EVENT_CONFLICT" });
+    const now = Date.now;
+    vi.spyOn(Date, "now").mockImplementation(() => now() + 16_000);
+    expect(await request(append, input)).toMatchObject({ code: 0, data: { duplicate: false } });
+    expect(await request(append, input)).toMatchObject({ code: 0, data: { duplicate: true } });
+    expect(channel === "skill" ? skill : router.handleConversationAdd).toHaveBeenCalledTimes(2);
   });
 
   it("keeps the confirmed prefix and prevents immediate re-entry after a receipt failure", async () => {
@@ -168,7 +197,8 @@ describe("native agent permissions and capture", () => {
       if (value && JSON.parse(value).result?.count === 2) throw new Error("receipt write failed");
       return replace(key, expected, value);
     });
-    skill.mockResolvedValueOnce({ code: 0, data: { count: 1 } }).mockResolvedValueOnce({ code: 0, data: { count: 2 } });
+    skill.mockResolvedValueOnce(router.successEnvelope({ count: 1 }, "first"))
+      .mockResolvedValueOnce(router.successEnvelope({ count: 2 }, "second"));
     const input = { channel: "skill", events: [event(1), event(2), event(3)] };
     const first = await request(append, input);
     expect(first.data.results).toMatchObject([

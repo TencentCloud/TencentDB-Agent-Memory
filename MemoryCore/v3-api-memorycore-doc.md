@@ -33,6 +33,58 @@
 | request_id | string | 请求 ID，来自 `x-request-id` 或服务端生成 |
 | data | any | 业务数据；失败时通常缺失或为 null |
 
+#### 1.2.1 Antigravity 采集回执
+
+`POST /v3/native/antigravity/capture/append` 支持单条 `event` 和批量 `events`（1–100 条），两者互斥。以下示例简写了会话 ID、回执和记录 ID。
+
+**单条写入**成功时，直接从 `data` 读取回执。Chat 返回 `record_id`，Skill 的追加结果在 `result` 对象中。相同事件再次提交并命中已完成的回执时，`duplicate` 为 `true`，客户端可以确认该事件。
+
+```json
+{
+  "code": 0, "message": "ok", "request_id": "req-1",
+  "data": {
+    "receipt": "r0", "event_id": "agy-session:0:0", "channel": "chat",
+    "result": "msg-r0", "record_id": "msg-r0", "duplicate": false, "replay": false
+  }
+}
+```
+
+**批量写入**先校验整批参数。若外层 `code` 非零，按请求失败处理。外层 `code: 0` 时，逐项检查 `data.results`。每项都是完整的单条响应，包含同一个请求的 `request_id`。服务端按输入顺序处理，返回首个失败项后停止，未尝试的项不会出现在结果中。
+
+**整批成功**时，`results` 与 `events` 等长，且每项的 `code` 都为 `0`。例如提交两条 Chat 事件，核对各项的 `data.event_id` 和 `data.channel` 后，可分别从 `data.results[0].data.record_id` 和 `data.results[1].data.record_id` 读取记录 ID。
+
+**部分失败**时，客户端只确认从第一项起连续成功的事件。下例提交三条事件，第一条已确认，第二条仍被占用，第三条尚未处理。客户端应从第二条开始重试。
+
+```json
+{
+  "code": 0, "message": "ok", "request_id": "req-2",
+  "data": {
+    "results": [
+      {
+        "code": 0, "message": "ok", "request_id": "req-2",
+        "data": {
+          "receipt": "r0", "event_id": "agy-session:0:0", "channel": "chat",
+          "result": "msg-r0", "record_id": "msg-r0", "duplicate": true, "replay": true
+        }
+      },
+      {
+        "code": 409, "message": "IN_PROGRESS", "request_id": "req-2",
+        "data": { "retryable": true, "retry_after_ms": 1000 }
+      }
+    ]
+  }
+}
+```
+
+**重试规则**适用于单条响应和批次内的每一项。重试时保持原会话、通道、`step`、`fragment` 和事件内容不变。`retryable: true` 表示可以重试，重试时间取决于回执状态。
+
+| 事件级返回值 | 客户端处理 |
+|---|---|
+| `503 STORE_UNAVAILABLE` / `503 SKILL_UNAVAILABLE` | 服务端保留内容指纹并将本次占位立即置为过期，允许相同事件立即重试。 |
+| `503 CAPTURE_UNCONFIRMED` | 写入结果未知，例如 Skill 返回 `50001` 或 L0 报成功却缺少 `accepted_ids`。数据可能已写入，服务端保留已有租约，避免立即重复写入。租期从占位或最后一次续租起算 15 秒。 |
+| `409 IN_PROGRESS` | 同一事件仍被占用。按 `data.retry_after_ms` 等待后重试，若仍被占用则继续等待。重试次数耗尽时保留未确认进度，稍后再同步。 |
+| `409 EVENT_CONFLICT` | 同一位置的内容指纹不一致。停止重试并核对原始事件。 |
+
 ### 1.3 分页约定
 
 - 数据面 list/query 接口：`limit` 默认 `20`、上限 `100`，`offset` 默认 `0`（`paginationSchema`）。
