@@ -55,6 +55,36 @@ cp .env.example .env && $EDITOR .env
 之后在源码里改具体模块 —— 每个模块的 `README.md` 会讲如何在容器外单独跑该
 模块（大部分是 `cd <module> && npm install && npm run dev`）。
 
+### 在仓库根目录安装（可选）
+
+仓库根目录同时是一个 pnpm workspace（`package.json` + `pnpm-workspace.yaml`），
+一条命令即可安装所有 Node 包：`MemoryCore` 及其两个插件、`MemoryKnowledge`、
+`MemoryPanel`、`MemoryPanel/web`、`MemoryProxy` 和 TypeScript SDK。
+
+```bash
+pnpm install        # 在仓库根目录执行
+```
+
+它与各模块单独安装的关系：
+
+- **只是本地开发的便捷方式，不替代原有流程。** Docker 镜像、CI 和发布仍然用 npm
+  逐模块安装，这些流程没有任何变化。
+- **不使用各模块自己的 lockfile。** 根目录安装会重新解析版本，并在根目录生成
+  `pnpm-lock.yaml`（已被 git 忽略）。需要使用某个模块 lockfile 中锁定的版本时，
+  请单独安装该模块（`cd <module> && npm install`）。
+- **安装脚本的许可只读取根目录的 `pnpm-workspace.yaml`。** 根目录安装时，pnpm
+  会忽略各模块自己 `pnpm-workspace.yaml` 里的 `allowBuilds`。新增带安装脚本的
+  依赖时，请同步加到根目录的列表中，否则较新的 pnpm（已在 pnpm 12 上确认）会以
+  `ERR_PNPM_IGNORED_BUILDS` 中止。
+- **各模块仍可单独安装。** 在 `MemoryCore`、`MemoryPanel`、`MemoryProxy` 和
+  TypeScript SDK 目录内，pnpm 使用该模块自己的 `pnpm-workspace.yaml`。这些文件
+  只包含配置项，pnpm 9 会报 `packages field missing or empty`，因此请使用
+  pnpm 10 及以上版本。`MemoryKnowledge` 没有这个文件，请在该目录执行
+  `pnpm install --ignore-workspace`，否则 `pnpm install` 会安装整个 workspace。
+- **本地包之间不会互相链接。** `MemoryCore` 依赖的 TypeScript SDK 仍然来自 npm
+  registry，与使用 npm 时一致。
+- **不包含 Python。** `sdk/memory-core/python` 和 `agents/` 仍按原方式用 pip 安装。
+
 ## 提交流程
 
 1. Fork 仓库
