@@ -221,6 +221,7 @@ export async function extractL1Memories(params: {
 
   // Flatten all memories across scenes
   const allExtracted: ExtractedMemory[] = [];
+  const seenMemoryKeys = new Set<string>();
   const sceneNames: string[] = [];
   // 消息 ID → 对话发生时间。仅用本轮的新消息（背景消息已在之前的批次产出过记忆）。
   const messageTime = new Map<string, number>();
@@ -237,7 +238,7 @@ export async function extractL1Memories(params: {
         continue;
       }
       const sourceIds = Array.isArray(mem.source_message_ids) ? mem.source_message_ids : [];
-      allExtracted.push({
+      const memory: ExtractedMemory = {
         content: mem.content,
         type: memType,
         priority: typeof mem.priority === "number" ? mem.priority : 50,
@@ -245,7 +246,15 @@ export async function extractL1Memories(params: {
         metadata: mem.metadata ?? {},
         scene_name: scene.scene_name,
         event_time: resolveMemoryEventTime(sourceIds, scene.message_ids, messageTime),
-      });
+      };
+
+      // Conflict detection compares new memories against stored candidates, not
+      // against one another. Drop exact repeats before the cap and random ID
+      // assignment, but keep separate evidence or distinct memory attributes.
+      const key = extractionMemoryKey(memory, scene.message_ids);
+      if (seenMemoryKeys.has(key)) continue;
+      seenMemoryKeys.add(key);
+      allExtracted.push(memory);
     }
   }
 
@@ -826,6 +835,22 @@ async function storeAllDirectly(
 // ============================
 
 const VALID_TYPES: MemoryType[] = ["persona", "episodic", "instruction", "work_fact", "work_task", "work_method", "work_artifact"];
+
+function extractionMemoryKey(memory: ExtractedMemory, sceneMessageIds: string[]): string {
+  // Evidence IDs represent a set; metadata is parsed JSON whose object key
+  // order is immaterial. Preserve array order in the metadata itself.
+  return JSON.stringify({
+    ...memory,
+    source_message_ids: [...new Set(memory.source_message_ids)].sort(),
+    fallback_scene_message_ids: memory.source_message_ids.length === 0
+      ? [...new Set(sceneMessageIds)].sort()
+      : undefined,
+  }, (_key, value: unknown) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+    const record = value as Record<string, unknown>;
+    return Object.fromEntries(Object.keys(record).sort().map((key) => [key, record[key]]));
+  });
+}
 
 function normalizeType(raw: string): MemoryType | null {
   const lower = raw.toLowerCase().trim();
