@@ -189,6 +189,21 @@ export interface ImportNameMapFile {
   >;
 }
 
+/**
+ * 读取 import-map 的结果（判别联合）。
+ *   - ok: true  → 文件不存在（map 为空对象）或读取/解析成功；
+ *   - ok: false → 文件存在但不可读/已损坏：调用方必须跳过写回，
+ *                 否则会用不完整映射覆盖整份文件（含其他 provider 的条目）。
+ */
+export type ImportNameMapReadResult =
+  | { ok: true; map: Record<string, string> }
+  | { ok: false; error: string };
+
+/** 写回 import-map 的结果：失败时回传原因，供调用方转为 warning。 */
+export type ImportNameMapWriteResult =
+  | { ok: true }
+  | { ok: false; error: string };
+
 export interface PageWriteResult {
   ref: string;
   locked_injected: boolean;
@@ -829,38 +844,63 @@ export class WikiService {
   }
 
   /**
+   * 读取并校验 import-map.json。
+   *   - 文件不存在 → { ok: true, file: null }（首次导入）
+   *   - 读取/解析失败或结构非法 → { ok: false, error }（区别于"不存在"，
+   *     避免损坏文件被当成空映射再整份覆盖）
+   */
+  private loadImportMapFile(
+    p: string,
+  ): { ok: true; file: ImportNameMapFile | null } | { ok: false; error: string } {
+    if (!existsSync(p)) return { ok: true, file: null };
+    try {
+      const parsed = JSON.parse(readFileSync(p, "utf-8")) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return { ok: false, error: "import-map.json is not a JSON object" };
+      }
+      const providers = (parsed as ImportNameMapFile).providers;
+      if (!providers || typeof providers !== "object" || Array.isArray(providers)) {
+        return { ok: false, error: "import-map.json has no providers object" };
+      }
+      return { ok: true, file: parsed as ImportNameMapFile };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  /**
    * 读取某 provider 的文件名映射。
-   * 文件缺失/损坏 → 返回空对象（降级为"按标题生成"的旧行为，不阻断导入）。
+   * 文件缺失 → ok + 空映射（降级为"按标题生成"的旧行为，不阻断导入）；
+   * 文件损坏/不可读 → ok:false，由调用方决定降级并跳过写回。
    */
   readImportNameMap(
     serviceId: string,
     teamId: string,
     wikiId: string,
     providerId: string,
-  ): Record<string, string> {
-    try {
-      const p = this.importMapPath(serviceId, teamId, wikiId);
-      if (!existsSync(p)) return {};
-      const parsed = JSON.parse(readFileSync(p, "utf-8")) as ImportNameMapFile | null;
-      const providers = parsed?.providers;
-      if (!providers || typeof providers !== "object") return {};
-      const m = providers[providerId];
-      // 兼容旧结构：值可能是 { filename } 对象
-      if (!m || typeof m !== "object") return {};
-      const out: Record<string, string> = {};
-      for (const [k, v] of Object.entries(m)) {
-        const fn = typeof v === "string" ? v : v?.filename;
-        if (typeof fn === "string" && fn) out[k] = fn;
-      }
-      return out;
-    } catch {
-      return {};
+  ): ImportNameMapReadResult {
+    const p = this.importMapPath(serviceId, teamId, wikiId);
+    const loaded = this.loadImportMapFile(p);
+    if (!loaded.ok) return loaded;
+    if (!loaded.file) return { ok: true, map: {} };
+
+    const m = loaded.file.providers[providerId];
+    // 兼容旧结构：值可能是 { filename } 对象
+    if (!m || typeof m !== "object") return { ok: true, map: {} };
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(m)) {
+      const fn = typeof v === "string" ? v : v?.filename;
+      if (typeof fn === "string" && fn) out[k] = fn;
     }
+    return { ok: true, map: out };
   }
 
   /**
    * 写回某 provider 的文件名映射（整份覆盖）。
-   * 写失败只记日志——文件本身已落盘，映射丢失仅影响下一轮的名字复用，不阻断当前导入。
+   * 写失败不影响已落盘的文件，只影响下一轮的名字复用，故不抛错，
+   * 而是把失败原因回传给调用方（runner 会保留 imported 并追加 warning）。
+   * 已有文件损坏/不可读时**拒绝覆盖**——宁可本轮不保存映射，也不能把其他
+   * provider 的条目清空。
    */
   writeImportNameMap(
     serviceId: string,
@@ -868,24 +908,24 @@ export class WikiService {
     wikiId: string,
     providerId: string,
     map: Record<string, string>,
-  ): void {
+  ): ImportNameMapWriteResult {
     try {
       const p = this.importMapPath(serviceId, teamId, wikiId);
-      let file: ImportNameMapFile = { version: 1, providers: {} };
-      if (existsSync(p)) {
-        try {
-          const parsed = JSON.parse(readFileSync(p, "utf-8")) as ImportNameMapFile | null;
-          if (parsed && typeof parsed === "object" && parsed.providers) file = parsed;
-        } catch {
-          // 损坏则整体重建
-        }
+      const loaded = this.loadImportMapFile(p);
+      if (!loaded.ok) {
+        const msg = `existing import-map.json is unreadable: ${loaded.error}`;
+        this.logger?.warn?.(`import-map write failed: ${msg}`);
+        return { ok: false, error: msg };
       }
+      const file: ImportNameMapFile = loaded.file ?? { version: 1, providers: {} };
       file.providers[providerId] = map;
       mkdirSync(dirname(p), { recursive: true });
       writeFileSync(p, JSON.stringify(file, null, 2), "utf-8");
+      return { ok: true };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.logger?.warn?.(`import-map write failed: ${msg}`);
+      return { ok: false, error: msg };
     }
   }
 
