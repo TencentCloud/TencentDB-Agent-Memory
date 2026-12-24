@@ -13,6 +13,7 @@
  */
 
 import type { ProfileIsolation } from "../profile/profile-scope.js";
+import { capSceneSummary } from "../profile/profile-length.js";
 import { profileScopeFilter } from "../profile/profile-scope.js";
 import type { ProfileRowCapableStore } from "../store/types.js";
 import { parseSceneBlock } from "./scene-format.js";
@@ -41,7 +42,7 @@ export async function deriveSceneIndexFromProfiles(
       const { meta } = parseSceneBlock(row.content, row.filename);
       return {
         filename: row.filename,
-        summary: meta.summary,
+        summary: capSceneSummary(meta.summary),
         heat: meta.heat,
         created: meta.created,
         updated: meta.updated,

@@ -6,6 +6,7 @@
  */
 
 import path from "node:path";
+import { stripSceneNavigationText } from "../profile/profile-length.js";
 import type { SceneIndexEntry } from "./scene-index.js";
 
 const NAV_HEADER = "---\n## 🗺️ Scene Navigation (Scene Index)";
@@ -122,7 +123,5 @@ export function renderSceneNavigation(
  * Strip the scene navigation section from persona content.
  */
 export function stripSceneNavigation(personaContent: string): string {
-  const idx = personaContent.indexOf(NAV_HEADER);
-  if (idx === -1) return personaContent;
-  return personaContent.slice(0, idx).trimEnd();
+  return stripSceneNavigationText(personaContent);
 }

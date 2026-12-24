@@ -41,7 +41,7 @@
 | **标签清理** | `before_message_write` hook | 剥离 `<relevant-memories>` 标签 |
 | **L1 搜索** | `tdai_memory_search` tool | SDK `client.searchAtomic()` |
 | **L0 搜索** | `tdai_conversation_search` tool | SDK `client.searchConversation()` |
-| **文件读取** | `tdai_read_file` tool | SDK `MemoryFileReader.read()` (STS 直读对象存储) |
+| **文件读取** | `tdai_read_file` tool | `MemoryClient` 隔离读取画像和场景，`MemoryFileReader` 直读其他对象 |
 | **Prompt 注入** | recall 内部 | 格式化: Persona + L1 记忆 + Scene Navigation + 工具引导 |
 
 ### 不做的事
@@ -87,7 +87,7 @@ memory-tencentdb-client/
 │   ├── tools/
 │   │   ├── memory-search.ts   # tdai_memory_search → SDK searchAtomic
 │   │   ├── conversation-search.ts  # → SDK searchConversation
-│   │   └── read-cos.ts        # tdai_read_file → SDK MemoryFileReader.read
+│   │   └── read-cos.ts        # tdai_read_file → MemoryClient 或 MemoryFileReader
 │   └── format.ts              # 召回结果格式化 + 工具引导注入
 ├── tests/
 │   └── sdk-cos.ts             # SDK COS 直读手动测试
@@ -107,6 +107,10 @@ SDK 已发布到 npm registry：[`@tencentdb-agent-memory/memory-sdk-ts-v2@1.0.0
 SDK 保持独立包，不绑定任何框架，以后出 Dify 插件、Python 版等都复用。
 
 ## 7. read_cos 工具设计
+
+### 按路径选择读取方式
+
+`persona.md` 调用 `readCore()`，`scene_blocks/` 下的文件去掉前缀后调用 `readScenario()`。两者沿用召回时的团队、智能体和用户范围。文件缺失或读取失败时不会回退到 COS。其他相对路径（包括普通 Markdown 文件）直接读取 COS。
 
 ### COS 直读（STS）
 
