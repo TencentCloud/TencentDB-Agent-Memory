@@ -275,6 +275,39 @@ aliases:
 
 ## Troubleshooting
 
+### Gateway status in Hermes
+
+Before `initialize()`, a failed availability check is visible only through
+`unavailable_reason()`. The system prompt stays empty before initialization
+and during normal background startup.
+
+After initialization, `system_prompt_block()` reports `DEGRADED` when a
+health check fails, a capture goes unconfirmed, or all completed recall
+requests fail. If every recall request is still in flight, the previous
+status stands. A successful health probe clears the Gateway warning.
+Capture and recall warnings each clear on their own next success.
+
+Check **Unconfirmed captures** after recovery. This count includes skipped
+turns, exceptions and missing or unsuccessful v3 acknowledgements since the
+provider was initialized. A timed-out write may have reached storage. The
+provider keeps this count in memory and does not replay those turns.
+
+[Hermes Agent v1.0.6](https://github.com/NousResearch/hermes-agent/blob/v1.0.6/agent/memory_provider.py#L126-L133)
+can pass `notice_callback` to `initialize()`. The provider calls it with one
+[`AgentNotice`](https://github.com/NousResearch/hermes-agent/blob/v1.0.6/agent/credits_tracker.py#L375-L385)
+when degradation begins, even if the prompt is cached. Hermes drops notices
+sent before the driver attaches a listener. If constructing the notice or
+calling the callback raises, the provider logs a warning with the error type.
+
+To test the real notice and callback, run this from the repository root in
+a Hermes v1.0.6 Python environment. Without Hermes the host test is skipped.
+
+```sh
+PYTHONPATH=/path/to/hermes-agent python3 -B -m unittest discover -s MemoryCore/hermes-plugin/tests -v
+```
+
+### Common issues
+
 - **"memory-tencentdb Gateway not available"** on startup: either
   `MEMORY_TENCENTDB_GATEWAY_CMD` is unset *and* auto-discovery did not find
   `src/gateway/server.ts` *and* nothing is listening on `8420`, or the
