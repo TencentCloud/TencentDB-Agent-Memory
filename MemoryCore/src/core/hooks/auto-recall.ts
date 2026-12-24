@@ -658,7 +658,7 @@ async function searchHybrid(
   userText: string,
   _pluginDataDir: string,
   maxResults: number,
-  _threshold: number,
+  threshold: number,
   vectorStore: IMemoryStore,
   embeddingService: EmbeddingService,
   logger?: Logger,
@@ -719,7 +719,6 @@ async function searchHybrid(
           `${TAG} [hybrid-embedding] Embedding OK, dims=${queryEmbedding.length}, searching top-${candidateK}...`,
         );
         const results = await vectorStore.searchL1Vector(queryEmbedding, candidateK, userText);
-        logger?.debug?.(`${TAG} [hybrid-embedding] Got ${results.length} candidates`);
         return { results, ms: performance.now() - tStart };
       } catch (err) {
         logger?.warn?.(`${TAG} Hybrid: embedding part failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -729,7 +728,10 @@ async function searchHybrid(
   ]);
 
   const keywordResults = keywordResult.records;
-  const embeddingResults = embeddingResult.results;
+  const embeddingResults = embeddingResult.results.filter((result) => result.score >= threshold);
+  logger?.debug?.(
+    `${TAG} [hybrid-embedding] Got ${embeddingResult.results.length} candidates, kept ${embeddingResults.length} after threshold=${threshold}`,
+  );
   const timing: SearchTiming = {
     ftsMs: keywordResult.ms,
     embeddingMs: embeddingResult.ms,
@@ -761,7 +763,7 @@ async function searchHybrid(
     }
   }
 
-  // Process embedding results
+  // RRF ranks the filtered list from the start, so surviving vectors rank as if rejected candidates were absent.
   for (let rank = 0; rank < embeddingResults.length; rank++) {
     const r = embeddingResults[rank];
     const id = r.record_id;
