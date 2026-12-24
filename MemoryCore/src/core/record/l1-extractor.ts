@@ -64,6 +64,7 @@ interface SceneSegment {
 export interface L1ExtractionResult {
   /** Whether extraction succeeded */
   success: boolean;
+  failureReason?: L1FailureReason;
   /** Number of memories extracted */
   extractedCount: number;
   /** Number of memories actually stored (after dedup) */
@@ -80,17 +81,7 @@ export interface L1ExtractionResult {
 // Core function
 // ============================
 
-/**
- * Run the full L1 extraction pipeline on conversation messages.
- *
- * @param messages - Filtered conversation messages (from L0 or directly from hook)
- * @param sessionKey - The session key
- * @param baseDir - Base data directory (~/.openclaw/memory-tdai/)
- * @param config - OpenClaw config (for LLM access)
- * @param options - Extraction options
- * @param logger - Optional logger
- */
-export async function extractL1Memories(params: {
+export interface L1ExtractionParams {
   messages: ConversationMessage[];
   sessionKey: string;
   sessionId?: string;
@@ -143,17 +134,40 @@ export async function extractL1Memories(params: {
    *   writeMemory falls back to fs at `{baseDir}/records/{date}.jsonl`.
    */
   storage?: StorageAdapter;
-}): Promise<L1ExtractionResult> {
+}
+
+interface PreparedL1Extraction {
+  success: boolean;
+  failureReason?: L1FailureReason;
+  lastSceneName?: string;
+  persist(): Promise<L1ExtractionResult>;
+}
+
+function completedExtraction(result: L1ExtractionResult): PreparedL1Extraction {
+  return {
+    success: result.success,
+    failureReason: result.failureReason,
+    lastSceneName: result.lastSceneName,
+    persist: async () => result,
+  };
+}
+
+/** Run the full L1 extraction pipeline on conversation messages. */
+export async function extractL1Memories(params: L1ExtractionParams): Promise<L1ExtractionResult> {
+  return (await prepareL1Extraction(params)).persist();
+}
+
+/** Extract one group without writing records; persist once the batch is ready. */
+export async function prepareL1Extraction(params: L1ExtractionParams): Promise<PreparedL1Extraction> {
   const { messages, sessionKey, sessionId, taskId, teamId, userId, agentId, baseDir, config, logger, instanceId: metricInstanceId, storage } = params;
   const options = params.options ?? {};
   const maxNewMessages = options.maxMessagesPerExtraction ?? 10;
   const maxBgMessages = options.maxBackgroundMessages ?? 5;
-  const enableDedup = options.enableDedup ?? true;
   const maxMemoriesPerSession = options.maxMemoriesPerSession ?? 10;
 
   if (messages.length === 0) {
     logger?.debug?.(`${TAG} No messages to extract from`);
-    return { success: true, extractedCount: 0, storedCount: 0, records: [], sceneNames: [] };
+    return completedExtraction({ success: true, extractedCount: 0, storedCount: 0, records: [], sceneNames: [] });
   }
 
   const l1StartMs = Date.now();
@@ -171,7 +185,7 @@ export async function extractL1Memories(params: {
 
   if (qualifiedMessages.length === 0) {
     logger?.debug?.(`${TAG} All messages filtered out by L1 quality gate`);
-    return { success: true, extractedCount: 0, storedCount: 0, records: [], sceneNames: [] };
+    return completedExtraction({ success: true, extractedCount: 0, storedCount: 0, records: [], sceneNames: [] });
   }
 
   // Split messages into background (older) + new (recent)
@@ -216,7 +230,7 @@ export async function extractL1Memories(params: {
     logger?.warn?.(
       `【P1】${TAG} l1-empty reason=llm_error sessionKey=${sessionKey} msg=${err instanceof Error ? err.message.slice(0, 200) : String(err).slice(0, 200)}`,
     );
-    return { success: false, extractedCount: 0, storedCount: 0, records: [], sceneNames: [] };
+    return completedExtraction({ success: false, failureReason: "llm_error", extractedCount: 0, storedCount: 0, records: [], sceneNames: [] });
   }
 
   // Flatten all memories across scenes
@@ -280,14 +294,20 @@ export async function extractL1Memories(params: {
         // 静默忽略，不影响业务逻辑
       }
     }
-    return {
-      success: true,
+    // An invalid response means the input was not processed. Only a parsed
+    // empty result (or memories filtered by existing rules) can be consumed.
+    const failureReason = finalReason === "no_json" ||
+      finalReason === "parse_fail" || finalReason === "not_array"
+      ? finalReason : undefined;
+    return completedExtraction({
+      success: failureReason === undefined,
+      ...(failureReason ? { failureReason } : {}),
       extractedCount: 0,
       storedCount: 0,
       records: [],
       sceneNames,
       lastSceneName: sceneNames[sceneNames.length - 1],
-    };
+    });
   }
 
   // Limit per session
@@ -303,10 +323,29 @@ export async function extractL1Memories(params: {
     record_id: generateMemoryId(),
   }));
 
-  // Step 2: Batch Conflict Detection + Write
+  const generationFinishedAt = Date.now();
+  return {
+    success: true,
+    lastSceneName: sceneNames[sceneNames.length - 1],
+    persist: () => persistL1Memories(params, memoriesWithIds, newMessages, sceneNames, l1StartMs, generationFinishedAt),
+  };
+}
+
+async function persistL1Memories(
+  params: L1ExtractionParams,
+  memoriesWithIds: Array<ExtractedMemory & { record_id: string }>,
+  newMessages: ConversationMessage[],
+  sceneNames: string[],
+  l1StartMs: number,
+  generationFinishedAt: number,
+): Promise<L1ExtractionResult> {
+  const { messages, sessionKey, sessionId, taskId, teamId, userId, agentId, baseDir, config, logger, instanceId: metricInstanceId, storage } = params;
+  const options = params.options ?? {};
+  const extractedCount = memoriesWithIds.length;
+
+  // Resolve conflicts only at write time so later groups can see earlier writes.
   let storedRecords: MemoryRecord[];
   let dedupLatencyMs: number | null = null;
-  const generationFinishedAt = Date.now();
   const generationIdentity = buildGenerationLogIdentity(
     "l1",
     generationFinishedAt,
@@ -315,7 +354,7 @@ export async function extractL1Memories(params: {
   const generationPrompt = buildPromptGenerationRef(options.memoryPrompt, "l1");
   const generation = buildGenerationProvenance(generationIdentity, generationPrompt);
 
-  if (enableDedup) {
+  if (options.enableDedup ?? true) {
     try {
       const dedupStartMs = Date.now();
       const decisions = await batchDedup({
@@ -416,7 +455,7 @@ export async function extractL1Memories(params: {
   });
 
   logger?.info(
-    `${TAG} extract complete: sessionKey=${sessionKey} extracted=${extracted.length} stored=${storedRecords.length} dur_ms=${Date.now() - l1StartMs}`,
+    `${TAG} extract complete: sessionKey=${sessionKey} extracted=${extractedCount} stored=${storedRecords.length} dur_ms=${Date.now() - l1StartMs}`,
   );
 
   // ── l1_extraction metric ──
@@ -429,7 +468,7 @@ export async function extractL1Memories(params: {
     report("l1_extraction", {
       sessionKey,
       inputMessageCount: messages.length,
-      memoriesExtracted: extracted.length,
+      memoriesExtracted: extractedCount,
       memoriesStored: storedRecords.length,
       memoriesStoredContent: storedRecords.map((r) => ({
         content: r.content,
@@ -447,7 +486,7 @@ export async function extractL1Memories(params: {
   if (metricInstanceId) {
     try {
       const l0Count = messages.length;
-      const l1Count = extracted.length;
+      const l1Count = extractedCount;
       metricProducer.send({ metric: "l0_input_count", instanceId: metricInstanceId, value: l0Count, source: "core" });
       metricProducer.send({ metric: "l1_extracted_count", instanceId: metricInstanceId, value: l1Count, source: "core" });
       if (l0Count > 0) {
@@ -472,7 +511,7 @@ export async function extractL1Memories(params: {
 
   return {
     success: true,
-    extractedCount: extracted.length,
+    extractedCount,
     storedCount: storedRecords.length,
     records: storedRecords,
     sceneNames,
@@ -571,6 +610,8 @@ export type L1EmptyReason =
   | "not_array"      // parse succeeded but result is not an array
   | "empty_scenes";  // parse succeeded, array had 0 scenes OR all scenes had 0 memories
 
+type L1FailureReason = Exclude<L1EmptyReason, "empty_scenes">;
+
 interface ParseExtractionOutcome {
   scenes: SceneSegment[];
   /** Populated iff we ended with 0 memories across all scenes. */
@@ -620,6 +661,13 @@ function parseExtractionResult(raw: string, logger?: Logger): ParseExtractionOut
     let cleaned = stripped.trim();
     if (cleaned.startsWith("```")) {
       cleaned = cleaned.replace(/^```(?:json)?\s*\n?/, "").replace(/\n?```\s*$/, "");
+    }
+
+    // Never mistake a nested array (e.g. {"scenes":[]}) for the result.
+    // Keep accepting a top-level array wrapped in markdown or model prose.
+    if (cleaned.startsWith("{")) {
+      logger?.warn?.(`【P1】${TAG} Extraction response is not an array`);
+      return { scenes: [], emptyReason: "not_array" };
     }
 
     // Try to extract JSON array
