@@ -1,7 +1,9 @@
+import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import { post, stateDir, uuid } from './client.mjs';
 import { legacy, restoreSession } from './legacy.mjs';
 
@@ -52,9 +54,46 @@ function lockChanged({ code }) {
     (process.platform === 'win32' && ['EPERM', 'EACCES', 'EBUSY'].includes(code));
 }
 
+const exec = promisify(execFile);
+const started = Math.ceil(performance.timeOrigin);
+
+async function ownerGone(lock, owner, probe) {
+  const pid = Number(owner.split('-')[0]);
+  if (!Number.isSafeInteger(pid) || pid <= 0) throw Error('Invalid session lock');
+  try { process.kill(pid, 0); } catch (err) { return err.code === 'ESRCH'; }
+
+  // Only probe a live PID once per marker after sustained contention. A zero-wait
+  // turn must never start a subprocess or wait for another capture.
+  const now = performance.now();
+  const timeout = Math.floor(probe.until - now);
+  if (now < probe.after || timeout <= 0 || probe.checked === owner) return false;
+  probe.checked = owner;
+  const marker = join(lock, owner);
+  const text = readFileSync(marker, 'utf8');
+  // Older versions wrote empty markers. Their creation also postdates startup.
+  const recorded = text === '' ? statSync(marker).mtimeMs : Number(text);
+  if (!Number.isFinite(recorded) || recorded <= 0) return false;
+  if (pid === process.pid) return started > recorded;
+  const options = { timeout, signal: probe.signal, windowsHide: true };
+  try {
+    if (process.platform === 'win32') {
+      const shell = join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe');
+      const { stdout } = await exec(shell, ['-NoProfile', '-NonInteractive', '-Command',
+        `([DateTimeOffset](Get-Process -Id ${pid} -ErrorAction Stop).StartTime).ToUnixTimeMilliseconds()`], options);
+      return Number(stdout.trim()) > recorded;
+    }
+    const { stdout } = await exec('/bin/ps', ['-p', String(pid), '-o', 'lstart='],
+      { ...options, env: { LC_ALL: 'C', TZ: 'UTC0' } });
+    // ps only reports whole seconds. Keep the lock if the times are ambiguous.
+    return Date.parse(stdout.trim() + ' UTC') > recorded + 1000;
+  } catch {
+    return false; // An unavailable or denied probe cannot establish PID reuse.
+  }
+}
+
 // Publish an already populated directory. A competing process cannot replace
 // a non-empty lock. Only unlink the exact dead owner's unique marker.
-function tryLock(file) {
+async function tryLock(file, probe) {
   const lock = file + '.lock';
   const token = process.pid + '-' + randomUUID();
   const staging = file + '.' + token;
@@ -68,11 +107,7 @@ function tryLock(file) {
     try {
       const [owner] = readdirSync(lock);
       if (owner) {
-        const pid = Number(owner.split('-')[0]);
-        if (!Number.isSafeInteger(pid) || pid <= 0) throw Error('Invalid session lock');
-        try { process.kill(pid, 0); return; } catch (err) {
-          if (err.code !== 'ESRCH') return;
-        }
+        if (!await ownerGone(lock, owner, probe)) return;
         release(lock, owner);
       } else rmdirSync(lock);
     } catch (err) {
@@ -81,7 +116,7 @@ function tryLock(file) {
     }
   }
   mkdirSync(staging, { mode: 0o700 });
-  writeFileSync(join(staging, token), '', { mode: 0o600 });
+  writeFileSync(join(staging, token), String(started), { mode: 0o600 });
   try {
     renameSync(staging, lock);
     return () => release(lock, token);
@@ -95,10 +130,11 @@ export async function withSession(cfg, id, run, wait = 3000) {
   const directory = cfg.directory ?? stateDir;
   const file = fileFor(directory, id);
   mkdirSync(join(directory, 'sessions'), { recursive: true, mode: 0o700 });
-  const until = performance.now() + wait;
+  const now = performance.now();
+  const probe = { after: now + 250, until: now + wait, signal: cfg.signal };
   let unlock;
-  while (!(unlock = tryLock(file))) {
-    if (performance.now() >= until) throw Error('SESSION_BUSY');
+  while (!(unlock = await tryLock(file, probe))) {
+    if (performance.now() >= probe.until) throw Error('SESSION_BUSY');
     // Desynchronize simultaneous Stop hooks and imports.
     await sleep(5 + Math.random() * 20, undefined, { signal: cfg.signal });
   }

@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
 import { fixture, reply, sandbox, src, transcript } from './panel-fixture.mjs';
 import { execFile } from 'node:child_process';
-import { access, appendFile, copyFile, mkdir, open, readFile, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { access, appendFile, copyFile, mkdir, open, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
@@ -21,6 +21,41 @@ const startEvent = { hookEventName: 'SessionStart' };
 const turnEvent = lastUserInput => ({ hookEventName: 'PreInvocation', invocationNum: 0, lastUserInput });
 const withSkill = { TDAI_AGY_CAPTURE_SKILL: 'true' };
 const denyCapture = (action, _, res) => action === 'capture/append' && reply(res, { code: 403 });
+
+test('two waiters reclaim a reused PID without removing each other’s session lock', async t => {
+  const directory = sandbox(t), id = randomUUID();
+  const lock = jsonFile(directory, id) + '.lock';
+  await mkdir(lock, { recursive: true });
+  // Simulate a dead owner whose PID now belongs to a different, live process.
+  const old = process.ppid + '-' + randomUUID();
+  await writeFile(join(lock, old), '1000000000000');
+  const increment = () => withSession({ directory }, id, async (state, save) => {
+    const [owner] = await readdir(lock);
+    assert.notEqual(owner, old);
+    assert.equal(Number(await readFile(join(lock, owner), 'utf8')), Math.ceil(performance.timeOrigin));
+    state.count = (state.count ?? 0) + 1;
+    save();
+  });
+  await Promise.all([increment(), increment()]);
+  assert.equal((await loadState(directory, id)).count, 2);
+  await assert.rejects(access(lock), { code: 'ENOENT' });
+});
+
+test('live and unverifiable session owners retain their locks', async t => {
+  const directory = sandbox(t), id = randomUUID();
+  const lock = jsonFile(directory, id) + '.lock';
+  const busy = wait => assert.rejects(withSession({ directory }, id, assert.fail, wait), /SESSION_BUSY/);
+  await withSession({ directory }, id, async () => {
+    await busy(0);
+    await busy(350);
+  });
+  await mkdir(lock);
+  const marker = join(lock, process.pid + '-' + randomUUID());
+  await writeFile(marker, '1000000000000');
+  t.mock.method(process, 'kill', () => { throw Object.assign(Error('denied'), { code: 'EPERM' }); });
+  await busy(350);
+  assert.equal(await readFile(marker, 'utf8'), '1000000000000');
+});
 
 test('concurrent Stop and import share IDs, merge two host copies and isolate a partial Skill failure', async (t) => {
   const { rows, faults, log, other, hook, call, id, pending } = await fixture(t);
@@ -421,6 +456,38 @@ test('MCP checks status and queries assets without synthetic sessions or binding
     assert.equal(data.session_id, undefined);
     assert.equal(data.agent_id, 'agent');
   }
+});
+
+test('MCP validates the published input schemas and treats an empty skill query as omitted', async t => {
+  const { child, requests, faults } = await fixture(t);
+  const rpc = async (method, params) => {
+    const { value } = await child('mcp.mjs', [], { jsonrpc: '2.0', id: 1, method, params }).done;
+    return value.result;
+  };
+  const call = (name, args) => rpc('tools/call', { name, arguments: args });
+  const { tools } = await rpc('tools/list');
+  const schema = name => tools.find(tool => tool.name === name).inputSchema;
+  assert.deepEqual(schema('skill_find').properties.query, { type: 'string' });
+  assert.deepEqual(schema('skill_find').required, []);
+  assert.equal(schema('mem_find').properties.query.minLength, 1);
+
+  const kb = { asset_id: 'kb', tool: 'search' };
+  for (const [name, args] of [
+    ['skill_find', null], ['skill_find', false], ['skill_find', { query: 0 }],
+    ['skill_find', { unknown: '' }], ['mem_find', {}], ['mem_find', { query: '' }],
+    ['skill_read', { asset_id: 'skill', path: '' }],
+    ['kb_read', { ...kb, params: null }], ['kb_read', { ...kb, params: [] }],
+  ]) assert.equal((await call(name, args)).isError, true, JSON.stringify({ name, args }));
+  assert.equal(requests.length, 0);
+
+  const items = [{ asset_type: 'skill', asset_id: 'ice', name: 'glacier' }];
+  faults.before = (_, data, res) => data.operation === 'assets.list' && reply(res, { code: 0, data: { items, total: 1 } });
+  const all = await call('skill_find');
+  assert.deepEqual(JSON.parse(all.content[0].text), items);
+  assert.deepEqual(await call('skill_find', { query: '' }), all);
+  const params = { offset: 0, include_archived: false };
+  await call('kb_read', { ...kb, params });
+  assert.deepEqual(requests.at(-1).data.params, params);
 });
 
 test('capture resumes after the off interval, retaining older failed sends and skipping a partial line', async (t) => {

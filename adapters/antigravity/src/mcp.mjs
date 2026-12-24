@@ -8,7 +8,7 @@ const definitions = {
   mem_find: ['Search atomic memory', { query: string, asset_id: string }, ['query'], 'memory.find'],
   chat_find: ['Search conversation messages', { query: string, asset_id: string }, ['query'], 'chat.find'],
   scene_read: ['Read a scene file', { path: string, asset_id: string }, ['path'], 'scene.read'],
-  skill_find: ['Find visible bound skills', { query: string }, []],
+  skill_find: ['Find visible bound skills', { query: { type: 'string' } }, []],
   skill_read: ['Read a bound skill or one of its attachments', { asset_id: string, path: string }, ['asset_id'], 'skill.read'],
   kb_list: ['List bound knowledge resources', {}, []],
   kb_tools: ['List registered knowledge operations', { asset_id: string }, ['asset_id'], 'kb.tools'],
@@ -20,20 +20,21 @@ const tools = Object.entries(definitions).map(([name, [description, properties, 
 }));
 const workspace = installedWorkspace();
 const protocols = ['2025-06-18', '2025-03-26', '2024-11-05'];
-async function invoke(name, args) {
+async function invoke(name, args = {}) {
   if (typeof name !== 'string' || !Object.hasOwn(definitions, name) ||
-      !args || typeof args !== 'object' || Array.isArray(args)) throw Error('Invalid tool request');
+      args === null || typeof args !== 'object' || Array.isArray(args)) throw Error('Invalid tool request');
   const [, properties, required, operation] = definitions[name];
-  for (const key of required) if (!(key in args)) throw Error('Missing ' + key);
+  for (const key of required) if (!Object.hasOwn(args, key)) throw Error('Missing ' + key);
   for (const [key, value] of Object.entries(args)) {
     const spec = properties[key];
-    if (!spec || !value || typeof value !== spec.type || Array.isArray(value))
+    if (!Object.hasOwn(properties, key) || value === null || typeof value !== spec.type || Array.isArray(value) ||
+        (spec.minLength !== undefined && value.length < spec.minLength))
       throw Error('Invalid ' + key);
   }
   const cfg = await profile(workspace);
   const binding = readTarget(cfg);
   if (name === 'status') return post(cfg, binding, 'binding/check');
-  if (name === 'skill_find') return matchingSkills(await assets(cfg, binding), args.query || '');
+  if (name === 'skill_find') return matchingSkills(await assets(cfg, binding), args.query ?? '');
   if (name === 'kb_list')
     return (await assets(cfg, binding)).filter((x) => ['llm_wiki', 'code_graph'].includes(x.asset_type));
   return post(cfg, binding, 'assets/query', { ...args, operation });
@@ -56,7 +57,7 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     else if (message.method === 'tools/list') result = { tools };
     else if (message.method === 'tools/call') {
       try {
-        const value = JSON.stringify(await invoke(message.params.name, message.params.arguments || {}));
+        const value = JSON.stringify(await invoke(message.params.name, message.params.arguments));
         const text = value.length > 32000 ? value.slice(0, 31980) + '\n[truncated]' : value;
         result = { content: [{ type: 'text', text }] };
       } catch (err) {

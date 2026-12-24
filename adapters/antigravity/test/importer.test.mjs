@@ -119,18 +119,40 @@ test('native preview, upload and replay share CLI overrides without changing the
   for (const call of calls) assert.deepEqual(call, ['team', 'agent', 'task', 'override-key']);
 });
 
-test('preview distinguishes .agents from native history, detects IDE-only history, deduplicates three roots and reports invalid files', async t => {
+test('Antigravity history and installation leave auto detection to the existing adapters', async t => {
+  const home = sandbox(t);
+  cpSync(sample, transcript(home, 'antigravity-ide', randomUUID()));
+  markProject(join(home, 'codex'));
+  markProject(join(home, 'mixed'));
+  mkdirSync(join(home, 'mixed', '.openclaw'));
+  mkdirSync(join(home, 'mixed', 'child', '.claude'), { recursive: true });
+  mkdirSync(join(home, 'mixed', 'bare'));
+  // Use an isolated home even for detectors that read os.homedir() directly.
+  const sources = await runJSON(localEnv(home), ['--input-type=module', '--eval', `
+    import { resolveSource } from ${JSON.stringify(pathToFileURL(entry).href)};
+    const auto = (path, env = {}) => resolveSource('auto', path, env);
+    console.log(JSON.stringify({
+      historyOnly: auto('.'),
+      codex: auto('codex'),
+      mixed: auto('mixed', { CODEX_HOME: 'codex' }),
+      child: auto('mixed/child'),
+      environment: auto('mixed/bare', { CODEBUDDY_HOME: 'buddy' }),
+      explicit: resolveSource('antigravity', 'mixed'),
+    }));
+  `]);
+  assert.deepEqual(sources, {
+    historyOnly: 'openclaw', codex: 'codex', mixed: 'openclaw', child: 'claude-code',
+    environment: 'codebuddy', explicit: 'antigravity',
+  });
+});
+
+test('explicit preview detects IDE-only history, deduplicates three roots and reports invalid files', async t => {
   const home = sandbox(t);
   const state = join(home, 'state');
   const env = { ...localEnv(home), TDAI_AGY_STATE_DIR: state };
-  const run = (...args) => runJSON(env, [entry, '--dry-run', ...args]);
-  mkdirSync(join(home, '.agents'));
-  assert.equal(resolveSource('auto', home), 'codex');
-  assert.equal(resolveSource('antigravity', home), 'antigravity');
+  const run = (...args) => runJSON(env, [entry, '--source', 'antigravity', '--dry-run', ...args]);
   const id = randomUUID();
   cpSync(sample, transcript(home, 'antigravity-ide', id));
-  await assert.rejects(run(), { code: 1 }, '.agents must not silently switch a Codex workspace');
-  markProject(home);
   assert.equal((await run('--extract', 'memory')).summary.scanned, 2);
   for (const app of ['antigravity', 'antigravity-cli']) cpSync(sample, transcript(home, app, id));
   const preview = await run('--extract', 'both');
@@ -138,7 +160,7 @@ test('preview distinguishes .agents from native history, detects IDE-only histor
   assert.equal(preview.summary.scanned, 6);
   const broken = randomUUID();
   writeFileSync(transcript(home, 'antigravity', broken), '{"secret":"do not echo"\n');
-  await assert.rejects(run('--source', 'antigravity', '--extract', 'memory'), error => {
+  await assert.rejects(run('--extract', 'memory'), error => {
     assert.equal(error.code, 1);
     const report = JSON.parse(error.stdout);
     assert.equal(report.summary.errors, 1);
@@ -196,7 +218,7 @@ test('project discovery selects its own profile; only explicit Skill import uplo
   const setup = (agent, ...args) => run(manage, 'setup', '--panel', server.TDAI_PANEL_URL,
     '--service', 'instance', '--team', 'team', '--agent', agent, ...args);
   await setup('global');
-  const submit = (...args) => run(entry, '--sessions', id, ...args);
+  const submit = (...args) => run(entry, '--source', 'antigravity', '--sessions', id, ...args);
   await assert.rejects(submit(), /Missing Panel profile/);
   await setup('project', '--workspace', project);
   const child = join(project, 'packages/sub');
@@ -212,7 +234,7 @@ test('project discovery selects its own profile; only explicit Skill import uplo
   assert.equal(requests.length, 0);
   assert.equal((await submit()).summary.confirmed, 2);
   assert.ok(requests.every(({ data }) => !data.channel || data.channel === 'chat'));
-  assert.equal((await submit('--source', 'antigravity', '--extract', 'skill')).summary.confirmed, 4);
+  assert.equal((await submit('--extract', 'skill')).summary.confirmed, 4);
   assert.equal(requests.filter(({ data }) => data.event?.role === 'tool_pair').length, 2);
   assert.ok(requests.every(({ data }) => data.agent_id === 'project'));
 });

@@ -1389,7 +1389,7 @@ async function importAntigravity(opts: CliOpts, env: NodeJS.ProcessEnv): Promise
     TDAI_PANEL_URL: env.TDAI_PANEL_URL || env.PANEL_URL,
     TDAI_USER_KEY: opts.userKey || env.TDAI_USER_KEY,
   };
-  // Discover the target using the same project marker as source selection.
+  // The install marker selects a profile only after explicit --source antigravity.
   const cwd = projectCwd(opts);
   const workspace = nativeWorkspace(cwd) ?? (opts.workspace ? realpathSync(cwd) : undefined);
   const extract = opts.extract ?? 'memory';
@@ -2779,7 +2779,6 @@ function scanSessionsOverride(kind: AgentKind, sessionsDir: string): ScannedSess
 
 interface NativeAdapter {
   kind: string;
-  detect(): boolean;
   importAssets(opts: CliOpts, env: NodeJS.ProcessEnv): Promise<void>;
 }
 
@@ -2792,7 +2791,7 @@ export const ADAPTERS: Record<string, IdeAdapter | NativeAdapter> = {
   dsh: make_dshAdapter(),
   hermes: make_hermesAdapter(),
   workbuddy: make_workbuddyAdapter(),
-  antigravity: { kind: 'antigravity', detect: hasAntigravityHistory, importAssets: importAntigravity },
+  antigravity: { kind: 'antigravity', importAssets: importAntigravity },
 };
 
 /** 各 adapter 在项目目录（cwd）下的专属 marker 目录（用于「项目本地优先」判定）。 */
@@ -2820,15 +2819,13 @@ function detectByCwdMarker(workspace?: string): string | undefined {
 export function resolveSource(source: string, workspace?: string, env = process.env): string {
   const s = (source || 'auto').trim();
   if (s !== 'auto' && Object.hasOwn(ADAPTERS, s)) return s;
-  const installed = nativeWorkspace(projectCwd({ workspace }));
-  if (installed && ADAPTERS.antigravity.detect()) return 'antigravity';
   // 第一级：当前路径（cwd / --workspace）的项目专属 marker 目录
   const byCwd = detectByCwdMarker(workspace);
   if (byCwd) return byCwd;
   // 第二级：家目录 / 环境变量 marker（detect 已不含 cwd 判定）
   for (const k of Object.keys(ADAPTERS)) {
     const a = ADAPTERS[k];
-    if (a.detect(env)) return k;
+    if ('detect' in a && a.detect(env)) return k;
   }
   return 'openclaw';
 }
@@ -2838,18 +2835,6 @@ function nativeWorkspace(directory: string): string | undefined {
     if (existsSync(join(dir, '.agents/plugins/tdam/.tdam-install'))) return dir;
     if (existsSync(join(dir, '.git')) || dirname(dir) === dir) return undefined;
   }
-}
-
-function hasAntigravityHistory(): boolean {
-  return ['antigravity-cli', 'antigravity', 'antigravity-ide'].some((host) => {
-    const root = join(home(), '.gemini', host, 'brain');
-    if (!existsSync(root)) return false;
-    return readdirSync(root).some((id) =>
-      /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id) &&
-      ['transcript_full.jsonl', 'transcript.jsonl'].some((file) =>
-        existsSync(join(root, id, '.system_generated', 'logs', file))),
-    );
-  });
 }
 
 // Preserve the standalone scanner exports for callers that do not run the CLI.

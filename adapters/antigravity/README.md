@@ -42,6 +42,8 @@ The read-only `mem` service exposes `status`, `mem_find`, `chat_find`, `scene_re
 
 ## Import and recovery
 
+If you use the repository's shared importer (`agents/asset-import.ts`), pass `--source antigravity` explicitly. The plugin commands below already select Antigravity.
+
 Replace UUID with the original Antigravity conversation ID. Review the preview before uploading. Preview reads local transcript files without credentials or progress updates. A selected import sends history even if automatic capture is disabled. Use `--all` in place of `--session UUID` only to select all local CLI and desktop conversations.
 
 Check the Panel URL, instance, team, Agent, task and counts in the preview. Use identical target flags for both commands. Include `--task TASK` on both if configured. Only change `memory` to `skill` or `both` after reviewing tool inputs and outputs for sensitive content. Use `sync` for recovery. Explicit history import includes periods when automatic capture was off. If the target does not match, check environment overrides and the installation scope before previewing again.
