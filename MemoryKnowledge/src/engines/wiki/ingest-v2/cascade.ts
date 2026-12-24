@@ -116,7 +116,7 @@ export async function deleteSourceFiles(
     } else {
       // 共享 → 重写去掉被删源
       try {
-        const rewritten = buildPage({ ...parsed.frontmatter, sources: remaining }, parsed.body);
+        const rewritten = buildPage({ ...parsed.frontmatter, sources: remaining }, parsed.body, "existing");
         writeFileSync(pagePath, rewritten, "utf-8");
         rewrittenSourcePages++;
       } catch {
