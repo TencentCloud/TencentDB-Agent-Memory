@@ -123,9 +123,11 @@ export class SessionStore {
     if (!state) return undefined;
 
     if (state.status !== "initialized" && Date.now() - state.startedAt > this.ttlMs) {
+      // L1 的 pending 只是本 pod 的缓存副本，不能据此删 L2a 权威行：同一
+      // session 可能已在别的 pod 完成初始化并写回 initialized。行的有效性
+      // 由 probeL2a 按行自身 status + startedAt 判定（zombie guard），这里
+      // 只丢弃本地 L1。
       this.states.delete(keyId);
-      const id = this.identities.get(keyId);
-      if (id) this.repo?.deleteBySessionId(spaceOf(id), id.userId, id.agentSource, id.sessionId);
       return undefined;
     }
 
@@ -269,9 +271,8 @@ export class SessionStore {
     const now = Date.now();
     for (const [keyId, state] of this.states) {
       if (state.status !== "initialized" && now - state.startedAt > this.ttlMs) {
+        // 同 get()：L1 pending 可能是过期副本，不能据此删 L2a 权威行。
         this.states.delete(keyId);
-        const id = this.identities.get(keyId);
-        if (id) this.repo?.deleteBySessionId(spaceOf(id), id.userId, id.agentSource, id.sessionId);
       }
     }
   }
@@ -381,8 +382,8 @@ export class SessionStore {
     // initialized 写），最终 `tryHistoryScan` 无条件 bypass —— 反而更糟。
     // 这里回退到 L1 是 "宁可用略旧但可用的状态" 的 graceful degradation。
     //
-    // zombie / user-mismatch 已在 `this.get()` 与 `probeL2a` 内部各自 invalidate，
-    // 走到这里的 l1 一定是 fresh + user 匹配的。
+    // zombie / user-mismatch 只由 `probeL2a` 按行自身状态 invalidate；`this.get()`
+    // 过期时仅丢弃本地 L1，不会删除 L2a。
     if (l1) {
       console.log(`[cache] session=${keyId} L1 fallback (L2a miss, status=${l1.status})`);
       return this.tagRecoverySource(l1, "l1");
