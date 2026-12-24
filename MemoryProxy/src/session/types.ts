@@ -13,6 +13,12 @@
 export const DEFAULT_TASK_LABEL = "暂时跳过";
 
 /**
+ * dsh en locale 下虚拟 default 任务的展示 label（见 session/dsh/form.ts）。
+ * extractor 双语匹配用：en 表单产出的该 label 也要能映射回 defaultTaskId。
+ */
+export const DEFAULT_TASK_LABEL_EN = "Skip for now";
+
+/**
  * Session-init 状态机：
  *   uninitialized           → 第一次进来，控制面拉 teams[]
  *   pending_asset_confirm   → 已发轮0 form（是否关联团队资产），等用户答
