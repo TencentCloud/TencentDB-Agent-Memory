@@ -691,45 +691,23 @@ export async function runOpenaiChatPipeline(
     startedAt: startTime,
   });
 
-  // ── dsh (deepseek-harness) CLI headless / no-preset bypass ──────────────
-  // dsh 客户端在 headless bundle 或未挂 ask-user preset 时,body.tools 里
-  // 不含 `ask_user_question` 工具。proxy 塞 fake `ask_user_question` tool_call
-  // 会被 dsh agent-loop 校验为 unknown tool 直接抛错。此时直接 bypass
-  // session-init 而非弹 form —— 没 UI 场景强弹表单没意义。
-  //
-  // 判定:agentSource=dsh 且 body.tools 非空且不含 ask_user_question。
-  // (tools 空数组表示纯对话/aux,不用兜底;tools 里就有 ask_user_question 说明
-  // 有 preset 挂 UI 工具,正常走 form。)
-  //
-  // NOTE(opencode): opencode CLI 同样不支持虚拟 ask_followup_question tool,
-  // 但走独立的 header-driven session-init 分支(见下方 opencode 特化块),
-  // 因此不需要走这里的 headless bypass —— opencode 能吃 mem 命令纯文本响应,
-  // 也需要 injection / L0 / skill 提取,只是不能弹 form。
-  const _dshHeadless = agentSource === "dsh" && (() => {
-    const tools = (body as { tools?: unknown }).tools;
-    if (!Array.isArray(tools) || tools.length === 0) return false;
-    return !tools.some((t) => {
-      const fn = (t as { function?: { name?: string }; name?: string })?.function;
-      const n = fn?.name ?? (t as { name?: string })?.name;
-      return n === "ask_user_question";
-    });
-  })();
+  // ── Client capabilities & headless detection ────────────────────────────
+  // dsh headless (无 ask_user_question) / hermes headless (无 clarify) 无法弹
+  // 交互表单:未配置 initLink.hubOrigin 时保持原有静默 bypass;配置后走
+  // session-init → 自动绑定(recover/账户默认/header 预选) → 未命中则返 web 链接。
+  const { detectClientCapabilities, isDshHeadless, isHermesHeadless } = await import(
+    "../../session/client-capabilities.js"
+  );
+  const _dshHeadless = isDshHeadless(agentSource, body, lcHeaders);
+  const _hermesHeadless = isHermesHeadless(agentSource, body);
+  const _isHeadless = _dshHeadless || _hermesHeadless;
+  const _initLinkEnabled = !!config.sessionInit?.initLink?.hubOrigin;
   if (_dshHeadless) {
-    console.log(`[request-classify] session=${sessionKey} agent=dsh headless/no-preset (no ask_user_question tool) → bypass session-init, direct passthrough`);
+    console.log(
+      `[request-classify] session=${sessionKey} agent=dsh headless/no-preset (no ask_user_question tool) → ` +
+        `${_initLinkEnabled ? "init-link eligible" : "bypass session-init, direct passthrough"}`,
+    );
   }
-
-  // ── Client capabilities detection ─────────────────────────────────────────
-  // 探测客户端"能否响应 proxy 发起的 fake ask tool_call"。
-  //
-  // 当前仅对 workbuddy 做实质判定：新版 workbuddy 官方 tools 集合里拿掉了
-  // AskUserQuestion（现只剩 20 个工具），proxy 侧继续发 tool_calls 会被客户端
-  // 收下但不知道怎么渲染 → 卡死在 pending。此时需要降级走文字模式
-  // （content chunk + markdown + 纯文字解析）。
-  //
-  // 其他客户端（codebuddy / claude-code / dsh / codex / opencode / hermes /
-  // openclaw）一律 askUserQuestion=true，保持既有行为不变。dsh headless 场景走
-  // 上面独立的 _dshHeadless bypass 分支，不受本探测影响。
-  const { detectClientCapabilities } = await import("../../session/client-capabilities.js");
   const _capabilities = detectClientCapabilities(agentSource, body);
   if (agentSource === "workbuddy" && !_capabilities.askUserQuestion) {
     console.log(`[request-classify] session=${sessionKey} agent=workbuddy no-AskUserQuestion tool → text-mode session-init`);
@@ -745,12 +723,15 @@ export async function runOpenaiChatPipeline(
     console.log(`[team-memory-switch] disabled: spaceId=${spaceId} user=${userId} → team memory off (openai-chat)`);
   }
 
+  const kernelUserKey = apiKey || config.tdai?.apiKey || "";
+
   // ── mem:session-reset pre-hook (via shared stage) ──
   const resetResp = await stageSessionResetPreHook({
     c, config, body, agentSource, sessionKey, spaceId, userId,
-    isAuxiliary, dshHeadless: _dshHeadless, isStream,
+    isAuxiliary, dshHeadless: _dshHeadless, hermesHeadless: _hermesHeadless,
+    conversationId, userKey: kernelUserKey, isStream,
     protocol: "openai",
-    enabled: !isAuxiliary && !_dshHeadless && teamMemoryEnabled,
+    enabled: !isAuxiliary && teamMemoryEnabled,
   });
   if (resetResp) return resetResp;
 
@@ -758,7 +739,7 @@ export async function runOpenaiChatPipeline(
   let sessionInfo: Record<string, unknown> | null | undefined;
   let assetCapabilities: import("../../injection/types.js").AssetCapabilityFlags | undefined;
   // Team memory off → force the full injection skip too.
-  let injectedSkipped = !conversationId || isAuxiliary || _dshHeadless || !teamMemoryEnabled;
+  let injectedSkipped = !conversationId || isAuxiliary || (_dshHeadless && !_initLinkEnabled) || !teamMemoryEnabled;
   let sessionJustRegistered = false;
   /**
    * v3.3 user-session-default: 命中账户默认时, 由 session-init 填充的用户可见
@@ -767,8 +748,8 @@ export async function runOpenaiChatPipeline(
    */
   let defaultBindingNotice: string | null = null;
   let _resetFlowResult: { agentName: string; agentIdShort: string; teamName?: string; teamId: string; taskName?: string | null; bypassed?: boolean } | null = null;
-  console.log(`[injection-debug] conversationId=${conversationId} sessionKey=${sessionKey} userId=${userId} agentSource=${agentSource} kind=${_requestKind} dshHeadless=${_dshHeadless} sessionInitEnabled=${config.sessionInit?.enabled} injectionEnabled=${config.injection?.enabled} injectors=${JSON.stringify(config.injection?.injectors)} injectedSkipped=${injectedSkipped} spaceId=${spaceId} teamMemoryEnabled=${teamMemoryEnabled}`);
-  if (config.sessionInit?.enabled && conversationId && !isAuxiliary && !_dshHeadless && teamMemoryEnabled) {
+  console.log(`[injection-debug] conversationId=${conversationId} sessionKey=${sessionKey} userId=${userId} agentSource=${agentSource} kind=${_requestKind} dshHeadless=${_dshHeadless} hermesHeadless=${_hermesHeadless} sessionInitEnabled=${config.sessionInit?.enabled} injectionEnabled=${config.injection?.enabled} injectors=${JSON.stringify(config.injection?.injectors)} injectedSkipped=${injectedSkipped} spaceId=${spaceId} teamMemoryEnabled=${teamMemoryEnabled}`);
+  if (config.sessionInit?.enabled && conversationId && !isAuxiliary && (!_dshHeadless || _initLinkEnabled) && teamMemoryEnabled) {
     try {
       // Round 18: session-init 主编排走 shared stageSessionInitOrchestrate;
       // openai-chat 4 个 callback:
@@ -780,13 +761,13 @@ export async function runOpenaiChatPipeline(
       // kernel /v3/meta/* 走 x-tdai-user-key 鉴权;
       // 优先级: 客户端 Authorization bearer > config.tdai.apiKey (openai-chat 独有).
       // 与 workbuddyHandler.ts 里的 kernelUserKey 逻辑对齐 (那里也是客户端优先)。
-      const kernelUserKey = apiKey || config.tdai?.apiKey || "";
       const _orch = await stageSessionInitOrchestrate({
         agentSourceForState: agentSource,
         sessionKey, userId: userId || null, spaceId,
         config: config as ProxyConfig & { sessionInit: NonNullable<ProxyConfig["sessionInit"]> },
         kernelUserKey,
         headers: lcHeaders,
+        requestUrl: c.req.url,
         recoveryMessages: (body.messages as Array<Record<string, unknown>>) ?? [],
         synthesizeMessages: () => (body.messages as Array<Record<string, unknown>>) ?? [],
         buildRecoverInitResult: async (recovered) => {
@@ -818,7 +799,14 @@ export async function runOpenaiChatPipeline(
           } else if (clientTools.length === 0) {
             questionsAsArray = false;
           }
-          return { stream: isStream, modelId: modelId as string, protocol: "openai", questionsAsArray, capabilities: _capabilities };
+          return {
+            stream: isStream,
+            modelId: modelId as string,
+            protocol: "openai",
+            questionsAsArray,
+            capabilities: _capabilities,
+            headless: _isHeadless,
+          };
         },
         buildInterceptResponse: (initResult) => initResult.response ?? null,
       });
@@ -878,7 +866,7 @@ export async function runOpenaiChatPipeline(
       // fallback 语义：sessionJustRegistered 在此已定型（见上文 L786），
       // checkFirst 场景可安全复用。
       let memCommandPending = false;
-      if (!isAuxiliary && !_dshHeadless) {
+      if (!isAuxiliary && !(_dshHeadless && !initResult.sessionInfo)) {
         try {
           const { parseMemCommand } = await import("../../mem-command/index.js");
           let peek = parseMemCommand(body as Record<string, unknown>, agentSource);
@@ -989,11 +977,15 @@ export async function runOpenaiChatPipeline(
 
   // 请求分类：OpenAI 协议不做 CC 的 fork/sidequery 分流（handler.ts 没接 CC
   // routing），所有请求都视为 main —— 与 codebuddy adapter classifyRequest 一致。
+  // Headless dsh that already bound via web link / default / header has sessionInfo
+  // and participates normally in mem commands, L0 memory, and skill extraction.
+  const _dshUnboundHeadless = _dshHeadless && !sessionInfo;
+
   // ── mem: command intercept (via shared stage) ────────────────────────
   {
     const { extractSimpleMessages } = await import("../../mem-command/index.js");
     const memResp = await stageMemCommandIntercept({
-      enabled: !isAuxiliary && !_dshHeadless && teamMemoryEnabled,
+      enabled: !isAuxiliary && !_dshUnboundHeadless && teamMemoryEnabled,
       body: body as Record<string, unknown>,
       agentSource, sessionKey,
       sessionInfo: sessionInfo as Record<string, unknown> | null | undefined,
@@ -1018,8 +1010,8 @@ export async function runOpenaiChatPipeline(
     if (memResp) return memResp;
   }
 
-  // aux 请求(compaction/title)/ dsh headless(无 UI 无 preset)不写 L0 —— 直接透传
-  const tdaiClient = isAuxiliary || _dshHeadless || assetCapabilities?.chat_memory === false ? null : createTdaiClient(config, spaceId);
+  // aux 请求(compaction/title)/未绑定的 dsh headless 不写 L0 —— 直接透传
+  const tdaiClient = isAuxiliary || _dshUnboundHeadless || assetCapabilities?.chat_memory === false ? null : createTdaiClient(config, spaceId);
   const tdaiIdentity = injectedSkipped
     ? null
     : deriveTdaiIdentity({
@@ -1102,7 +1094,7 @@ export async function runOpenaiChatPipeline(
   // ── Skill selection (proxy 选择 → 客户端加载) ─────────────────────────────
   // 与 anthropicHandler 对称：新用户轮次选中 skill → 直接返回 tool_calls，由客户端
   // 执行加载。session-init 刚完成的这一轮不触发（避免与表单伪造响应叠加）。
-  if (!isAuxiliary && !_dshHeadless && !injectedSkipped && !sessionJustRegistered && sessionInfo && conversationId) {
+  if (!isAuxiliary && !_dshUnboundHeadless && !injectedSkipped && !sessionJustRegistered && sessionInfo && conversationId) {
     const { tryClientToolDelivery } = await import("../../skill/selection/delivery/client-tool.js");
     const resp = await tryClientToolDelivery(config, {
       protocol: "openai",
@@ -1412,7 +1404,7 @@ export async function runOpenaiChatPipeline(
       sessionKeyForSkill: sessionKey,
       agentSource,
       isAuxiliary,
-      isDshHeadless: _dshHeadless,
+      isDshHeadless: _dshUnboundHeadless,
       sessionInfo,
       lf,
       spaceId,
@@ -1684,7 +1676,7 @@ export async function runOpenaiChatPipeline(
   // Skill extract trigger — count tool calls + buffer conversation.
   // 同步 await：直到 store 落盘再继续，保证下一轮跨节点读到最新数据。
   // aux 请求(compaction/title)/dsh headless 不触发 skill 提取 —— 保持归档 buffer 语义纯净
-  if (!isAuxiliary && !_dshHeadless && isExtractionAllowed(config, "skill")) {
+  if (!isAuxiliary && !_dshUnboundHeadless && isExtractionAllowed(config, "skill")) {
     await triggerSkillExtractIfReady({
       config,
       sessionKey,
@@ -1695,7 +1687,7 @@ export async function runOpenaiChatPipeline(
       protocol: "openai",
       assetCapabilities,
     });
-  } else if (!isAuxiliary && !_dshHeadless) {
+  } else if (!isAuxiliary && !_dshUnboundHeadless) {
     logExtractionSkipped(config, "skill", sessionKey);
   }
 

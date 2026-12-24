@@ -708,14 +708,23 @@ export async function runAnthropicPipeline(
     console.log(`[team-memory-switch] disabled: spaceId=${spaceId} user=${userId} → team memory off (anthropic)`);
   }
 
+  const { isDshHeadless, isHermesHeadless } = await import("../../session/client-capabilities.js");
+  const _isDshCompact = agentSource === "dsh" && lcHeaders["x-deepseek-harness-compact"] === "1";
+  const _dshHeadless = isDshHeadless(agentSource, body, lcHeaders);
+  const _hermesHeadless = isHermesHeadless(agentSource, body);
+  const _isHeadless = _dshHeadless || _hermesHeadless;
+  const _initLinkEnabled = !!config.sessionInit?.initLink?.hubOrigin;
+
   // ── mem:session-reset pre-hook (via shared stage) ──
   // anthropic 用 memoryTurn 作 gate (requestKind=main && !legacyProxy).
-  // header-only agent 拒绝分支 + 主 reset 流程都收敛在 stage 内部。
-  // a08d67e9 dsh SSE tail fix 在 stage 内部的 header-only 拒绝响应处套 wrapper。
+  // header-only agent 拒绝分支 + headless rebind 链接 + 主 reset 流程都收敛在 stage 内部。
+  // a08d67e9 dsh SSE tail fix 在返回点套 stageResponseTailFix。
   const _resetResp = await stageSessionResetPreHook({
     c, config, body, agentSource, sessionKey, spaceId, userId,
-    isAuxiliary: false, dshHeadless: false, isStream,
-    protocol: "anthropic", enabled: memoryTurn && teamMemoryEnabled,
+    isAuxiliary: _isDshCompact, dshHeadless: _dshHeadless, hermesHeadless: _hermesHeadless,
+    conversationId, userKey: apiKey, isStream,
+    protocol: "anthropic", enabled: memoryTurn && !_isDshCompact && teamMemoryEnabled,
+    thinking: !!body?.thinking,
   });
   if (_resetResp) return stageResponseTailFix(_resetResp, agentSource, isStream);
 
@@ -724,7 +733,7 @@ export async function runAnthropicPipeline(
   let assetCapabilities: import("../../injection/types.js").AssetCapabilityFlags | undefined;
   // Team memory off → force the full injection skip too (initial value already
   // true if there's no conversationId).
-  let injectedSkipped = !conversationId || !teamMemoryEnabled;
+  let injectedSkipped = !conversationId || _isDshCompact || (_dshHeadless && !_initLinkEnabled) || !teamMemoryEnabled;
   let sessionJustRegistered = false;
   // v3.3 user-session-default: 命中账户默认时, session-init 会把需要给用户看的
   // 绑定提示塞在 initResult.defaultBindingNotice; 走 recover / 非 user_default
@@ -732,12 +741,12 @@ export async function runAnthropicPipeline(
   // content[] 最前插一个 text block。
   let defaultBindingNotice: string | null = null;
   let _resetFlowResult: { agentName: string; agentIdShort: string; teamName?: string; teamId: string; taskName?: string | null; bypassed?: boolean } | null = null;
-  console.log(`[injection-debug] conversationId=${conversationId} sessionKey=${sessionKey} userId=${userId} agentSource=${agentSource} sessionInitEnabled=${config.sessionInit?.enabled} injectionEnabled=${config.injection?.enabled} injectors=${JSON.stringify(config.injection?.injectors)} injectedSkipped=${injectedSkipped} teamMemoryEnabled=${teamMemoryEnabled}`);
+  console.log(`[injection-debug] conversationId=${conversationId} sessionKey=${sessionKey} userId=${userId} agentSource=${agentSource} dshHeadless=${_dshHeadless} hermesHeadless=${_hermesHeadless} sessionInitEnabled=${config.sessionInit?.enabled} injectionEnabled=${config.injection?.enabled} injectors=${JSON.stringify(config.injection?.injectors)} injectedSkipped=${injectedSkipped} teamMemoryEnabled=${teamMemoryEnabled}`);
   // CC 分流：SIDEQUERY 完全跳过 session-init（独立小请求无对话概念）。
   //          FORK 允许走 L2b recovery 复用 MAIN 已建的 session,但不进 form 交互路径
   //          （借用 MAIN 的 sessionInfo，见下方的 kind === 'fork' 分支保护）。
-  const skipSessionInit = requestKind === "sidequery" || legacyProxy;
-  if (config.sessionInit?.enabled && conversationId && !skipSessionInit && teamMemoryEnabled) {
+  const skipSessionInit = requestKind === "sidequery" || legacyProxy || _isDshCompact;
+  if (config.sessionInit?.enabled && conversationId && !skipSessionInit && (!_dshHeadless || _initLinkEnabled) && teamMemoryEnabled) {
     try {
       // Round 18: session-init 主编排走 shared stageSessionInitOrchestrate;
       // anthropic 4 个 callback:
@@ -752,6 +761,8 @@ export async function runAnthropicPipeline(
         config: config as ProxyConfig & { sessionInit: NonNullable<ProxyConfig["sessionInit"]> },
         kernelUserKey: apiKey,
         headers: lcHeaders,
+        requestUrl: c.req.url,
+        thinking: !!body?.thinking,
         recoveryMessages: (body.messages as Array<Record<string, unknown>>) ?? [],
         synthesizeMessages: () => (body.messages as Array<Record<string, unknown>>) ?? [],
         buildRecoverInitResult: async (recovered) => {
@@ -768,7 +779,7 @@ export async function runAnthropicPipeline(
           return { messages: inMsgs as Record<string, unknown>[], systemAppend };
         },
         buildReqCtx: () => ({
-          stream: isStream, modelId: modelId as string, protocol: "anthropic",
+          stream: isStream, modelId: modelId as string, protocol: "anthropic", headless: _isHeadless,
         }),
         buildInterceptResponse: (initResult) => initResult.response ?? null,
         forkPassthroughHook: (recovered) => {
@@ -963,10 +974,11 @@ export async function runAnthropicPipeline(
   // ── mem: command intercept (via shared stage) ──
   // a08d67e9 dsh SSE tail 修复: mem-command 命中时不管是错误响应还是成功响应,
   // dsh 客户端严格 parser 都需要末尾补 \n → 由 stage 返回后 wrapper 补一次。
+  const _dshUnboundHeadless = _isDshCompact || (_dshHeadless && !sessionInfo);
   {
     const { extractSimpleMessages } = await import("../../mem-command/index.js");
     const memResp = await stageMemCommandIntercept({
-      enabled: memoryTurn && teamMemoryEnabled,
+      enabled: memoryTurn && !_dshUnboundHeadless && teamMemoryEnabled,
       body: body as Record<string, unknown>,
       agentSource, sessionKey,
       sessionInfo: sessionInfo as Record<string, unknown> | null | undefined,
@@ -993,7 +1005,7 @@ export async function runAnthropicPipeline(
     if (memResp) return stageResponseTailFix(memResp, agentSource, isStream);
   }
 
-  const tdaiClient = assetCapabilities?.chat_memory === false ? null : createTdaiClient(config, spaceId);
+  const tdaiClient = _dshUnboundHeadless || assetCapabilities?.chat_memory === false ? null : createTdaiClient(config, spaceId);
   const tdaiIdentity = injectedSkipped
     ? null
     : deriveTdaiIdentity({

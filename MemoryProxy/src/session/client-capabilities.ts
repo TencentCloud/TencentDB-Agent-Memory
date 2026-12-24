@@ -18,6 +18,10 @@
 
 /** WorkBuddy 侧用来弹卡片表单的工具名。跟 workbuddy/form.ts 里的 TOOL_NAME 保持一致。 */
 export const WB_ASK_TOOL_NAME = "AskUserQuestion";
+/** dsh (deepseek-harness) 侧用来弹表单的工具名。 */
+export const DSH_ASK_TOOL_NAME = "ask_user_question";
+/** Hermes 侧用来弹交互表单的工具名。 */
+export const HERMES_CLARIFY_TOOL_NAME = "clarify";
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
@@ -81,4 +85,32 @@ export function detectClientCapabilities(
   const tools = (body as { tools?: unknown } | null | undefined)?.tools;
   const hasAskTool = toolsContain(tools, WB_ASK_TOOL_NAME);
   return { askUserQuestion: hasAskTool };
+}
+
+/**
+ * True when a dsh (deepseek-harness) request carries tools without
+ * `ask_user_question` (CLI headless / no-preset mode). Compact auxiliary
+ * requests (`x-deepseek-harness-compact: 1`) and tool-less requests return
+ * false so aux traffic is never misclassified as an interactive headless turn.
+ */
+export function isDshHeadless(
+  agentSource: string,
+  body: unknown,
+  headers?: Record<string, string | undefined>,
+): boolean {
+  if (agentSource !== "dsh") return false;
+  if (headers?.["x-deepseek-harness-compact"] === "1") return false;
+  const tools = (body as { tools?: unknown } | null | undefined)?.tools;
+  if (!Array.isArray(tools) || tools.length === 0) return false;
+  return !toolsContain(tools, DSH_ASK_TOOL_NAME);
+}
+
+/**
+ * True when a Hermes request lacks the interactive `clarify` tool (e.g.
+ * `-q` quiet / cron / background / headless profiles).
+ */
+export function isHermesHeadless(agentSource: string, body: unknown): boolean {
+  if (agentSource !== "hermes") return false;
+  const tools = (body as { tools?: unknown } | null | undefined)?.tools;
+  return !toolsContain(tools, HERMES_CLARIFY_TOOL_NAME);
 }
