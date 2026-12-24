@@ -1,12 +1,11 @@
 /**
- * Code-Graph Routes — 14 endpoints (Hono rewrite).
+ * Code-Graph routes (mounted under /v3/code-graph by server.ts).
  *
- * Management (6): create / list / get / sync / build / delete
+ * Management: create / list / get / update-meta / sync / build / delete
  *   - build：本地目录构建（不拉取，只重建索引；可把 failed 修复为 ready）
  * Query (8): search / explore / callers / callees / impact / node / status / files
  *
  * Query endpoints delegate to engines/code executeTool, return {text, isError}.
- * Routes are defined WITHOUT /v2 prefix — prefix applied at server.ts mount level.
  *
  * 多租户（001）：`service_id` 每个端点必传于 `x-tdai-service-id` 请求头（与内核路由键统一）。
  * id-only 端点用 `getById(service_id, code_graph_id)` 收敛归属，跨租户返回 404（R1）；
