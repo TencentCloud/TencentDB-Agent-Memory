@@ -29,6 +29,7 @@ import type {
   Logger,
 } from "../../core/types.js";
 import type { LLMUsage } from "../../core/report/metric-tracking-runner.js";
+import { ReadLimiter, type ReadRefusalKind, type ReadToolOptions } from "./read-limit.js";
 
 const TAG = "[memory-tdai] [standalone-runner]";
 
@@ -109,6 +110,18 @@ export interface StandaloneLLMConfig {
    * 透传给调用方,只是"以流式协议请求上游后等待完整文本"的兼容层。
    */
   stream?: boolean;
+  /**
+   * Max UTF-8 bytes returned by one tool `read` call (default 64 KiB).
+   * Oversized files are refused with an explicit error instead of being
+   * injected verbatim, which otherwise wedges the tool loop in 400
+   * context_length_exceeded errors (#1997).
+   */
+  readMaxBytes?: number;
+  /**
+   * Cumulative byte budget for `read` results within one LLM run
+   * (default 256 KiB). Bounds a loop that reads several large files.
+   */
+  readBudgetBytes?: number;
 }
 
 // ============================
@@ -127,10 +140,17 @@ function resolveSandboxedPath(workspaceDir: string, relativePath: string): strin
 // Tool definitions (Vercel AI SDK `tool()` format)
 // ============================
 
-function createSandboxedTools(workspaceDir: string, logger?: Logger) {
+function createSandboxedTools(workspaceDir: string, logger?: Logger, options?: ReadToolOptions) {
+  const readLimiter = new ReadLimiter({
+    maxBytes: options?.readMaxBytes,
+    totalBudgetBytes: options?.readBudgetBytes,
+    onReadRefused: options?.onReadRefused,
+  });
   return {
     read: tool({
-      description: "Read the contents of a file at the given relative path.",
+      description:
+        `Read the contents of a file at the given relative path. ` +
+        `Files larger than ${readLimiter.maxBytes} bytes are refused with an error instead of returning partial content.`,
       inputSchema: jsonSchema<{ path: string }>({
         type: "object",
         properties: {
@@ -143,8 +163,14 @@ function createSandboxedTools(workspaceDir: string, logger?: Logger) {
         if (!resolved) return JSON.stringify({ error: `Path "${args.path}" escapes workspace boundary.` });
         try {
           const content = await fsPromises.readFile(resolved, "utf-8");
-          logger?.debug?.(`${TAG} read: "${args.path}" → ${content.length} chars`);
-          return content;
+          const result = readLimiter.read(content);
+          if (result.error) {
+            logger?.warn?.(
+              `${TAG} read: "${args.path}" refused (${result.error}): ${result.bytes} bytes exceeds the read limit`,
+            );
+          }
+          logger?.debug?.(`${TAG} read: "${args.path}" → ${result.content.length} chars`);
+          return result.content;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           logger?.warn?.(`${TAG} read failed: ${msg}`);
@@ -314,16 +340,24 @@ export class StandaloneLLMRunner implements LLMRunner {
     // enableTools=false: omit tools entirely so the model cannot hallucinate calls.
     // Caller-provided tools (params.tools) override the defaults — used by
     // SkillExtractor to inject domain-specific tools (skill_list, etc.).
+    let readRefusal: { kind: ReadRefusalKind; totalBytes: number } | undefined;
+    const readToolOptions: ReadToolOptions = {
+      readMaxBytes: this.config.readMaxBytes,
+      readBudgetBytes: this.config.readBudgetBytes,
+      onReadRefused: (kind, totalBytes) => {
+        readRefusal ??= { kind, totalBytes };
+      },
+    };
     let tools: Record<string, unknown> | undefined;
     if (callerProvidedTools && effectiveEnableTools) {
       tools = params.tools;
       this.logger?.debug?.(`${tag} Using caller-provided tools: [${Object.keys(tools!).join(", ")}]`);
     } else if (effectiveEnableTools && params.storage) {
       const { createStorageTools } = await import("./storage-tools.js");
-      tools = createStorageTools(params.storage, params.storagePrefix ?? "", this.logger);
+      tools = createStorageTools(params.storage, params.storagePrefix ?? "", this.logger, readToolOptions);
       this.logger?.debug?.(`${tag} Using storage-backed tools (prefix="${params.storagePrefix ?? ""}")`);
     } else if (effectiveEnableTools) {
-      tools = createSandboxedTools(workspaceDir, this.logger);
+      tools = createSandboxedTools(workspaceDir, this.logger, readToolOptions);
     } else {
       tools = undefined; // pure-text task — never expose any tool to the model
     }
@@ -421,6 +455,16 @@ export class StandaloneLLMRunner implements LLMRunner {
             `${tag} step[${step.stepNumber}] empty (no tools, no text), finishReason=${step.finishReason}`,
           );
         }
+      }
+
+      // A refused read must not be swallowed as an ordinary tool result:
+      // SceneExtractor would see success and the L2 cursor would advance past
+      // records that were never processed. Surface it as a failed run.
+      if (readRefusal) {
+        throw new Error(
+          `read tool refused a file (${readRefusal.kind}, ${readRefusal.totalBytes} bytes): ` +
+          `the tool loop could not complete, so this batch must not be treated as processed`,
+        );
       }
 
       // Metric
