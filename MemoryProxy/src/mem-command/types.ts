@@ -73,6 +73,7 @@ export interface MemCommandContext {
 export type MemCommandName =
   | "help"
   | "sync"
+  | "context"
   | "create-skill"
   | "create-task"
   | "update-task"
@@ -88,6 +89,8 @@ export interface MemCommandResult {
   messageText: string;
   /** 结构化数据（可选） */
   data?: Record<string, unknown>;
+  /** true 时本轮不写 L0、不触发 Skill 抽取（诊断类输出不应成为记忆） */
+  skipCapture?: boolean;
   /** 构造好的 HTTP Response（已按协议格式伪造） */
   response: Response;
 }

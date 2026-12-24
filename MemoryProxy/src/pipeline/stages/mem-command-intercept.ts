@@ -168,7 +168,7 @@ export async function stageMemCommandIntercept(
     sessionKey,
     userKey: callerUserKey,
   });
-  if (tdaiClientForMem && tdaiIdentityForMem && isExtractionAllowed(config, "tdai-memory")) {
+  if (!memResult.skipCapture && tdaiClientForMem && tdaiIdentityForMem && isExtractionAllowed(config, "tdai-memory")) {
     const userMsg = { role: "user" as const, content: memCmd.rawMessage };
     try {
       await recordTdaiTurn(tdaiClientForMem, tdaiIdentityForMem, userMsg, memResult.messageText);
@@ -178,7 +178,7 @@ export async function stageMemCommandIntercept(
   }
 
   // Skill extract (同步 await 保证 buffer 落盘)
-  if (isExtractionAllowed(config, "skill")) {
+  if (!memResult.skipCapture && isExtractionAllowed(config, "skill")) {
     try {
       const assistantMsg = assistantContentFormat === "anthropic-blocks"
         ? { role: "assistant", content: [{ type: "text", text: memResult.messageText }] }

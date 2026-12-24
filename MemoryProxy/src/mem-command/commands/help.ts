@@ -11,6 +11,7 @@ const HELP_TEXT = `## 支持的 mem: 命令
 |------|------|
 | \`mem:session-reset\` | 重置本次会话的团队/Agent/任务绑定，立即弹出重新选择 |
 | \`mem:sync\` | 刷新本次会话的全部资产注入（Skill / 记忆 / Knowledge / Task & Agent 描述） |
+| \`mem:context\` | 查看本次会话注入了哪些资产、各占多少 token（估算） |
 | \`mem:create-skill [提示词]\` | 把本次对话归档为 Skill，后台异步提取 |
 | \`mem:create-task [标题]\` | 从当前会话上下文创建 Task 并绑定到本 session |
 | \`mem:update-task [新描述]\` | 更新已绑定 Task 的描述 |
@@ -95,6 +96,7 @@ const HELP_TEXT = `## 支持的 mem: 命令
 
 \`\`\`
 mem:sync
+mem:context
 mem:create-skill 重点总结数据库迁移步骤和踩坑
 mem:create-task 重构 SessionRegistrar
 mem:create-task confirm
