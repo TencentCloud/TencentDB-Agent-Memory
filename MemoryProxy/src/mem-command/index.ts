@@ -14,6 +14,7 @@ import { parseMemCommand, parseCommandFromText, type ParsedMemCommand } from "./
 import { buildMemResponse } from "./response-builder.js";
 import { executeHelp } from "./commands/help.js";
 import { executeSync } from "./commands/sync.js";
+import { executeContext } from "./commands/context.js";
 import { executeCreateSkill } from "./commands/create-skill.js";
 import { executeCreateTask } from "./commands/create-task.js";
 import { executeUpdateTask } from "./commands/update-task.js";
@@ -30,6 +31,7 @@ export { extractSimpleMessages, truncateArgs } from "./utils.js";
 /** 已知命令列表 */
 const KNOWN_COMMANDS = new Set([
   "sync",
+  "context",
   "create-skill",
   "create-task",
   "update-task",
@@ -64,6 +66,8 @@ export async function executeMemCommand(
       return executeHelp(ctx);
     case "sync":
       return executeSync(ctx);
+    case "context":
+      return executeContext(ctx);
     case "create-skill":
       return executeCreateSkill(ctx);
     case "create-task":
