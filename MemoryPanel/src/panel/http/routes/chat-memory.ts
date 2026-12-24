@@ -91,6 +91,7 @@ interface AgentRaw {
   team_id: string;
   owner_user_id: string;
   name: string;
+  visibility?: string;
 }
 interface FixedAssetRaw {
   asset_id: string;
@@ -175,10 +176,12 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
   // 返回该 agent 名下 meta_agent_fixed_assets 里 asset_type=chat_memory 的绑定。
   // 通过 /v3/meta/agent-fixed-asset/list-with-detail 一次拿到 asset 详情。
   //
-  // 权限（产品定义："固定资产" = 我 owner 的 agent 的绑定资产）：
+  // 权限（团队协作语义）：
   //   1. agent.owner_user_id === me → 可见自己 agent 借入的所有 asset
-  //   2. agent.owner_user_id !== me → 403 NOT_YOUR_AGENT
-  //   3. 无 caller 身份 → 401
+  //   2. agent.visibility === 'team' 且 caller 是同 team 活跃成员 → 可见
+  //      （成员查看自己在他人 Agent 下的记忆）
+  //   3. 其它非 owner → 403 NOT_YOUR_AGENT
+  //   4. 无 caller 身份 → 401
   api.post(
     "/chat-memory/agent-fixed",
     validatePanelMetaHeaders(deps),
@@ -203,7 +206,12 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
       if (agentEnv.code !== 0) return respondEnvelope(c, agentEnv);
       const agent = agentEnv.data as AgentRaw;
       if (agent.owner_user_id !== meUserId) {
-        return respondControlError(c, 403, "NOT_YOUR_AGENT");
+        const readableByMember =
+          agent.visibility === "team" &&
+          (await isTeamMember(deps, ctx, agent.team_id, meUserId));
+        if (!readableByMember) {
+          return respondControlError(c, 403, "NOT_YOUR_AGENT");
+        }
       }
 
       // 展示策略：返回全部物理绑定（apply_visibility_filter=false），前端根据
@@ -1138,7 +1146,10 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
         // 内核 /v3/conversation/query 的 time_end 是 recorded_at_ms <= timeEndMs（含等），
         // 游标语义需要排他（< beforeTs），否则最后一条会被重复返回。
         // 减 1ms 把含等转为不含等。毫秒精度足够（同一 ms 的重复极少且前端有 id 去重兜底）。
-        const l0Query: Record<string, unknown> = { ...noSid };
+        const l0Query: Record<string, unknown> = {
+          ...noSid,
+          user_id: resolvePersonalReadUserId(asset.owner_user_id, meUserId, "L0", body?.view),
+        };
         if (timeStart) l0Query.time_start = timeStart;
         // 游标上界（before_ts）与筛选上界（time_end）取更早者（交集）：翻页不能越出用户选定的时间范围。
         let l0TimeEnd = timeEnd;
@@ -1204,7 +1215,12 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
       }
 
       if (layer === "L1") {
-        const l1Query: Record<string, unknown> = { ...idFields, limit, offset };
+        const l1Query: Record<string, unknown> = {
+          ...idFields,
+          user_id: resolvePersonalReadUserId(asset.owner_user_id, meUserId, "L1", body?.view),
+          limit,
+          offset,
+        };
         if (timeStart) l1Query.time_start = timeStart;
         if (timeEnd) l1Query.time_end = timeEnd;
         const env = await deps.kernelHttp.postEnvelope<{
@@ -1742,7 +1758,16 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
         void _drop;
         const env = await deps.kernelHttp.postEnvelope<{
           messages?: unknown[];
-        }>("/v3/conversation/search", { ...noSid, query, limit }, cred);
+        }>(
+          "/v3/conversation/search",
+          {
+            ...noSid,
+            user_id: resolvePersonalReadUserId(asset.owner_user_id, meUserId, "L0", body?.view),
+            query,
+            limit,
+          },
+          cred,
+        );
         if (env.code !== 0) return respondEnvelope(c, env);
         const data =
           (env.data as { messages?: Array<Record<string, unknown>> } | null) ??
@@ -1773,7 +1798,13 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
       // L1：原子记忆检索
       const env = await deps.kernelHttp.postEnvelope<{ items?: unknown[] }>(
         "/v3/atomic/search",
-        { ...idFields, query, limit, ...(type ? { type } : {}) },
+        {
+          ...idFields,
+          user_id: resolvePersonalReadUserId(asset.owner_user_id, meUserId, "L1", body?.view),
+          query,
+          limit,
+          ...(type ? { type } : {}),
+        },
         cred,
       );
       if (env.code !== 0) return respondEnvelope(c, env);
@@ -2019,11 +2050,31 @@ async function isTeamMember(
 }
 
 /**
- * chat_memory 资产的**读权限**判定（owner / team-shared / borrowed 任一即可）：
+ * L0/L1 是个人层（数据面按 user_id 隔离）。解析读哪一份数据：
+ *   - 显式 view='mine' / 'owner'（共享资产视角切换）优先；
+ *   - 未传 view 时兼容旧客户端：asset owner 读 owner 的数据；团队成员查看他人
+ *     Agent 的自有记忆时读自己的 L0/L1（用于「成员查看自己在他人 Agent 下的记忆」）。
+ * L2/L3 是 Agent 级聚合产物，始终沿用 asset owner。
+ */
+function resolvePersonalReadUserId(
+  assetOwnerUserId: string,
+  meUserId: string,
+  layer: "L0" | "L1",
+  view: unknown,
+): string {
+  if (view === "mine") return meUserId;
+  if (view === "owner") return assetOwnerUserId;
+  return assetOwnerUserId === meUserId ? assetOwnerUserId : meUserId;
+}
+
+/**
+ * chat_memory 资产的**读权限**判定（owner / team-shared / borrowed / 可见 Agent 自有记忆 任一即可）：
  *   a) caller 是 asset 的 owner（自留自用）
  *   b) asset.visibility='team' 且 caller ∈ team（团队已共享；外 team 用户即便知道
  *      asset_id 也不算可读，防止越权读取 chat_memory 内容）
  *   c) asset 已被绑定到 caller 名下某个 agent（借入关系）
+ *   d) asset 是 agent 的自有 chat_memory（chat_memory-{team}-{agent}）且该 agent 对
+ *      caller 可见（内核 agent/get 已按 owner / 同 team 可见性校验）
  * 供 /chat-memory/layer 与 /chat-memory/search 复用，保证读口径一致。
  */
 async function authorizeChatMemoryRead(
@@ -2036,6 +2087,23 @@ async function authorizeChatMemoryRead(
   if (asset.owner_user_id === meUserId) return true;
   if (asset.visibility === "team") {
     if (await isTeamMember(deps, ctx, asset.team_id, meUserId)) return true;
+  }
+  // 成员视图：agent 自有 chat_memory 在 agent 对 caller 可见时允许读取。
+  const parsed = parseChatMemoryAssetId(blockId);
+  if (parsed && parsed.teamId === asset.team_id) {
+    try {
+      const agentEnv = await deps.metaKernel.invoke(
+        "agent/get",
+        { agent_id: parsed.agentId },
+        ctx,
+      );
+      if (agentEnv.code === 0 && agentEnv.data) {
+        const agent = agentEnv.data as AgentRaw;
+        if (agent.owner_user_id === asset.owner_user_id) return true;
+      }
+    } catch {
+      /* fallthrough → deny */
+    }
   }
   // 借入判定：遍历 caller 在本 team 下 owner 的 agent，看有没有绑定过该 asset。
   try {

@@ -326,7 +326,7 @@ POST /api/v1/skill/list
 
 ### POST /chat-memory/agent-fixed
 
-指定 Agent 名下 `chat_memory` 类型的固定资产绑定列表。**仅 Agent owner 可见**。
+指定 Agent 名下 `chat_memory` 类型的固定资产绑定列表。**Agent owner 可见**；`visibility=team` 的 Agent 同 team 活跃成员也可查看（成员在他人 Agent 下查看自己的记忆，`/chat-memory/layer` 与 `/chat-memory/search` 的 L0/L1 按 caller 的 `user_id` 读取，L2/L3 仍为 Agent 级聚合数据）。
 
 **请求体**
 
@@ -334,7 +334,7 @@ POST /api/v1/skill/list
 |---|---|---|---|
 | agent_id | string | 是 | Agent ID |
 
-**响应** `data`：`{ items: MemoryBlock[], total }`，其中每条含 `scope`（`team`/`private`）供前端灰化"已被 owner 设私密"的条目。
+**响应** `data`：`{ items: MemoryBlock[], total }`，其中每条含 `scope`（`team`/`private`）供前端灰化"已被 owner 设私密"的条目（Agent 自有记忆块对可访问该 Agent 的成员始终可读）。
 
 **错误**：`MISSING_AGENT_ID`、`INVALID_USER_KEY`、`AGENT_NOT_FOUND`、`NOT_YOUR_AGENT`。
 
