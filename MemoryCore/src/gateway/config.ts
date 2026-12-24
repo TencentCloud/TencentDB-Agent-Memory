@@ -12,7 +12,7 @@ import fs from "node:fs";
 import path from "node:path";
 import YAML from "yaml";
 import { getEnv } from "../utils/env.js";
-import { parseConfig as parseMemoryConfig } from "../config.js";
+import { normalizeConflictRecallMinScore, parseConfig as parseMemoryConfig } from "../config.js";
 import type { MemoryTdaiConfig } from "../config.js";
 import type { StandaloneLLMConfig } from "../adapters/standalone/llm-runner.js";
 // v2.6 方案 E fallback:yaml 未配 supportedAgents 时用此常量
@@ -711,11 +711,31 @@ export function loadGatewayConfig(overrides?: GatewayConfigOverrides): GatewayCo
       dimensions: num(topLevelEmbedding, "dimensions") ?? memory.embedding.dimensions,
       sendDimensions: bool(topLevelEmbedding, "sendDimensions") ?? memory.embedding.sendDimensions,
       conflictRecallTopK: num(topLevelEmbedding, "conflictRecallTopK") ?? memory.embedding.conflictRecallTopK,
+      conflictRecallMinScore: normalizeConflictRecallMinScore(
+        topLevelEmbedding["conflictRecallMinScore"],
+        memory.embedding.conflictRecallMinScore,
+        { source: "embedding.conflictRecallMinScore" },
+      ),
       maxInputChars: num(topLevelEmbedding, "maxInputChars") ?? memory.embedding.maxInputChars,
       timeoutMs: num(topLevelEmbedding, "timeoutMs") ?? memory.embedding.timeoutMs,
       recallTimeoutMs: num(topLevelEmbedding, "recallTimeoutMs") ?? memory.embedding.recallTimeoutMs,
       captureTimeoutMs: num(topLevelEmbedding, "captureTimeoutMs") ?? memory.embedding.captureTimeoutMs,
       proxyUrl: str(topLevelEmbedding, "proxyUrl") ?? memory.embedding.proxyUrl,
+    };
+  }
+
+  // Env override for `memory.embedding.conflictRecallMinScore`
+  // (precedence: TDAI_DEDUP_MIN_SCORE > top-level embedding > memory.embedding > default 0.3).
+  const rawEnvDedupMinScore = env("TDAI_DEDUP_MIN_SCORE");
+  if (rawEnvDedupMinScore !== undefined) {
+    const parsedEnvDedupMinScore = Number(rawEnvDedupMinScore);
+    memory.embedding = {
+      ...memory.embedding,
+      conflictRecallMinScore: normalizeConflictRecallMinScore(
+        Number.isFinite(parsedEnvDedupMinScore) ? parsedEnvDedupMinScore : rawEnvDedupMinScore,
+        memory.embedding.conflictRecallMinScore,
+        { source: "TDAI_DEDUP_MIN_SCORE" },
+      ),
     };
   }
 
