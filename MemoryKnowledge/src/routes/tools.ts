@@ -224,7 +224,7 @@ export function validateToolParams(def: HttpToolDef, params: Record<string, unkn
       return `params.${name} must be ${spec.type}, got ${describeParamValue(value)}`;
     }
     if (spec.enum && !spec.enum.includes(value as string)) {
-      return `params.${name} must be one of: ${spec.enum.join(", ")} (got ${JSON.stringify(value)})`;
+      return `params.${name} must be one of: ${spec.enum.join(", ")}`;
     }
   }
   return null;
@@ -237,6 +237,12 @@ export function validateToolParams(def: HttpToolDef, params: Record<string, unkn
 export function createToolsRoutes(deps: ToolsRouteDeps): Hono {
   const app = new Hono();
   const { wikiService, wikiMgr, cgService, instancePool } = deps;
+
+  const validateOrRespond = (def: HttpToolDef | undefined, params: Record<string, unknown>): Response | null => {
+    if (!def) return null;
+    const invalid = validateToolParams(def, params);
+    return invalid ? Response.json(wrapError(400, invalid), { status: 400 }) : null;
+  };
 
   // ── POST /tools/list ──
 
@@ -321,13 +327,8 @@ export function createToolsRoutes(deps: ToolsRouteDeps): Hono {
       }
 
       // Validate params against the schema tools/list advertises
-      const wikiDef = WIKI_TOOLS.find((t) => t.name === toolName);
-      if (wikiDef) {
-        const invalid = validateToolParams(wikiDef, toolParams);
-        if (invalid) {
-          return c.json(wrapError(400, invalid), 400);
-        }
-      }
+      const invalidWiki = validateOrRespond(WIKI_TOOLS.find((t) => t.name === toolName), toolParams);
+      if (invalidWiki) return invalidWiki;
 
       const row = wikiService.getById(serviceId, knowledgeId);
       if (!row) return c.json(wrapError(404, "wiki not found"), 404);
@@ -342,13 +343,8 @@ export function createToolsRoutes(deps: ToolsRouteDeps): Hono {
       }
 
       // Validate params against the schema tools/list advertises
-      const cgDef = CODE_GRAPH_TOOLS.find((t) => t.name === toolName);
-      if (cgDef) {
-        const invalid = validateToolParams(cgDef, toolParams);
-        if (invalid) {
-          return c.json(wrapError(400, invalid), 400);
-        }
-      }
+      const invalidCodeGraph = validateOrRespond(CODE_GRAPH_TOOLS.find((t) => t.name === toolName), toolParams);
+      if (invalidCodeGraph) return invalidCodeGraph;
 
       const row = cgService.getById(serviceId, knowledgeId);
       if (!row) return c.json(wrapError(404, "code graph not found"), 404);
