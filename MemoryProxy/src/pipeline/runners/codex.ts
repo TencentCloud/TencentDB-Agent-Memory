@@ -65,7 +65,7 @@ import { stageModelGate } from "../stages/model-gate.js";
 import { resolveAgentStrategy } from "../strategies/agent/index.js";
 import { enforceRateLimit, isRateLimitExceededError } from "../../rate-limit/guard.js";
 import { resolveModelId } from "../../pricing.js";
-import { codexAdapter } from "../../agent-adapters/codex.js";
+import { codexAdapter, findCodexUserMessage } from "../../agent-adapters/codex.js";
 import {
   DEFAULT_GATE_PREFIX,
   buildFormResponse as buildCodexFormResponse,
@@ -85,6 +85,7 @@ import {
 } from "../../langfuse.js";
 import { TdaiClient, buildTdaiClientForRequest } from "../../tdai/client.js";
 import { deriveTdaiIdentity } from "../../tdai/identity.js";
+import { buildResponsesUserTurnKey } from "../../tdai/recorder.js";
 import {
   ResponsesAssembler,
   buildSessionCallContext,
@@ -137,12 +138,15 @@ const createCodexTdaiClient = buildTdaiClientForRequest;
  * 复用 codexAdapter.extractUserText, 保证跟 codexHandler 里 langfuse traceInput
  * 使用同一份用户提问文本 (docs/2026-08-07-codex-integration-plan.md §9)。
  */
-function extractLatestCodexUserMessage(input: unknown): TdaiMessage | null {
+function extractLatestCodexUserTurn(input: unknown, previousResponseId?: unknown): { message: TdaiMessage; turnKey: string } | null {
   if (!Array.isArray(input)) return null;
-  const text = codexAdapter.extractUserText(input) ?? "";
-  const trimmed = text.trim();
-  if (!trimmed) return null;
-  return { role: "user", content: trimmed };
+  const anchor = findCodexUserMessage(input);
+  const trimmed = anchor?.text.trim() ?? "";
+  if (!anchor || !trimmed) return null;
+  return {
+    message: { role: "user", content: trimmed },
+    turnKey: buildResponsesUserTurnKey(input, { index: anchor.index, text: trimmed }, previousResponseId),
+  };
 }
 
 // ── Codex session state (exported for unit tests) ────────────────────────────
@@ -885,6 +889,7 @@ export async function runCodexPipeline(
     sessionInfo: sessionInfo as Record<string, unknown> | null | undefined,
     injectionSkipped,
     input,
+    previousResponseId: body.previous_response_id,
     sessionKey,
     agentSource,
     spaceId,
@@ -944,8 +949,10 @@ export interface CodexArchiveCtx {
   input: unknown[];
   tdaiClient: TdaiClient | null;
   tdaiIdentity: TdaiIdentity | null;
-  /** 从 `input[]` 抽出的最新用户提问 (extractLatestCodexUserMessage 提取)。 */
+  /** 从 `input[]` 抽出的最新用户提问 (extractLatestCodexUserTurn 提取)。 */
   tdaiUserMessage: TdaiMessage | null;
+  /** Fingerprint of the human turn for scoped L0 user dedupe. */
+  turnKey: string;
   assetCapabilities?: import("../../injection/types.js").AssetCapabilityFlags;
 }
 
@@ -954,6 +961,8 @@ function buildArchiveCtx(args: {
   sessionInfo: Record<string, unknown> | null | undefined;
   injectionSkipped: boolean;
   input: unknown[];
+  /** Responses `previous_response_id`; present for incremental sessions that send only new items. */
+  previousResponseId?: unknown;
   sessionKey: string;
   agentSource: string;
   spaceId: string;
@@ -973,7 +982,7 @@ function buildArchiveCtx(args: {
     sessionKey: args.sessionKey,
     userKey: args.callerUserKey,
   });
-  const tdaiUserMessage = extractLatestCodexUserMessage(args.input);
+  const userTurn = extractLatestCodexUserTurn(args.input, args.previousResponseId);
 
   return {
     config: args.config,
@@ -984,7 +993,8 @@ function buildArchiveCtx(args: {
     input: args.input,
     tdaiClient,
     tdaiIdentity,
-    tdaiUserMessage,
+    tdaiUserMessage: userTurn?.message ?? null,
+    turnKey: userTurn?.turnKey ?? "",
     assetCapabilities: args.assetCapabilities,
   };
 }
@@ -1027,6 +1037,7 @@ async function triggerCodexArchiveHooks(
     tdaiClient: ctx.tdaiClient,
     tdaiIdentity: ctx.tdaiIdentity ?? undefined,
     tdaiUserMessage: ctx.tdaiUserMessage ?? undefined,
+    tdaiTurnKey: ctx.turnKey,
     isAuxiliary: false,
     dshHeadless: false,
     tdaiWriteMode: "fire-and-forget-tracked",

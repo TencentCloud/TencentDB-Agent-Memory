@@ -90,7 +90,7 @@ import { handleSystemUserPassthrough } from "../../systemUserPassthrough.js";
 import { requireWecomIdentity } from "../../wecom-identity-form.js";
 import { TdaiClient, buildTdaiClientForRequest } from "../../tdai/client.js";
 import { deriveTdaiIdentity } from "../../tdai/identity.js";
-import { extractLatestUserMessage, recordTdaiTurn } from "../../tdai/recorder.js";
+import { buildChatUserTurnKey, extractLatestUserMessage, recordTdaiTurn } from "../../tdai/recorder.js";
 import { opencodeAdapter } from "../../agent-adapters/opencode.js";
 import { trackWrite, withL0Retry } from "../../tdai/pending-writes.js";
 import type { TdaiIdentity, TdaiMessage } from "../../tdai/types.js";
@@ -1039,6 +1039,9 @@ export async function runOpenaiChatPipeline(
   const tdaiUserMessage: TdaiMessage | null = agentSource === "opencode"
     ? (opencodeUserQuery ? { role: "user", content: opencodeUserQuery } : null)
     : extractLatestUserMessage(messages);
+  // Built before injection adds proxy-owned messages, so the L0 user dedupe
+  // key stays scoped to this human turn regardless of injection or turnSeq.
+  const tdaiTurnKey = buildChatUserTurnKey(messages);
 
   // ── Context injection (via shared stage, before cost guard) ─────────────
   {
@@ -1407,6 +1410,7 @@ export async function runOpenaiChatPipeline(
       tdaiClient,
       tdaiIdentity,
       tdaiUserMessage,
+      tdaiTurnKey,
       assetCapabilities,
       pipe,
       sessionKeyForSkill: sessionKey,
@@ -1638,7 +1642,7 @@ export async function runOpenaiChatPipeline(
   if (upstreamResp.ok) {
     if (!usage) pipe.info("USAGE_MISSING", "non-stream response had no usage object");
     if (tdaiClient && isExtractionAllowed(config, "tdai-memory")) {
-      await recordTdaiTurn(tdaiClient, tdaiIdentity, tdaiUserMessage, assistantContentForTdai(assistantMessage));
+      await recordTdaiTurn(tdaiClient, tdaiIdentity, tdaiUserMessage, assistantContentForTdai(assistantMessage), { turnKey: tdaiTurnKey });
     } else if (tdaiClient) {
       logExtractionSkipped(config, "tdai-memory", sessionKey);
     }
@@ -1794,6 +1798,8 @@ interface TapContext {
   tdaiClient: TdaiClient | null;
   tdaiIdentity: TdaiIdentity | null;
   tdaiUserMessage: TdaiMessage | null;
+  /** Human-turn fingerprint for L0 user dedupe (pre-injection messages). */
+  tdaiTurnKey?: string;
   assetCapabilities?: import("../../injection/types.js").AssetCapabilityFlags;
   pipe: ReturnType<typeof createPipeline>;
   /** For skill extract trigger; null when session_init is disabled. */
@@ -2083,7 +2089,7 @@ function createUsageTapTransform(ctx: TapContext): TransformStream<Uint8Array, U
       trackWrite(
         withL0Retry(() => recordTdaiTurn(
           ctx.tdaiClient!, ctx.tdaiIdentity, ctx.tdaiUserMessage,
-          outputMessageContent(outputMessage),
+          outputMessageContent(outputMessage), { turnKey: ctx.tdaiTurnKey },
         )).catch((err: unknown) => pipe.error("TDAI_L0", err))
       );
     } else if (ctx.tdaiClient) {

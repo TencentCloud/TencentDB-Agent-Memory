@@ -88,7 +88,7 @@ import { matchSystemUserByUserId, hasSystemUsers } from "../../systemUser.js";
 import { handleSystemUserPassthrough } from "../../systemUserPassthrough.js";
 import { TdaiClient, buildTdaiClientForRequest } from "../../tdai/client.js";
 import { deriveTdaiIdentity } from "../../tdai/identity.js";
-import { extractLatestUserMessage, recordTdaiTurn } from "../../tdai/recorder.js";
+import { buildChatUserTurnKey, extractLatestUserMessage, recordTdaiTurn } from "../../tdai/recorder.js";
 import { trackWrite, withL0Retry } from "../../tdai/pending-writes.js";
 import {
   AnthropicMessageAssembler,
@@ -1003,6 +1003,9 @@ export async function runAnthropicPipeline(
         userKey: callerUserKey,
       });
   const tdaiUserMessage = extractLatestUserMessage(messages);
+  // Built before injection adds proxy-owned messages, so the L0 user dedupe
+  // key stays scoped to this human turn regardless of injection or turnSeq.
+  const tdaiTurnKey = buildChatUserTurnKey(messages);
 
   // ── Context injection (via shared stage, before cost guard) ────────────
   // CC 分流:
@@ -1418,6 +1421,7 @@ export async function runAnthropicPipeline(
       tdaiClient,
       tdaiIdentity,
       tdaiUserMessage,
+      tdaiTurnKey,
       assetCapabilities,
       lf,
       spaceId,
@@ -1688,7 +1692,7 @@ export async function runAnthropicPipeline(
   // 常用的 stream:false）沉默丢失。缺失该调用意味着 CC non-stream 场景
   // 完全没有 L0 记忆写入。
   if (isMainDialog && tdaiClient && isExtractionAllowed(config, "tdai-memory")) {
-    recordTdaiTurn(tdaiClient, tdaiIdentity, tdaiUserMessage, outputContent)
+    recordTdaiTurn(tdaiClient, tdaiIdentity, tdaiUserMessage, outputContent, { turnKey: tdaiTurnKey })
       .catch((err: unknown) => pipe.error("TDAI_L0", err));
   } else if (isMainDialog && tdaiClient) {
     logExtractionSkipped(config, "tdai-memory", sessionKey);
@@ -1880,6 +1884,8 @@ interface AnthropicTapContext {
   tdaiClient: TdaiClient | null;
   tdaiIdentity: TdaiIdentity | null;
   tdaiUserMessage: TdaiMessage | null;
+  /** Human-turn fingerprint for L0 user dedupe (pre-injection messages). */
+  tdaiTurnKey?: string;
   assetCapabilities?: import("../../injection/types.js").AssetCapabilityFlags;
   /** Langfuse turn-trace context (trace = one turn). */
   lf: LangfuseTurnContext;
@@ -2036,7 +2042,7 @@ function consumeAnthropicStream(stream: ReadableStream<Uint8Array>, ctx: Anthrop
         trackWrite(
           withL0Retry(() => recordTdaiTurn(
             ctx.tdaiClient!, ctx.tdaiIdentity, ctx.tdaiUserMessage,
-            outputText || null,
+            outputText || null, { turnKey: ctx.tdaiTurnKey },
           )).catch((err: unknown) => pipe.error("TDAI_L0", err))
         );
       } else if (isMainDialog && ctx.tdaiClient) {
