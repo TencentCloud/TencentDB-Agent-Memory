@@ -112,8 +112,8 @@ export interface StandaloneLLMConfig {
   stream?: boolean;
   /**
    * Max UTF-8 bytes returned by one tool `read` call (default 64 KiB).
-   * Oversized files are truncated with a marker instead of being injected
-   * verbatim, which otherwise wedges the tool loop in 400
+   * Oversized files are refused with an explicit error instead of being
+   * injected verbatim, which otherwise wedges the tool loop in 400
    * context_length_exceeded errors (#1997).
    */
   readMaxBytes?: number;
@@ -149,7 +149,7 @@ function createSandboxedTools(workspaceDir: string, logger?: Logger, options?: R
     read: tool({
       description:
         `Read the contents of a file at the given relative path. ` +
-        `Output is capped at ${readLimiter.maxBytes} bytes; oversized files are truncated with a marker.`,
+        `Files larger than ${readLimiter.maxBytes} bytes are refused with an error instead of returning partial content.`,
       inputSchema: jsonSchema<{ path: string }>({
         type: "object",
         properties: {
@@ -163,13 +163,9 @@ function createSandboxedTools(workspaceDir: string, logger?: Logger, options?: R
         try {
           const content = await fsPromises.readFile(resolved, "utf-8");
           const result = readLimiter.read(content);
-          if (result.budgetExhausted) {
+          if (result.error) {
             logger?.warn?.(
-              `${TAG} read: "${args.path}" skipped — read budget exhausted (${readLimiter.used}/${readLimiter.totalBudgetBytes} bytes used)`,
-            );
-          } else if (result.truncated) {
-            logger?.debug?.(
-              `${TAG} read: "${args.path}" truncated to ${result.returnedBytes}/${result.bytes} bytes`,
+              `${TAG} read: "${args.path}" refused (${result.error}): ${result.bytes} bytes exceeds the read limit`,
             );
           }
           logger?.debug?.(`${TAG} read: "${args.path}" → ${result.content.length} chars`);

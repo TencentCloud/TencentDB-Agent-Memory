@@ -25,35 +25,41 @@ describe("storage read tool size cap", () => {
     await expect(execute({ path: "a.md" })).resolves.toBe("small scene");
   });
 
-  it("truncates oversized files instead of returning them verbatim", async () => {
+  it("refuses oversized files with an explicit error instead of a partial file", async () => {
     const big = "x".repeat(100);
     const execute = readTool(
       storageWithFiles({ "scene_blocks/big.md": big }),
       { readMaxBytes: 32 },
     );
     const result = await execute({ path: "big.md" });
-    expect(result).toBe(`${"x".repeat(32)}\n…[truncated, 100 bytes total]`);
-    expect(Buffer.byteLength(result.replace(/\n…\[.*$/, ""), "utf8")).toBeLessThanOrEqual(32);
+    expect(result).not.toContain("x".repeat(32));
+    expect(JSON.parse(result).error).toContain("too large");
   });
 
   it("caps multiple reads with the per-run budget", async () => {
     const execute = readTool(
       storageWithFiles({
-        "scene_blocks/a.md": "a".repeat(20),
+        "scene_blocks/a.md": "a".repeat(12),
         "scene_blocks/b.md": "b".repeat(20),
-        "scene_blocks/c.md": "c".repeat(20),
+        "scene_blocks/c.md": "c".repeat(12),
+        "scene_blocks/d.md": "d".repeat(12),
       }),
-      { readMaxBytes: 16, readBudgetBytes: 32 },
+      { readMaxBytes: 16, readBudgetBytes: 24 },
     );
 
-    // First two reads fit exactly inside the 32-byte budget.
-    await expect(execute({ path: "a.md" })).resolves.toBe("a".repeat(16) + "\n…[truncated, 20 bytes total]");
-    await expect(execute({ path: "b.md" })).resolves.toBe("b".repeat(16) + "\n…[truncated, 20 bytes total]");
+    await expect(execute({ path: "a.md" })).resolves.toBe("a".repeat(12));
 
-    // Third read gets no file content once the budget is spent.
-    const third = await execute({ path: "c.md" });
-    expect(third).toContain("read budget exhausted");
-    expect(third).not.toContain("cccc");
+    // Over the per-call cap: refused, no bytes returned.
+    const b = await execute({ path: "b.md" });
+    expect(JSON.parse(b).error).toContain("too large");
+
+    // Fits in the remaining 12 bytes of the 24-byte budget.
+    await expect(execute({ path: "c.md" })).resolves.toBe("c".repeat(12));
+
+    // Budget is now spent: refuse instead of returning file content.
+    const d = await execute({ path: "d.md" });
+    expect(JSON.parse(d).error).toContain("budget exhausted");
+    expect(d).not.toContain("dddd");
   });
 
   it("leaves not-found and sandbox errors unchanged", async () => {

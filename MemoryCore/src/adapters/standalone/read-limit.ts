@@ -7,11 +7,13 @@
  * bounded twice:
  *
  *   1. Per call: at most `maxBytes` of UTF-8 content is returned.
- *   2. Per run: all read results share `totalBudgetBytes`, so a tool loop that
- *      reads several large files still cannot blow the context window.
+ *   2. Per run: all read results share `totalBudgetBytes`.
  *
- * Truncation always happens on a UTF-8 character boundary and appends a
- * marker carrying the file's full byte size so the model knows what it missed.
+ * A read that does not fit is refused with an explicit error rather than a
+ * truncated prefix: the scene-extraction prompt has the model read a file and
+ * then `write` it back whole, so a prefix would overwrite the tail of the
+ * file. The error tells the model the file was not returned, so it cannot
+ * treat a partial file as complete.
  */
 
 /** Default per-call cap for one tool result (~16K tokens for ASCII). */
@@ -32,49 +34,24 @@ export interface ReadLimiterOptions {
 }
 
 export interface ReadLimitResult {
-  /** Content to hand back to the model (may include a truncation marker). */
+  /** Content to hand back to the model. An error payload when `error` is set. */
   content: string;
   /** Full size of the original content in UTF-8 bytes. */
   bytes: number;
-  /** UTF-8 bytes of original content actually included in `content`. */
+  /** UTF-8 bytes of original content included in `content` (0 when refused). */
   returnedBytes: number;
-  /** True when the content was cut short (per-call cap or budget). */
+  /** True when the file could not be returned in full. */
   truncated: boolean;
-  /** True when no bytes were returned because the per-run budget is spent. */
+  /** True when the per-run budget is already spent. */
   budgetExhausted: boolean;
+  /** Set when the read was refused; `content` is then a JSON error payload. */
+  error?: "too-large" | "budget-exhausted";
 }
 
 function normalizePositive(value: number | undefined, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) && value > 0
     ? Math.floor(value)
     : fallback;
-}
-
-/**
- * Take at most `maxBytes` UTF-8 bytes from the head of `content` without
- * splitting a multi-byte character.
- */
-export function takeUtf8Head(content: string, maxBytes: number): { text: string; bytes: number } {
-  if (maxBytes <= 0) return { text: "", bytes: 0 };
-  const buf = Buffer.from(content, "utf8");
-  if (buf.length <= maxBytes) return { text: content, bytes: buf.length };
-
-  let end = maxBytes;
-  // Walk back over continuation bytes (10xxxxxx) to the start of the last
-  // sequence that overlaps the cut.
-  let lead = end - 1;
-  while (lead >= 0 && (buf[lead]! & 0xc0) === 0x80) lead--;
-  if (lead < 0) return { text: "", bytes: 0 };
-
-  const b = buf[lead]!;
-  let seqLen = 1;
-  if ((b & 0xe0) === 0xc0) seqLen = 2;
-  else if ((b & 0xf0) === 0xe0) seqLen = 3;
-  else if ((b & 0xf8) === 0xf0) seqLen = 4;
-  if (lead + seqLen > end) end = lead;
-
-  const head = buf.subarray(0, end);
-  return { text: head.toString("utf8"), bytes: head.length };
 }
 
 /**
@@ -103,6 +80,17 @@ export class ReadLimiter {
     return Math.max(0, this.totalBudgetBytes - this.usedBytes);
   }
 
+  private refuse(kind: "too-large" | "budget-exhausted", totalBytes: number, message: string): ReadLimitResult {
+    return {
+      content: JSON.stringify({ error: message }),
+      bytes: totalBytes,
+      returnedBytes: 0,
+      truncated: true,
+      budgetExhausted: kind === "budget-exhausted",
+      error: kind,
+    };
+  }
+
   read(content: string): ReadLimitResult {
     const totalBytes = Buffer.byteLength(content, "utf8");
     if (totalBytes === 0) {
@@ -111,13 +99,11 @@ export class ReadLimiter {
 
     const remaining = this.remaining;
     if (remaining <= 0) {
-      return {
-        content: `…[read budget exhausted (max ${this.totalBudgetBytes} bytes per run), ${totalBytes} bytes total]`,
-        bytes: totalBytes,
-        returnedBytes: 0,
-        truncated: true,
-        budgetExhausted: true,
-      };
+      return this.refuse(
+        "budget-exhausted",
+        totalBytes,
+        `Read budget exhausted (${this.totalBudgetBytes} bytes per run): the ${totalBytes}-byte file was not returned. Do not write this file back from partial content.`,
+      );
     }
 
     const allowance = Math.min(this.maxBytes, remaining);
@@ -132,18 +118,18 @@ export class ReadLimiter {
       };
     }
 
-    const { text, bytes } = takeUtf8Head(content, allowance);
-    this.usedBytes += bytes;
-    const budgetLimited = allowance < this.maxBytes;
-    const marker = budgetLimited
-      ? `\n…[truncated by read budget, ${totalBytes} bytes total]`
-      : `\n…[truncated, ${totalBytes} bytes total]`;
-    return {
-      content: `${text}${marker}`,
-      bytes: totalBytes,
-      returnedBytes: bytes,
-      truncated: true,
-      budgetExhausted: false,
-    };
+    if (totalBytes > this.maxBytes) {
+      return this.refuse(
+        "too-large",
+        totalBytes,
+        `File too large to read in one call: ${totalBytes} bytes exceeds the ${this.maxBytes}-byte read limit. The file was not returned. Use the edit tool for a targeted change; do not write this file back from partial content.`,
+      );
+    }
+
+    return this.refuse(
+      "budget-exhausted",
+      totalBytes,
+      `Read budget exhausted: only ${remaining} of ${this.totalBudgetBytes} bytes remain, less than the ${totalBytes}-byte file. The file was not returned. Do not write this file back from partial content.`,
+    );
   }
 }
