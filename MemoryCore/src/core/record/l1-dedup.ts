@@ -70,6 +70,8 @@ export async function batchDedup(params: {
   embeddingTimeoutMs?: number;
   /** Host-neutral LLM runner — when provided, used instead of CleanContextRunner. */
   llmRunner?: LLMRunner;
+  /** OpenClaw owner of the source chat, separate from the storage filter. */
+  hostAgentId?: string;
   /** Isolation filter applied to candidate recall so dedup never crosses tenants. */
   filter?: IsolationFilter;
   /** langfuse 上报身份四元组（team/user/agent/session），透传给 llmRunner。 */
@@ -131,7 +133,7 @@ export async function batchDedup(params: {
   }
 
   // Phase 2: Batch LLM judgment
-  return runLlmJudgment(matches, memories, config, logger, model, promptMode, llmRunner, traceContext);
+  return runLlmJudgment(matches, memories, config, logger, model, promptMode, llmRunner, traceContext, params.hostAgentId);
 }
 
 /**
@@ -146,6 +148,7 @@ async function runLlmJudgment(
   promptMode: MemoryPromptMode,
   llmRunner?: LLMRunner,
   traceContext?: TraceContext,
+  hostAgentId?: string,
 ): Promise<DedupDecision[]> {
   logger?.debug?.(`${TAG} Running batch conflict detection for ${memories.length} memories (promptMode=${promptMode})`);
 
@@ -179,6 +182,7 @@ async function runLlmJudgment(
       result = await runner.run({
         prompt: userPrompt,
         systemPrompt,
+        agentId: hostAgentId,
         taskId: "l1-conflict-detection",
         timeoutMs: 180_000,
         ...traceParams,
