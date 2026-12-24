@@ -72,6 +72,9 @@ upstream:
     #   url: "https://claude-upstream.example.com/v1"
     #   apiKey: "example-only-agent-key"
     # codex:                                              # 客户端 key 透传模式
+    #   # Codex 转发 OpenAI Responses API（POST /v1/responses，不做协议转换），
+    #   # 上游必须实现 Responses API；仅支持 /v1/chat/completions 的上游需用
+    #   # 这里的 per-agent override 指向兼容网关。
     #   url: "https://codex-upstream.example.com/v1"
     #   # 不写 apiKey → 透传客户端自己带上来的 key，不走外层兜底
     # 注意：workbuddy / codebuddy / claude-code 等客户端不需要单独配 per-agent override，
