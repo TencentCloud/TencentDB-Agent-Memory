@@ -5,7 +5,7 @@
  * the server forwards the request to the Hono HTTP API via callApi().
  *
  * Usage:
- *   KNOWLEDGE_API_URL=http://localhost:8421 node dist/mcp/server.js
+ *   KNOWLEDGE_API_URL=http://localhost:8421 node dist/mcp/server.mjs
  *
  * The agent connects via stdio; the server translates tool calls to HTTP
  * requests against the knowledge service.
@@ -89,10 +89,19 @@ export function createMcpServer(httpOpts: HttpClientOptions): Server {
   return server;
 }
 
-// Start server when run directly
-if (import.meta.url === `file://${process.argv[1]}`) {
-  const baseUrl = process.env.KNOWLEDGE_API_URL || "http://localhost:8421";
-  const token = process.env.KNOWLEDGE_API_TOKEN;
+export interface StartMcpServerOptions {
+  baseUrl?: string;
+  token?: string;
+}
+
+/**
+ * Start the MCP stdio server. Exported for the package bin launcher
+ * (`bin/mcp.mjs`): importing this module alone does not start it, because the
+ * direct-run guard below only matches when this file is process.argv[1].
+ */
+export function startMcpServer(opts: StartMcpServerOptions = {}): void {
+  const baseUrl = opts.baseUrl ?? (process.env.KNOWLEDGE_API_URL || "http://localhost:8421");
+  const token = opts.token ?? process.env.KNOWLEDGE_API_TOKEN;
 
   log.info(`MCP server starting, API URL: ${baseUrl}`);
 
@@ -105,4 +114,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     log.error(`Failed to connect: ${err instanceof Error ? err.message : String(err)}`);
     process.exit(1);
   });
+}
+
+// Start server when run directly
+if (import.meta.url === `file://${process.argv[1]}`) {
+  startMcpServer();
 }
