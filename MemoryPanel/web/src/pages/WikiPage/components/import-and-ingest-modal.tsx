@@ -192,7 +192,7 @@ export function ImportAndIngestModal({
    *   - 填了一半    → 用户想「上传并抽取」但必填项缺失，应禁用而非偷偷 reingest
    */
   const hasAnyInput = isExternal
-    ? hasExternalInput || Boolean(ext?.formSourceUrl?.trim()) || Boolean(ext?.formSourceType)
+    ? hasExternalInput // 来源类型和地址会自动回填，是否导入只看勾选的页面。
     : tab === 'file'
       ? hasFileInput
       : mdFilename.trim().length > 0 || mdContent.trim().length > 0;
