@@ -82,7 +82,8 @@ const TAG = "[memory-tdai] [pipeline-factory]";
 // L1 batch sizing constants
 // ============================
 //
-// Each L1 run consumes at most `L1_BATCH_PROCESS` L0 rows past the cursor.
+// Each L1 run targets `L1_BATCH_PROCESS` L0 rows past the cursor, extending
+// the batch to keep messages with the same recorded_at together within the page.
 // The runner over-fetches `L1_BATCH_QUERY` (= 2 * L1_BATCH_PROCESS) rows so
 // it can detect backlog from the query result without an extra round-trip:
 //   - returned R == L1_BATCH_QUERY → DB very likely has many more rows;
@@ -94,11 +95,6 @@ const TAG = "[memory-tdai] [pipeline-factory]";
 // Constants live here because both the standalone runner (this file) and
 // the service-mode worker (gateway/server.ts) depend on the same
 // over-fetch-by-1x semantic to recognize backlog.
-// Aligned with l1-extractor's maxMessagesPerExtraction (default 10) so that
-// every L0 row in the batch is seen by the LLM as a "new" message.
-// Previous value of 20 caused the extractor's slice(-10) to silently
-// truncate the first 5 rows per batch. Trade-off: drain rounds double
-// under backlog, but zero data loss.
 export const L1_BATCH_PROCESS = 10;
 export const L1_BATCH_QUERY = L1_BATCH_PROCESS * 2;
 
@@ -626,6 +622,10 @@ export function createL1Runner(opts: {
           baseDir: pluginDataDir,
           config,
           options: {
+            // Every row in this group is past the cursor. Keep aligned rows out of
+            // background. One query page (L1_BATCH_QUERY, currently 20) bounds
+            // both the new messages in the prompt and the generation log's input_refs.
+            maxMessagesPerExtraction: group.messages.length,
             enableDedup: cfg.extraction.enableDedup,
             maxMemoriesPerSession: cfg.extraction.maxMemoriesPerSession,
             model: cfg.extraction.model,
