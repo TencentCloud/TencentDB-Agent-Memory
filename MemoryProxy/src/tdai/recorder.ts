@@ -101,12 +101,34 @@ function stableSerialize(value: unknown): string {
  * anchor and keeps the same key, while a new turn always extends the history
  * before its anchor even when the text repeats.
  */
-export function buildUserTurnKey(historyBeforeUser: unknown[], userContent: string): string {
-  return createHash("sha256")
+export function buildUserTurnKey(historyBeforeUser: unknown[], userContent: string, turnScope?: string): string {
+  const hash = createHash("sha256")
     .update(stableSerialize(historyBeforeUser))
     .update("\u0000")
-    .update(userContent)
-    .digest("hex");
+    .update(userContent);
+  if (turnScope) hash.update("\u0000").update(turnScope);
+  return hash.digest("hex");
+}
+
+/**
+ * Fingerprint of the human turn that owns the latest user message in a
+ * Responses API `input[]`. An incremental session (`previous_response_id`)
+ * sends only the new items, so the history before the anchor is empty on every
+ * turn and repeated text ("继续", "ok") would otherwise reuse the previous
+ * turn's key. Fold the previous response id into the key when there is no
+ * history to separate turns; full-history requests keep using the history
+ * alone so a turn's tool-loop requests stay stable even when they carry a new
+ * previous_response_id.
+ */
+export function buildResponsesUserTurnKey(
+  input: unknown[],
+  anchor: { index: number; text: string },
+  previousResponseId?: unknown,
+): string {
+  const historyBeforeUser = input.slice(0, anchor.index);
+  const previous = typeof previousResponseId === "string" ? previousResponseId.trim() : "";
+  const turnScope = historyBeforeUser.length === 0 && previous ? `previous_response_id:${previous}` : undefined;
+  return buildUserTurnKey(historyBeforeUser, anchor.text, turnScope);
 }
 
 function hasRecentUserHash(partition: UserDedupePartition | undefined, hash: string, now: number): boolean {

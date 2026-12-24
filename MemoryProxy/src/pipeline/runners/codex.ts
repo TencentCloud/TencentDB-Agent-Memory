@@ -85,7 +85,7 @@ import {
 } from "../../langfuse.js";
 import { TdaiClient, buildTdaiClientForRequest } from "../../tdai/client.js";
 import { deriveTdaiIdentity } from "../../tdai/identity.js";
-import { buildUserTurnKey } from "../../tdai/recorder.js";
+import { buildResponsesUserTurnKey } from "../../tdai/recorder.js";
 import {
   ResponsesAssembler,
   buildSessionCallContext,
@@ -138,14 +138,14 @@ const createCodexTdaiClient = buildTdaiClientForRequest;
  * 复用 codexAdapter.extractUserText, 保证跟 codexHandler 里 langfuse traceInput
  * 使用同一份用户提问文本 (docs/2026-08-07-codex-integration-plan.md §9)。
  */
-function extractLatestCodexUserTurn(input: unknown): { message: TdaiMessage; turnKey: string } | null {
+function extractLatestCodexUserTurn(input: unknown, previousResponseId?: unknown): { message: TdaiMessage; turnKey: string } | null {
   if (!Array.isArray(input)) return null;
   const anchor = findCodexUserMessage(input);
   const trimmed = anchor?.text.trim() ?? "";
   if (!anchor || !trimmed) return null;
   return {
     message: { role: "user", content: trimmed },
-    turnKey: buildUserTurnKey(input.slice(0, anchor.index), trimmed),
+    turnKey: buildResponsesUserTurnKey(input, { index: anchor.index, text: trimmed }, previousResponseId),
   };
 }
 
@@ -889,6 +889,7 @@ export async function runCodexPipeline(
     sessionInfo: sessionInfo as Record<string, unknown> | null | undefined,
     injectionSkipped,
     input,
+    previousResponseId: body.previous_response_id,
     sessionKey,
     agentSource,
     spaceId,
@@ -960,6 +961,8 @@ function buildArchiveCtx(args: {
   sessionInfo: Record<string, unknown> | null | undefined;
   injectionSkipped: boolean;
   input: unknown[];
+  /** Responses `previous_response_id`; present for incremental sessions that send only new items. */
+  previousResponseId?: unknown;
   sessionKey: string;
   agentSource: string;
   spaceId: string;
@@ -979,7 +982,7 @@ function buildArchiveCtx(args: {
     sessionKey: args.sessionKey,
     userKey: args.callerUserKey,
   });
-  const userTurn = extractLatestCodexUserTurn(args.input);
+  const userTurn = extractLatestCodexUserTurn(args.input, args.previousResponseId);
 
   return {
     config: args.config,

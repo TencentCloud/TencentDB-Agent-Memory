@@ -3,6 +3,7 @@ import type { TdaiClient } from "../client.js";
 import type { TdaiIdentity, TdaiMessage } from "../types.js";
 import {
   buildChatUserTurnKey,
+  buildResponsesUserTurnKey,
   buildUserTurnKey,
   extractLatestUserMessage,
   recordTdaiTurn,
@@ -191,6 +192,24 @@ describe("recordTdaiTurn user dedupe", () => {
     expect(calls[2]).toEqual([msg2, { role: "assistant", content: "third reply" }]);
   });
 
+  it("writes the user message for each incremental Responses turn that repeats the same text", async () => {
+    const { client, calls } = fakeClient();
+    const msg: TdaiMessage = { role: "user", content: "继续" };
+    const incrementalInput = [{ type: "message", role: "user", content: [{ type: "input_text", text: "继续" }] }];
+    const anchor = findCodexUserMessage(incrementalInput)!;
+    const key1 = buildResponsesUserTurnKey(incrementalInput, anchor, "resp_1");
+    const key2 = buildResponsesUserTurnKey(incrementalInput, anchor, "resp_2");
+
+    await recordTdaiTurn(client, identity, msg, "first answer", { turnKey: key1 });
+    await recordTdaiTurn(client, identity, msg, "second answer", { turnKey: key2 });
+    await recordTdaiTurn(client, identity, msg, "first retry", { turnKey: key1 });
+
+    expect(calls).toHaveLength(3);
+    expect(calls[0]).toEqual([msg, { role: "assistant", content: "first answer" }]);
+    expect(calls[1]).toEqual([msg, { role: "assistant", content: "second answer" }]);
+    expect(calls[2]).toEqual([{ role: "assistant", content: "first retry" }]);
+  });
+
   it("dedupes concurrent requests within the same turn", async () => {
     const calls: TdaiMessage[][] = [];
     let release!: () => void;
@@ -321,5 +340,38 @@ describe("human turn fingerprints", () => {
     const wbKey1 = buildUserTurnKey(wbTurn1.slice(0, wbAnchor1.index), wbAnchor1.text);
     expect(buildUserTurnKey(wbTurn1Continuation.slice(0, wbAnchor1c.index), wbAnchor1c.text)).toBe(wbKey1);
     expect(buildUserTurnKey(wbTurn2.slice(0, wbAnchor2.index), wbAnchor2.text)).not.toBe(wbKey1);
+  });
+
+  it("folds previous_response_id into incremental Responses keys and keeps full-history keys history-based", () => {
+    const codexUser = {
+      type: "message",
+      role: "user",
+      content: [{ type: "input_text", text: "ok" }],
+    };
+    const incremental = [codexUser];
+    const anchor = findCodexUserMessage(incremental)!;
+    const key1 = buildResponsesUserTurnKey(incremental, anchor, "resp_1");
+    expect(buildResponsesUserTurnKey(incremental, anchor, "resp_1")).toBe(key1);
+    expect(buildResponsesUserTurnKey(incremental, anchor, "resp_2")).not.toBe(key1);
+    expect(buildResponsesUserTurnKey(incremental, anchor, "  ")).toBe(buildUserTurnKey([], "ok"));
+    expect(buildResponsesUserTurnKey(incremental, anchor, undefined)).toBe(buildUserTurnKey([], "ok"));
+
+    const untyped = { role: "user", content: [{ type: "text", text: "继续" }] };
+    const wbAnchor = findWorkbuddyUserMessage([untyped])!;
+    expect(buildResponsesUserTurnKey([untyped], wbAnchor, "resp_wb_2"))
+      .not.toBe(buildResponsesUserTurnKey([untyped], wbAnchor, "resp_wb_1"));
+
+    const fullHistory = [
+      { type: "message", role: "user", content: [{ type: "input_text", text: "first" }] },
+      { type: "message", role: "assistant", content: [{ type: "output_text", text: "done" }] },
+      codexUser,
+      { type: "function_call_output", call_id: "call_1", output: "ok" },
+    ];
+    const fullAnchor = findCodexUserMessage(fullHistory)!;
+    expect(fullAnchor.index).toBe(2);
+    expect(buildResponsesUserTurnKey(fullHistory, fullAnchor, "resp_a"))
+      .toBe(buildResponsesUserTurnKey(fullHistory, fullAnchor, "resp_b"));
+    expect(buildResponsesUserTurnKey(fullHistory, fullAnchor, "resp_a"))
+      .toBe(buildUserTurnKey(fullHistory.slice(0, 2), "ok"));
   });
 });

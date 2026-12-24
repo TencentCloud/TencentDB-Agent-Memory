@@ -88,7 +88,7 @@ import {
 // ── TDAI L0 + Skill extraction imports ────────────────────────────────────────
 import { TdaiClient, buildTdaiClientForRequest } from "../../tdai/client.js";
 import { deriveTdaiIdentity } from "../../tdai/identity.js";
-import { buildUserTurnKey } from "../../tdai/recorder.js";
+import { buildResponsesUserTurnKey } from "../../tdai/recorder.js";
 import {
   ResponsesAssembler,
   buildSessionCallContext,
@@ -331,13 +331,13 @@ export interface WorkbuddyArchiveCtx {
 /**
  * 从 responses API body.input[] 提取 latest user message 及其 turn fingerprint。
  */
-function extractLatestWorkbuddyUserTurn(input: unknown): { message: TdaiMessage; turnKey: string } | null {
+function extractLatestWorkbuddyUserTurn(input: unknown, previousResponseId?: unknown): { message: TdaiMessage; turnKey: string } | null {
   if (!Array.isArray(input)) return null;
   const anchor = findWorkbuddyUserMessage(input);
   if (!anchor || !anchor.text) return null;
   return {
     message: { role: "user", content: anchor.text },
-    turnKey: buildUserTurnKey(input.slice(0, anchor.index), anchor.text),
+    turnKey: buildResponsesUserTurnKey(input, anchor, previousResponseId),
   };
 }
 
@@ -351,6 +351,8 @@ function buildWorkbuddyArchiveCtx(args: {
   sessionInfo: Record<string, unknown> | null | undefined;
   injectionSkipped: boolean;
   input: unknown[];
+  /** Responses `previous_response_id`; present for incremental sessions that send only new items. */
+  previousResponseId?: unknown;
   sessionKey: string;
   userId: string;
   callerUserKey?: string | null;
@@ -370,7 +372,7 @@ function buildWorkbuddyArchiveCtx(args: {
     sessionKey: args.sessionKey,
     userKey: args.callerUserKey ?? null,
   });
-  const userTurn = extractLatestWorkbuddyUserTurn(args.input);
+  const userTurn = extractLatestWorkbuddyUserTurn(args.input, args.previousResponseId);
 
   return {
     config: args.config,
@@ -1759,6 +1761,7 @@ export async function runWorkbuddyPipeline(
     sessionInfo,
     injectionSkipped,
     input,
+    previousResponseId: body.previous_response_id,
     sessionKey,
     userId: userId || "",
     callerUserKey,
