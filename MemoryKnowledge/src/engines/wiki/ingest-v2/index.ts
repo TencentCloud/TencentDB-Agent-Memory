@@ -10,7 +10,7 @@
 import { readFileSync, readdirSync, statSync, existsSync, writeFileSync, mkdirSync } from "node:fs";
 import { join, dirname, basename } from "node:path";
 import type { LimitFunction } from "p-limit";
-import { createLlmClient, type LlmClient, type RawLlmConfig } from "./llm.js";
+import { createLlmClient, wikiSessionId, type LlmClient, type RawLlmConfig } from "./llm.js";
 import { loadTemplate } from "./template.js";
 import {
   buildSystemPrompt,
@@ -131,7 +131,12 @@ export async function extractSource(
   // 此处只是兜底：走到这里说明转换成功但内容确实为空（例如空白的 txt）。
   if (!sourceText.trim()) throw new Error(`源文件内容为空: ${sourceName}`);
 
-  const llm = options.llm ?? createLlmClient(llmConfig);
+  const llm = options.llm ?? createLlmClient({
+    ...llmConfig,
+    // 单源粒度：同一份源的两个阶段（analysis/generate）复用同一个会话，
+    // 上游 prompt cache 才能命中；chunk 之间也共享。
+    sessionId: wikiSessionId(basename(projectPath), basename(sourcePath)),
+  });
   const template = loadTemplate(projectPath);
   const systemPrompt = buildSystemPrompt(template);
   const mode = options.mode ?? "two-stage";
@@ -318,7 +323,11 @@ export async function ingestSource(
 ): Promise<string[]> {
   const existingPages = scanExistingPages(projectPath);
   const candidates = await extractSource(projectPath, sourcePath, llmConfig, existingPages, options);
-  const llm = options.llm ?? createLlmClient(llmConfig);
+  const llm = options.llm ?? createLlmClient({
+    ...llmConfig,
+    // 与 extractSource 同一个会话：同一源文件的抽取与落盘合并共享缓存。
+    sessionId: wikiSessionId(basename(projectPath), basename(sourcePath)),
+  });
   const sourceName = basename(sourcePath);
   const { written } = await commitCandidates(
     projectPath,

@@ -702,8 +702,13 @@ export async function runIngestIncremental(
   let llm: import("./ingest-v2/llm.js").LlmClient | undefined;
   if (allCandidates.length > 0) {
     try {
-      const { createLlmClient } = await import("./ingest-v2/llm.js");
-      llm = createLlmClient(llmConfig);
+      const { createLlmClient, wikiSessionId } = await import("./ingest-v2/llm.js");
+      llm = createLlmClient({
+        ...llmConfig,
+        // 一次 ingest 的合并 + overview 共用一个会话：两者串行、系统提示相近，
+        // 复用同一个会话前缀能命中上游 prompt cache。
+        sessionId: wikiSessionId(basename(projectPath), "merge"),
+      });
     } catch (err) {
       log.error("创建 LLM client 失败（阶段2 merge/overview 将降级，source 状态仍会落库）", {
         error: String(err),
