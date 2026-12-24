@@ -89,11 +89,25 @@ function isInHiddenFrame(el: Element): boolean {
   return el.closest('[data-frame-active="false"]') !== null;
 }
 
-/** 按顺序返回第一个匹配且可见的元素，找不到返回 null */
+/**
+ * 按顺序返回第一个「可见帧内」的匹配元素，找不到返回 null。
+ *
+ * 不能只取 `querySelector` 的首个命中：隐藏帧仍留在 DOM 里，同一个选择器
+ * 可能在隐藏帧中先命中（如多个页签都渲染了 `[data-guide="import-skill"]`），
+ * 只查首个会把可见目标漏掉。这里遍历全部命中，跳过隐藏帧。
+ *
+ * 过滤依据是 KeepAlivePages 打在帧上的 `data-frame-active`（不是 offsetParent：
+ * 隐藏帧用 visibility/clip-path 隐藏，布局盒仍在，offsetParent 非空）。同一时刻
+ * 只有一帧 active="true"（当前页签，或 /guide 自己的帧），其余帧都是 "false"，
+ * 所以隐藏帧与可见帧不会同时命中同一个「可见」目标，取第一个非隐藏命中即唯一
+ * 可见目标。
+ */
 function firstMatch(selectors: string[]): Element | null {
   for (const sel of selectors) {
-    const el = document.querySelector(sel);
-    if (el && !isInHiddenFrame(el)) return el;
+    const matches = document.querySelectorAll(sel);
+    for (const el of matches) {
+      if (!isInHiddenFrame(el)) return el;
+    }
   }
   return null;
 }
