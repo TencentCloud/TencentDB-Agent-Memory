@@ -88,6 +88,10 @@ export function filterHeartbeatMessages(messages: any[], logger: PluginLogger | 
       }
       if (content.length < beforeLen) {
         removed++;
+        // Drop the cached count on every content mutation, including the case
+        // where the message itself is spliced out: the host may still hold the
+        // same object in another array.
+        invalidateTokenCache(msg);
         if (content.length === 0) messages.splice(i, 1);
       }
     }
