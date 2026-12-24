@@ -32,9 +32,15 @@ export interface SessionResetPreHookInput {
   userId: string;
   isAuxiliary: boolean;
   dshHeadless: boolean;
+  /** True when a Hermes request omits `clarify` in `body.tools`. */
+  hermesHeadless?: boolean;
+  /** Explicit conversation/session ID from client; required before issuing a rebind link. */
+  conversationId?: string | null;
+  /** Kernel user key forwarded into the rebind token for browser candidate loading & binding. */
+  userKey?: string;
   /** true = 允许 pre-hook 触发; anthropic 用 memoryTurn (requestKind=main && !legacyProxy),
-   *  其他 protocol 用 !isAuxiliary && !dshHeadless。
-   *  未提供时 stage 自己按 !isAuxiliary && !dshHeadless 计算。 */
+   *  其他 protocol 用 !isAuxiliary。
+   *  未提供时 stage 自己按 !isAuxiliary 计算。 */
   enabled?: boolean;
   isStream: boolean;
   protocol: SessionResetProtocol;
@@ -60,26 +66,53 @@ export async function stageSessionResetPreHook(
   input: SessionResetPreHookInput,
 ): Promise<Response | null> {
   const { c, config, body, agentSource, sessionKey, spaceId, userId,
-    isAuxiliary, dshHeadless, isStream, protocol, userText, thinking } = input;
-  const gate = input.enabled ?? (!isAuxiliary && !dshHeadless);
+    isAuxiliary, dshHeadless, hermesHeadless = false, conversationId, userKey,
+    isStream, protocol, userText, thinking } = input;
+  const gate = input.enabled ?? !isAuxiliary;
   if (!gate) return null;
 
-  // header-only agent + dsh headless: 走"不支持"分支 (openai-chat/anthropic only,
-  // codex/wb 不会用 header-only 客户端故这一段无害地不触发)
+  // header-only agent + dsh/hermes headless: 走 web rebind 链接或"不支持"分支
   const { isHeaderOnlyAgent } = await import("../../session/preset.js");
-  const noFormAgent = isHeaderOnlyAgent(agentSource) || dshHeadless;
+  const isHeadless = dshHeadless || hermesHeadless;
+  const noFormAgent = isHeaderOnlyAgent(agentSource) || isHeadless;
   if (!isAuxiliary && noFormAgent) {
     const { isSessionResetCommand } = await import("../../mem-command/pre-intercept.js");
     if (isSessionResetCommand(body, agentSource)) {
+      if (isHeadless && conversationId && config.sessionInit?.initLink?.hubOrigin) {
+        const compositeKey = input.compositeKeyOverride ?? `${agentSource}:${sessionKey}`;
+        const { tryBuildInitLinkResponse } = await import("../../session/init-link.js");
+        const rebindResp = tryBuildInitLinkResponse({
+          config,
+          compositeKey,
+          sessionId: sessionKey,
+          agentSource,
+          userId,
+          userKey,
+          spaceId,
+          purpose: "rebind",
+          requestUrl: c.req.url,
+          protocol,
+          stream: isStream,
+          thinking: Boolean(thinking),
+        });
+        if (rebindResp) {
+          console.log(`[mem-command:pre] session-reset → web rebind link for session=${compositeKey}`);
+          return rebindResp;
+        }
+      }
       const { buildMemResponse } = await import("../../mem-command/response-builder.js");
-      console.log(`[mem-command:pre] session-reset unsupported for agent=${agentSource} dshHeadless=${dshHeadless}`);
-      const msg = isHeaderOnlyAgent(agentSource)
-        ? `⚠️ mem:session-reset 不支持 ${agentSource} 客户端。\n\n`
-          + `${agentSource} 通过 x-team-id / x-agent-id / x-task-id 请求头预选身份，没有交互式表单入口。\n`
-          + `请在客户端配置中直接更改这些请求头来切换 Team / Agent / Task。`
-        : "⚠️ mem:session-reset 不支持 dsh headless 模式。\n\n"
+      console.log(`[mem-command:pre] session-reset unsupported for agent=${agentSource} dshHeadless=${dshHeadless} hermesHeadless=${hermesHeadless}`);
+      const msg = dshHeadless
+        ? "⚠️ mem:session-reset 不支持 dsh headless 模式。\n\n"
           + "dsh 客户端在 headless / no-preset 场景下不挂 ask_user_question tool，无法弹出资产选择表单。\n"
-          + "请在带 ask_user_question preset 的 dsh 环境下使用。";
+          + "请在带 ask_user_question preset 的 dsh 环境下使用。"
+        : hermesHeadless && !isHeaderOnlyAgent(agentSource)
+          ? "⚠️ mem:session-reset 不支持 hermes headless 模式。\n\n"
+            + "hermes 在无 clarify 工具的运行环境下无法弹出资产选择表单。\n"
+            + "请在带 clarify 工具的交互式环境下使用，或通过 x-team-id / x-agent-id 请求头预选身份。"
+          : `⚠️ mem:session-reset 不支持 ${agentSource} 客户端。\n\n`
+            + `${agentSource} 通过 x-team-id / x-agent-id / x-task-id 请求头预选身份，没有交互式表单入口。\n`
+            + `请在客户端配置中直接更改这些请求头来切换 Team / Agent / Task。`;
       return buildMemResponse(msg, {
         protocol,
         stream: isStream,
@@ -90,7 +123,7 @@ export async function stageSessionResetPreHook(
   }
 
   // 主 reset 流程 (所有 4 protocol 共用)
-  if (isAuxiliary || dshHeadless || isHeaderOnlyAgent(agentSource)) return null;
+  if (isAuxiliary || isHeadless || isHeaderOnlyAgent(agentSource)) return null;
 
   const { isSessionResetCommand } = await import("../../mem-command/pre-intercept.js");
   if (!isSessionResetCommand(body, agentSource)) return null;
