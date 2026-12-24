@@ -47,7 +47,7 @@ function setupSearch(options: {
     readFile: async () => null,
     getBackend: () => ({}),
   } as unknown as StorageAdapter;
-  const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+  const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
   const cfg = parseConfig({ recall: { scoreThreshold: options.threshold } });
   const recall = performAutoRecall({
     userText: "memory question",
@@ -74,6 +74,7 @@ describe("hybrid auto-recall score threshold", () => {
     expect(cfg.recall.scoreThreshold).toBe(0.3);
     const result = await recall;
     expect.soft(result?.recalledL1Memories?.map((memory) => memory.content)).toEqual(["strong-vector"]);
+    expect(logger.debug).toHaveBeenCalledWith(expect.stringContaining("Got 2 candidates, kept 1 after threshold=0.3"));
     expect(logger.info).toHaveBeenCalledWith(expect.stringMatching(/Recall timing:.*\bvec=\d+ms\/1hits\b/));
   });
 
@@ -85,6 +86,7 @@ describe("hybrid auto-recall score threshold", () => {
 
     const contents = (await recall)?.recalledL1Memories?.map((memory) => memory.content);
     expect.soft(contents).toEqual(["keyword-only", "shared-low-vector"]);
+    expect(logger.debug).toHaveBeenCalledWith(expect.stringContaining("Got 2 candidates, kept 0 after threshold=0.3"));
     expect(logger.info).toHaveBeenCalledWith(expect.stringMatching(/Recall timing:.*\bfts=\d+ms\/2hits,vec=\d+ms\/0hits\b/));
   });
 

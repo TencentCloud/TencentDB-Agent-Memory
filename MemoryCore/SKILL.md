@@ -170,7 +170,7 @@ openclaw gateway restart
 ## 故障排查速查
 
 - 插件无日志：检查 `openclaw.json` 中 `memory-tencentdb.enabled` 是否为 `true`，并确认已重启 Gateway。
-- 有记录无召回：检查 `recall.enabled`、`scoreThreshold` 是否过高。
+- 有记录无召回：检查 `recall.enabled`、`scoreThreshold` 是否过高。客户端 hybrid 路径会在 RRF 融合前过滤向量候选；使用支持原生 hybrid 检索的存储后端（如 TCVDB）时，原生结果不应用此阈值。
 - 无向量结果：检查 `embedding` 四元组（`apiKey/baseUrl/model/dimensions`）是否齐全。
 - 清理过猛导致历史过少：检查 `l0l1RetentionDays` 与 `allowAggressiveCleanup`。
 - 配置已改但行为不变：确认修改的是 `~/.openclaw/openclaw.json`，并再次重启 Gateway。
