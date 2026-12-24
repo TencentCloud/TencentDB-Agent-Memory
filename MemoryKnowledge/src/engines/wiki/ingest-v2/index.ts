@@ -82,6 +82,8 @@ const SOURCE_CHAR_BUDGET = 28_000;
 export interface IngestOptions {
   /** 注入的 LLM 客户端（测试用）；不传则用 llmConfig 构造真实客户端。 */
   llm?: LlmClient;
+  /** Shared per-wiki (and optional global) scheduler for independent chunk extraction. */
+  scheduleChunk?: <T>(run: () => Promise<T>) => Promise<T>;
   /** 合并时旧页正文超过此字符数则走追加模式（OQ-1）；不传用 merge 默认值。 */
   mergeFullRewriteMaxChars?: number;
   /**
@@ -153,7 +155,7 @@ export async function extractSource(
   const candidates = new Map<string, string>();
   const warnings: string[] = [];
 
-  for (let i = 0; i < chunks.length; i++) {
+  async function extractChunk(i: number): Promise<{ out: string; tag: string }> {
     const chunkLabel = chunks.length > 1 ? `${sourceName} (chunk ${i + 1}/${chunks.length})` : sourceName;
     const tag = chunks.length > 1 ? `${sourceName}#${i + 1}` : sourceName;
 
@@ -177,6 +179,10 @@ export async function extractSource(
       out = await llm.chat({ system: systemPrompt, prompt, label: `generate:${tag}` });
     }
 
+    return { out, tag };
+  }
+
+  function collectChunk({ out, tag }: { out: string; tag: string }): void {
     const { files, warnings: w } = parseFileBlocks(out);
     warnings.push(...w);
     log.debug("FILE 块解析", { chunk: tag, outChars: out.length, files: files.length, warnings: w.length });
@@ -198,6 +204,33 @@ export async function extractSource(
       }
       candidates.set(canonicalPath, ensureSources(f.content, sourceName));
     }
+  }
+
+  // The prompts depend only on this chunk and the same existing-page snapshot,
+  // not on the preceding chunk's response. Keep collection in source order:
+  // duplicate canonical paths must still use the last chunk, not the fastest.
+  const scheduleChunk = options.scheduleChunk;
+  if (scheduleChunk) {
+    let failed = false;
+    const results = await Promise.allSettled(chunks.map((_, i) => scheduleChunk(async () => {
+      if (failed) return null; // do not start more calls for a failed source
+      try {
+        return await extractChunk(i);
+      } catch (err) {
+        failed = true;
+        throw err;
+      }
+    })));
+    // Drain in-flight siblings before leaving the source. A failed source must
+    // not commit partial candidates or leave LLM calls racing with merge/index.
+    const rejection = results.find((result) => result.status === "rejected");
+    if (rejection?.status === "rejected") throw rejection.reason;
+    for (const result of results) {
+      if (result.status === "fulfilled" && result.value) collectChunk(result.value);
+    }
+  } else {
+    // Standalone callers without a scheduler retain the serial behavior.
+    for (let i = 0; i < chunks.length; i++) collectChunk(await extractChunk(i));
   }
 
   if (candidates.size === 0) {
