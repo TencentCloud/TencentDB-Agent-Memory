@@ -56,7 +56,7 @@ Gateway 默认监听 `http://127.0.0.1:8420`，数据存储在 `~/.memory-tencen
 # 必须 — LLM 配置
 export TDAI_LLM_API_KEY="sk-xxx"
 export TDAI_LLM_BASE_URL="https://api.deepseek.com/v1"   # 默认 https://api.openai.com/v1
-export TDAI_LLM_MODEL="deepseek-chat"                     # 默认 gpt-4o
+export TDAI_LLM_MODEL="deepseek-chat"                     # 默认 gpt-6-luna
 export TDAI_LLM_MAX_TOKENS=4096
 export TDAI_LLM_TIMEOUT_MS=120000
 
@@ -333,7 +333,7 @@ memory:
 |------|--------|------|
 | `TDAI_LLM_API_KEY` | (必填) | LLM API Key |
 | `TDAI_LLM_BASE_URL` | `https://api.openai.com/v1` | LLM API 地址 |
-| `TDAI_LLM_MODEL` | `gpt-4o` | LLM 模型名 |
+| `TDAI_LLM_MODEL` | `gpt-6-luna` | LLM 模型名 |
 | `MEMORY_TENCENTDB_GATEWAY_PORT` | `8420` | Gateway 监听端口 |
 | `MEMORY_TENCENTDB_GATEWAY_HOST` | `127.0.0.1` | Gateway 监听地址 |
 | `MEMORY_TENCENTDB_GATEWAY_CMD` | (自动检测) | 自定义 Gateway 启动命令 |
@@ -455,7 +455,7 @@ memory:
 | **LLM** |
 | `TDAI_LLM_API_KEY` | `""` | 全部 | LLM API Key |
 | `TDAI_LLM_BASE_URL` | `https://api.openai.com/v1` | 全部 | LLM API 地址 |
-| `TDAI_LLM_MODEL` | `gpt-4o` | 全部 | 模型名称 |
+| `TDAI_LLM_MODEL` | `gpt-6-luna` | 全部 | 模型名称 |
 | `TDAI_LLM_MAX_TOKENS` | `4096` | 全部 | 最大输出 token |
 | `TDAI_LLM_TIMEOUT_MS` | `120000` | 全部 | LLM 请求超时 |
 | **Service 模式** |

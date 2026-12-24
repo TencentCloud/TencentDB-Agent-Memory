@@ -70,7 +70,7 @@ npm run build
 export TDAI_GATEWAY_CONFIG="$PWD/tdai-gateway.standalone.yaml"
 export TDAI_LLM_API_KEY="your-api-key"
 export TDAI_LLM_BASE_URL="https://api.openai.com/v1"
-export TDAI_LLM_MODEL="gpt-4o-mini"
+export TDAI_LLM_MODEL="gpt-6-luna"
 
 node --import tsx src/gateway/server.ts
 ```
@@ -207,7 +207,7 @@ Environment variables override file configuration. Common settings:
 | `TDAI_DATA_DIR` | `~/.memory-tencentdb/memory-tdai` | Local data directory |
 | `TDAI_LLM_API_KEY` | Empty | LLM API key |
 | `TDAI_LLM_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible API URL |
-| `TDAI_LLM_MODEL` | `gpt-4o` | LLM model |
+| `TDAI_LLM_MODEL` | `gpt-6-luna` | LLM model |
 | `TDAI_SKILL_ENABLED` | File configuration | Force-enable the Skill module |
 
 Configuration templates:

@@ -35,6 +35,19 @@ const TAG = "[memory-tdai] [standalone-runner]";
 // Max iterations in the tool-call loop to prevent infinite loops
 const MAX_TOOL_ITERATIONS = 20;
 
+/**
+ * Models whose Chat Completions endpoint only accepts function calling when
+ * `reasoning_effort` is explicitly `"none"`. They default to `"medium"`, and
+ * leaving the field out makes the request carry tools the endpoint rejects —
+ * which breaks the L2/L3 tool loop of the shipped `gpt-6-luna` default.
+ *
+ * Scoped to the shipped default: `@ai-sdk/openai` only accepts `"none"` for
+ * the GPT-6 models that opt into it (`gpt-6-luna`, `gpt-6-sol`,
+ * `gpt-6.1-terra`); for every other model the SDK would drop the setting
+ * again, so sending it there buys nothing and only adds warnings.
+ */
+const TOOL_CALLING_REQUIRES_NO_REASONING = new Set(["gpt-6-luna"]);
+
 // ============================
 // experimental_telemetry.metadata 组装
 // ============================
@@ -328,6 +341,15 @@ export class StandaloneLLMRunner implements LLMRunner {
       tools = undefined; // pure-text task — never expose any tool to the model
     }
 
+    // Reasoning models in TOOL_CALLING_REQUIRES_NO_REASONING reject tool calls
+    // unless the effort is pinned to "none"; pure-text tasks keep the upstream
+    // default so extraction quality is unchanged.
+    const toolsAttached = tools != null && Object.keys(tools).length > 0;
+    const providerOptions =
+      toolsAttached && TOOL_CALLING_REQUIRES_NO_REASONING.has(this.model)
+        ? { openai: { reasoningEffort: "none" as const } }
+        : undefined;
+
     try {
       // H-11 Step 2: combine internal timeout with caller-provided abortSignal
       // (e.g. pipeline-worker lost its lock and wants the LLM call to bail out).
@@ -347,6 +369,7 @@ export class StandaloneLLMRunner implements LLMRunner {
         ...(tools && Object.keys(tools).length > 0
           ? { tools, stopWhen: stepCountIs(maxIterations) }
           : {}),
+        ...(providerOptions ? { providerOptions } : {}),
         maxOutputTokens: maxTokens,
         abortSignal: combinedSignal,
         experimental_telemetry: {
