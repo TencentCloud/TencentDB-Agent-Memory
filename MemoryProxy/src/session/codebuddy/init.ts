@@ -36,6 +36,7 @@ import {
   extractFromOptionText,
   extractTeamFromOptionText,
   extractAssetConfirm,
+  extractBulletQaAnswer,
   extractStructured,
   extractAgentOnly,
   extractTaskOnly,
@@ -267,7 +268,14 @@ function detectWorkbuddyMorePage(
   currentPage: number,
   total: number,
 ): number | null {
-  if (!answerText.includes(WB_MORE_LABEL)) return null;
+  const bulletAnswer = extractBulletQaAnswer(answerText);
+  const isMore =
+    bulletAnswer !== null
+      ? bulletAnswer.split(" | ").some((part) => part.trim() === WB_MORE_LABEL)
+      : answerText.trim() === WB_MORE_LABEL ||
+        answerText.includes(`"${WB_MORE_LABEL}"`) ||
+        answerText.includes(`="${WB_MORE_LABEL}"`);
+  if (!isMore) return null;
   const nextPage = currentPage + 1;
   // 用与 form 侧同款分页算法判越界，防止翻过末页后停在越界页导致 form 抛
   // solo-page 断言；对齐 claude-code/init.ts 的 safeNextPage 回绕逻辑。
@@ -606,6 +614,20 @@ export async function handleSessionInit(
         result.formData = withCodexPageIndex(result.formData, latest.codexPageIndex);
       }
     }
+    // 新版 CodeBuddy (5.1.0+) 探测到 AskUserQuestion 时，统一附带页码并用 AskUserQuestion 重渲染响应。
+    if (
+      agentSource === "codebuddy" &&
+      reqCtx.capabilities?.codeBuddyAskTool === "ask_user_question" &&
+      result.intercepted &&
+      result.formData
+    ) {
+      const latest = store.get(compositeKey);
+      result.formData = withCodexPageIndex(
+        { ...result.formData, askToolMode: "ask_user_question" },
+        latest?.codexPageIndex,
+      );
+      result.response = buildFormResponse(result.formData);
+    }
     return result;
   } finally {
     emitSessionInitTelemetryIfCompleted({
@@ -650,6 +672,136 @@ async function handleSessionInitInner(
   const codexInput = reqCtx.codexAnswerInput;
   const isCodexClient = agentSource === "codex";
   const isCodexSource = isCodexClient && Array.isArray(codexInput);
+  const isCbAskUser =
+    agentSource === "codebuddy" &&
+    reqCtx.capabilities?.codeBuddyAskTool === "ask_user_question";
+  const useSplitStageForClient =
+    isCodexClient ||
+    agentSource === "workbuddy" ||
+    agentSource === "dsh" ||
+    agentSource === "opencode" ||
+    isCbAskUser;
+
+  // 选中 team 后的统一下游推进：处理 0-agent bypass、拆分模式下单 agent 级联（0/1/≥2 task），
+  // 以及常规进入 agent_select / agent_task 表单。同时服务于 header 预选 `x-team-id` 与交互选 team。
+  const advanceFromTeamPicked = async (
+    teamId: string,
+    teamsList: TeamOption[],
+    baseState: SessionInitState,
+    notice?: string,
+  ): Promise<SessionInitResult> => {
+    const selectedTeam = teamsList.find((t) => t.team_id === teamId);
+    if (selectedTeam && selectedTeam.agents.length === 0) {
+      await store.set(compositeKey, {
+        ...baseState,
+        status: "initialized",
+        selectedTeamId: teamId,
+        sessionInfo: null,
+        agentDetail: null,
+        taskDetail: null,
+        bypassed: true,
+      } as SessionInitState);
+      console.log(`[session-init:cb] session=${compositeKey} team=${teamId} has 0 agents → bypass`);
+      return {
+        intercepted: false,
+        messages: messages as Record<string, unknown>[],
+        bypassed: true,
+        justRegistered: true,
+        resetFlow: baseState.resetFlow ?? false,
+      };
+    }
+
+    if (useSplitStageForClient && selectedTeam && selectedTeam.agents.length <= 1) {
+      const soloAgent = selectedTeam.agents[0];
+      const nextState: SessionInitState = {
+        ...baseState,
+        keyId: sessionKey,
+        attemptCount: 0,
+        selectedTeamId: teamId,
+        selectedAgentId: soloAgent.agent_id,
+      };
+      console.log(
+        `[session-init:cb] session=${compositeKey} team=${teamId} auto-select single agent=${soloAgent.agent_id}`,
+      );
+      if (selectedTeam.tasks.length === 0) {
+        await store.set(compositeKey, {
+          ...nextState,
+          status: "initialized",
+          sessionInfo: null,
+          agentDetail: null,
+          taskDetail: null,
+          bypassed: true,
+        } as SessionInitState);
+        console.log(
+          `[session-init:cb] session=${compositeKey} agent=${soloAgent.agent_id} has 0 tasks → bypass`,
+        );
+        return {
+          intercepted: false,
+          messages: messages as Record<string, unknown>[],
+          bypassed: true,
+          justRegistered: true,
+          resetFlow: baseState.resetFlow ?? false,
+        };
+      }
+      if (selectedTeam.tasks.length === 1) {
+        const soleTaskId = selectedTeam.tasks[0].task_id;
+        console.log(
+          `[session-init:cb] session=${compositeKey} auto-select single task=${soleTaskId} → completeRegistration`,
+        );
+        return await completeRegistration(
+          { agent_id: soloAgent.agent_id, task_id: soleTaskId },
+          nextState,
+          teamsList,
+          compositeKey,
+          sessionKey,
+          userId,
+          config,
+          store,
+          messages,
+          metadataClient,
+          userKey,
+          spaceId,
+        );
+      }
+      await store.set(compositeKey, { ...nextState, status: "pending_task_select" });
+      console.log(
+        `[session-init:cb] session=${compositeKey} → pending_task_select (tasks=${selectedTeam.tasks.length})`,
+      );
+      const fd: FormData = {
+        teams: teamsList,
+        stage: "task_select",
+        selectedTeamId: teamId,
+        selectedAgentId: soloAgent.agent_id,
+        stream: reqCtx.stream,
+        questionsAsArray: reqCtx.questionsAsArray,
+        modelId: reqCtx.modelId,
+        protocol: reqCtx.protocol,
+        notice,
+      };
+      return { intercepted: true, response: buildFormResponse(fd), formData: fd };
+    }
+
+    const nextStatus = useSplitStageForClient ? "pending_agent_select" : "pending_agent_task";
+    const nextStage: FormData["stage"] = useSplitStageForClient ? "agent_select" : "agent_task";
+    await store.set(compositeKey, {
+      ...baseState,
+      status: nextStatus,
+      selectedTeamId: teamId,
+      attemptCount: 0,
+    });
+    console.log(`[session-init:cb] session=${compositeKey} team=${teamId} → ${nextStatus}`);
+    const fd: FormData = {
+      teams: teamsList,
+      stage: nextStage,
+      selectedTeamId: teamId,
+      stream: reqCtx.stream,
+      questionsAsArray: reqCtx.questionsAsArray,
+      modelId: reqCtx.modelId,
+      protocol: reqCtx.protocol,
+      notice,
+    };
+    return { intercepted: true, response: buildFormResponse(fd), formData: fd };
+  };
 
   // A. Default 模式 gate —— codex 客户端拦截了 request_user_input 并回填了
   //    "request_user_input is unavailable in Default mode" 字符串。首次命中
@@ -1061,38 +1213,27 @@ async function handleSessionInitInner(
           config, store, messages, metadataClient, userKey, spaceId,
         );
       } else if (pr.teamId) {
-        // only team resolved → jump straight to agent+task selection (skip
-        // asset_confirm + team_select). codex/WB/dsh/opencode 走两步 stage 拆分，先 agent_select；
-        // CB 客户端保持老 pending_agent_task 一发同时问的语义。
-        //
-        // opencode 说明：opencode 客户端原生 `question` tool 每次只能弹一个题，
-        // 无法承载"同时问 agent+task"的语义，必须拆 stage（同 codex/wb/dsh）。
-        const nextStatus = (isCodexClient || agentSource === "workbuddy" || agentSource === "dsh" || agentSource === "opencode") ? "pending_agent_select" : "pending_agent_task";
-        const nextStage: FormData["stage"] = (isCodexClient || agentSource === "workbuddy" || agentSource === "dsh" || agentSource === "opencode") ? "agent_select" : "agent_task";
-        await store.set(compositeKey, {
-          status: nextStatus,
+        // only team resolved → 复用选完 team 后的统一推进逻辑（含单 Agent 自动级联），
+        // 避免拆分模式/新版 AskUserQuestion 对单 Agent 团队渲染非法 1 选项表单。
+        const presetBaseState: SessionInitState = {
+          status: "uninitialized",
           keyId: sessionKey,
           startedAt: Date.now(),
           attemptCount: 0,
           userId,
           cachedTeams: teams,
           selectedTeamId: pr.teamId,
-        });
-        console.log(
-          `[session-init:cb] session=${compositeKey} preset team=${pr.teamId} → ${nextStatus}`,
-        );
-        const fd: FormData = {
-          teams,
-          stage: nextStage,
-          selectedTeamId: pr.teamId,
-          stream: reqCtx.stream,
-          questionsAsArray: reqCtx.questionsAsArray,
-          modelId: reqCtx.modelId,
-          protocol: reqCtx.protocol,
-          // v3.3: 账户默认失效原因透传 (与 claude-code 侧对称)。
-          notice: pendingDefaultFallbackNotice,
+          defaultFallbackReason: pendingDefaultFallbackReason,
+          defaultFallbackNotice: pendingDefaultFallbackNotice,
+          resetFlow: state?.resetFlow,
+          resetEpoch: state?.resetEpoch,
         };
-        return { intercepted: true, response: buildFormResponse(fd), formData: fd };
+        return await advanceFromTeamPicked(
+          pr.teamId,
+          teams,
+          presetBaseState,
+          pendingDefaultFallbackNotice,
+        );
       }
     }
 
@@ -1152,7 +1293,7 @@ async function handleSessionInitInner(
           return { intercepted: true, response: buildFormResponse(fd), formData: fd };
         }
         // ≥2 agents
-        const useSplitStage = isCodexClient || agentSource === "workbuddy" || agentSource === "dsh" || agentSource === "opencode";
+        const useSplitStage = isCodexClient || agentSource === "workbuddy" || agentSource === "dsh" || agentSource === "opencode" || isCbAskUser;
         const nextStatus = useSplitStage ? "pending_agent_select" : "pending_agent_task";
         const nextStage: FormData["stage"] = useSplitStage ? "agent_select" : "agent_task";
         await store.set(compositeKey, {
@@ -1410,7 +1551,7 @@ async function handleSessionInitInner(
         // codex 分支，避免落到 legacy agent_task stage 后 form 里只问 agent
         // 却按老语义处理的语义歧义。opencode 原生 `question` tool 每次只能弹
         // 一个题，也必须走 split stage。
-        const useSplitStage = isCodexClient || agentSource === "workbuddy" || agentSource === "dsh" || agentSource === "opencode";
+        const useSplitStage = isCodexClient || agentSource === "workbuddy" || agentSource === "dsh" || agentSource === "opencode" || isCbAskUser;
         const nextStatus = useSplitStage ? "pending_agent_select" : "pending_agent_task";
         const nextStage: FormData["stage"] = useSplitStage ? "agent_select" : "agent_task";
         await store.set(compositeKey, {
@@ -1510,7 +1651,7 @@ async function handleSessionInitInner(
     // 重渲染分支按 stage 从 codexPageIndex.teamPage 挑出，传给 WB/OC form 的
     // pageIndex）。dsh 客户端无 options 上限，team 不分页，即使误触也无害。
     // 2026-09-03 新增，对齐 agent_select / task_select 分支的姿势。
-    if (agentSource === "workbuddy" || agentSource === "opencode" || agentSource === "dsh") {
+    if (agentSource === "workbuddy" || agentSource === "opencode" || agentSource === "dsh" || isCbAskUser) {
       const curTeamPage = state.codexPageIndex?.teamPage ?? 0;
       const nextTeamPage = detectWorkbuddyMorePage(lastUserText, curTeamPage, cachedTeamsForMore.length);
       if (nextTeamPage !== null) {
@@ -1559,157 +1700,12 @@ async function handleSessionInitInner(
     }
 
     if (teamId && teamId !== BYPASS_MARKER) {
-      const useSplitStage = isCodexClient
-        || agentSource === "workbuddy"
-        || agentSource === "dsh"
-        || agentSource === "opencode";
-
-      // ── Single-agent auto-select 级联 (2026-09-21 fix, 只对拆 stage 客户端生效) ──
-      //
-      // 背景: WB/dsh/opencode form builder 都有 solo-page 断言 (agents<2 → throw),
-      // 若用户主动选中一个 team 后, team.agents 只有 1 个, 直接推 pending_agent_select
-      // 弹 agent form → form builder throw → handleSessionInit 上层 catch 到 →
-      // sessionInfo=undefined → 请求透传上游 → LLM 幻觉 (活体证据: session 25f9eca5)。
-      //
-      // 逻辑与本文件 line 1135-1193 (asset_confirm choice===true 且 1-team 单 team) 完全对称;
-      // 与 CC advanceFromTeamPicked (session/claude-code/init.ts:220-285) 语义一致。
-      //
-      // CB 老一发同问路径 (useSplitStage=false) 不进"单 agent 自动选"分支, 因为 CB
-      // 老 form 不做断言, agent 只有 1 个时正常弹只列该 agent 的 agent_task form.
-      // 但 agents=0 这条必须对 **所有** 客户端生效 —— CB 老路径的 agent_task form
-      // 在 agents=0 时会退化成只问 task 的 form (form.ts:164 agent 题前有 length>0 gate),
-      // 而 extractFromOptionText 又严格要求 agent+task 双命中, 用户必然卡 3 次 retry
-      // (TAPD bug 1070195170166095423, 现场见 docs/… 或测试
-      // src/__tests__/session/codebuddy-team-no-agents.test.ts).
-      const selectedTeam = cachedTeamsForMore.find((t) => t.team_id === teamId);
-      // 分支 A: agents.length === 0 → bypass (team 无 agent, 无法建立绑定).
-      // CC advanceFromTeamPicked (claude-code/init.ts:237) 对应镜像. 对所有客户端生效,
-      // 不门控 useSplitStage, 覆盖 CB 老路径这条 TAPD 现场.
-      if (selectedTeam && selectedTeam.agents.length === 0) {
-        await store.set(compositeKey, {
-          ...state,
-          status: "initialized",
-          selectedTeamId: teamId,
-          sessionInfo: null,
-          agentDetail: null,
-          taskDetail: null,
-          bypassed: true,
-        } as SessionInitState);
-        console.log(
-          `[session-init:cb] session=${compositeKey} team=${teamId} has 0 agents → bypass`,
-        );
-        return {
-          intercepted: false,
-          messages: messages as Record<string, unknown>[],
-          bypassed: true,
-          justRegistered: true,
-          resetFlow: state?.resetFlow ?? false,
-        };
-      }
-
-      if (useSplitStage && selectedTeam && selectedTeam.agents.length <= 1) {
-        // 分支 B: agents.length === 1 → auto-select agent, 级联判 task
-        const soloAgent = selectedTeam.agents[0];
-        const nextState: SessionInitState = {
-          ...state,
-          keyId: sessionKey,
-          attemptCount: 0,
-          selectedTeamId: teamId,
-          selectedAgentId: soloAgent.agent_id,
-        };
-        console.log(
-          `[session-init:cb] session=${compositeKey} team=${teamId} auto-select single agent=${soloAgent.agent_id}`,
-        );
-
-        // B.1: 0 task → bypass (team+agent+task 缺一不注入)
-        if (selectedTeam.tasks.length === 0) {
-          await store.set(compositeKey, {
-            ...nextState,
-            status: "initialized",
-            sessionInfo: null,
-            agentDetail: null,
-            taskDetail: null,
-            bypassed: true,
-          } as SessionInitState);
-          console.log(
-            `[session-init:cb] session=${compositeKey} agent=${soloAgent.agent_id} has 0 tasks → bypass`,
-          );
-          return {
-            intercepted: false,
-            messages: messages as Record<string, unknown>[],
-            bypassed: true,
-            justRegistered: true,
-            resetFlow: state?.resetFlow ?? false,
-          };
-        }
-        // B.2: 1 task → 直接 completeRegistration (含 defaultTaskId 虚拟条目场景)
-        if (selectedTeam.tasks.length === 1) {
-          const soleTaskId = selectedTeam.tasks[0].task_id;
-          console.log(
-            `[session-init:cb] session=${compositeKey} auto-select single task=${soleTaskId} → completeRegistration`,
-          );
-          return await completeRegistration(
-            { agent_id: soloAgent.agent_id, task_id: soleTaskId },
-            nextState,
-            cachedTeamsForMore,
-            compositeKey,
-            sessionKey,
-            userId,
-            config,
-            store,
-            messages,
-            metadataClient,
-            userKey,
-            spaceId,
-          );
-        }
-        // B.3: ≥2 tasks → 推进到 pending_task_select 弹 task form
-        await store.set(compositeKey, {
-          ...nextState,
-          status: "pending_task_select",
-        });
-        console.log(
-          `[session-init:cb] session=${compositeKey} → pending_task_select (tasks=${selectedTeam.tasks.length})`,
-        );
-        const fd: FormData = {
-          teams: cachedTeamsForMore,
-          stage: "task_select",
-          selectedTeamId: teamId,
-          selectedAgentId: soloAgent.agent_id,
-          stream: reqCtx.stream,
-          questionsAsArray: reqCtx.questionsAsArray,
-          modelId: reqCtx.modelId,
-          protocol: reqCtx.protocol,
-          // v3.3: 账户默认失效原因透传 (与 claude-code 侧对称)。
-          notice: state?.defaultFallbackNotice,
-        };
-        return { intercepted: true, response: buildFormResponse(fd), formData: fd };
-      }
-
-      // ── 原逻辑保留: agents ≥ 2 (或 CB 老一发同问路径) → 推进到 next stage 弹 form ──
-      // codex/WB/dsh/opencode 拆 stage: 先 agent_select → task_select; CB 老路径继续 agent_task 一发同时问。
-      const nextStatus = useSplitStage ? "pending_agent_select" : "pending_agent_task";
-      const nextStage: FormData["stage"] = useSplitStage ? "agent_select" : "agent_task";
-      const next: SessionInitState = {
-        ...state,
-        status: nextStatus,
-        selectedTeamId: teamId,
-        attemptCount: 0,
-      };
-      await store.set(compositeKey, next);
-      console.log(`[session-init:cb] session=${compositeKey} team=${teamId} → ${nextStatus}`);
-      const fd: FormData = {
-        teams: state.cachedTeams ?? [],
-        stage: nextStage,
-        selectedTeamId: teamId,
-        stream: reqCtx.stream,
-        questionsAsArray: reqCtx.questionsAsArray,
-        modelId: reqCtx.modelId,
-        protocol: reqCtx.protocol,
-        // v3.3: 账户默认失效原因透传 (与 claude-code 侧对称)。
-        notice: state?.defaultFallbackNotice,
-      };
-      return { intercepted: true, response: buildFormResponse(fd), formData: fd };
+      return await advanceFromTeamPicked(
+        teamId,
+        cachedTeamsForMore,
+        state,
+        state?.defaultFallbackNotice,
+      );
     }
 
     state.attemptCount++;
@@ -1760,7 +1756,7 @@ async function handleSessionInitInner(
     // 无限重发第 1 页。命中则 bump agentPage 并重发 agent_select form（页码经
     // session/index.ts 的 workbuddy/opencode 重渲染分支按 stage 从 codexPageIndex.agentPage 挑出）。
     // opencode 与 workbuddy 共用 `更多 →` MORE_LABEL 与分页语义，一并拦截。
-    if (agentSource === "workbuddy" || agentSource === "opencode") {
+    if (agentSource === "workbuddy" || agentSource === "opencode" || isCbAskUser) {
       const curAgentPage = state.codexPageIndex?.agentPage ?? 0;
       const nextAgentPage = detectWorkbuddyMorePage(lastUserText, curAgentPage, team.agents.length);
       if (nextAgentPage !== null) {
@@ -1914,7 +1910,7 @@ async function handleSessionInitInner(
     // 同 pending_agent_select：extractTaskOnly 不识别 "更多 →"，必须先拦截。命中则
     // bump taskPage 并重发 task_select form（页码经 session/index.ts 的 workbuddy/opencode
     // 重渲染分支按 stage 从 codexPageIndex.taskPage 挑出）。
-    if (agentSource === "workbuddy" || agentSource === "opencode") {
+    if (agentSource === "workbuddy" || agentSource === "opencode" || isCbAskUser) {
       const curTaskPage = state.codexPageIndex?.taskPage ?? 0;
       const nextTaskPage = detectWorkbuddyMorePage(lastUserText, curTaskPage, team.tasks.length);
       if (nextTaskPage !== null) {
