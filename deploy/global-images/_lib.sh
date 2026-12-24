@@ -28,6 +28,15 @@ load_env() {
   # shellcheck disable=SC1090
   source "$ENV_FILE"
   set +a
+
+  # 只限制 Docker 的宿主机端口，不改变容器内监听地址。显式空值或拼写错误应在替换旧容器前报错。
+  # verify.sh 也在这里提前退出，避免对无法启动的配置继续做健康检查。
+  case "${MEMORY_LOCAL_ONLY-false}" in
+    true)  PUBLISH_HOST=127.0.0.1 ;;
+    false) PUBLISH_HOST="" ;;
+    *) die "MEMORY_LOCAL_ONLY 仅支持 true 或 false" ;;
+  esac
+  PUBLISH_PREFIX="${PUBLISH_HOST:+${PUBLISH_HOST}:}"
 }
 
 # 校验一组必填变量；缺一个都不启动，一次性列出所有缺失项
