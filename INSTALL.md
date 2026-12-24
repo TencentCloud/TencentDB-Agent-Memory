@@ -700,6 +700,15 @@ and Knowledge's `KNOWLEDGE_CLICKHOUSE_*` variables. Set
 independent of Core's `observability.clickhouse` trace export. Proxy and
 Knowledge create their telemetry tables automatically.
 
+`deploy/global-images/start-memory-core.sh` keeps its generated
+`.memory-core-config/tdai-gateway.yaml` across restarts. Rebuild that
+default with `--force-regenerate-config` or `MEMORY_CORE_REGENERATE_CONFIG=1`.
+`MEMORY_CORE_CONFIG_FILE` mounts an existing file read-only and is never
+rewritten.
+Do not combine `MEMORY_CORE_CONFIG_FILE` with either regeneration option.
+
+Pass the flag directly to `./start-memory-core.sh`; `./start-all.sh` does not forward it.
+
 ### Step 3: Restart and verify
 
 From `deploy/global-images`, run `./start-all.sh` to recreate the stack with the
