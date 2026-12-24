@@ -63,6 +63,11 @@ export interface AgentTool {
    * Sits at the same level as `input_schema` in the wire format.
    */
   cacheControl?: unknown;
+  /**
+   * Untyped wire fields preserved across parse→serialize (e.g. Responses
+   * function-tool `strict`, or an entire non-function built-in tool object).
+   */
+  extra?: Record<string, unknown>;
 }
 
 // ── Context Metadata ──────────────────────────────────────────────────────────
@@ -113,6 +118,12 @@ export interface AgentContextMetadata {
    * marker 一律视为未命中，injector 静默降级。
    */
   requestPath?: string;
+  /**
+   * Outbound OpenAI wire format. Set to `"responses"` only when the caller
+   * forwards an OpenAI Responses API wire body upstream; keep default or
+   * `"chat"` for Chat Completions and internal synthetic Chat bodies.
+   */
+  openaiWireFormat?: "chat" | "responses";
   /** Allow injectors to attach custom key-value pairs. */
   custom?: Record<string, unknown>;
   /**
