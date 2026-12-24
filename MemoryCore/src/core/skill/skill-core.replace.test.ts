@@ -19,6 +19,7 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import JSZip from "jszip";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { SkillCore, SkillCoreError, type CreateInput } from "./skill-core.js";
@@ -219,6 +220,32 @@ describe("SkillCore.update — replace_resources", () => {
       skill_id: created.skill_id, team_id: TEAM, version: 1, path: "docs/a.md",
     });
     expect(v1.content).toBe("AB");
+  });
+
+  it("只变更可执行位时，导出的 ZIP 保留各版本的文件权限", async () => {
+    const script = file("scripts/check.sh", "echo ok\n");
+    const created = await core.create(createInput({ resources: [script] }));
+    await core.update({
+      user_id: USER,
+      team_id: TEAM,
+      agent_id: AGENT,
+      skill_id: created.skill_id,
+      expected_version: created.version,
+      content: skillMd(),
+      replace_resources: true,
+      resources: [{ ...script, is_executable: true }],
+    });
+
+    async function exportVersion(version: number) {
+      const exported = await core.exportSkill({ skill_id: created.skill_id, team_id: TEAM, version });
+      return JSZip.loadAsync(exported.zip_base64, { base64: true });
+    }
+
+    const current = await exportVersion(2);
+    const previous = await exportVersion(1);
+    expect(current.file(`${NAME}/${script.path}`)?.unixPermissions).toBe(0o100755);
+    expect(previous.file(`${NAME}/${script.path}`)?.unixPermissions).toBe(0o100644);
+    expect(current.file(`${NAME}/SKILL.md`)?.unixPermissions).toBe(0o100644);
   });
 
   it("path 归一化：./docs/a.md 与 docs/a.md 是同一个资源，重复导入不升版", async () => {
