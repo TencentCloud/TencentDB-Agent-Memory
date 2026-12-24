@@ -180,6 +180,7 @@ export class TdaiCore {
    * (effectively a no-op).
    */
   private schedulerStartPromise?: Promise<void>;
+  // Search and recall wait for the same initialization. There is no overall deadline if a backend stalls.
   private storeReady?: Promise<void>;
 
   // ── Skill module (v2 redesign 2026-06-17) ──
@@ -449,6 +450,8 @@ export class TdaiCore {
    * Maps to: `tdai_memory_search` tool.
    */
   async searchMemories(params: MemorySearchParams): Promise<{ text: string; total: number; strategy: string }> {
+    await this.storeReady?.catch(() => {});
+
     const result = await executeMemorySearch({
       query: params.query,
       limit: params.limit ?? 5,
@@ -471,6 +474,8 @@ export class TdaiCore {
    * Maps to: `tdai_conversation_search` tool.
    */
   async searchConversations(params: ConversationSearchParams): Promise<{ text: string; total: number }> {
+    await this.storeReady?.catch(() => {});
+
     const result = await executeConversationSearch({
       query: params.query,
       limit: params.limit ?? 5,
