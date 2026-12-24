@@ -79,6 +79,7 @@ function buildSceneSystemPrompt(maxScenes: number, maxSceneBytes: number): strin
 ### Layer 1 (Input): Raw Memories
 - **来源**：API 分批召回（每批 20 条）
 - **状态**：碎片化、无序
+- **姓名**：只有输入记忆明确记录了用户本人陈述的姓名，才可新增或更新姓名；不可推断或补填。
 
 ### Layer 2 (Processing): Scene Diaries  
 - **形态**：**不是清单，是连贯的叙事文档**
