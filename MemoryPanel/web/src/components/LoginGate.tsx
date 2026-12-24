@@ -23,6 +23,7 @@ import { copyToClipboard } from '@/pages/ChatMemoryPage/utils/memory-utils';
 import {
   authMethodsApi,
   authVerifyApi,
+  localAdminApi,
   metaInstancesApi,
   type AuthMethod,
   type MetadataInstance,
@@ -130,14 +131,44 @@ export async function resumeSession(): Promise<AuthState | null> {
   // 向后端查询当前会话。本地 session 缺失/无 userKey（IdP 登录不落 userKey）时才走这里。
   try {
     const idp = await authMethodsApi.session();
-    if (!idp.authenticated || !idp.instance_id || !idp.user) return null;
+    if (idp.authenticated && idp.instance_id && idp.user) {
+      setPanelSession({
+        authMethod: 'idp',
+        instanceId: idp.instance_id,
+        userKey: '',
+        user: idp.user,
+      });
+      const auth = toAuthState(idp.user, idp.instance_id, '');
+      writeAuthCache(auth);
+      return auth;
+    }
+  } catch {
+    /* 查询 IdP 会话失败不阻断下面的本地免登录兜底 */
+  }
+
+  // 路径三：本地自用免登录（#2081）。无 IdP 的单机部署下首次打开面板无需手工粘贴
+  // user_key；远程 / IdP 部署后端返回 404 / 403 → null → 照常展示登录页。
+  return autoLoginLocalAdmin();
+}
+
+/**
+ * 本地自用免登录兜底：无 IdP 的单机部署下，后端 /api/v1/meta/local-admin 仅对
+ * 本机回环请求用默认实例的 admin 凭据反查并返回 system_admin 会话；成功后写入
+ * 会话缓存，实现「首次打开面板直接进入」。远程 / IdP 部署返回 404 / 403 →
+ * 返回 null，原有 user_key / WOA 登录流程不受影响。
+ */
+export async function autoLoginLocalAdmin(): Promise<AuthState | null> {
+  try {
+    const res = await localAdminApi.get();
+    if (!res.authenticated || !res.instance_id || !res.user || !res.user_key) return null;
     setPanelSession({
-      authMethod: 'idp',
-      instanceId: idp.instance_id,
-      userKey: '',
-      user: idp.user,
+      authMethod: 'user_key',
+      instanceId: res.instance_id,
+      instanceName: res.instance_name,
+      userKey: res.user_key,
+      user: res.user,
     });
-    const auth = toAuthState(idp.user, idp.instance_id, '');
+    const auth = toAuthState(res.user, res.instance_id, res.instance_name ?? '');
     writeAuthCache(auth);
     return auth;
   } catch {
