@@ -59,6 +59,7 @@ import type {
   AuditQueryFilter,
 } from "../types.js";
 import { DEFAULT_ISOLATION_ID, rowMatchesIsolation } from "../types.js";
+import { parseL1TimeBoundary } from "../l1-time-filter.js";
 import { SKILLS_DDL, SKILL_FTS_DDL } from "../../skill/skill-store-ddl.js";
 import type { Logger } from "../../types.js";
 import type {
@@ -217,6 +218,38 @@ export interface L0FtsSearchResult {
   score: number;
   recorded_at: string;
   timestamp: number;
+}
+
+function appendL1TimeConditions(conditions: string[], params: SQLInputValue[], filter?: L1CountFilter) {
+  if (!filter?.timeStart && !filter?.timeEnd) return;
+  for (const [op, bound] of [[">=", filter.timeStart], ["<=", filter.timeEnd]] as const) {
+    if (!bound) continue;
+    conditions.push(`updated_time ${op} ?`);
+    const utc = parseL1TimeBoundary(bound);
+    if (!utc) {
+      params.push(bound);
+      continue;
+    }
+
+    // 保留原列上的索引范围。该秒的合法时间都在 S. 和 SZ 之间，只有这一段需要校正。
+    const first = `${utc.second}.`;
+    const last = `${utc.second}Z`;
+    const start = op === ">=";
+    params.push(start ? first : last);
+
+    // SQLite 从 1 开始计数，length 和 GLOB 遇 NUL 会提前结束。旧值必须完整匹配才比较小数。
+    const digits = "substr(updated_time, 21, length(updated_time) - 21)";
+    conditions.push(`CASE
+      WHEN updated_time ${start ? ">" : "<"} ? THEN 1
+      WHEN updated_time = ? THEN '' ${op} ?
+      WHEN substr(updated_time, 20) GLOB '.[0-9]*Z'
+        AND instr(updated_time, char(0)) = 0
+        AND ${digits} NOT GLOB '*[^0-9]*'
+        THEN rtrim(${digits}, '0') ${op} ?
+      ELSE updated_time ${op} ?
+    END`);
+    params.push(start ? last : first, last, utc.fraction, utc.fraction, bound);
+  }
 }
 
 // ============================
@@ -1614,14 +1647,7 @@ export class VectorStore implements IMemoryStore {
         conditions.push("task_id = ?");
         params.push(filter.taskId);
       }
-      if (filter?.timeStart) {
-        conditions.push("updated_time >= ?");
-        params.push(filter.timeStart);
-      }
-      if (filter?.timeEnd) {
-        conditions.push("updated_time <= ?");
-        params.push(filter.timeEnd);
-      }
+      appendL1TimeConditions(conditions, params, filter);
 
       const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
       const row = this.db
@@ -2510,14 +2536,7 @@ export class VectorStore implements IMemoryStore {
         conditions.push("task_id = ?");
         params.push(filter.taskId);
       }
-      if (filter.timeStart) {
-        conditions.push("updated_time >= ?");
-        params.push(filter.timeStart);
-      }
-      if (filter.timeEnd) {
-        conditions.push("updated_time <= ?");
-        params.push(filter.timeEnd);
-      }
+      appendL1TimeConditions(conditions, params, filter);
 
       const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
 
