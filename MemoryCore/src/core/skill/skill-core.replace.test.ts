@@ -221,6 +221,48 @@ describe("SkillCore.update — replace_resources", () => {
     expect(v1.content).toBe("AB");
   });
 
+  it("重复导入未带 mime_type → 按 head.storage_dir 比对字节，不升版也不覆盖已存 mime", async () => {
+    const created = await core.create(createInput({
+      resources: [{ ...file("run", "A"), mime_type: "text/x-custom" }],
+    }));
+
+    const same = await core.update({
+      user_id: USER,
+      team_id: TEAM,
+      agent_id: AGENT,
+      skill_id: created.skill_id,
+      expected_version: 1,
+      content: skillMd(),
+      replace_resources: true,
+      resources: [file("run", "A")],
+    });
+
+    expect(same.version).toBe(1);
+    expect(same.manifest[0].mime_type).toBe("text/x-custom");
+  });
+
+  it("部分文件变化 → 未变文件保留已存 mime，只有变化的文件被重写", async () => {
+    const created = await core.create(createInput({
+      resources: [{ ...file("run", "A"), mime_type: "text/x-custom" }, file("docs/b.md", "B")],
+    }));
+
+    const updated = await core.update({
+      user_id: USER,
+      team_id: TEAM,
+      agent_id: AGENT,
+      skill_id: created.skill_id,
+      expected_version: 1,
+      content: skillMd(),
+      replace_resources: true,
+      resources: [file("run", "A"), file("docs/b.md", "C")],
+    });
+
+    expect(updated.version).toBe(2);
+    expect(updated.manifest.find((m) => m.path === "run")?.mime_type).toBe("text/x-custom");
+    const b = await core.readFile({ skill_id: created.skill_id, team_id: TEAM, path: "docs/b.md" });
+    expect(b.content).toBe("C");
+  });
+
   it("path 归一化：./docs/a.md 与 docs/a.md 是同一个资源，重复导入不升版", async () => {
     const created = await core.create(createInput());
 
