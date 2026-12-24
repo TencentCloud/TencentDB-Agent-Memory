@@ -270,19 +270,22 @@ export function injectCodexAssets(
 
 // ── Upstream request helpers ─────────────────────────────────────────────────
 
-function buildUpstreamHeaders(
-  c: Context,
-  config: ProxyConfig,
+export function buildCodexUpstreamHeaders(
+  clientHeaders: Headers,
+  apiKey: string,
 ): Record<string, string> {
   const headers: Record<string, string> = {};
-  for (const [k, v] of c.req.raw.headers.entries()) {
+  for (const [k, v] of clientHeaders.entries()) {
+    // Let fetch advertise only encodings it can decode. Codex advertises zstd,
+    // which Node 22 can pass through as compressed bytes to the SSE parser.
+    if (k === "accept-encoding") continue;
     if (!SKIP_REQUEST_HEADERS.has(k.toLowerCase())) {
       headers[k] = v;
     }
   }
   // Codex uses OpenAI protocol: inject Bearer token
-  if (config.upstream.apiKey) {
-    headers["authorization"] = `Bearer ${config.upstream.apiKey}`;
+  if (apiKey) {
+    headers["authorization"] = `Bearer ${apiKey}`;
     delete headers["x-api-key"];
   }
   return headers;
@@ -1064,7 +1067,7 @@ async function forwardToUpstream(
   const agentUpstreamEntry = config.upstream.agents?.["codex"];
   let upstreamBase = agentUpstreamEntry?.url || config.upstream.url;
   let upstreamUrl = joinUrl(upstreamBase, c.req.path);
-  const upstreamHeaders = buildUpstreamHeaders(c, config);
+  const upstreamHeaders = buildCodexUpstreamHeaders(c.req.raw.headers, config.upstream.apiKey);
   let skipCreditReport = false;
   upstreamHeaders["content-type"] = "application/json";
   // 覆盖 apiKey 与 per-agent 策略一致：agentUpstreamEntry.apiKey 优先，
