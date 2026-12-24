@@ -68,9 +68,11 @@ import { resolveModelId } from "../../pricing.js";
 import { codexAdapter } from "../../agent-adapters/codex.js";
 import {
   DEFAULT_GATE_PREFIX,
+  TOOLCALL_PREFIX as CODEX_SESSION_INIT_TOOLCALL_PREFIX,
   buildFormResponse as buildCodexFormResponse,
   codexFormAnswersAsMessages,
 } from "../../session/codex/form.js";
+import { SKILL_LOAD_TOOL_PREFIX } from "../../skill/selection/delivery/detect.js";
 import { buildCodexInjectionBlock, type CodexInjectionInput } from "../../common/codex-injection.js";
 import { log } from "../../report/log.js";
 import { readIncomingRequestId, withRequestId } from "../../request-id.js";
@@ -143,6 +145,37 @@ function extractLatestCodexUserMessage(input: unknown): TdaiMessage | null {
   const trimmed = text.trim();
   if (!trimmed) return null;
   return { role: "user", content: trimmed };
+}
+
+const RESPONSES_TOOL_OUTPUT_TYPES = new Set([
+  "function_call_output",
+  "custom_tool_call_output",
+  "local_shell_call_output",
+  "computer_call_output",
+]);
+
+/**
+ * True when the newest real input item is a model tool result rather than a user message (#1245).
+ * Ignores proxy-synthesized outputs (session-init form / client-tool skill load), whose preceding
+ * user turn was intercepted before upstream forward and has not been archived to L0 yet.
+ */
+export function isToolLoopContinuation(input: unknown): boolean {
+  if (!Array.isArray(input)) return false;
+  let lastUserIdx = -1;
+  let lastOutputIdx = -1;
+  for (let i = 0; i < input.length; i++) {
+    const it = input[i] as Record<string, unknown> | null | undefined;
+    if (!it || typeof it !== "object") continue;
+    if (typeof it.type === "string" && RESPONSES_TOOL_OUTPUT_TYPES.has(it.type)) {
+      const callId = typeof it.call_id === "string" ? it.call_id : "";
+      if (!callId.startsWith(CODEX_SESSION_INIT_TOOLCALL_PREFIX) && !callId.startsWith(SKILL_LOAD_TOOL_PREFIX)) {
+        lastOutputIdx = i;
+      }
+    } else if (it.type === "message" && it.role === "user") {
+      lastUserIdx = i;
+    }
+  }
+  return lastOutputIdx > lastUserIdx;
 }
 
 // ── Codex session state (exported for unit tests) ────────────────────────────
@@ -949,7 +982,7 @@ export interface CodexArchiveCtx {
   assetCapabilities?: import("../../injection/types.js").AssetCapabilityFlags;
 }
 
-function buildArchiveCtx(args: {
+export function buildArchiveCtx(args: {
   config: ProxyConfig;
   sessionInfo: Record<string, unknown> | null | undefined;
   injectionSkipped: boolean;
@@ -973,7 +1006,9 @@ function buildArchiveCtx(args: {
     sessionKey: args.sessionKey,
     userKey: args.callerUserKey,
   });
-  const tdaiUserMessage = extractLatestCodexUserMessage(args.input);
+  const tdaiUserMessage = isToolLoopContinuation(args.input)
+    ? null
+    : extractLatestCodexUserMessage(args.input);
 
   return {
     config: args.config,
@@ -1027,6 +1062,7 @@ async function triggerCodexArchiveHooks(
     tdaiClient: ctx.tdaiClient,
     tdaiIdentity: ctx.tdaiIdentity ?? undefined,
     tdaiUserMessage: ctx.tdaiUserMessage ?? undefined,
+    allowAssistantOnlyTdai: true,
     isAuxiliary: false,
     dshHeadless: false,
     tdaiWriteMode: "fire-and-forget-tracked",

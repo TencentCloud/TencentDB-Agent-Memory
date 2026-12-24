@@ -52,6 +52,11 @@ export interface ArchiveStageInput {
   tdaiClient?: TdaiClient | null;
   tdaiIdentity?: TdaiIdentity;
   tdaiUserMessage?: TdaiMessage;
+  /**
+   * 允许在 tdaiUserMessage 缺失时（例如 Codex 工具循环续跑轮刻意省略已写过的 user 消息）
+   * 仅把非空 assistant 增量文本写入 L0。默认 false，保持其他协议既有保守策略。
+   */
+  allowAssistantOnlyTdai?: boolean;
 
   /** archive-hook 短路旗标:
    *   - isAuxiliary = codex/dsh sideRequest → 完全跳过 (不写 L0, 不 trigger skill)
@@ -121,18 +126,19 @@ export async function stageArchive(input: ArchiveStageInput): Promise<void> {
     tdaiUserMessage,
   } = input;
 
-  // 1. TDAI L0 write (若 client + identity + userMessage 都齐才写)
-  // codex/wb 老 archive-hook 只要求 tdaiClient + tdaiIdentity, tdaiUserMessage 可空 (会写 null message);
-  // openai-chat/anthropic 老 handler 三者都要求; 这里保留"三者都齐"最保守判据。
-  // TODO: 若发现 codex/wb 依赖"tdaiUserMessage null 时仍写 L0", 需要放宽此判据。
+  // 1. TDAI L0 write
+  // 默认要求 tdaiClient + tdaiIdentity + tdaiUserMessage 三者都齐；
+  // 当 allowAssistantOnlyTdai=true（如 Codex 工具循环续跑轮刻意省略已写过的 user 消息）
+  // 且 assistant.text 非空时，允许仅追加 assistant 增量文本。
   const writeMode = input.tdaiWriteMode ?? "sync-await";
-  if (tdaiClient && tdaiIdentity && tdaiUserMessage) {
+  const hasAssistantText = Boolean(assistant.text?.trim());
+  if (tdaiClient && tdaiIdentity && (tdaiUserMessage || (input.allowAssistantOnlyTdai && hasAssistantText))) {
     if (isExtractionAllowed(config, "tdai-memory")) {
       if (writeMode === "fire-and-forget-tracked") {
         // stream 场景: 挂全局 in-flight set, retry 3 次, catch 后 warn 不 throw
         trackWrite(
           withL0Retry(() =>
-            recordTdaiTurn(tdaiClient, tdaiIdentity, tdaiUserMessage, assistant.text || null),
+            recordTdaiTurn(tdaiClient, tdaiIdentity, tdaiUserMessage ?? null, assistant.text || null),
           ).catch((err: unknown) => {
             console.warn(
               `${input.logPrefix ?? "[archive-tdai-l0]"} failed:`,
@@ -142,7 +148,7 @@ export async function stageArchive(input: ArchiveStageInput): Promise<void> {
         );
       } else {
         // non-stream 场景: 直接 await, 让 handler 顶端能感知失败
-        await recordTdaiTurn(tdaiClient, tdaiIdentity, tdaiUserMessage, assistant.text);
+        await recordTdaiTurn(tdaiClient, tdaiIdentity, tdaiUserMessage ?? null, assistant.text);
       }
     } else {
       logExtractionSkipped(config, "tdai-memory", sessionKey);
