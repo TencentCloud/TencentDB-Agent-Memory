@@ -3,19 +3,21 @@
  *
  * 对应设计文档 §5、§9。
  *
- * 抽象接口 `ISkillAgentTaskQueue` 定义三组能力：
+ * 抽象接口 `ISkillAgentTaskQueue` 定义四组能力：
  *   1) agent 队列 (List + Set)：enqueueAgent / dequeueAgent / requeueAgent / removeAgent
  *   2) tasks-mutex（保护 `_tasks.json` 读改写，TTL 秒级）：withTasksMutex
  *   3) extract-lock（Worker 独占 agent 抽取权，TTL 10 min）：acquire/renew/releaseExtractLock
+ *   4) session-mutex（同一会话的追加与归档互斥）：withSessionMutex
  *
  * 生产实现走 Redis（`RedisSkillAgentTaskQueue`，本文件），
- * 测试实现走内存（`LocalSkillAgentTaskQueue`，本文件）。
+ * 单机部署和测试可走内存（`LocalSkillAgentTaskQueue`，本文件）。
  *
  * agent tuple 序列化格式：
- *   `{space}|{user}|{team}|{agent}` — 与 Redis List 元素、锁 key 后缀完全一致。
+ *   `{instance}|{space}|{user}|{team}|{agent}` — 与 Redis List 元素一致。
  */
 
 import { randomUUID } from "node:crypto";
+import { obsLogger } from "../../report/obs-logger.js";
 
 // ── Common types ──────────────────────────────────────────────────────────
 
@@ -111,7 +113,11 @@ export interface ExtractLockHandle {
  */
 export type PeekStrategy = "lmove" | "evalsha" | "eval" | "rpop_lpush_downgrade";
 
+export type SessionOperation<T> = (checkOwner: () => Promise<void>) => Promise<T>;
+
 export interface ISkillAgentTaskQueue {
+  /** 覆盖读取、归档及写回。需要两把锁时，先拿会话锁，再拿 tasks-mutex。 */
+  withSessionMutex<T>(key: string, fn: SessionOperation<T>): Promise<T>;
   // ── Agent queue ──
   /**
    * 幂等入队。Set 已含则不重复 LPUSH。返回本次是否是"新入队"（首次进入 Set 返回 true）。
@@ -313,12 +319,23 @@ export class LocalSkillAgentTaskQueue implements ISkillAgentTaskQueue {
 
   // ── mutex ──
 
+  withSessionMutex<T>(key: string, fn: SessionOperation<T>): Promise<T> {
+    // 单机锁随进程退出释放，慢写入期间不提前过期。
+    return this.withMutex(`session:${key}`, { lockTtlMs: Infinity, waitDeadlineMs: 10_000 },
+      () => fn(async () => {}));
+  }
+
   async withTasksMutex<T>(
     tuple: AgentTuple,
     opts: { lockTtlMs: number; waitDeadlineMs: number },
     fn: () => Promise<T>,
   ): Promise<T> {
-    const key = `mutex:${serializeAgentTuple(tuple)}`;
+    return this.withMutex(`mutex:${serializeAgentTuple(tuple)}`, opts, fn);
+  }
+
+  private async withMutex<T>(
+    key: string, opts: { lockTtlMs: number; waitDeadlineMs: number }, fn: () => Promise<T>,
+  ): Promise<T> {
     const deadline = Date.now() + opts.waitDeadlineMs;
     while (true) {
       const now = Date.now();
@@ -334,7 +351,8 @@ export class LocalSkillAgentTaskQueue implements ISkillAgentTaskQueue {
         }
       }
       if (Date.now() > deadline) {
-        throw new Error(`[skill-agent-queue] tasks-mutex wait timeout for ${key}`);
+        const kind = key.startsWith("session:") ? "session" : "agent tasks";
+        throw new Error(`[skill-agent-queue] ${kind} mutex wait timeout`);
       }
       await sleep(10);
     }
@@ -512,6 +530,7 @@ export class RedisSkillAgentTaskQueue implements ISkillAgentTaskQueue {
   private readonly setKey: string;
   private readonly extractLockPrefix: string;
   private readonly tasksMutexPrefix: string;
+  private readonly sessionMutexPrefix: string;
   private readonly pollIntervalMs: number;
 
   constructor(opts: RedisSkillAgentTaskQueueOptions) {
@@ -527,6 +546,7 @@ export class RedisSkillAgentTaskQueue implements ISkillAgentTaskQueue {
     this.setKey = `${prefix}:pending-agents-set`;
     this.extractLockPrefix = `${prefix}:extract-lock:`;
     this.tasksMutexPrefix = `${prefix}:tasks-mutex:`;
+    this.sessionMutexPrefix = `${prefix}:session-mutex:`;
   }
 
   async enqueueAgent(tuple: AgentTuple): Promise<boolean> {
@@ -718,33 +738,65 @@ export class RedisSkillAgentTaskQueue implements ISkillAgentTaskQueue {
     await this.client.lpush(this.listKey, raw);
   }
 
+  private async claim(key: string, opts: { lockTtlMs: number; waitDeadlineMs: number }): Promise<string> {
+    const token = randomUUID();
+    const deadline = Date.now() + opts.waitDeadlineMs;
+    while (true) {
+      // SET NX PX：短 TTL 兜底崩溃场景；waitDeadline 覆盖并发排队时间
+      const ok = await this.client.set(key, token, "NX", "PX", opts.lockTtlMs);
+      if (ok === "OK") return token;
+      if (Date.now() > deadline) {
+        const kind = key.startsWith(this.sessionMutexPrefix) ? "session" : "agent tasks";
+        throw new Error(`[skill-agent-queue] ${kind} mutex wait timeout`);
+      }
+      await sleep(20 + Math.floor(Math.random() * 30));
+    }
+  }
+
   async withTasksMutex<T>(
     tuple: AgentTuple,
     opts: { lockTtlMs: number; waitDeadlineMs: number },
     fn: () => Promise<T>,
   ): Promise<T> {
     const key = this.tasksMutexPrefix + serializeAgentTuple(tuple);
-    const token = randomUUID();
-    const deadline = Date.now() + opts.waitDeadlineMs;
-    while (true) {
-      // SET NX PX：短 TTL 兜底崩溃场景；waitDeadline 覆盖并发排队时间
-      const ok = await this.client.set(key, token, "NX", "PX", opts.lockTtlMs);
-      if (ok === "OK") {
-        try {
-          return await fn();
-        } finally {
-          try {
-            await this.client.eval(LUA_RELEASE, 1, key, token);
-          } catch {
-            /* swallow */
-          }
-        }
-      }
-      if (Date.now() > deadline) {
-        throw new Error(`[skill-agent-queue] tasks-mutex wait timeout for ${key}`);
-      }
-      await sleep(20 + Math.floor(Math.random() * 30));
+    const token = await this.claim(key, opts);
+    try {
+      return await fn();
+    } finally {
+      await this.client.eval(LUA_RELEASE, 1, key, token).catch(() => {});
     }
+  }
+
+  async withSessionMutex<T>(id: string, fn: SessionOperation<T>): Promise<T> {
+    const key = this.sessionMutexPrefix + id;
+    const ttl = 60_000;
+    const token = await this.claim(key, { lockTtlMs: ttl, waitDeadlineMs: 10_000 });
+    let lost = false;
+    const renew = async () => {
+      if (!lost && await this.client.eval(LUA_RENEW, 1, key, token, ttl) === 0) lost = true;
+    };
+    const checkOwner = async () => {
+      await renew();
+      if (lost) throw new Error("[skill-agent-queue] session lock lost");
+    };
+    // A background timeout is inconclusive. Still require ownership before each write.
+    const timer = setInterval(() => void renew().catch(err => {
+      obsLogger.warn("skill.session_mutex.renew_failed", { error: err instanceof Error ? err.message : String(err) });
+    }), ttl / 4);
+    let result: T;
+    try {
+      result = await fn(checkOwner);
+    } finally {
+      clearInterval(timer);
+      try {
+        if (await this.client.eval(LUA_RELEASE, 1, key, token) === 0) lost = true;
+      } catch (err) {
+        // The TTL releases the lock. Preserve the operation's result or original error.
+        obsLogger.warn("skill.session_mutex.release_failed", { error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    if (lost) throw new Error("[skill-agent-queue] session lock lost");
+    return result;
   }
 
   async acquireExtractLock(tuple: AgentTuple, ttlMs: number): Promise<ExtractLockHandle | null> {
