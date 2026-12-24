@@ -1,7 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TdaiClient } from "../client.js";
 import type { TdaiIdentity, TdaiMessage } from "../types.js";
-import { recordTdaiTurn, resetUserDedupeForTest } from "../recorder.js";
+import {
+  buildChatUserTurnKey,
+  buildUserTurnKey,
+  extractLatestUserMessage,
+  recordTdaiTurn,
+  resetUserDedupeForTest,
+} from "../recorder.js";
+import { findCodexUserMessage } from "../../agent-adapters/codex.js";
+import { findWorkbuddyUserMessage } from "../../agent-adapters/workbuddy.js";
 
 const identity: TdaiIdentity = {
   teamId: "team-1",
@@ -41,8 +49,8 @@ describe("recordTdaiTurn user dedupe", () => {
   it("writes the user message once per agentic turn and only the assistant afterwards", async () => {
     const { client, calls } = fakeClient();
 
-    await recordTdaiTurn(client, identity, user, "first answer", { turnSeq: 1 });
-    await recordTdaiTurn(client, identity, user, "second answer", { turnSeq: 1 });
+    await recordTdaiTurn(client, identity, user, "first answer", { turnKey: "turn-1" });
+    await recordTdaiTurn(client, identity, user, "second answer", { turnKey: "turn-1" });
 
     expect(calls).toHaveLength(2);
     expect(calls[0]).toEqual([user, { role: "assistant", content: "first answer" }]);
@@ -52,8 +60,8 @@ describe("recordTdaiTurn user dedupe", () => {
   it("skips a duplicate user message when there is no assistant content", async () => {
     const { client, calls } = fakeClient();
 
-    await recordTdaiTurn(client, identity, user, null, { turnSeq: 1 });
-    await recordTdaiTurn(client, identity, user, undefined, { turnSeq: 1 });
+    await recordTdaiTurn(client, identity, user, null, { turnKey: "turn-1" });
+    await recordTdaiTurn(client, identity, user, undefined, { turnKey: "turn-1" });
 
     expect(calls).toHaveLength(1);
   });
@@ -61,9 +69,9 @@ describe("recordTdaiTurn user dedupe", () => {
   it("writes the user message again after the window expires", async () => {
     const { client, calls } = fakeClient();
 
-    await recordTdaiTurn(client, identity, user, "answer", { turnSeq: 1 });
+    await recordTdaiTurn(client, identity, user, "answer", { turnKey: "turn-1" });
     vi.advanceTimersByTime(10 * 60 * 1000 + 1);
-    await recordTdaiTurn(client, identity, user, "answer", { turnSeq: 1 });
+    await recordTdaiTurn(client, identity, user, "answer", { turnKey: "turn-1" });
 
     expect(calls[1]).toEqual([user, { role: "assistant", content: "answer" }]);
   });
@@ -71,11 +79,11 @@ describe("recordTdaiTurn user dedupe", () => {
   it("keeps a sliding window for a long turn", async () => {
     const { client, calls } = fakeClient();
 
-    await recordTdaiTurn(client, identity, user, "answer", { turnSeq: 1 });
+    await recordTdaiTurn(client, identity, user, "answer", { turnKey: "turn-1" });
     vi.advanceTimersByTime(9 * 60 * 1000);
-    await recordTdaiTurn(client, identity, user, "answer", { turnSeq: 1 });
+    await recordTdaiTurn(client, identity, user, "answer", { turnKey: "turn-1" });
     vi.advanceTimersByTime(9 * 60 * 1000);
-    await recordTdaiTurn(client, identity, user, "answer", { turnSeq: 1 });
+    await recordTdaiTurn(client, identity, user, "answer", { turnKey: "turn-1" });
 
     expect(calls).toHaveLength(3);
     expect(calls[2]).toEqual([{ role: "assistant", content: "answer" }]);
@@ -98,9 +106,9 @@ describe("recordTdaiTurn user dedupe", () => {
     const { client, calls } = fakeClient();
     const otherUser: TdaiMessage = { role: "user", content: "check the other sub-agent" };
 
-    await recordTdaiTurn(client, identity, user, "a", { turnSeq: 1 });
-    await recordTdaiTurn(client, identity, otherUser, "b", { turnSeq: 1 });
-    await recordTdaiTurn(client, identity, user, "c", { turnSeq: 1 });
+    await recordTdaiTurn(client, identity, user, "a", { turnKey: "turn-1" });
+    await recordTdaiTurn(client, identity, otherUser, "b", { turnKey: "turn-1" });
+    await recordTdaiTurn(client, identity, user, "c", { turnKey: "turn-1" });
 
     expect(calls).toHaveLength(3);
     expect(calls[2]).toEqual([{ role: "assistant", content: "c" }]);
@@ -109,8 +117,8 @@ describe("recordTdaiTurn user dedupe", () => {
   it("does not register a user message whose write failed", async () => {
     const { client, calls } = fakeClient(1);
 
-    await expect(recordTdaiTurn(client, identity, user, "answer", { turnSeq: 1 })).rejects.toThrow("write failed");
-    await recordTdaiTurn(client, identity, user, "answer", { turnSeq: 1 });
+    await expect(recordTdaiTurn(client, identity, user, "answer", { turnKey: "turn-1" })).rejects.toThrow("write failed");
+    await recordTdaiTurn(client, identity, user, "answer", { turnKey: "turn-1" });
 
     expect(calls).toHaveLength(1);
     expect(calls[0]).toEqual([user, { role: "assistant", content: "answer" }]);
@@ -129,27 +137,58 @@ describe("recordTdaiTurn user dedupe", () => {
   it("writes the same user text again in a new turn", async () => {
     const { client, calls } = fakeClient();
 
-    await recordTdaiTurn(client, identity, user, "first", { turnSeq: 1 });
+    await recordTdaiTurn(client, identity, user, "first", { turnKey: "turn-1" });
     vi.advanceTimersByTime(9 * 60 * 1000);
-    await recordTdaiTurn(client, identity, user, "second", { turnSeq: 2 });
+    await recordTdaiTurn(client, identity, user, "second", { turnKey: "turn-2" });
 
     expect(calls).toHaveLength(2);
     expect(calls[1]).toEqual([user, { role: "assistant", content: "second" }]);
   });
 
-  it("skips user dedupe when turnSeq is missing or non-positive", async () => {
+  it("dedupes same-turn requests without a turnSeq and writes again for a new turn key", async () => {
     const { client, calls } = fakeClient();
 
     await recordTdaiTurn(client, identity, user, "first", {});
     await recordTdaiTurn(client, identity, user, "second", {});
-    await recordTdaiTurn(client, identity, user, "third", { turnSeq: 0 });
-    await recordTdaiTurn(client, identity, user, "fourth", { turnSeq: 0 });
-    await recordTdaiTurn(client, identity, user, "fifth", { turnSeq: -1 });
+    await recordTdaiTurn(client, identity, user, "third", {});
+    await recordTdaiTurn(client, identity, user, "new turn", { turnKey: "turn-2" });
 
-    expect(calls).toHaveLength(5);
-    for (const call of calls) {
-      expect(call[0]).toEqual(user);
-    }
+    expect(calls).toHaveLength(4);
+    expect(calls[0]).toEqual([user, { role: "assistant", content: "first" }]);
+    expect(calls[1]).toEqual([{ role: "assistant", content: "second" }]);
+    expect(calls[2]).toEqual([{ role: "assistant", content: "third" }]);
+    expect(calls[3]).toEqual([user, { role: "assistant", content: "new turn" }]);
+  });
+
+  it("writes one user entry per human turn using message fingerprints even when a turn counter would collide", async () => {
+    const { client, calls } = fakeClient();
+    const wrapped = "<system-reminder>ctx</system-reminder>\nok";
+    const turn1 = [
+      { role: "user", content: "first question" },
+      { role: "assistant", content: "first answer" },
+      { role: "user", content: wrapped },
+    ];
+    const turn1ToolLoop = [
+      ...turn1,
+      { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "Read", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "x" }] },
+    ];
+    const turn2 = [
+      ...turn1ToolLoop,
+      { role: "assistant", content: "done" },
+      { role: "user", content: wrapped },
+    ];
+    const msg1 = extractLatestUserMessage(turn1)!;
+    const msg2 = extractLatestUserMessage(turn2)!;
+
+    await recordTdaiTurn(client, identity, msg1, "first reply", { turnKey: buildChatUserTurnKey(turn1) });
+    await recordTdaiTurn(client, identity, msg1, "second reply", { turnKey: buildChatUserTurnKey(turn1ToolLoop) });
+    await recordTdaiTurn(client, identity, msg2, "third reply", { turnKey: buildChatUserTurnKey(turn2) });
+
+    expect(calls).toHaveLength(3);
+    expect(calls[0]).toEqual([msg1, { role: "assistant", content: "first reply" }]);
+    expect(calls[1]).toEqual([{ role: "assistant", content: "second reply" }]);
+    expect(calls[2]).toEqual([msg2, { role: "assistant", content: "third reply" }]);
   });
 
   it("dedupes concurrent requests within the same turn", async () => {
@@ -163,8 +202,8 @@ describe("recordTdaiTurn user dedupe", () => {
       },
     } as unknown as TdaiClient;
 
-    const first = recordTdaiTurn(client, identity, user, "first", { turnSeq: 1 });
-    const second = recordTdaiTurn(client, identity, user, "second", { turnSeq: 1 });
+    const first = recordTdaiTurn(client, identity, user, "first", { turnKey: "turn-1" });
+    const second = recordTdaiTurn(client, identity, user, "second", { turnKey: "turn-1" });
     await Promise.resolve();
     expect(calls).toHaveLength(0);
     release();
@@ -192,8 +231,8 @@ describe("recordTdaiTurn user dedupe", () => {
       },
     } as unknown as TdaiClient;
 
-    const first = recordTdaiTurn(client, identity, user, "first", { turnSeq: 1 });
-    const second = recordTdaiTurn(client, identity, user, "second", { turnSeq: 1 });
+    const first = recordTdaiTurn(client, identity, user, "first", { turnKey: "turn-1" });
+    const second = recordTdaiTurn(client, identity, user, "second", { turnKey: "turn-1" });
     await Promise.resolve();
     release();
     await expect(first).rejects.toThrow("write failed");
@@ -201,5 +240,86 @@ describe("recordTdaiTurn user dedupe", () => {
 
     expect(calls).toHaveLength(1);
     expect(calls[0]).toEqual([user, { role: "assistant", content: "second" }]);
+  });
+});
+
+describe("human turn fingerprints", () => {
+  it("keeps the same fingerprint across tool-loop continuations and changes it on a new turn with identical wrapped text", () => {
+    const wrapped = "<system-reminder>ctx</system-reminder>\nok";
+    const turnAFirst = [
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "hello" },
+      { role: "user", content: wrapped },
+    ];
+    const turnAContinuation = [
+      ...turnAFirst,
+      { role: "assistant", content: [{ type: "tool_use", id: "tool-1", name: "Read", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "tool-1", content: "done" }] },
+    ];
+    const turnB = [
+      ...turnAContinuation,
+      { role: "assistant", content: "done" },
+      { role: "user", content: wrapped },
+    ];
+
+    const keyA = buildChatUserTurnKey(turnAFirst);
+    expect(keyA).toBeDefined();
+    expect(buildChatUserTurnKey(turnAContinuation)).toBe(keyA);
+    expect(buildChatUserTurnKey(turnB)).not.toBe(keyA);
+    expect(extractLatestUserMessage(turnAFirst)).toEqual({ role: "user", content: "ok" });
+    expect(extractLatestUserMessage(turnB)).toEqual({ role: "user", content: "ok" });
+  });
+
+  it("is built from pre-injection messages so a trailing injected user message does not change it", () => {
+    const original = [{ role: "user", content: "explain the failure" }];
+    const injected = [...original, { role: "user", content: "<recalled-memory>...</recalled-memory>" }];
+
+    expect(buildChatUserTurnKey(original)).toBe(buildUserTurnKey([], "explain the failure"));
+    expect(buildChatUserTurnKey(original)).not.toBe(buildChatUserTurnKey(injected));
+  });
+
+  it("fingerprints Responses turns for typed codex items and untyped workbuddy user items", () => {
+    const codexUser = {
+      type: "message",
+      role: "user",
+      content: [{ type: "input_text", text: "check the build" }],
+    };
+    const codexTurn1 = [codexUser];
+    const codexTurn1Continuation = [
+      codexUser,
+      { type: "function_call", name: "shell", arguments: "{}" },
+      { type: "function_call_output", output: "ok" },
+    ];
+    const codexTurn2 = [
+      ...codexTurn1Continuation,
+      { type: "message", role: "assistant", content: [{ type: "output_text", text: "done" }] },
+      { ...codexUser },
+    ];
+    const anchor1 = findCodexUserMessage(codexTurn1)!;
+    const anchor1c = findCodexUserMessage(codexTurn1Continuation)!;
+    const anchor2 = findCodexUserMessage(codexTurn2)!;
+    const key1 = buildUserTurnKey(codexTurn1.slice(0, anchor1.index), anchor1.text);
+    expect(anchor1c.index).toBe(anchor1.index);
+    expect(buildUserTurnKey(codexTurn1Continuation.slice(0, anchor1c.index), anchor1c.text)).toBe(key1);
+    expect(anchor2.index).toBe(4);
+    expect(buildUserTurnKey(codexTurn2.slice(0, anchor2.index), anchor2.text)).not.toBe(key1);
+
+    const untyped = { role: "user", content: [{ type: "text", text: "继续" }] };
+    const wbTurn1 = [untyped];
+    const wbTurn1Continuation = [
+      untyped,
+      { type: "function_call", name: "shell", arguments: "{}" },
+      { type: "function_call_output", output: "ok" },
+    ];
+    const wbTurn2 = [...wbTurn1Continuation, { ...untyped }];
+    const wbAnchor1 = findWorkbuddyUserMessage(wbTurn1)!;
+    const wbAnchor1c = findWorkbuddyUserMessage(wbTurn1Continuation)!;
+    const wbAnchor2 = findWorkbuddyUserMessage(wbTurn2)!;
+    expect(wbAnchor1.index).toBe(0);
+    expect(wbAnchor1c.index).toBe(0);
+    expect(wbAnchor2.index).toBe(3);
+    const wbKey1 = buildUserTurnKey(wbTurn1.slice(0, wbAnchor1.index), wbAnchor1.text);
+    expect(buildUserTurnKey(wbTurn1Continuation.slice(0, wbAnchor1c.index), wbAnchor1c.text)).toBe(wbKey1);
+    expect(buildUserTurnKey(wbTurn2.slice(0, wbAnchor2.index), wbAnchor2.text)).not.toBe(wbKey1);
   });
 });

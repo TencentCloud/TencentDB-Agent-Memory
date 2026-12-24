@@ -19,15 +19,38 @@ import { extractUserQueryText } from "../common/user-query-extractor.js";
 // 保留 re-export，避免下游（含单测）import 路径变化引发一次性大改。
 export { extractUserQueryText };
 
-export function extractLatestUserMessage(messages: unknown[]): TdaiMessage | null {
+function findLatestUserAnchor(messages: unknown[]): { index: number; content: string } | null {
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i] as Record<string, unknown>;
     if (msg?.role !== "user") continue;
     // 只取真实 user_query，避免把 harness 上下文写进 L0
     const content = extractUserQueryText(extractContentText(msg.content));
-    if (content.trim()) return { role: "user", content };
+    if (content.trim()) return { index: i, content };
   }
   return null;
+}
+
+export function extractLatestUserMessage(messages: unknown[]): TdaiMessage | null {
+  const anchor = findLatestUserAnchor(messages);
+  return anchor ? { role: "user", content: anchor.content } : null;
+}
+
+/**
+ * Fingerprint of the human turn that owns the latest user message in a Chat
+ * Completions / Anthropic `messages` array. It hashes everything before the
+ * anchor message plus the extracted query text, so:
+ *   - a turn's tool-loop requests (which only append assistant / tool_result
+ *     messages after the anchor) keep the same fingerprint;
+ *   - a later turn with identical text ("ok", "继续") has a longer history
+ *     before its anchor and gets a different fingerprint, even when the
+ *     message starts with `<system-reminder>` and turn counters stay flat.
+ * Callers must build it from the client's original messages, before prompt
+ * injection adds proxy-owned messages.
+ */
+export function buildChatUserTurnKey(messages: unknown[]): string | undefined {
+  const anchor = findLatestUserAnchor(messages);
+  if (!anchor) return undefined;
+  return buildUserTurnKey(messages.slice(0, anchor.index), anchor.content);
 }
 
 /**
@@ -58,10 +81,32 @@ function userContentHash(content: string): string {
   return createHash("sha256").update(content).digest("hex");
 }
 
-function userDedupeEntryKey(turnSeq: number | undefined, contentHash: string): string {
-  // The turn boundary keeps a repeated prompt such as "继续"/"ok" in a new
-  // turn from being mistaken for a tool-loop duplicate of the previous turn.
-  return `${turnSeq === undefined ? "" : String(turnSeq)}:${contentHash}`;
+function stableSerialize(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value) ?? "null";
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(stableSerialize).join(",")}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).filter((key) => obj[key] !== undefined).sort();
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${stableSerialize(obj[key])}`).join(",")}}`;
+}
+
+/**
+ * Hash a human turn from the history before its user message plus the query
+ * text written to L0. Unlike turnSeq this cannot stay flat for wrapped
+ * prompts, flip after L1 recall injection, or be 0 for Responses inputs whose
+ * user items are untyped: a tool-loop continuation appends messages after the
+ * anchor and keeps the same key, while a new turn always extends the history
+ * before its anchor even when the text repeats.
+ */
+export function buildUserTurnKey(historyBeforeUser: unknown[], userContent: string): string {
+  return createHash("sha256")
+    .update(stableSerialize(historyBeforeUser))
+    .update("\u0000")
+    .update(userContent)
+    .digest("hex");
 }
 
 function hasRecentUserHash(partition: UserDedupePartition | undefined, hash: string, now: number): boolean {
@@ -111,10 +156,12 @@ export interface RecordTdaiTurnOptions {
    */
   dedupeUser?: boolean;
   /**
-   * Session turn sequence (stable across a turn's tool-loop requests, changes
-   * on the next human turn). Keeps identical user text in a new turn distinct.
+   * Fingerprint of the human turn being recorded (see buildChatUserTurnKey /
+   * buildUserTurnKey). Stable across a turn's tool-loop requests and distinct
+   * for repeated text in a later turn. When omitted, dedupe falls back to the
+   * user content hash alone.
    */
-  turnSeq?: number;
+  turnKey?: string;
 }
 
 export async function recordTdaiTurn(
@@ -125,16 +172,14 @@ export async function recordTdaiTurn(
   options: RecordTdaiTurnOptions = {},
 ): Promise<void> {
   if (!identity || !userMessage) return;
-  // A missing or non-positive turnSeq means the caller could not identify the
-  // turn boundary (for example prompts whose first human turn is counted as 0).
-  // Deduping there would suppress legitimate repeated prompts across turns, so
-  // skip user dedupe and always write the user entry.
-  const hasTurnBoundary = typeof options.turnSeq === "number" && Number.isFinite(options.turnSeq) && options.turnSeq > 0;
-  const dedupe = options.dedupeUser !== false && hasTurnBoundary;
+  // Same-turn dedupe stays on even when the caller has no turnSeq (0 / missing
+  // for Responses inputs): the turn fingerprint itself separates new turns.
+  const dedupe = options.dedupeUser !== false;
+  const contentHash = dedupe ? userContentHash(userMessage.content) : "";
   const partitionKey = dedupe ? userDedupePartitionKey(identity) : "";
-  const entryKey = dedupe
-    ? userDedupeEntryKey(options.turnSeq, userContentHash(userMessage.content))
-    : "";
+  // The turn boundary keeps a repeated prompt such as "继续"/"ok" in a new
+  // turn from being mistaken for a tool-loop duplicate of the previous turn.
+  const entryKey = dedupe ? `${options.turnKey ?? contentHash}:${contentHash}` : "";
   const fullKey = dedupe ? `${partitionKey}\u0000${entryKey}` : "";
 
   let alreadyWritten = dedupe && hasRecentUserHash(userDedupe.get(partitionKey), entryKey, Date.now());
