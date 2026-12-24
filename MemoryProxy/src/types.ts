@@ -78,6 +78,11 @@ export interface StorageConfig {
    * 默认 7 天，与 COS lifecycle rule 的粒度对齐（COS 天级扫描）。
    */
   ttlDays: number;
+  /**
+   * 可选：本地状态静态加密密钥（AES-256-GCM）。
+   * 环境变量 `PROXY_STORAGE_ENCRYPTION_KEY` 优先级高于此配置项。
+   */
+  encryptionKey?: string;
 
   cos: {
     /**
@@ -1015,6 +1020,7 @@ export interface RawYamlConfig {
     enabled?: boolean;
     backend?: "cos" | "sqlite" | "fs" | "memory";
     ttlDays?: number;
+    encryptionKey?: string;
     cos?: {
       rootPrefix?: string;
       endpointDomain?: string;

@@ -453,6 +453,10 @@ export function buildConfig(
       enabled: yaml.storage?.enabled ?? DEFAULT_CONFIG.storage.enabled,
       backend: yaml.storage?.backend ?? DEFAULT_CONFIG.storage.backend,
       ttlDays: yaml.storage?.ttlDays ?? DEFAULT_CONFIG.storage.ttlDays,
+      encryptionKey:
+        process.env.PROXY_STORAGE_ENCRYPTION_KEY?.trim() ||
+        yaml.storage?.encryptionKey?.trim() ||
+        undefined,
       cos: {
         rootPrefix: yaml.storage?.cos?.rootPrefix ?? DEFAULT_CONFIG.storage.cos.rootPrefix,
         endpointDomain: yaml.storage?.cos?.endpointDomain ?? undefined,
