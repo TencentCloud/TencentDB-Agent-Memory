@@ -187,6 +187,10 @@ openclaw gateway restart
 | `hooks.allowPromptInjection` | `true` | Only write on OpenClaw `>= 2026.4.24` |
 | `hooks.allowConversationAccess` | `true` | Only write on OpenClaw `>= 2026.4.24`; required for L0 on non-bundled plugins |
 
+**Upgrade note:** Existing memories stay under the `server.agentId` used when they were written
+(or `default` if none was configured). If the runtime supplies a different agent ID, it will not
+recall those memories. The plugin does not migrate them automatically.
+
 ## Files
 
 ```text

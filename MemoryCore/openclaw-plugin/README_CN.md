@@ -187,6 +187,9 @@ openclaw gateway restart
 | `hooks.allowPromptInjection` | `true` | 仅在 OpenClaw `>= 2026.4.24` 写入 |
 | `hooks.allowConversationAccess` | `true` | 仅在 OpenClaw `>= 2026.4.24` 写入；non-bundled 上 L0 必需 |
 
+**升级提示：** 旧记忆仍保存在写入时配置的 `server.agentId` 下（未配置时为 `default`）。
+如果运行时提供的 agent ID 与原 ID 不同，就不会召回这些记忆。插件不会自动迁移旧记忆。
+
 ## 文件结构
 
 ```text
