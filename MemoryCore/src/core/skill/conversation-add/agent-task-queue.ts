@@ -354,8 +354,11 @@ export class LocalSkillAgentTaskQueue implements ISkillAgentTaskQueue {
 
   async renewExtractLock(handle: ExtractLockHandle, ttlMs: number): Promise<boolean> {
     const cur = this.extractLocks.get(handle.key);
+    const now = Date.now();
     if (!cur || cur.token !== handle.token) return false;
-    cur.expireAt = Date.now() + ttlMs;
+    // 过期锁不再可续：与 acquireExtractLock 的 expireAt > now 判断保持一致。
+    if (cur.expireAt <= now) return false;
+    cur.expireAt = now + ttlMs;
     return true;
   }
 
