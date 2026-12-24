@@ -207,7 +207,9 @@ export async function cascadeDeleteWikiPagesWithRefs(
     let changed = false;
     const next = content.replace(linkRe, (whole, inner: string) => {
       const target = normalizeLinkTarget(inner);
-      if (deletedAliases.has(target)) {
+      // 与图谱 resolveTarget 同口径：`.md` 后缀 / 标点大小写变体按 slug 归一后也要命中。
+      const slug = slugify(target.replace(/\.md$/i, ""));
+      if (deletedAliases.has(target) || (slug && deletedAliases.has(slug))) {
         changed = true;
         // 保留可读文本：有 |label 用 label，否则用原目标名。
         const parts = String(inner).split("|");
