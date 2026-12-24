@@ -22,13 +22,24 @@ const require = createRequire(import.meta.url);
 // Lazy-loaded singleton: initialised on first call. If @node-rs/jieba is
 // unavailable, falls back to Unicode-regex splitting.
 
-interface JiebaInstance {
+/**
+ * The subset of `@node-rs/jieba`'s surface the repo actually uses.
+ *
+ * `cut` — dictionary mode, keeps word order and returns every character
+ *         (`tokens.join("") === input`); used by scene summary keyword
+ *         compaction (`../scene/scene-summary.ts`) to rebuild text in order.
+ * `cutForSearch` — search-engine mode, also emits sub-words; used by FTS so
+ *         query and index tokens stay isomorphic.
+ */
+export interface JiebaInstance {
+  cut?: (text: string, hmm?: boolean) => string[];
   cutForSearch(text: string, hmm: boolean): string[];
 }
 
 let _jieba: JiebaInstance | null | undefined; // undefined = not yet tried
 
-function getJieba(): JiebaInstance | null {
+/** Lazily build the shared jieba singleton; `null` once loading failed. */
+export function getJieba(): JiebaInstance | null {
   if (_jieba !== undefined) return _jieba;
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports

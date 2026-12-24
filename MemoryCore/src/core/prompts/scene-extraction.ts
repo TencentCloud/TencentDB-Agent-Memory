@@ -226,7 +226,7 @@ function buildSceneSystemPrompt(maxScenes: number, maxSceneBytes: number): strin
 -----META-START-----
 created: {{EXISTING_CREATED_TIME_OR_CURRENT_TIME}}
 updated: {{CURRENT_TIME}}
-summary: [30-40 words concise summary for indexing]
+summary: [最高优先级：≤30 words 且 ≤160 characters 的索引摘要；必须单行、无换行。超长会被运行时强制截断，不要依赖长度换取信息量]
 heat: [Integer]
 -----META-END-----
 
@@ -503,7 +503,7 @@ function buildWorkSceneSystemPrompt(maxScenes: number, maxSceneBytes: number): s
 -----META-START-----
 created: {{EXISTING_CREATED_TIME_OR_CURRENT_TIME}}
 updated: {{CURRENT_TIME}}
-summary: [30-40 words concise summary for indexing, focusing on reusable method or working logic]
+summary: [最高优先级：≤30 words 且 ≤160 characters 的索引摘要（侧重可复用的方法或工作逻辑）；必须单行、无换行。超长会被运行时强制截断，不要依赖长度换取信息量]
 heat: [Integer]
 -----META-END-----
 
