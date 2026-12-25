@@ -157,6 +157,54 @@ YAML
     ;;
 esac
 
+# ── Embedding 向量检索（默认 none，仅用 BM25；显式配置后写入 gateway config）──
+yaml_string() {
+  local value="$1"
+  value=${value//\\/\\\\}
+  value=${value//\"/\\\"}
+  value=${value//$'\n'/\\n}
+  value=${value//$'\r'/\\r}
+  value=${value//$'\t'/\\t}
+  printf '"%s"' "$value"
+}
+
+MEMORY_EMBEDDING_PROVIDER="${MEMORY_EMBEDDING_PROVIDER:-none}"
+case "$MEMORY_EMBEDDING_PROVIDER" in
+  none)
+    if [[ -n "${MEMORY_EMBEDDING_BASE_URL:-}" || -n "${MEMORY_EMBEDDING_API_KEY:-}" || -n "${MEMORY_EMBEDDING_MODEL:-}" || -n "${MEMORY_EMBEDDING_DIMENSIONS:-}" || -n "${MEMORY_EMBEDDING_PROXY_URL:-}" ]]; then
+      die "检测到已设置 MEMORY_EMBEDDING_* 参数，但 MEMORY_EMBEDDING_PROVIDER 为 none；请显式设置 MEMORY_EMBEDDING_PROVIDER（如 openai / deepseek）或清理多余变量"
+    fi
+    EMBEDDING_YAML="    provider: none"
+    ;;
+  local)
+    die "MEMORY_EMBEDDING_PROVIDER=local 不可在配置中使用，请配置远程 provider（如 openai / deepseek）或保持 none"
+    ;;
+  *)
+    require_vars \
+      MEMORY_EMBEDDING_BASE_URL \
+      MEMORY_EMBEDDING_API_KEY \
+      MEMORY_EMBEDDING_MODEL \
+      MEMORY_EMBEDDING_DIMENSIONS
+    if [[ "$MEMORY_EMBEDDING_PROVIDER" == "qclaw" ]]; then
+      require_vars MEMORY_EMBEDDING_PROXY_URL
+    fi
+    if [[ ! "$MEMORY_EMBEDDING_DIMENSIONS" =~ ^[1-9][0-9]*$ ]]; then
+      die "MEMORY_EMBEDDING_DIMENSIONS 必须为正整数（当前值: ${MEMORY_EMBEDDING_DIMENSIONS}）"
+    fi
+    EMBEDDING_YAML=$(cat <<YAML
+    provider: $(yaml_string "$MEMORY_EMBEDDING_PROVIDER")
+    baseUrl: $(yaml_string "$MEMORY_EMBEDDING_BASE_URL")
+    apiKey: $(yaml_string "$MEMORY_EMBEDDING_API_KEY")
+    model: $(yaml_string "$MEMORY_EMBEDDING_MODEL")
+    dimensions: ${MEMORY_EMBEDDING_DIMENSIONS}
+YAML
+)
+    if [[ -n "${MEMORY_EMBEDDING_PROXY_URL:-}" ]]; then
+      EMBEDDING_YAML+=$'\n'"    proxyUrl: $(yaml_string "$MEMORY_EMBEDDING_PROXY_URL")"
+    fi
+    ;;
+esac
+
 pull_image "$MEMORY_CORE_IMAGE"
 rm_container_if_exists "$CONTAINER"
 
@@ -219,7 +267,7 @@ ${PERSONA_TRIGGER_YAML}
   # 此处保持同值仅为可读性；插件/SDK 形态才读这个字段。
   storeBackend: ${MEMORY_CORE_STORE_MODE}
   embedding:
-    provider: none
+${EMBEDDING_YAML}
 
 # ── Skill 模块 ──
 skill:
