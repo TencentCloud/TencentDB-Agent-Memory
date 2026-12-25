@@ -24,6 +24,8 @@ check_analytics_clickhouse
 
 # 与 memory-core 保持一致的 gateway 内部凭据（默认 local，仅本地体验）
 MEMORY_CORE_GATEWAY_API_KEY="${MEMORY_CORE_GATEWAY_API_KEY:-local}"
+# 持久化 proxy 会话状态（SQLite proxy.db + BindingRepo proxy-state），避免重建容器丢失绑定
+PROXY_VOLUME="${PROXY_VOLUME:-tdai-proxy-data}"
 
 CONTAINER=tdai-proxy
 NETWORK=tdai-memory-stack
@@ -172,12 +174,14 @@ clickhouse:
 YAML
 fi
 
-info "启动 proxy (image=$PROXY_IMAGE, port=$PROXY_PORT)"
+info "启动 proxy (image=$PROXY_IMAGE, port=$PROXY_PORT, volume=$PROXY_VOLUME)"
 $DOCKER run -d --name "$CONTAINER" \
   --network "$NETWORK" \
   --network-alias proxy \
   --add-host=host.docker.internal:host-gateway \
   -p "${PROXY_PORT}:8096" \
+  -e PROXY_DATA_DIR=/data/tdai-memory-proxy/proxy-state \
+  -v "${PROXY_VOLUME}:/data/tdai-memory-proxy" \
   -v "$CONFIG_FILE:/data/config.yaml:ro" \
   "$PROXY_IMAGE" >/dev/null
 
