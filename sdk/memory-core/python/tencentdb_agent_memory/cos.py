@@ -14,6 +14,7 @@ is intentionally storage-agnostic.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import logging
@@ -129,6 +130,7 @@ class StsCredentialManager:
         self._buffer = buffer_seconds
         self._timeout = timeout
         self._credential: Optional[StsCredential] = None
+        self._epoch: int = 0
         self._lock = threading.Lock()
         self._client: Optional[httpx.Client] = None
 
@@ -143,13 +145,21 @@ class StsCredentialManager:
                 return self._credential
             return self._refresh()
 
-    def invalidate(self) -> None:
-        """Force invalidate cached credential (e.g. on 403)."""
+    def invalidate(self, credential: Optional[StsCredential] = None) -> None:
+        """Invalidate cached credential (e.g. on 403).
+
+        When ``credential`` is provided, only clear the cache if it still holds
+        that exact credential so a late 403 cannot evict a newer replacement.
+        """
         with self._lock:
+            if credential is not None and self._credential is not credential:
+                return
             self._credential = None
+            self._epoch += 1
 
     def _refresh(self) -> StsCredential:
         logger.debug("[cos] Refreshing STS credential via POST /v2/cos/secret ...")
+        started_epoch = self._epoch
         if self._client is None:
             self._client = httpx.Client(timeout=self._timeout)
 
@@ -164,7 +174,8 @@ class StsCredentialManager:
         data = resp.json()
 
         cred = StsCredential(data)
-        self._credential = cred
+        if self._epoch == started_epoch:
+            self._credential = cred
         logger.debug("[cos] STS refreshed: bucket=%s prefix=%s expires=%.0f",
                      cred.bucket, cred.prefix, cred.expires_at_epoch)
         return cred
@@ -195,24 +206,41 @@ class AsyncStsCredentialManager:
         self._buffer = buffer_seconds
         self._timeout = timeout
         self._credential: Optional[StsCredential] = None
-        import asyncio
-        self._lock = asyncio.Lock()
+        self._epoch: int = 0
+        self._lock: Optional[asyncio.Lock] = None
+        self._lock_loop: Optional[asyncio.AbstractEventLoop] = None
         self._client: Optional[httpx.AsyncClient] = None
+
+    def _get_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is not loop:
+            self._lock = asyncio.Lock()
+            self._lock_loop = loop
+        return self._lock
 
     async def get_credential(self) -> StsCredential:
         if self._credential and self._credential.is_valid(self._buffer):
             return self._credential
 
-        async with self._lock:
+        async with self._get_lock():
             if self._credential and self._credential.is_valid(self._buffer):
                 return self._credential
             return await self._refresh()
 
-    def invalidate(self) -> None:
+    def invalidate(self, credential: Optional[StsCredential] = None) -> None:
+        """Invalidate cached credential (e.g. on 403).
+
+        When ``credential`` is provided, only clear the cache if it still holds
+        that exact credential so a late 403 cannot evict a newer replacement.
+        """
+        if credential is not None and self._credential is not credential:
+            return
         self._credential = None
+        self._epoch += 1
 
     async def _refresh(self) -> StsCredential:
         logger.debug("[cos] Refreshing STS credential (async) via POST /v2/cos/secret ...")
+        started_epoch = self._epoch
         if self._client is None:
             self._client = httpx.AsyncClient(timeout=self._timeout)
 
@@ -227,7 +255,8 @@ class AsyncStsCredentialManager:
         data = resp.json()
 
         cred = StsCredential(data)
-        self._credential = cred
+        if self._epoch == started_epoch:
+            self._credential = cred
         return cred
 
     async def close(self) -> None:
@@ -352,7 +381,7 @@ class MemoryFileReader:
         if resp.status_code == 403:
             # Invalidate and retry once
             logger.warning("[cos] 403 on GET %s — invalidating STS and retrying", path)
-            self._sts.invalidate()
+            self._sts.invalidate(cred)
             cred = self._sts.get_credential()
             full_key = f"{cred.prefix}{path}"
             cos_path = f"/{full_key}"
@@ -427,7 +456,7 @@ class AsyncMemoryFileReader:
         resp = await self._client.get(url, headers=headers)
 
         if resp.status_code == 403:
-            self._sts.invalidate()
+            self._sts.invalidate(cred)
             cred = await self._sts.get_credential()
             full_key = f"{cred.prefix}{path}"
             cos_path = f"/{full_key}"
