@@ -248,10 +248,16 @@ describe("optional L1 recall evidence", () => {
     expect(fixture.searchL1Vector).not.toHaveBeenCalled();
   });
 
-  it("does not swallow a native source exception when evidence is enabled", async () => {
-    const fixture = makeStore({ capabilities: { nativeHybridSearch: true } });
-    fixture.searchL1Hybrid.mockRejectedValue(new Error("native unavailable"));
-    await expect(recallL1Candidates({ query, topK: 3, vectorStore: fixture.store, includeEvidence: true })).rejects.toThrow("native unavailable");
+  it.each(["native-bm25", "native-hybrid"] as const)("propagates %s exceptions", async (source) => {
+    const fixture = makeStore({
+      capabilities: { nativeBm25Search: source === "native-bm25", nativeHybridSearch: source === "native-hybrid" },
+    });
+    const search = source === "native-bm25" ? fixture.searchL1Fts : fixture.searchL1Hybrid;
+    search.mockRejectedValue(new Error("native unavailable"));
+    const params = { query, topK: 3, vectorStore: fixture.store };
+    await expect(recallL1Candidates(params)).rejects.toThrow("native unavailable");
+    await expect(recallL1Candidates({ ...params, includeEvidence: true })).rejects.toThrow("native unavailable");
+    expect(search).toHaveBeenCalledTimes(2);
   });
 
   it("preserves actual SQLite FTS5 low score for exact matches before RRF", async () => {

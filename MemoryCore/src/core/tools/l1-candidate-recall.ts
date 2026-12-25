@@ -25,7 +25,9 @@ export type L1RecallSource = "vector" | "fts" | "native-bm25" | "native-hybrid";
 
 /**
  * Status as observed by the recall helper. An empty result can also mean a
- * backend handled its own error; only caught exceptions are reported as failed.
+ * backend handled its own error. Only exceptions caught on the client FTS/vector
+ * legs are reported as failed; native BM25/hybrid exceptions propagate and
+ * produce no recall result (regardless of includeEvidence).
  */
 export type L1RecallPathStatus =
   | "not-attempted"
@@ -43,8 +45,11 @@ export interface L1RecallSourceEvidence {
   score: number | null;
   /**
    * Scores are not interchangeable across sources or backends. In particular,
-   * BM25 may already be normalized by the store, and server-side hybrid scores
-   * are opaque (the backend may have internally fallen back to dense search).
+   * "bm25-derived" describes both client FTS (which may use a normalized
+   * bm25RankToScore value) and native BM25 (the score returned by the store).
+   * Use source to distinguish them; they need not be on the same scale.
+   * Server-side hybrid scores are opaque (the backend may have internally
+   * fallen back to dense search).
    */
   scoreKind: "vector-store-score" | "bm25-derived" | "native-hybrid-opaque";
 }
@@ -121,7 +126,7 @@ export async function recallL1Candidates(
       : await vectorStore.searchL1Fts(query, topK);
     const hits = results.map(toL1Hit);
     if (paths) paths["native-bm25"] = hits.length > 0 ? "returned" : "empty";
-    return recallResult(hits, "fts", paths, [["native-bm25", hits]]);
+    return recallResult(hits, "fts", paths, { kind: "single", source: "native-bm25" });
   }
 
   if (hasNativeL1Hybrid(vectorStore)) {
@@ -130,7 +135,7 @@ export async function recallL1Candidates(
       filter ? { query, topK, filter } : { query, topK },
     );
     if (paths) paths["native-hybrid"] = results.length > 0 ? "returned" : "empty";
-    return recallResult(results, "hybrid", paths, [["native-hybrid", results]]);
+    return recallResult(results, "hybrid", paths, { kind: "single", source: "native-hybrid" });
   }
 
   const hasEmbedding = hasClientEmbedding(embeddingService);
@@ -181,19 +186,22 @@ export async function recallL1Candidates(
     logger?.debug?.(
       `${tag} [hybrid] RRF merged: fts=${ftsHits.length}, vec=${vecHits.length} → ${merged.length} unique`,
     );
-    return recallResult(merged, strategy, paths, [["fts", ftsHits], ["vector", vecHits]], true);
+    return recallResult(merged, strategy, paths, {
+      kind: "rrf", sourceLists: [["fts", ftsHits], ["vector", vecHits]],
+    });
   }
 
   const hits = ftsOk ? ftsHits : vecHits;
-  return recallResult(hits, strategy, paths, [[ftsOk ? "fts" : "vector", hits]]);
+  return recallResult(hits, strategy, paths, { kind: "single", source: ftsOk ? "fts" : "vector" });
 }
 
 function recallResult(
   hits: L1SearchResult[],
   strategy: L1RecallStrategy,
   paths: L1RecallEvidence["paths"] | undefined,
-  sourceLists: Array<[L1RecallSource, L1SearchResult[]]> = [],
-  clientRrf = false,
+  input?:
+    | { kind: "single"; source: L1RecallSource }
+    | { kind: "rrf"; sourceLists: Array<[L1RecallSource, L1SearchResult[]]> },
 ): RecallL1CandidatesResult {
   if (!paths) return { hits, strategy };
 
@@ -213,8 +221,8 @@ function recallResult(
   // Sources stay separate even when RRF merges duplicate record IDs.
   // For a single leg, use the exact hit position (no joining or dedup needed).
   const byRecord = new Map<string, L1RecallSourceEvidence[]>();
-  if (clientRrf) {
-    for (const [source, list] of sourceLists) {
+  if (input?.kind === "rrf") {
+    for (const [source, list] of input.sourceLists) {
       list.forEach((hit, index) => {
         const entries = byRecord.get(hit.record_id) ?? [];
         entries.push(sourceEvidence(source, hit, index + 1));
@@ -226,10 +234,10 @@ function recallResult(
   const candidates = hits.map((hit, index): L1RecallCandidateEvidence => ({
     recordId: hit.record_id,
     rank: index + 1,
-    sources: clientRrf
+    sources: input?.kind === "rrf"
       ? byRecord.get(hit.record_id) ?? []
-      : sourceLists[0] ? [sourceEvidence(sourceLists[0][0], hit, index + 1)] : [],
-    ...(clientRrf ? { rrfScore: hit.score } : {}),
+      : input?.kind === "single" ? [sourceEvidence(input.source, hit, index + 1)] : [],
+    ...(input?.kind === "rrf" ? { rrfScore: hit.score } : {}),
   }));
   return { hits, strategy, evidence: { paths, candidates } };
 }
