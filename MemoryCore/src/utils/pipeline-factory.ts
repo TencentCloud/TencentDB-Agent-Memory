@@ -639,6 +639,7 @@ export function createL1Runner(opts: {
             vectorStore,
             embeddingService,
             conflictRecallTopK: cfg.embedding.conflictRecallTopK,
+            conflictRecallShadowProfile: cfg.storeBackend === "sqlite" ? cfg.embedding.conflictRecallShadowProfile : undefined,
             embeddingTimeoutMs: cfg.embedding.captureTimeoutMs ?? cfg.embedding.timeoutMs,
             llmRunner,
           },

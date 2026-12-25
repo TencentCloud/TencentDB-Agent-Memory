@@ -25,8 +25,14 @@ import { hasClientEmbedding, type EmbeddingService } from "../store/embedding.js
 import type { LLMRunner, Logger, TraceContext } from "../types.js";
 import { buildTraceParams } from "../types.js";
 import { recallL1Candidates } from "../tools/l1-candidate-recall.js";
+import { readGateProfile, loadGateCorpus, selectGateCandidates, type GateProfile, type GateCorpus } from "./l1-adaptive-dedup-gate.js";
 
 const TAG = "[memory-tdai][l1-dedup]";
+
+interface ShadowGateRun {
+  profile: GateProfile; corpus: GateCorpus; eligible: number; proposed: number; baseline: number; directStore: number;
+  proposedIds: Map<string, Set<string>>;
+}
 
 // ============================
 // Core function (batch mode)
@@ -66,6 +72,8 @@ export async function batchDedup(params: {
   embeddingService?: EmbeddingService;
   /** Top-K candidates per new memory (default: 5) */
   conflictRecallTopK?: number;
+  /** Experimental shadow only: never changes candidate pools or write decisions. */
+  conflictRecallShadowProfile?: string;
   /** Override embedding timeout for capture-path calls (milliseconds) */
   embeddingTimeoutMs?: number;
   /** Host-neutral LLM runner — when provided, used instead of CleanContextRunner. */
@@ -90,7 +98,7 @@ export async function batchDedup(params: {
     }));
 
   // Determine what recall capabilities are available
-  const hasVectorData = vectorStore && (await vectorStore.countL1()) > 0;
+  const hasVectorData = !!vectorStore && (await vectorStore.countL1()) > 0;
   const hasFts = vectorStore?.isFtsAvailable() ?? false;
   const nativeHybrid = !!(
     vectorStore &&
@@ -120,7 +128,17 @@ export async function batchDedup(params: {
   // (vectorCapable=false) or a Noop embedding service degrades to the FTS leg
   // inside the shared helper; vector failures are non-fatal there.
   logger?.debug?.(`${TAG} Using hybrid candidate recall (topK=${topK})`);
-  const matches = await findCandidates(memories, vectorStore!, vectorCapable ? embeddingService : undefined, topK, logger, params.embeddingTimeoutMs, filter, hasVectorData);
+  let shadow: ShadowGateRun | undefined;
+  if (params.conflictRecallShadowProfile && vectorStore) {
+    const profile = readGateProfile(params.conflictRecallShadowProfile);
+    const corpus = profile && await loadGateCorpus(profile, vectorStore, embeddingService, filter, topK, memories.length);
+    if (profile && corpus) shadow = { profile, corpus, eligible: 0, proposed: 0, baseline: 0, directStore: 0, proposedIds: new Map() };
+    else logger?.debug?.(`${TAG} Shadow gate profile is ineligible; retaining original dedup`);
+  }
+  const matches = await findCandidates(memories, vectorStore!, vectorCapable ? embeddingService : undefined, topK, logger, params.embeddingTimeoutMs, filter, hasVectorData, shadow);
+  if (shadow) {
+    logger?.debug?.(`${TAG} Shadow gate eligible=${shadow.eligible}/${memories.length}, baselineCandidates=${shadow.baseline}, proposedCandidates=${shadow.proposed}, proposedDirectStore=${shadow.directStore}`);
+  }
 
   // Check if any memory has candidates
   const hasAnyCandidates = matches.some((m) => m.candidates.length > 0);
@@ -131,7 +149,19 @@ export async function batchDedup(params: {
   }
 
   // Phase 2: Batch LLM judgment
-  return runLlmJudgment(matches, memories, config, logger, model, promptMode, llmRunner, traceContext);
+  const decisions = await runLlmJudgment(matches, memories, config, logger, model, promptMode, llmRunner, traceContext);
+  if (shadow) {
+    let judgedNonStore = 0, omittedJudgedTargets = 0, proposedDirectStoreDisagreement = 0;
+    for (const decision of decisions) {
+      const proposed = shadow.proposedIds.get(decision.record_id);
+      if (!proposed || decision.action === "store") continue;
+      judgedNonStore++;
+      if (!proposed.size) proposedDirectStoreDisagreement++;
+      if (decision.target_ids.some(id => !proposed.has(id))) omittedJudgedTargets++;
+    }
+    logger?.debug?.(`${TAG} Shadow gate baselineNonStore=${judgedNonStore}, omittedJudgedTargets=${omittedJudgedTargets}, directStoreDisagreement=${proposedDirectStoreDisagreement} (LLM comparison, not ground truth)`);
+  }
+  return decisions;
 }
 
 /**
@@ -236,6 +266,7 @@ async function findCandidates(
   embeddingTimeoutMs: number | undefined,
   filter: IsolationFilter | undefined,
   hasVectorData: boolean,
+  shadow?: ShadowGateRun,
 ): Promise<CandidateMatch[]> {
   const newRecordIds = new Set(memories.map((m) => m.record_id));
   const nativeHybrid = !!(
@@ -279,6 +310,7 @@ async function findCandidates(
       queryEmbedding: queryEmbeddings?.[i],
       embeddingTimeoutMs,
       logTag: TAG,
+      ...(shadow ? { includeEvidence: true } : {}),
     });
 
     const candidates: MemoryRecord[] = recalled.hits
@@ -286,6 +318,18 @@ async function findCandidates(
       .slice(0, topK)
       .map(hitToMemoryRecord);
 
+    if (shadow) {
+      try {
+        const proposed = selectGateCandidates(shadow.profile, mem.content, recalled, shadow.corpus, newRecordIds);
+        if (proposed !== undefined) {
+          shadow.proposedIds.set(mem.record_id, new Set(proposed.map(h => h.record_id)));
+          shadow.eligible++;
+          shadow.baseline += candidates.length;
+          shadow.proposed += proposed.length;
+          if (!proposed.length) shadow.directStore++;
+        }
+      } catch { /* diagnostics must never break the original write path */ }
+    }
     matches.push({ newMemory: mem, candidates });
   }
 
