@@ -34,17 +34,31 @@ logger = logging.getLogger(__name__)
 # COS URL parser
 # ---------------------------------------------------------------------------
 
-def _parse_cos_url(cos_url: str) -> tuple[str, str]:
-    """Parse CosUrl like ``https://bucket.cos.region.myqcloud.com`` → (bucket, region)."""
+def _parse_cos_endpoint(cos_url: str) -> tuple[str, str, str]:
+    """Parse CosUrl into (bucket, region, host) for public or internal COS endpoints."""
     host = urlparse(cos_url).hostname or ""
-    # Pattern: {bucket}.cos.{region}.myqcloud.com
+    # Public: {bucket}.cos.{region}.myqcloud.com
     m = re.match(r"^(.+?)\.cos\.(.+?)\.myqcloud\.com$", host)
     if m:
-        return m.group(1), m.group(2)
+        return m.group(1), m.group(2), host
+    # Internal: {bucket}.cos-internal.{region}.tencentcos.cn
+    m = re.match(r"^(.+?)\.cos-internal\.(.+?)\.tencentcos\.cn$", host)
+    if m:
+        return m.group(1), m.group(2), host
     raise TDAMError(
         code=-1,
-        message=f"Cannot parse CosUrl: {cos_url!r} (expected {{bucket}}.cos.{{region}}.myqcloud.com)",
+        message=(
+            f"Cannot parse CosUrl: {cos_url!r} "
+            "(expected {bucket}.cos.{region}.myqcloud.com or "
+            "{bucket}.cos-internal.{region}.tencentcos.cn)"
+        ),
     )
+
+
+def _parse_cos_url(cos_url: str) -> tuple[str, str]:
+    """Parse CosUrl like ``https://bucket.cos.region.myqcloud.com`` → (bucket, region)."""
+    bucket, region, _ = _parse_cos_endpoint(cos_url)
+    return bucket, region
 
 
 # ---------------------------------------------------------------------------
@@ -68,17 +82,18 @@ class StsCredential:
 
     __slots__ = (
         "tmp_secret_id", "tmp_secret_key", "token",
-        "bucket", "region", "prefix", "expires_at_epoch",
+        "bucket", "region", "prefix", "expires_at_epoch", "_host",
     )
 
     def __init__(self, data: Dict[str, Any]) -> None:
         self.tmp_secret_id: str = data["TmpSecretId"]
         self.tmp_secret_key: str = data["TmpSecretKey"]
         self.token: str = data.get("TmpToken", "")
-        # Parse bucket + region from CosUrl
+        # Parse bucket + region + host from CosUrl
         self.bucket: str
         self.region: str
-        self.bucket, self.region = _parse_cos_url(data["CosUrl"])
+        self._host: str
+        self.bucket, self.region, self._host = _parse_cos_endpoint(data["CosUrl"])
         # PathPrefix — ensure trailing slash for key concatenation
         prefix = data.get("PathPrefix", "")
         self.prefix: str = prefix if prefix.endswith("/") else f"{prefix}/"
@@ -100,7 +115,7 @@ class StsCredential:
 
     @property
     def cos_host(self) -> str:
-        return f"{self.bucket}.cos.{self.region}.myqcloud.com"
+        return self._host
 
 
 # ---------------------------------------------------------------------------
