@@ -113,6 +113,8 @@ export interface MemoryFileReaderConfig {
 export class StsCredentialManager {
   private credential: StsCredential | null = null;
   private fetchPromise: Promise<StsCredential> | null = null;
+  private epoch = 0;
+  private fetchEpoch = 0;
   private readonly bufferMs: number;
   private readonly endpoint: string;
   private readonly apiKey: string;
@@ -134,23 +136,44 @@ export class StsCredentialManager {
     if (this.credential?.isValid(this.bufferMs)) {
       return this.credential;
     }
-    // Coalesce concurrent requests
-    if (!this.fetchPromise) {
-      this.fetchPromise = this.refresh();
+
+    // Coalesce concurrent requests for the same epoch. An unconditional
+    // invalidation advances the epoch, so a refresh started before it is not
+    // joined by later callers.
+    const epoch = this.epoch;
+    let promise = this.fetchPromise;
+    if (!promise || this.fetchEpoch !== epoch) {
+      promise = this.refresh(epoch);
+      this.fetchPromise = promise;
+      this.fetchEpoch = epoch;
     }
     try {
-      return await this.fetchPromise;
+      return await promise;
     } finally {
-      this.fetchPromise = null;
+      // A failed older refresh must not clear a newer in-flight refresh.
+      if (this.fetchPromise === promise) {
+        this.fetchPromise = null;
+      }
     }
   }
 
-  invalidate(): void {
+  /**
+   * Drop the cached credential and advance the epoch so refreshes started
+   * before this call cannot publish their result.
+   *
+   * When `rejectedCredential` is supplied, only that exact cached credential
+   * is invalidated; a late 403 for a superseded credential is ignored so a
+   * replacement remains usable. Calling without an argument is unconditional.
+   */
+  invalidate(rejectedCredential?: StsCredential): void {
+    if (rejectedCredential !== undefined && this.credential !== rejectedCredential) {
+      return;
+    }
     this.credential = null;
-    this.fetchPromise = null;
+    this.epoch += 1;
   }
 
-  private async refresh(): Promise<StsCredential> {
+  private async refresh(epoch: number): Promise<StsCredential> {
     const url = `${this.endpoint}/v2/cos/secret`;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeout);
@@ -174,7 +197,9 @@ export class StsCredentialManager {
 
       const data = (await resp.json()) as CosSecretResponse;
       const cred = new StsCredential(data);
-      this.credential = cred;
+      if (this.epoch === epoch) {
+        this.credential = cred;
+      }
       return cred;
     } finally {
       clearTimeout(timer);
@@ -259,9 +284,12 @@ export class MemoryFileReader {
 
     // 403 → invalidate and retry once
     if (result.status === 403) {
-      this.stsManager.invalidate();
+      this.stsManager.invalidate(cred);
       cred = await this.stsManager.getCredential();
       result = await this.doGet(cred, path);
+      if (result.status === 403) {
+        this.stsManager.invalidate(cred);
+      }
     }
 
     if (result.status === 404) {
