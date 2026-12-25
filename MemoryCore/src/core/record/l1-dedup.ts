@@ -592,7 +592,9 @@ async function mergeCollidingGroup(params: {
     const runArgs = {
       prompt: userPrompt,
       systemPrompt: "你是记忆合并器。把多条相互冲突的新记忆合并为一条，只输出 JSON 对象，不输出任何解释。",
-      taskId: "l1-collision-merge",
+      // Reuse the standard L1 dedup taskId so MetricTrackingRunner reports
+      // credit & token metrics under l1_dedup_*; traceName distinguishes this step.
+      taskId: "l1-conflict-detection",
       timeoutMs: 120_000,
       ...buildTraceParams("memory.l1-collision-merge", traceContext),
     };

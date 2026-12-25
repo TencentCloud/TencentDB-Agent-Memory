@@ -29,6 +29,7 @@ import type { LLMRunParams, LLMRunner } from "../../types.js";
 import { StorageAdapter } from "../../storage/adapter.js";
 import { LocalStorageBackend } from "../../storage/local-backend.js";
 import { VectorStore } from "../../store/sqlite/memory-store.js";
+import { taskIdToLevel, taskIdToMetricName, taskIdToTokenMetricPrefix } from "../../report/metric-tracking-runner.js";
 
 const tempDirs: string[] = [];
 
@@ -97,6 +98,13 @@ function buildScenarioLlmRunner(onCollisionMerge: (p: LLMRunParams) => Promise<s
         ]);
       }
 
+      if (runParams.traceName === "memory.l1-collision-merge") {
+        expect(taskIdToMetricName(runParams.taskId)).toBe("l1_dedup_credit_rate");
+        expect(taskIdToTokenMetricPrefix(runParams.taskId)).toBe("l1_dedup");
+        expect(taskIdToLevel(runParams.taskId)).toBe("L1");
+        return onCollisionMerge(runParams);
+      }
+
       if (runParams.taskId === "l1-conflict-detection") {
         const ids = [...runParams.prompt.matchAll(/record_id:\s*(m_[A-Za-z0-9_]+)/g)].map((m) => m[1]!);
         expect(ids).toHaveLength(3);
@@ -123,11 +131,7 @@ function buildScenarioLlmRunner(onCollisionMerge: (p: LLMRunParams) => Promise<s
         ]);
       }
 
-      if (runParams.taskId === "l1-collision-merge") {
-        return onCollisionMerge(runParams);
-      }
-
-      throw new Error(`Unexpected taskId: ${runParams.taskId}`);
+      throw new Error(`Unexpected taskId=${runParams.taskId} traceName=${runParams.traceName}`);
     },
   };
 }

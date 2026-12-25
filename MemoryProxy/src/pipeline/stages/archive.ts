@@ -134,12 +134,14 @@ export async function stageArchive(input: ArchiveStageInput): Promise<void> {
   const hasAssistantText = Boolean(assistant.text?.trim());
   if (tdaiClient && tdaiIdentity && (tdaiUserMessage || (input.allowAssistantOnlyTdai && hasAssistantText))) {
     if (isExtractionAllowed(config, "tdai-memory")) {
+      const writeTdai = () =>
+        tdaiUserMessage
+          ? recordTdaiTurn(tdaiClient, tdaiIdentity, tdaiUserMessage, assistant.text || null)
+          : tdaiClient.addConversation(tdaiIdentity, [{ role: "assistant", content: assistant.text }]);
       if (writeMode === "fire-and-forget-tracked") {
         // stream 场景: 挂全局 in-flight set, retry 3 次, catch 后 warn 不 throw
         trackWrite(
-          withL0Retry(() =>
-            recordTdaiTurn(tdaiClient, tdaiIdentity, tdaiUserMessage ?? null, assistant.text || null),
-          ).catch((err: unknown) => {
+          withL0Retry(writeTdai).catch((err: unknown) => {
             console.warn(
               `${input.logPrefix ?? "[archive-tdai-l0]"} failed:`,
               err instanceof Error ? err.message : String(err),
@@ -148,7 +150,7 @@ export async function stageArchive(input: ArchiveStageInput): Promise<void> {
         );
       } else {
         // non-stream 场景: 直接 await, 让 handler 顶端能感知失败
-        await recordTdaiTurn(tdaiClient, tdaiIdentity, tdaiUserMessage ?? null, assistant.text);
+        await writeTdai();
       }
     } else {
       logExtractionSkipped(config, "tdai-memory", sessionKey);

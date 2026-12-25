@@ -116,7 +116,7 @@ import {
   stageInstanceUpstreamResponses,
   isInstanceUpstreamBlocked,
 } from "../stages/instance-upstream-responses.js";
-import { hasExplicitAgentName, requireWecomIdentity } from "../../wecom-identity-form.js";
+import { hasExplicitAgentName, requireWecomIdentity, WECOM_NAME_CALL_ID } from "../../wecom-identity-form.js";
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
@@ -156,8 +156,8 @@ const RESPONSES_TOOL_OUTPUT_TYPES = new Set([
 
 /**
  * True when the newest real input item is a model tool result rather than a user message (#1245).
- * Ignores proxy-synthesized outputs (session-init form / client-tool skill load), whose preceding
- * user turn was intercepted before upstream forward and has not been archived to L0 yet.
+ * Ignores proxy-synthesized outputs (session-init form / client-tool skill load / wecom identity form),
+ * whose preceding user turn was intercepted before upstream forward and has not been archived to L0 yet.
  */
 export function isToolLoopContinuation(input: unknown): boolean {
   if (!Array.isArray(input)) return false;
@@ -168,7 +168,11 @@ export function isToolLoopContinuation(input: unknown): boolean {
     if (!it || typeof it !== "object") continue;
     if (typeof it.type === "string" && RESPONSES_TOOL_OUTPUT_TYPES.has(it.type)) {
       const callId = typeof it.call_id === "string" ? it.call_id : "";
-      if (!callId.startsWith(CODEX_SESSION_INIT_TOOLCALL_PREFIX) && !callId.startsWith(SKILL_LOAD_TOOL_PREFIX)) {
+      if (
+        !callId.startsWith(CODEX_SESSION_INIT_TOOLCALL_PREFIX)
+        && !callId.startsWith(SKILL_LOAD_TOOL_PREFIX)
+        && callId !== WECOM_NAME_CALL_ID
+      ) {
         lastOutputIdx = i;
       }
     } else if (it.type === "message" && it.role === "user") {

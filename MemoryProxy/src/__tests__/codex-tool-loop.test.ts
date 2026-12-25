@@ -3,13 +3,16 @@
  *
  * Orthogonal coverage:
  * 1. `isToolLoopContinuation(input)` — positional matrix across all Responses
- *    API tool-output types, Proxy-synthesized tool outputs (`session-init` and
- *    `client_tool` skill load), multi-turn history replay, and malformed inputs.
+ *    API tool-output types, Proxy-synthesized tool outputs (`session-init`,
+ *    `client_tool` skill load, and `wecom-identity` form), multi-turn history
+ *    replay, and malformed inputs.
  * 2. `stageArchive` (`sync-await` + `allowAssistantOnlyTdai` default=false guard)
- *    and `recordTdaiTurn` null-identity/empty-content guards.
+ *    and unchanged `recordTdaiTurn` guard (must ignore null `userMessage` even
+ *    with non-empty assistant content so direct callers in anthropic/openai-chat
+ *    remain unaffected).
  * 3. End-to-end 5-round Codex SSE stream pipeline: `buildArchiveCtx` ->
  *    `consumeCodexStream` -> `triggerCodexArchiveHooks` -> `stageArchive` ->
- *    `recordTdaiTurn` -> `TdaiClient.addConversation` (`/v3/conversation/add`).
+ *    `TdaiClient.addConversation` (`/v3/conversation/add`).
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -23,6 +26,7 @@ import { flushPendingWrites } from "../tdai/pending-writes.js";
 import type { TdaiClient } from "../tdai/client.js";
 import { TOOLCALL_PREFIX as CODEX_SESSION_INIT_PREFIX } from "../session/codex/form.js";
 import { SKILL_LOAD_TOOL_PREFIX } from "../skill/selection/delivery/detect.js";
+import { WECOM_NAME_CALL_ID } from "../wecom-identity-form.js";
 import type { ProxyConfig } from "../types.js";
 import type { TdaiIdentity, TdaiMessage } from "../tdai/types.js";
 
@@ -158,6 +162,8 @@ describe("isToolLoopContinuation", () => {
     ["real tool output after session-init IS continuation", [user("t1"), fc(initId, "request_user_input"), fco(initId, "Team A"), fc("c1"), fco("c1")], true],
     ["Proxy client_tool skill load output ignored", [user("t1"), fc("c0"), fco("c0"), assistant("done"), user("t2"), fc(skillId), fco(skillId)], false],
     ["real tool output after skill load IS continuation", [user("t2"), fc(skillId), fco(skillId), fc("c2"), fco("c2")], true],
+    ["Proxy wecom-identity form output ignored", [user("t1"), fc(WECOM_NAME_CALL_ID, "tdai_set_wecom_name"), fco(WECOM_NAME_CALL_ID, "alice")], false],
+    ["real tool output after wecom-identity form IS continuation", [user("t1"), fc(WECOM_NAME_CALL_ID, "tdai_set_wecom_name"), fco(WECOM_NAME_CALL_ID, "alice"), fc("c1"), fco("c1")], true],
     ["non-array / empty / unknown items", undefined, false],
     ["string input", "not-an-array", false],
     ["empty array", [], false],
@@ -186,18 +192,26 @@ describe("stageArchive & recordTdaiTurn guard contracts", () => {
       tdaiWriteMode: "sync-await" as const,
     };
 
-    // Default (e.g. workbuddy): skips L0 when tdaiUserMessage is absent.
+    // Default (e.g. workbuddy): skips L0 when tdaiUserMessage is absent, writes normally when present.
     await stageArchive({ ...baseStage, agentSource: "workbuddy", assistant: { text: "reply", raw: null } });
     expect(addConversation).not.toHaveBeenCalled();
 
+    const userMsg: TdaiMessage = { role: "user", content: "hello" };
+    await stageArchive({ ...baseStage, agentSource: "workbuddy", tdaiUserMessage: userMsg, assistant: { text: "reply", raw: null } });
+    expect(addConversation).toHaveBeenCalledTimes(1);
+    expect(addConversation).toHaveBeenCalledWith(TEST_IDENTITY, [userMsg, { role: "assistant", content: "reply" }]);
+
     // Opt-in sync-await: writes assistant-only increment when text is non-empty, skips whitespace-only.
+    addConversation.mockClear();
     await stageArchive({ ...baseStage, agentSource: "codex", allowAssistantOnlyTdai: true, assistant: { text: "reply", raw: null } });
     expect(addConversation).toHaveBeenCalledTimes(1);
     expect(addConversation).toHaveBeenCalledWith(TEST_IDENTITY, [{ role: "assistant", content: "reply" }]);
 
     addConversation.mockClear();
     await stageArchive({ ...baseStage, agentSource: "codex", allowAssistantOnlyTdai: true, assistant: { text: "  ", raw: null } });
+    // Direct recordTdaiTurn callers (e.g. anthropic.ts / openai-chat.ts) keep strict userMessage guard.
     await recordTdaiTurn(mockClient, null, { role: "user", content: "hi" }, "ok");
+    await recordTdaiTurn(mockClient, TEST_IDENTITY, null, "non-empty assistant reply");
     await recordTdaiTurn(mockClient, TEST_IDENTITY, null, "  ");
     expect(addConversation).not.toHaveBeenCalled();
   });
@@ -220,7 +234,13 @@ describe("Codex multi-round tool loop L0 archive end-to-end (issue #1245)", () =
     const initCallId = `${CODEX_SESSION_INIT_PREFIX}agent_1`;
     const skillCallId = `${SKILL_LOAD_TOOL_PREFIX}lint_v1`;
 
-    const r0 = [user("Investigate flaky timeout in payment worker"), fc(initCallId, "request_user_input"), fco(initCallId, "Team Core")];
+    const r0 = [
+      user("Investigate flaky timeout in payment worker"),
+      fc(WECOM_NAME_CALL_ID, "tdai_set_wecom_name"),
+      fco(WECOM_NAME_CALL_ID, "alice"),
+      fc(initCallId, "request_user_input"),
+      fco(initCallId, "Team Core"),
+    ];
     const r1 = [...r0, fc("call_read_1"), fco("call_read_1", "worker.ts...")];
     const r2 = [...r1, fc("call_grep_2"), fco("call_grep_2", "timeout=5000")];
     const r3 = [...r2, customCall("call_patch_3"), customOut("call_patch_3")];
