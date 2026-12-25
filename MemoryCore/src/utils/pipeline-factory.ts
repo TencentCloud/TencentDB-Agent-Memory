@@ -885,11 +885,15 @@ export function createL2Runner(opts: {
       }));
       const extractResult = await extractor.extract(memories);
       if (!(extractResult.success && extractResult.memoriesProcessed > 0)) {
+        if (!extractResult.success) {
+          // A partial batch must not return a cursor that skips the failed group.
+          throw new Error(`${TAG} [L2] Scene extraction failed (scope=${groupScope}): ${extractResult.error ?? "unknown error"}`);
+        }
         // A failed batch used to be swallowed here with a bare `continue`, so
         // the orchestration layer logged nothing at all. Surface the stage and
         // the propagated reason (the extractor already logged the stack).
         logger.warn(
-          `【P1】${TAG} [L2] Extraction failed, skipping group: session=${sessionKey} ` +
+          `【P1】${TAG} [L2] Extraction produced 0 memories, skipping group: session=${sessionKey} ` +
           `success=${extractResult.success} processed=${extractResult.memoriesProcessed} ` +
           `err=${extractResult.error ?? "(none)"} dur_ms=${Date.now() - l2RunStartMs}`,
         );
