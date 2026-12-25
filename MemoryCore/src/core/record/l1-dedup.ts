@@ -15,7 +15,6 @@
  */
 
 import type { MemoryPromptMode } from "../../config.js";
-import type { ConversationMessage } from "../conversation/l0-recorder.js";
 import type { ExtractedMemory, MemoryRecord, DedupDecision, MemoryType } from "./l1-writer.js";
 import { formatBatchConflictPrompt, getConflictDetectionSystemPrompt } from "../prompts/l1-dedup.js";
 import type { CandidateMatch } from "../prompts/l1-dedup.js";
@@ -131,8 +130,15 @@ export async function batchDedup(params: {
     return storeAll();
   }
 
-  // Phase 2: Batch LLM judgment
-  return runLlmJudgment(matches, memories, config, logger, model, promptMode, llmRunner, traceContext);
+  // Phase 2: Batch LLM judgment + same-batch target collision merge (#1217)
+  const decisions = await runLlmJudgment(matches, memories, config, logger, model, promptMode, llmRunner, traceContext);
+  const candidates = new Map<string, MemoryRecord>();
+  for (const m of matches) {
+    for (const c of m.candidates) {
+      if (!candidates.has(c.id)) candidates.set(c.id, c);
+    }
+  }
+  return resolveTargetCollisions({ decisions, memories, candidates, config, logger, model, llmRunner, traceContext });
 }
 
 /**
@@ -215,7 +221,7 @@ function hitToMemoryRecord(r: L1SearchResult): MemoryRecord {
     metadata: r.metadata_json
       ? (() => { try { return JSON.parse(r.metadata_json); } catch { return {}; } })()
       : {},
-    timestamps: [r.timestamp_str].filter(Boolean),
+    timestamps: [...new Set([r.timestamp_str, r.timestamp_start, r.timestamp_end].filter(Boolean))],
     createdAt: "",
     updatedAt: "",
     sessionKey: r.session_key,
@@ -427,6 +433,8 @@ function fallbackStoreAll(memories: Array<ExtractedMemory & { record_id: string 
 // Same-batch target collision resolution
 // ============================
 
+type CandidateTarget = Pick<MemoryRecord, "id" | "content" | "type" | "priority" | "timestamps">;
+
 const SKIP_FIELDS: Omit<DedupDecision, "record_id"> = {
   action: "skip",
   target_ids: [],
@@ -438,26 +446,24 @@ const SKIP_FIELDS: Omit<DedupDecision, "record_id"> = {
 
 /**
  * Merge same-batch update/merge decisions hitting overlapping existing records
- * into ONE merged record (#1217). Fails closed on merge LLM failure by marking
- * the entire colliding group `skip` (explicit skip avoids applyDecisions'
- * missing-key "store" fallback; unrelated decisions in the batch are kept).
+ * into ONE merged record (#1217). Reuses the in-memory Phase-1 candidate pool
+ * (no extra DB query) and fails closed if any target is missing from the pool
+ * or if the merge LLM fails.
  */
 export async function resolveTargetCollisions(params: {
   decisions: DedupDecision[];
   memories: Array<ExtractedMemory & { record_id: string }>;
-  messages?: ConversationMessage[];
-  filter?: IsolationFilter;
+  candidates?: ReadonlyMap<string, CandidateTarget>;
   config?: unknown;
   logger?: Logger;
   model?: string;
   llmRunner?: LLMRunner;
-  vectorStore?: IMemoryStore;
   traceContext?: TraceContext;
 }): Promise<DedupDecision[]> {
-  const { decisions, memories, messages, filter, config, logger, model, llmRunner, vectorStore, traceContext } = params;
+  const { decisions, memories, candidates, config, logger, model, llmRunner, traceContext } = params;
   const resolved: DedupDecision[] = decisions.map((d) => ({
     ...d,
-    target_ids: [...d.target_ids],
+    target_ids: d.target_ids.map((id) => id.trim()).filter(Boolean),
     ...(d.merged_timestamps ? { merged_timestamps: [...d.merged_timestamps] } : {}),
   }));
 
@@ -495,28 +501,21 @@ export async function resolveTargetCollisions(params: {
     else groups.set(k, [d]);
   }
 
-  const tsById = new Map((messages ?? []).map((m) => [m.id, m.timestamp]));
   const memOrder = new Map(memories.map((m, i) => [m.record_id, i]));
-  const recencyMs = (m: ExtractedMemory): number => {
-    let maxTs = 0;
-    for (const id of m.source_message_ids) {
-      const t = tsById.get(id);
-      if (typeof t === "number" && Number.isFinite(t) && t > maxTs) maxTs = t;
-    }
-    if (maxTs > 0) return maxTs;
-    const parsed = m.event_time ? Date.parse(m.event_time) : NaN;
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  const recencyMs = (id: string): number => {
+    const t = Date.parse(byId.get(id)?.event_time ?? "");
+    return Number.isFinite(t) ? t : 0;
   };
 
   for (const group of groups.values()) {
     if (group.length < 2) continue;
     const ordered = [...group].sort((a, b) => {
-      const diff = recencyMs(byId.get(a.record_id)!) - recencyMs(byId.get(b.record_id)!);
+      const diff = recencyMs(a.record_id) - recencyMs(b.record_id);
       return diff !== 0 ? diff : (memOrder.get(a.record_id) ?? 0) - (memOrder.get(b.record_id) ?? 0);
     });
     const targetIds = [...new Set(ordered.flatMap((d) => d.target_ids))];
     const merged = await mergeCollidingGroup({
-      ordered, byId, targetIds, filter, vectorStore, config, logger, model, llmRunner, traceContext,
+      ordered, byId, targetIds, candidates, config, logger, model, llmRunner, traceContext,
     });
 
     if (!merged) {
@@ -529,12 +528,7 @@ export async function resolveTargetCollisions(params: {
 
     // Pick newest memory as keeper so l1-writer preserves the latest event_time.
     const keeper = ordered[ordered.length - 1];
-    keeper.action = "merge";
-    keeper.target_ids = targetIds;
-    if (merged.merged_content) keeper.merged_content = merged.merged_content;
-    if (merged.merged_type) keeper.merged_type = merged.merged_type;
-    if (typeof merged.merged_priority === "number") keeper.merged_priority = merged.merged_priority;
-    if (merged.merged_timestamps?.length) keeper.merged_timestamps = merged.merged_timestamps;
+    Object.assign(keeper, { action: "merge", target_ids: targetIds }, merged);
     for (const d of ordered.slice(0, -1)) Object.assign(d, SKIP_FIELDS, { target_ids: [] });
     logger?.debug?.(`${TAG} Target collision: merged ${ordered.length} colliding memories into ${keeper.record_id}`);
   }
@@ -546,16 +540,23 @@ async function mergeCollidingGroup(params: {
   ordered: DedupDecision[];
   byId: ReadonlyMap<string, ExtractedMemory & { record_id: string }>;
   targetIds: string[];
-  filter?: IsolationFilter;
-  vectorStore?: IMemoryStore;
+  candidates?: ReadonlyMap<string, CandidateTarget>;
   config?: unknown;
   logger?: Logger;
   model?: string;
   llmRunner?: LLMRunner;
   traceContext?: TraceContext;
 }): Promise<Partial<DedupDecision> | null> {
-  const { ordered, byId, targetIds, filter, vectorStore, config, logger, model, llmRunner, traceContext } = params;
+  const { ordered, byId, targetIds, candidates, config, logger, model, llmRunner, traceContext } = params;
+  if (!candidates || targetIds.some((id) => !candidates.has(id))) {
+    logger?.warn?.(`${TAG} Collision merge: missing target(s) in candidate pool, skipping group (fail closed)`);
+    return null;
+  }
   try {
+    const targetItems = targetIds.map((id) => {
+      const c = candidates.get(id)!;
+      return { record_id: c.id, content: c.content, type: c.type, priority: c.priority, timestamps: c.timestamps };
+    });
     const newItems = ordered.map((d, i) => {
       const m = byId.get(d.record_id)!;
       return {
@@ -568,39 +569,29 @@ async function mergeCollidingGroup(params: {
       };
     });
 
-    let targetItems: Array<{ record_id: string; content: string }> = [];
-    if (vectorStore && targetIds.length > 0) {
-      // SQLite queryL1Records ignores recordIds — pass filter to bound the scan and narrow in memory.
-      const targetSet = new Set(targetIds);
-      const rows = await vectorStore.queryL1Records({ ...(filter ?? {}), recordIds: targetIds });
-      targetItems = rows.filter((r) => targetSet.has(r.record_id)).map((r) => ({ record_id: r.record_id, content: r.content }));
-    }
-
     const userPrompt = [
       "以下多条新记忆在冲突检测中命中了同一条（或同一组）已有记忆，需要合并为一条最终记忆，避免同批派生出新旧值并存的矛盾记录。",
       "",
       "## 被命中的已有记忆",
-      targetItems.length > 0 ? JSON.stringify(targetItems, null, 2) : "（无）",
+      JSON.stringify(targetItems, null, 2),
       "",
       "## 相互冲突的新记忆",
       JSON.stringify(newItems, null, 2),
       "",
-      "每条新记忆带 order 字段：order 越大表示其来源消息在对话中出现得越晚。同一事实有多个值时，以 order 最大的值为准；其余记忆中仍成立的信息保留进合并结果。输出语言与新记忆一致。",
+      "每条新记忆带 order 字段（order 越大表示越晚）和 event_time，已有记忆带 timestamps。同一事实有多个值时，以时间更晚的为准（若已有记忆时间晚于新记忆，说明新记忆为迟到补抽，保留已有记忆的较新结论，仅补充不冲突的细节）；其余仍成立的信息保留进合并结果。输出语言与新记忆一致。",
       '严格输出单个 JSON 对象：{"merged_content": "...", "merged_type": "persona|episodic|instruction|work_fact|work_task|work_method|work_artifact", "merged_priority": 85, "merged_timestamps": ["..."]}',
     ].join("\n");
 
-    const runArgs = {
+    const runner = llmRunner ?? new CleanContextRunner({ config, modelRef: model, enableTools: false, logger });
+    const result = await runner.run({
       prompt: userPrompt,
-      systemPrompt: "你是记忆合并器。把多条相互冲突的新记忆合并为一条，只输出 JSON 对象，不输出任何解释。",
+      systemPrompt: "你是记忆合并器。把多条相互冲突的新记忆与命中的已有记忆合并为一条，只输出 JSON 对象，不输出任何解释。",
       // Reuse the standard L1 dedup taskId so MetricTrackingRunner reports
       // credit & token metrics under l1_dedup_*; traceName distinguishes this step.
       taskId: "l1-conflict-detection",
       timeoutMs: 120_000,
       ...buildTraceParams("memory.l1-collision-merge", traceContext),
-    };
-    const result = llmRunner
-      ? await llmRunner.run(runArgs)
-      : await new CleanContextRunner({ config, modelRef: model, enableTools: false, logger }).run(runArgs);
+    });
 
     const cleaned = result
       .replace(/<think>[\s\S]*?<\/think>\s*/g, "")

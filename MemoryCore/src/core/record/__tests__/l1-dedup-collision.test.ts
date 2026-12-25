@@ -1,21 +1,6 @@
 /**
  * Issue #1217 regression suite — same-batch L1 target collision resolution
- * and fail-closed safety guarantees.
- *
- * Orthogonal coverage:
- * 1. Real SQLite FTS5 (`VectorStore(dbPath, 0)`) + `extractL1Memories()` happy
- *    path: collapses same-batch colliding updates into ONE row, preserves
- *    Turn 16's `event_time` via latest keeper, strips `<think>` wrappers,
- *    isolates target records despite SQLite ignoring `recordIds`, and
- *    propagates `IsolationFilter`.
- * 2. Real SQLite FTS5 + `extractL1Memories()` fail-closed path (merge LLM
- *    throws): preserves `old_plan_1`, skips `deleteL1Batch`, commits ZERO
- *    conflicting replacements (no `applyDecisions` default-store or outer
- *    `storeAllDirectly` leak), and still commits unrelated memories.
- * 3. `resolveTargetCollisions()` unit edge cases: all 3 malformed LLM response
- *    branches (non-JSON / syntax error / empty `merged_content`), transitive
- *    Union-Find bridge collisions + `event_time` fallback + immutability, and
- *    ignoring hallucinated `record_id`s absent from `memories`.
+ * (reusing Phase-1 candidate pool) and fail-closed safety guarantees.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -182,7 +167,6 @@ describe("extractL1Memories + real SQLite FTS5 VectorStore end-to-end (issue #12
     const store = seedRealSqliteStore(baseDir);
 
     try {
-      const querySpy = vi.spyOn(store, "queryL1Records");
       let mergePrompt = "";
       const runner = buildScenarioLlmRunner(async (runParams) => {
         mergePrompt = runParams.prompt;
@@ -228,21 +212,12 @@ describe("extractL1Memories + real SQLite FTS5 VectorStore end-to-end (issue #12
         expect.arrayContaining(["2026-09-10T10:00:00.000Z", "2026-09-16T12:30:00.000Z"]),
       );
 
-      // SQLite ignores recordIds: verify targetItems isolation + chronological ordering.
+      // Reuses in-memory Phase-1 candidate pool (zero extra queryL1Records round-trip).
       expect(mergePrompt).toContain("old_plan_1");
+      expect(mergePrompt).toContain("2026-09-10T10:00:00.000Z");
       expect(mergePrompt).not.toContain("unrelated_same_session");
       expect(mergePrompt).not.toContain("other_tenant_secret");
       expect(mergePrompt.indexOf("15%")).toBeLessThan(mergePrompt.indexOf("9 月 22 日"));
-
-      expect(querySpy).toHaveBeenCalledWith(
-        expect.objectContaining({
-          teamId: "team-1",
-          userId: "user-1",
-          agentId: "agent-1",
-          sessionId: "sess-1217",
-          recordIds: ["old_plan_1"],
-        }),
-      );
     } finally {
       store.close();
     }
@@ -301,6 +276,8 @@ describe("resolveTargetCollisions orthogonal unit edge cases", () => {
     scene_name: "scene",
     event_time: eventTime,
   });
+  const makeCandidates = (...ids: string[]) =>
+    new Map(ids.map((id) => [id, { id, content: `existing ${id}`, type: "episodic" as const, priority: 80, timestamps: ["2026-09-10T00:00:00.000Z"] }]));
 
   it.each([
     ["non-JSON prose", "Sorry, I cannot merge these memories."],
@@ -321,6 +298,7 @@ describe("resolveTargetCollisions orthogonal unit edge cases", () => {
     const resolved = await resolveTargetCollisions({
       decisions,
       memories,
+      candidates: makeCandidates("old_1"),
       llmRunner: { run: async () => badOutput },
     });
 
@@ -350,6 +328,7 @@ describe("resolveTargetCollisions orthogonal unit edge cases", () => {
     const ok = await resolveTargetCollisions({
       decisions: inputDecisions,
       memories,
+      candidates: makeCandidates("t1", "t2"),
       llmRunner: {
         run: async (p) => {
           orderSeen = p.prompt;
@@ -371,9 +350,25 @@ describe("resolveTargetCollisions orthogonal unit edge cases", () => {
     const failed = await resolveTargetCollisions({
       decisions: inputDecisions,
       memories,
+      candidates: makeCandidates("t1", "t2"),
       llmRunner: { run: async () => { throw new Error("merge llm down"); } },
     });
     expect(failed.map((d) => [d.record_id, d.action, d.target_ids])).toEqual([
+      ["m1", "skip", []],
+      ["m2", "skip", []],
+      ["m3", "skip", []],
+      ["m4", "store", []],
+    ]);
+
+    const runSpy = vi.fn(async () => JSON.stringify({ merged_content: "never" }));
+    const missingTarget = await resolveTargetCollisions({
+      decisions: inputDecisions,
+      memories,
+      candidates: makeCandidates("t1"), // t2 missing -> fail closed before LLM
+      llmRunner: { run: runSpy },
+    });
+    expect(runSpy).not.toHaveBeenCalled();
+    expect(missingTarget.map((d) => [d.record_id, d.action, d.target_ids])).toEqual([
       ["m1", "skip", []],
       ["m2", "skip", []],
       ["m3", "skip", []],
