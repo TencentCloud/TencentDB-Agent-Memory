@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { sseDataValue } from "../pipeline/runners/anthropic.js";
+import { sseDataValue } from "../common/sse.js";
 
 describe("sseDataValue", () => {
   it("reads a data field written with the conventional space", () => {
@@ -33,8 +33,8 @@ describe("sseDataValue", () => {
   });
 
   it("distinguishes a missing data field from an empty one", () => {
-    // The stream loop relies on `undefined` meaning "no data line in this
-    // frame"; an empty string is a real, empty data field.
+    // `undefined` means the line is not a data field; an empty string is a
+    // real, empty one.
     expect(sseDataValue("data:")).not.toBeUndefined();
     expect(sseDataValue("id: 1")).toBeUndefined();
   });

@@ -56,7 +56,7 @@ import { stageModelGate } from "../stages/model-gate.js";
 import { resolveAgentStrategy } from "../strategies/agent/index.js";
 import { enforceRateLimit, isRateLimitExceededError } from "../../rate-limit/guard.js";
 import { workbuddyAdapter } from "../../agent-adapters/workbuddy.js";
-import { sseDataValue } from "./anthropic.js";
+import { sseFrameData } from "../../common/sse.js";
 import {
   buildWorkbuddyInjectionBlock,
   type WorkbuddyInjectionInput,
@@ -932,12 +932,8 @@ async function consumeWorkbuddyStream(
       const frames = buf.split("\n\n");
       buf = frames.pop() ?? "";
       for (const frame of frames) {
-        const dataLines = frame
-          .split("\n")
-          .map((l) => sseDataValue(l))
-          .filter((v): v is string => v !== undefined);
-        if (dataLines.length === 0) continue;
-        const payload = dataLines.join("\n");
+        const payload = sseFrameData(frame.split("\n"));
+        if (payload === undefined) continue;
         if (payload === "[DONE]") continue;
         try {
           const evt = JSON.parse(payload) as Record<string, unknown>;

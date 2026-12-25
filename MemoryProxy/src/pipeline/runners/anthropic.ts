@@ -112,6 +112,7 @@ import {
 // SKIP header sets 已合并到 common/constants.ts
 // anthropic 老行为: WITH_INTERNAL 5 项 (含 x-tdai-user-key 泄漏保护)
 import { SKIP_REQUEST_HEADERS_WITH_INTERNAL as SKIP_REQUEST_HEADERS, filterResponseHeaders } from "../../common/constants.js";
+import { replaceSseFrameData, sseFrameData } from "../../common/sse.js";
 
 /**
  * Build a per-request TdaiClient. `spaceId` (extracted from the request path
@@ -1644,23 +1645,9 @@ export async function runAnthropicPipeline(
 
 
 /**
- * Value of an SSE `data` field, or undefined when the line is not one.
- *
- * The space after the colon is optional framing per the SSE spec, and the
- * non-Anthropic upstreams this module exists to patch are exactly the ones
- * that may omit it — so matching only `"data: "` would skip the frames that
- * most need patching.
- */
-export function sseDataValue(line: string): string | undefined {
-  if (!line.startsWith("data:")) return undefined;
-  const value = line.slice(5);
-  return value.startsWith(" ") ? value.slice(1) : value;
-}
-
-/**
  * Create a TransformStream that patches Anthropic SSE events in-band.
  */
-function createSseThinkingFixStream(
+export function createSseThinkingFixStream(
   pipe: ReturnType<typeof createPipeline>,
 ): TransformStream<Uint8Array, Uint8Array> {
   const encoder = new TextEncoder();
@@ -1677,21 +1664,7 @@ function createSseThinkingFixStream(
 
       for (const part of parts) {
         const lines = part.split("\n");
-        let dataStr = "";
-        let dataLineIndex = -1;
-
-        for (let i = 0; i < lines.length; i++) {
-          const value = sseDataValue(lines[i]!);
-          if (value !== undefined) {
-            dataStr = value;
-            dataLineIndex = i;
-          }
-        }
-
-        if (dataLineIndex === -1) {
-          controller.enqueue(encoder.encode(part + "\n\n"));
-          continue;
-        }
+        const dataStr = sseFrameData(lines);
 
         if (!dataStr || dataStr === "[DONE]") {
           controller.enqueue(encoder.encode(part + "\n\n"));
@@ -1733,10 +1706,7 @@ function createSseThinkingFixStream(
 
           if (patched) {
             patchedCount++;
-            const newDataLine = "data: " + JSON.stringify(evt);
-            // Replace the data line we actually parsed. Matching by prefix
-            // would rewrite every data line in the frame with the same value.
-            const newLines = lines.map((l, i) => (i === dataLineIndex ? newDataLine : l));
+            const newLines = replaceSseFrameData(lines, JSON.stringify(evt));
             controller.enqueue(encoder.encode(newLines.join("\n") + "\n\n"));
           } else {
             controller.enqueue(encoder.encode(part + "\n\n"));
@@ -2032,15 +2002,7 @@ function consumeAnthropicStream(stream: ReadableStream<Uint8Array>, ctx: Anthrop
         sseBuf = parts.pop() ?? "";
 
         for (const part of parts) {
-          const lines = part.split("\n");
-          let dataStr = "";
-          for (const line of lines) {
-            if (line.startsWith("data: ")) {
-              dataStr = line.slice(6);
-            } else if (line.startsWith("data:")) {
-              dataStr = line.slice(5);
-            }
-          }
+          const dataStr = sseFrameData(part.split("\n"));
 
           if (!dataStr || dataStr === "[DONE]") continue;
 
@@ -2097,12 +2059,7 @@ function consumeAnthropicStream(stream: ReadableStream<Uint8Array>, ctx: Anthrop
 
       // Drain remaining buffer
       if (sseBuf.trim()) {
-        const lines = sseBuf.split("\n");
-        let dataStr = "";
-        for (const line of lines) {
-          const value = sseDataValue(line);
-          if (value !== undefined) dataStr = value;
-        }
+        const dataStr = sseFrameData(sseBuf.split("\n"));
         if (dataStr && dataStr !== "[DONE]") {
           try {
             const evt = JSON.parse(dataStr) as Record<string, unknown>;
