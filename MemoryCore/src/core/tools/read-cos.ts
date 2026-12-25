@@ -53,6 +53,34 @@ export interface ReadCosResult {
 // Tool Implementation
 // ============================
 
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const WINDOWS_DRIVE_RE = /^[a-zA-Z]:/;
+
+/**
+ * Validate a relative storage key for `read_cos`.
+ * Returns an error message when invalid, or `null` when safe to pass to storage.
+ */
+function validateReadCosPath(path: string): string | null {
+  if (!path || typeof path !== "string" || path.trim().length === 0) {
+    return "Parameter 'path' is required and must be a non-empty string.";
+  }
+  if (CONTROL_CHAR_RE.test(path)) {
+    return "Invalid path: control characters are not allowed.";
+  }
+  if (
+    path.startsWith("/") ||
+    path.startsWith("\\") ||
+    WINDOWS_DRIVE_RE.test(path) ||
+    path.includes("\\")
+  ) {
+    return "Invalid path: must be a relative POSIX path without backslashes or drive prefixes.";
+  }
+  if (path.split("/").some((segment) => segment === "..")) {
+    return "Invalid path: must be a relative path without '..' traversal segments.";
+  }
+  return null;
+}
+
 /**
  * Execute the read_cos tool: read a file from storage by path.
  *
@@ -68,25 +96,29 @@ export async function executeReadCos(
 ): Promise<ReadCosResult> {
   const { path } = params;
 
-  if (!path || typeof path !== "string") {
+  const pathError = validateReadCosPath(path);
+  if (pathError) {
+    if (typeof path === "string" && path.trim().length > 0) {
+      logger?.warn(`${TAG} Rejected suspicious path: ${path}`);
+    }
     return {
       success: false,
-      path: path ?? "",
+      path: typeof path === "string" ? path : "",
       content: "",
       size: 0,
-      error: "Parameter 'path' is required and must be a non-empty string.",
+      error: pathError,
     };
   }
 
-  // Security: prevent path traversal
-  if (path.includes("..") || path.startsWith("/")) {
-    logger?.warn(`${TAG} Rejected suspicious path: ${path}`);
+  const encoding = params.encoding ?? "utf-8";
+  if (typeof encoding !== "string" || !Buffer.isEncoding(encoding)) {
+    logger?.warn(`${TAG} Rejected unsupported encoding: ${String(encoding)}`);
     return {
       success: false,
       path,
       content: "",
       size: 0,
-      error: "Invalid path: must be a relative path without '..'.",
+      error: `Unsupported encoding: ${String(encoding)}`,
     };
   }
 
@@ -105,8 +137,7 @@ export async function executeReadCos(
       };
     }
 
-    const encoding = params.encoding ?? "utf-8";
-    const content = obj.content.toString(encoding as BufferEncoding);
+    const content = obj.content.toString(encoding);
 
     logger?.info(`${TAG} [COS_TOOL_CALL] <<< OK path="${path}" size=${obj.size ?? content.length}B`);
 
