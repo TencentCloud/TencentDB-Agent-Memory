@@ -1,6 +1,6 @@
 # Codex
 
-> agentSource: `codex` | 协议: OpenAI Responses API | Handler: `codexHandler.ts` (独立)
+> agentSource: `codex` | 协议: OpenAI Responses API | 请求入口 [`runCodexPipeline`](../../MemoryProxy/src/pipeline/runners/codex.ts)
 >
 > 本地历史导入 Memory Hub：见 [资产导入手册](./asset-import.md)。
 
@@ -130,21 +130,19 @@ Codex 使用 **三信号** 辅助请求判定：
 
 ---
 
-## 6. 注入 Profile
+## 6. 记忆与技能的注入位置
 
-使用 codex 专用注入构建器 `buildCodexInjectionBlock`：
+当代理准备好要注入的内容后，[`injectCodexAssets`](../../MemoryProxy/src/pipeline/runners/codex.ts) 将它追加到 `body.input[0].content` 数组末尾。`body.instructions` 保持原样。
 
-```
-instructions 字段注入（非 messages/input）
-```
+排查注入问题时，查看转发请求中第一条消息的最后一个内容块。[`buildCodexInjectionBlock`](../../MemoryProxy/src/common/codex-injection.ts) 生成的块类型为 `input_text`，文本由 `<tdai_injections>` 和 `</tdai_injections>` 包裹。
 
-Codex 的注入点是 `body.instructions`（Responses API 的 system prompt 等价物）。
+如果 `body.input` 不是非空数组、首项的 `type` 不是 `message`，或首项的 `content` 不是数组，`injectCodexAssets` 会原样返回请求体。
 
 ---
 
 ## 7. 特殊行为
 
-- **独立 Handler**: `codexHandler.ts`，不与 CB/CC 共享
+- **请求路由**：[`server.ts`](../../MemoryProxy/src/server.ts) 将带或不带 `/v1` 的 Codex 请求都交给 `runCodexPipeline` 处理。
 - **fc_ 前缀强制**: OpenAI Responses API 要求 function_call id 必须以 `fc_` 开头，否则客户端 replay 时返回 400
 - **marker 路由**: `/codex/:spaceId/cost-guard/responses` 和 `/codex/:spaceId/analyse/responses` 支持 cost-guard/analyse 分流
 - **归档 hook**: 2026-08-11 补齐了 codex 的 `skill/conversation/add` + TDAI L0 写入（之前静默丢数据）
@@ -184,7 +182,7 @@ A: OpenAI Responses API 对 function_call 的 id 字段有正则校验，必须 
 A: 类似 CC 的 conversation compaction（对话压缩），是客户端自动触发的辅助请求，不需要走注入/归档。
 
 **Q: Codex 和 CB 的代码复用关系？**  
-A: Codex 有独立的 `codexHandler.ts`，但 session-init 状态机底层复用 CB 的实现（传入不同 agentSource + protocol 参数）。
+A: Codex 使用独立的请求入口 `runCodexPipeline`，会话初始化复用 CodeBuddy 的状态机，并传入 Codex 对应的 `agentSource` 和 `protocol`。
 
 ---
 
