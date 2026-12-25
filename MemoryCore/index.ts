@@ -51,6 +51,10 @@ import {
   decideHookPolicy,
 } from "./src/utils/ensure-hook-policy.js";
 import { resolveOpenClawStateDir } from "./src/utils/openclaw-state-dir.js";
+import {
+  TurnToolCallLimiter,
+  buildSearchLimitReachedText,
+} from "./src/utils/turn-tool-call-limiter.js";
 
 const TAG = "[memory-tdai]";
 
@@ -115,6 +119,19 @@ const pendingRecallEndTimestamps = new Map<string, number>();
 let sharedMemoryCleaner: LocalMemoryCleaner | undefined;
 
 /**
+ * Shared per-turn call limiter for `tdai_memory_search` + `tdai_conversation_search`.
+ * Kept at module level (same cross-hook correlation pattern as `pendingOriginalPrompts`)
+ * so tool closures and `before_tool_call` hooks stay aligned across multiple `register()`
+ * invocations; `onBeforeToolCall` is idempotent on `toolCallId` to prevent double-counting.
+ */
+const sharedSearchCallLimiter = new TurnToolCallLimiter();
+
+/** Reset the shared search call limiter (used by tests and gateway_stop). */
+export function resetSearchCallLimiter(): void {
+  sharedSearchCallLimiter.clear();
+}
+
+/**
  * Sweep both pendingOriginalPrompts and pendingRecallCache for stale entries.
  * Unified from the original sweepStalePromptCache() to cover both Maps
  * with identical TTL + hard-cap logic.
@@ -150,6 +167,7 @@ function sweepStaleCaches(): void {
       pendingRecallCache.delete(key);
     }
   }
+  sharedSearchCallLimiter.sweep();
 }
 
 export default function register(api: OpenClawPluginApi) {
@@ -374,8 +392,39 @@ export default function register(api: OpenClawPluginApi) {
   // ============================
 
   // tdai_memory_search — Agent-callable L1 memory search tool
-  // TODO: implement hard per-turn call limit via before_tool_call hook + execute early-return (方案 D)
   if (cfg.recall.enabled || cfg.capture.enabled) {
+  // Hard per-turn combined call limit (Plan D: before_tool_call + execute early-return).
+  // Registered independently of recall.enabled / capture.enabled and sessionFilter so
+  // turn boundaries always reset reliably even when one feature is disabled or a turn fails.
+  api.on("before_tool_call", (event, ctx) => {
+    try {
+      const ev = (event ?? {}) as Record<string, unknown>;
+      const c = (ctx ?? {}) as Record<string, unknown>;
+      sharedSearchCallLimiter.onBeforeToolCall({
+        toolName: ev.toolName ?? c.toolName,
+        toolCallId: ev.toolCallId ?? c.toolCallId,
+        sessionKey: c.sessionKey,
+        runId: ev.runId ?? c.runId,
+      });
+    } catch (err) {
+      api.logger.warn?.(
+        `${TAG} [before_tool_call] Search call limiter error (fail-open): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  });
+  api.on("before_prompt_build", (event, ctx) => {
+    const ev = (event ?? {}) as Record<string, unknown>;
+    const c = (ctx ?? {}) as Record<string, unknown>;
+    sharedSearchCallLimiter.onTurnStart(c.sessionKey, ev.runId ?? c.runId);
+  });
+  api.on("agent_end", (_event, ctx) => {
+    const c = (ctx ?? {}) as Record<string, unknown>;
+    sharedSearchCallLimiter.onTurnEnd(c.sessionKey);
+  });
+  api.on("gateway_stop", () => {
+    sharedSearchCallLimiter.clear();
+  });
+
   api.registerTool(
     {
       name: "tdai_memory_search",
@@ -406,12 +455,41 @@ export default function register(api: OpenClawPluginApi) {
         },
         required: ["query"],
       },
-      async execute(_toolCallId: string, params: Record<string, unknown>) {
+      async execute(toolCallId: string, params: Record<string, unknown>) {
         const startMs = Date.now();
         const query = String(params.query ?? "");
         const limit = Math.min(Math.max(Number(params.limit) || 5, 1), 20);
         const typeFilter = typeof params.type === "string" ? params.type : undefined;
         const sceneFilter = typeof params.scene === "string" ? params.scene : undefined;
+
+        const limitDecision = sharedSearchCallLimiter.consumeDecision(toolCallId);
+        if (limitDecision && !limitDecision.allowed) {
+          const elapsedMs = Date.now() - startMs;
+          api.logger.info(
+            `${TAG} [tool] tdai_memory_search blocked by per-turn limit ` +
+            `(session=${limitDecision.sessionKey}, count=${limitDecision.count}/${limitDecision.limit})`,
+          );
+          report("tool_call", {
+            tool: "tdai_memory_search",
+            query, limit, typeFilter, sceneFilter,
+            resultCount: 0,
+            durationMs: elapsedMs,
+            success: false,
+            error: "per_turn_limit_reached",
+            limitReached: true,
+            callCount: limitDecision.count,
+            maxCallsPerTurn: limitDecision.limit,
+          });
+          return {
+            content: [{ type: "text" as const, text: buildSearchLimitReachedText(limitDecision.limit) }],
+            details: {
+              count: 0,
+              limitReached: true,
+              callCount: limitDecision.count,
+              maxCallsPerTurn: limitDecision.limit,
+            },
+          };
+        }
 
         api.logger.debug?.(
           `${TAG} [tool] tdai_memory_search called: ` +
@@ -462,7 +540,6 @@ export default function register(api: OpenClawPluginApi) {
   );
 
   // tdai_conversation_search — Agent-callable L0 conversation search tool
-  // TODO: implement hard per-turn call limit via before_tool_call hook + execute early-return (方案 D)
   api.registerTool(
     {
       name: "tdai_conversation_search",
@@ -491,11 +568,40 @@ export default function register(api: OpenClawPluginApi) {
         },
         required: ["query"],
       },
-      async execute(_toolCallId: string, params: Record<string, unknown>) {
+      async execute(toolCallId: string, params: Record<string, unknown>) {
         const startMs = Date.now();
         const query = String(params.query ?? "");
         const limit = Math.min(Math.max(Number(params.limit) || 5, 1), 20);
         const sessionKeyFilter = typeof params.session_key === "string" ? params.session_key : undefined;
+
+        const limitDecision = sharedSearchCallLimiter.consumeDecision(toolCallId);
+        if (limitDecision && !limitDecision.allowed) {
+          const elapsedMs = Date.now() - startMs;
+          api.logger.info(
+            `${TAG} [tool] tdai_conversation_search blocked by per-turn limit ` +
+            `(session=${limitDecision.sessionKey}, count=${limitDecision.count}/${limitDecision.limit})`,
+          );
+          report("tool_call", {
+            tool: "tdai_conversation_search",
+            query, limit, sessionKeyFilter,
+            resultCount: 0,
+            durationMs: elapsedMs,
+            success: false,
+            error: "per_turn_limit_reached",
+            limitReached: true,
+            callCount: limitDecision.count,
+            maxCallsPerTurn: limitDecision.limit,
+          });
+          return {
+            content: [{ type: "text" as const, text: buildSearchLimitReachedText(limitDecision.limit) }],
+            details: {
+              count: 0,
+              limitReached: true,
+              callCount: limitDecision.count,
+              maxCallsPerTurn: limitDecision.limit,
+            },
+          };
+        }
 
         api.logger.debug?.(
           `${TAG} [tool] tdai_conversation_search called: ` +
