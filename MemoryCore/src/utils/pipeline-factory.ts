@@ -100,7 +100,9 @@ const TAG = "[memory-tdai] [pipeline-factory]";
 // `createL1Runner` forwards `maxMessagesPerExtraction: group.messages.length`
 // to `extractL1Memories` so raising the batch size above the extractor's
 // default of 10 never silently truncates rows, while `L1_BATCH_MAX_CHARS`
-// bounds single-prompt size for long messages (mirroring L2's char cap).
+// acts as a soft single-prompt char cap (mirroring L2's char cap; may still
+// be exceeded by same-ms boundary siblings under the current single-field
+// `recorded_at > cursor` query until a composite cursor is adopted).
 export const L1_BATCH_PROCESS = 30;
 export const L1_BATCH_QUERY = L1_BATCH_PROCESS * 2;
 export const L1_BATCH_MAX_CHARS = 30_000;
@@ -529,9 +531,11 @@ export function createL1Runner(opts: {
       // To advance the cursor safely we must NOT split a group of rows that
       // share the same recorded_at_ms. Otherwise the next round's filter
       // `recorded_at_ms > cursor` would skip the trailing siblings of the
-      // boundary millisecond. `sliceL1Batch` also bounds total message chars
-      // by `L1_BATCH_MAX_CHARS` (always taking at least one row) so larger
-      // batches cannot blow up the single-prompt length cap.
+      // boundary millisecond. `sliceL1Batch` also applies `L1_BATCH_MAX_CHARS`
+      // as a soft char budget (always taking at least one row; same-ms
+      // boundary siblings are still included to avoid data loss and can exceed
+      // `L1_BATCH_MAX_CHARS` until a composite `(recorded_at, record_id)`
+      // cursor is introduced).
       const processed = sliceL1Batch(flat, L1_BATCH_PROCESS, L1_BATCH_MAX_CHARS);
       const sliceEnd = processed.length;
 

@@ -20,6 +20,11 @@ export interface L1BacklogFlags {
  * when `sorted` is non-empty, and extends past trailing siblings that share
  * the boundary `recordedAtMs` so the next round's strict `>` cursor never
  * skips same-millisecond rows.
+ *
+ * Note: `maxChars` is a soft cap — extending across same-millisecond boundary
+ * siblings (or taking a single oversized row) can exceed `maxChars` under the
+ * current single-field `recorded_at > cursor` query until a composite
+ * `(recorded_at, record_id)` cursor allows splitting same-ms groups.
  */
 export function sliceL1Batch<T extends { recordedAtMs: number; content: string }>(
   sorted: T[],

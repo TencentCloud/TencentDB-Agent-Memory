@@ -333,4 +333,43 @@ describe("createL1Runner backlog batching & cursor progress with real SqliteMemo
     const cp = await checkpoint.read();
     expect(cp.runner_states?.[sessionKey]?.last_l1_cursor).toBe(1_800_000_000_000);
   });
+
+  it("logs a warning when a larger batch extracts more memories than maxMemoriesPerSession", async () => {
+    const { dataDir, store, logger, warnings } = await setupStore();
+    const sessionKey = "sess-truncate-warn";
+    insertL0Rows(store, sessionKey, 3);
+
+    const manyMemories = Array.from({ length: 4 }, (_, i) => ({
+      content: `Extracted engineering fact #${i + 1} for warning coverage.`,
+      type: "episodic",
+      priority: 80,
+      source_message_ids: [`l0-${sessionKey}-0001`],
+      metadata: {},
+    }));
+    const llmRunner: LLMRunner = {
+      async run() {
+        return JSON.stringify([
+          {
+            scene_name: "Testing memory truncation warning",
+            message_ids: [`l0-${sessionKey}-0001`],
+            memories: manyMemories,
+          },
+        ]);
+      },
+    };
+
+    const runner = createL1Runner({
+      pluginDataDir: dataDir,
+      cfg: parseConfig({ extraction: { enableDedup: false, maxMemoriesPerSession: 2 } }),
+      openclawConfig: undefined,
+      vectorStore: store,
+      embeddingService: undefined,
+      logger,
+      llmRunner,
+    });
+
+    const result = await runner({ sessionKey });
+    expect(result.storedCount).toBe(2);
+    expect(warnings.some((w) => w.includes("Truncating extracted memories from 4 to 2 (dropped=2"))).toBe(true);
+  });
 });
