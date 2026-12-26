@@ -15,6 +15,7 @@ import { WikiOwnerLabel, WikiStatusBadge } from './wiki-ui';
 import { WikiActions } from './wiki-detail-components';
 import { useWikiSources } from '../hooks/useWikiSources';
 import { WikiDetailView } from './wiki-detail-view';
+import { WikiImportResultDialog } from './wiki-import-result-dialog';
 import '@/components/asset/asset-card.css';
 import '../styles/wiki-sources-panel.css';
 
@@ -77,12 +78,22 @@ export default function WikiSourcesPanel() {
     runningWikiIds,
   } = wiki;
 
+  const importResultDialog = wiki.importResult && (
+    <WikiImportResultDialog result={wiki.importResult} onClose={wiki.dismissImportResult} />
+  );
+
   if (subView === 'detail') {
-    return <WikiDetailView store={wiki} />;
+    return (
+      <>
+        <WikiDetailView store={wiki} />
+        {importResultDialog}
+      </>
+    );
   }
 
   return (
     <div className="_asset-wiki-page">
+      {importResultDialog}
       <AssetPageHeader
         title={t('wiki.title')}
         subtitle={
