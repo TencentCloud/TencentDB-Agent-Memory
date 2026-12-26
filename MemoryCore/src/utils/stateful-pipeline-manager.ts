@@ -238,7 +238,7 @@ export class StatefulPipelineManager {
       });
 
       // 推进 warmup 阈值
-      await this.advanceWarmupInBackend(sessionKey, state?.warmup_threshold ?? 1, teamId, agentId);
+      await this.advanceWarmupInBackend(effectiveInstanceId, sessionKey, state?.warmup_threshold ?? 1, teamId, agentId);
     } else {
       this.logger?.debug?.(
         `${TAG} [${sessionKey}] count=${result.conversationCount}/${warmupThreshold}, L1 idle timer set`,
@@ -347,7 +347,7 @@ export class StatefulPipelineManager {
     }
     await this.stateBackend.setTimer(
       effectiveId,
-      `${sessionKey}:L2_schedule`,
+      buildPipelineTimerMember(sessionKey, "L2_schedule", { teamId, agentId }),
       Date.now() + this.l2MaxIntervalMs,
     );
   }
@@ -461,18 +461,24 @@ export class StatefulPipelineManager {
     return Math.min(warmupThreshold, this.everyNConversations);
   }
 
-  private async advanceWarmupInBackend(sessionKey: string, currentThreshold: number, teamId?: string, agentId?: string): Promise<void> {
+  private async advanceWarmupInBackend(
+    instanceId: string,
+    sessionKey: string,
+    currentThreshold: number,
+    teamId?: string,
+    agentId?: string,
+  ): Promise<void> {
     if (!this.enableWarmup || currentThreshold <= 0) return;
 
     const next = currentThreshold * 2;
     const newThreshold = next >= this.everyNConversations ? 0 : next;
-    await this.stateBackend.updateSessionState(this.defaultInstanceId, sessionKey, {
+    await this.stateBackend.updateSessionState(instanceId, sessionKey, {
       warmup_threshold: newThreshold,
       conversation_count: 0, // reset after L1 trigger
     }, teamId, agentId);
 
     this.logger?.debug?.(
-      `${TAG} [${sessionKey}] Warmup ${newThreshold === 0 ? "graduated" : `advanced → ${newThreshold}`}`,
+      `${TAG} [${instanceId}/${sessionKey}] Warmup ${newThreshold === 0 ? "graduated" : `advanced → ${newThreshold}`}`,
     );
   }
 
