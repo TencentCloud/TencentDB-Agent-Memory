@@ -4,8 +4,9 @@ import moment, { type Moment } from 'moment';
 import { Button, DatePicker, Dropdown, Input, List, Modal, Pagination } from 'tea-component';
 import { type MemoryLayer, type MemoryBlock, type AtomicItem } from '../constants/types';
 import { useLayers } from '../constants/constants';
-import { getLayerCount, stripAtMention, extractRole, formatDisplayTime } from '../utils/utils';
+import { getLayerCount, extractRole, formatDisplayTime } from '../utils/utils';
 import { stripScenarioMeta, copyToClipboard } from '../utils/memory-utils';
+import { shouldHandleRowKeydown } from '../utils/atomic-head-keyboard';
 import { useUserDisplayName } from '@/services/user-profile-store';
 import { tea } from '@/lib/tea-bridge';
 import { MarkdownView } from '@/components/MarkdownView';
@@ -85,7 +86,13 @@ function AtomicHead({
         {/* 操作菜单（三个点）置于时间右侧。三个点点击展开，支持编辑 / 复制。
             L2 的 head 是可点击展开区域，需阻止冒泡避免误触发折叠。 */}
         {hasActions && (
-          <span className="_memory-detail-atomic-actions" onClick={(e) => e.stopPropagation()}>
+          // stopPropagation 阻断冒泡：鼠标不触发整行折叠，键盘事件也不落到父级
+          // 行 onKeyDown（父级已有自身焦点守卫，这里是第二道防护，#1708）。
+          <span
+            className="_memory-detail-atomic-actions"
+            onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => e.stopPropagation()}
+          >
             <Dropdown
               appearance="pure"
               clickClose
@@ -165,10 +172,13 @@ function AtomicHead({
           if (!loading) onToggle?.();
         }}
         onKeyDown={(e) => {
-          if ((e.key === 'Enter' || e.key === ' ') && !loading) {
-            e.preventDefault();
-            onToggle?.();
-          }
+          // 自身焦点守卫：只有 head 自己持有焦点时才处理 Enter/Space。
+          // 焦点落在内部真实控件（「更多操作」三点按钮、chevron）时，
+          // 事件会冒泡到这里；若父级也 preventDefault + 折叠整行，
+          // 内部按钮的原生键盘激活就被吞掉（#1708）。此时直接放行。
+          if (loading || !shouldHandleRowKeydown(e)) return;
+          e.preventDefault();
+          onToggle?.();
         }}
       >
         {inner}
@@ -886,7 +896,7 @@ export function BlockDetail({
                 <div className="_memory-chat-list">
                   {searchResults!.map((msg, idx) => {
                     const role = extractRole(msg.role || msg.title || '');
-                    const cleanBody = stripAtMention(msg.body);
+                    const body = msg.body;
                     const tone = toneOfRole(role);
                     const time = formatDisplayTime(msg.created_at);
                     return (
@@ -909,7 +919,7 @@ export function BlockDetail({
                             )}
                           </div>
                           <div className={`_memory-chat-bubble _memory-chat-bubble--${tone}`}>
-                            <pre className="_memory-chat-body">{cleanBody}</pre>
+                            <pre className="_memory-chat-body">{body}</pre>
                           </div>
                         </div>
                       </div>
@@ -949,7 +959,7 @@ export function BlockDetail({
                 {/* 后端按最新对话从上到下返回，聊天视图需要反转为「旧在上、新在下」 */}
                 {[...block.layers.L0].reverse().map((msg, idx) => {
                   const role = extractRole(msg.role || msg.title || '');
-                  const cleanBody = stripAtMention(msg.body);
+                  const body = msg.body;
                   const tone = toneOfRole(role);
                   const time = formatDisplayTime(msg.created_at);
 
@@ -958,7 +968,7 @@ export function BlockDetail({
                     return (
                       <div key={msg.id || idx} className="_memory-chat-system">
                         <InfoCircleIcon size={12} />
-                        <span className="_memory-chat-system-text">{cleanBody}</span>
+                        <span className="_memory-chat-system-text">{body}</span>
                         {time && <span className="_memory-chat-system-time">{time}</span>}
                       </div>
                     );
@@ -979,7 +989,7 @@ export function BlockDetail({
                           )}
                         </div>
                         <div className={`_memory-chat-bubble _memory-chat-bubble--${tone}`}>
-                          <pre className="_memory-chat-body">{cleanBody}</pre>
+                          <pre className="_memory-chat-body">{body}</pre>
                         </div>
                       </div>
                     </div>

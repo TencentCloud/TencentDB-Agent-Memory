@@ -95,12 +95,46 @@ export const createRequestSchema = z.object({
   metadata: z.record(z.string(), z.any()).optional(),
 }).superRefine(refineAgentNeedsTeam);
 
+/**
+ * `/v3/skill/update` —— 全量替换 SKILL.md（乐观锁）。
+ *
+ * `replace_resources` + `resources`（同名替换语义，默认关闭）：
+ *   导入同名 skill 时前端需要"确认后替换"。已有的 update 只能换 SKILL.md，
+ *   把资源集合整体替换要额外调 files/write + files/remove 两次，中间态还会
+ *   各升一版；`delete + create` 则会换掉 skill_id（= asset_id）并级联清 ACL /
+ *   agent 绑定，绝不可用。因此这里把"资源集合整体替换"下推到同一次 update：
+ *
+ *   - `replace_resources: true` → `resources` 即新版本的**资源全集**：
+ *     head.manifest 里不在该集合中的 path 被删除，集合内的新增/变更被写入。
+ *   - 两者必须成对出现（`resources` 可传 `[]` 表示清空资源），避免漏字段
+ *     导致资源被静默清空。
+ *   - 不传 `replace_resources` 时行为与历史完全一致，`resources` 也不接受
+ *     （增量写在 `/v3/skill/files/write`）。
+ */
 export const updateRequestSchema = z.object({
   ...idFieldsShape,
   skill_id: z.string().min(1),
   expected_version: z.number().int().min(1),
   content: z.string().min(1),
-}).superRefine(refineAgentNeedsTeam);
+  replace_resources: z.boolean().optional(),
+  resources: z.array(skillResourcePayloadSchema).max(100).optional(),
+}).superRefine((data, ctx) => {
+  refineAgentNeedsTeam(data, ctx);
+  if (data.replace_resources === true && data.resources === undefined) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["resources"],
+      message: "resources is required when replace_resources=true (pass [] to clear all resources)",
+    });
+  }
+  if (data.replace_resources !== true && data.resources !== undefined) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["resources"],
+      message: "resources requires replace_resources=true; use /v3/skill/files/write for incremental upsert",
+    });
+  }
+});
 
 export const patchRequestSchema = z.object({
   ...idFieldsShape,
@@ -208,6 +242,20 @@ export const listingRequestSchema = z.object({
   ...idFieldsShape,
   query: z.string().max(2048).optional(),
   char_budget: z.number().int().min(0).max(64_000).optional(),
+  /**
+   * 召回模式:
+   *  - undefined / 'auto': 走原逻辑 —— query 非空走 search, 空走 mode=full head
+   *  - 'activity': default-task 活跃度召回 —— 读 skill_usage_logs 按 MRR 排序
+   *
+   * 设计: docs/design/2026-09-09-skill-usage-telemetry-and-default-task-recall.md
+   *
+   * `activity` 模式在下列任一情况会自动 fallback 到原逻辑, 完全向后兼容:
+   *   - CH 未配置 (analytics.clickhouse.enabled=false 或 endpoint 空)
+   *   - CH 查询失败 / 超时
+   *   - 该 agent 近 30 天 0 活跃 skill (冷启动)
+   *   - store 批查异常
+   */
+  mode: z.enum(["auto", "activity"]).optional(),
 }).superRefine(refineAgentNeedsTeam);
 
 /**
@@ -237,6 +285,12 @@ export const extractRequestSchema = z.object({
   options: z.object({
     max_iterations: z.number().int().min(1).max(64).optional(),
   }).optional(),
+  /**
+   * 冷启动/批量导入场景 (agents/asset-import.ts) 显式传 true 触发严格 gate 抽取
+   * (SKILL_REVIEW_PROMPT_STRICT v1 五分类+四维打分)。日常实时调用不传即可,
+   * 走当前 v2 SKILL_REVIEW_PROMPT (宽松, 广召回), 老 client 完全兼容。
+   */
+  strict_mode: z.boolean().optional(),
 });
 
 /**
@@ -260,6 +314,13 @@ export const conversationAddRequestSchema = z.object({
   agent_id: z.string().min(1).refine((v) => !v.includes("|"), "agent_id must not contain '|'"),
   task_id: z.string().min(1).max(128).optional(),
   messages: z.array(conversationMessageSchema).min(1).max(500),
+  /**
+   * 冷启动/批量导入场景 (agents/asset-import.ts) 显式传 true 触发严格 gate 抽取
+   * (SKILL_REVIEW_PROMPT_STRICT v1 五分类+四维打分)。归档时 handler 把该字段
+   * 存进 SkillTaskEntry.mode='strict', worker 拿到后透传给 SkillExtractor。
+   * 老 client 不传即可, 走当前 v2 SKILL_REVIEW_PROMPT (宽松, 广召回), 零回归。
+   */
+  strict_mode: z.boolean().optional(),
 });
 
 // ═════════════════════════════════════════════════════════════════════

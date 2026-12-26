@@ -52,6 +52,7 @@ MemoryCore is distributed as a standalone runtime for local development, single-
 - Node.js `>= 22.16.0`
 - npm
 - An OpenAI-compatible LLM API. Read-only queries may not invoke an LLM, but memory extraction and aggregation require valid credentials.
+- **SQLite FTS5 module** for BM25 keyword / hybrid recall. The official Node binaries are not guaranteed to include FTS5 (e.g. v22.13.1 lacks it; v22.23.2 has it). When FTS5 is absent, keyword search silently returns nothing and recall degrades to embedding-only — check `GET /health` → `stores.ftsAvailable`.
 
 ## Quick start
 
@@ -193,7 +194,8 @@ The v3 memory data plane requires `team_id`, `agent_id`, and `user_id`. Supply t
 | --- | --- |
 | `stores.vectorStore` | Existing boolean presence contract: `true` when the default store instance exists, including in degraded mode; `false` otherwise. |
 | `stores.vectorStoreStatus` | Operational state: `"ok"` for a present store that is not degraded, `"degraded"` for a store in no-op mode, or `"unavailable"` when no store exists. |
-| `stores.vectorStoreReason` | Optional diagnostic detail explaining a degraded store. |
+| `stores.vectorStoreReason` | Optional reason for degradation. SQLite reports the failure category here and logs the full error locally. |
+| `stores.ftsAvailable` | Boolean indicating whether the default store reports full-text search support for BM25. It is `false` when no store exists. A healthy store can also report `false` when only embedding search is available. |
 
 For a readiness gate on the default memory store, check `stores.vectorStoreStatus === "ok"`. HTTP 200 and `stores.vectorStore === true` alone do not establish store readiness. This state does not validate LLM or embedding connectivity, integrated services, or the full memory workflow for every instance. `stores.embeddingService` only reports whether an embedding service instance exists; `false` is expected in the default BM25 configuration and does not make the store unready.
 
@@ -250,6 +252,16 @@ MemoryCore/
 ├── tdai-gateway*.yaml     Gateway configuration templates
 └── package.json           Node.js package metadata and commands
 ```
+
+## External sources (Task)
+
+Import tasks from external task systems (TAPD, Jira, …) into `meta_tasks`:
+
+- Implementation: `src/task-source/`
+
+> Config goes to the **`tdai-memory-core`** container (not hub) — `TASK_SOURCE_*` is read by
+> `src/task-source/registry.ts`. Panel only forwards `/api/v1/task/source/*` → `/v3/task-source/*`.
+> Wiki and code sources live in MemoryKnowledge instead.
 
 ## Local data utilities
 

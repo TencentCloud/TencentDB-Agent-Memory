@@ -54,6 +54,7 @@ MemoryCore 以 Standalone Runtime 形式开源，适合本地开发、单机部�
 - Node.js `>= 22.16.0`
 - npm
 - 一个 OpenAI-compatible LLM API；只读查询可以不触发 LLM，但记忆抽取和归纳需要有效凭证
+- **SQLite FTS5 模块**（BM25 关键词 / 混合召回需要）。官方 Node 二进制不保证包含 FTS5（如 v22.13.1 缺失、v22.23.2 有）。FTS5 缺失时关键词搜索静默返回空，召回降级为仅 embedding——可通过 `GET /health` 的 `stores.ftsAvailable` 查看
 
 ## 快速开始
 
@@ -197,7 +198,8 @@ v3 记忆数据面要求 `team_id`、`agent_id`、`user_id`，可以通过请求
 | --- | --- |
 | `stores.vectorStore` | 保留原有布尔值存在语义：默认存储实例存在时为 `true`，包括降级模式；否则为 `false`。 |
 | `stores.vectorStoreStatus` | 运行状态：存储存在且未降级时为 `"ok"`，处于空操作模式时为 `"degraded"`，不存在时为 `"unavailable"`。 |
-| `stores.vectorStoreReason` | 可选的存储降级诊断信息。 |
+| `stores.vectorStoreReason` | 可选的存储降级原因。SQLite 在此返回故障类别，完整错误记录在本地日志中。 |
+| `stores.ftsAvailable` | 布尔值，表示默认存储是否支持 BM25 所需的全文检索。存储未初始化时为 `false`。仅支持向量检索的正常存储也会返回 `false`。 |
 
 若需要判断默认记忆存储是否就绪（readiness），应检查 `stores.vectorStoreStatus === "ok"`。仅有 HTTP 200 或 `stores.vectorStore === true` 无法确定存储已就绪。该状态不验证 LLM 或 embedding 连通性、集成服务，也不验证各 instance 的完整记忆流程。`stores.embeddingService` 仅表示是否存在 embedding 服务实例；默认 BM25 配置下为 `false` 是正常情况，不会因此将存储判为未就绪。
 

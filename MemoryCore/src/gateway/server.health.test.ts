@@ -2,11 +2,14 @@ import { once } from "node:events";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "vitest";
+import { VectorStore } from "../core/store/sqlite/memory-store.js";
+import type { IMemoryStore } from "../core/store/types.js";
 import { TdaiGateway } from "./server.js";
-import type { HealthCheckedStore } from "./health.js";
 import type { HealthResponse } from "./types.js";
 
-async function requestHealth(store: HealthCheckedStore | undefined, embeddingPresent: boolean) {
+type HealthStore = Pick<IMemoryStore, "isDegraded" | "getDegradedReason" | "isFtsAvailable">;
+
+async function requestHealth(store: HealthStore | undefined, embeddingPresent: boolean) {
   // Exercise the real router and JSON handler without starting memory pipelines.
   const gateway = Object.assign(Object.create(TdaiGateway.prototype), {
     config: { server: { apiKey: "required-for-business-routes" }, offload: {} },
@@ -40,24 +43,41 @@ async function requestHealth(store: HealthCheckedStore | undefined, embeddingPre
 }
 
 describe("GET /health compatibility", () => {
-  it.each([
+  it.each<{
+    name: string;
+    store: HealthStore | undefined;
+    embeddingPresent: boolean;
+    expectedStatus: HealthResponse["status"];
+    expectedStores: HealthResponse["stores"];
+  }>([
     {
       name: "uninitialized store",
       store: undefined,
       embeddingPresent: false,
       expectedStatus: "degraded",
-      expectedStores: { vectorStore: false, vectorStoreStatus: "unavailable", embeddingService: false },
+      expectedStores: { vectorStore: false, vectorStoreStatus: "unavailable", embeddingService: false, ftsAvailable: false },
     },
     {
       name: "usable store without embeddings (BM25)",
-      store: { isDegraded: () => false },
+      store: { isDegraded: () => false, isFtsAvailable: () => true },
       embeddingPresent: false,
       expectedStatus: "ok",
-      expectedStores: { vectorStore: true, vectorStoreStatus: "ok", embeddingService: false },
+      expectedStores: { vectorStore: true, vectorStoreStatus: "ok", embeddingService: false, ftsAvailable: true },
+    },
+    {
+      name: "usable store with embeddings but no full-text search",
+      store: { isDegraded: () => false, isFtsAvailable: () => false },
+      embeddingPresent: true,
+      expectedStatus: "ok",
+      expectedStores: { vectorStore: true, vectorStoreStatus: "ok", embeddingService: true, ftsAvailable: false },
     },
     {
       name: "degraded store with a reason",
-      store: { isDegraded: () => true, getDegradedReason: () => "sqlite-vec extension missing" },
+      store: {
+        isDegraded: () => true,
+        getDegradedReason: () => "sqlite-vec extension missing",
+        isFtsAvailable: () => false,
+      },
       embeddingPresent: true,
       expectedStatus: "degraded",
       expectedStores: {
@@ -65,14 +85,15 @@ describe("GET /health compatibility", () => {
         vectorStoreStatus: "degraded",
         vectorStoreReason: "sqlite-vec extension missing",
         embeddingService: true,
+        ftsAvailable: false,
       },
     },
     {
       name: "older degraded store without a reason",
-      store: { isDegraded: () => true },
+      store: { isDegraded: () => true, isFtsAvailable: () => false },
       embeddingPresent: false,
       expectedStatus: "degraded",
-      expectedStores: { vectorStore: true, vectorStoreStatus: "degraded", embeddingService: false },
+      expectedStores: { vectorStore: true, vectorStoreStatus: "degraded", embeddingService: false, ftsAvailable: false },
     },
   ])("preserves boolean presence and HTTP 200 for $name", async ({ store, embeddingPresent, expectedStatus, expectedStores }) => {
     const response = await requestHealth(store, embeddingPresent);
@@ -82,5 +103,21 @@ describe("GET /health compatibility", () => {
     expect(response.body.status).toBe(expectedStatus);
     expect(response.body.stores).toEqual(expectedStores);
     expect(typeof response.body.stores.vectorStore).toBe("boolean");
+  });
+
+  it("keeps SQLite error details out of the public health response", async () => {
+    const store = new VectorStore(":memory:", 0);
+    try {
+      store.getRawDb().exec("PRAGMA query_only = ON");
+      expect(store.init().reason).toMatch(/^schema init failed: .+/);
+
+      const response = await requestHealth(store, false);
+      expect(response.status).toBe(200);
+      expect(response.body.stores.vectorStoreStatus).toBe("degraded");
+      expect(response.body.stores.vectorStoreReason).toBe("schema init failed");
+      expect(response.body.stores.ftsAvailable).toBe(false);
+    } finally {
+      store.close();
+    }
   });
 });

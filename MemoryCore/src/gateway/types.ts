@@ -30,6 +30,8 @@ export interface HealthResponse {
     /** Present when the active store can explain why it is degraded. */
     vectorStoreReason?: string;
     embeddingService: boolean;
+    /** Whether the default store reports full-text search support. */
+    ftsAvailable: boolean;
   };
   /** Integrated services status (only present when state_backend is configured) */
   services?: {
