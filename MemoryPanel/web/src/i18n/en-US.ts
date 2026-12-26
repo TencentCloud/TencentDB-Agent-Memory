@@ -885,6 +885,9 @@ export const enUS = {
   'memory.detail.fixedTo': 'Fixed to {{name}}',
   'memory.detail.teamPool': 'Team Memory Pool',
   'memory.detail.uploadedBy': 'Uploaded: {{user}}',
+  'memory.detail.assetOwner': 'Asset owner: ',
+  'memory.detail.ownerHint':
+    'This field records the memory asset owner, which is not necessarily the sender of every L0/L1 message.',
   'memory.detail.updated': 'Updated: {{time}}',
   'memory.detail.refresh': 'Refresh',
   'memory.detail.noL0': 'This memory block has no L0 conversation history.',

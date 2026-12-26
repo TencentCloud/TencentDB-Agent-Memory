@@ -862,6 +862,8 @@ export const zhCN = {
   'memory.detail.fixedTo': '固定到 {{name}}',
   'memory.detail.teamPool': '团队记忆池',
   'memory.detail.uploadedBy': '上传：{{user}}',
+  'memory.detail.assetOwner': '资产归属用户：',
+  'memory.detail.ownerHint': '该字段记录的是记忆资产的归属用户，不一定等于每条 L0/L1 消息的发送者。',
   'memory.detail.updated': '更新：{{time}}',
   'memory.detail.noL0': '该记忆块未保留 L0 对话原文。',
   'memory.detail.noL0InRange': '当前时间范围内没有 L0 对话原文，可调整右上角的时间筛选范围试试。',
