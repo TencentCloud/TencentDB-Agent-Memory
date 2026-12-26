@@ -2,7 +2,10 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { parseConfig } from "../config.js";
+import { VectorStore } from "../core/store/sqlite/memory-store.js";
 import { DEFAULT_EXTRACTION_LLM_TIMEOUT_MS, resolveLlmTimeoutMs } from "./llm-timeout.js";
+import { createL1Runner } from "./pipeline-factory.js";
 import { extractL1Memories } from "../core/record/l1-extractor.js";
 import { batchDedup } from "../core/record/l1-dedup.js";
 import { PersonaGenerator } from "../core/persona/persona-generator.js";
@@ -34,17 +37,20 @@ describe("resolveLlmTimeoutMs", () => {
     expect(resolveLlmTimeoutMs(undefined, DEFAULT_EXTRACTION_LLM_TIMEOUT_MS, { TDAI_LLM_TIMEOUT_MS: "250000.9" })).toBe(250_000);
   });
 
-  it("ignores invalid or non-positive TDAI_LLM_TIMEOUT_MS values", () => {
-    for (const bad of ["", "   ", "abc", "0", "-1000", "NaN", "Infinity"]) {
+  it("ignores invalid, non-positive, or sub-1ms TDAI_LLM_TIMEOUT_MS values", () => {
+    for (const bad of ["", "   ", "abc", "0", "0.5", "-1000", "NaN", "Infinity"]) {
       expect(resolveLlmTimeoutMs(undefined, DEFAULT_EXTRACTION_LLM_TIMEOUT_MS, { TDAI_LLM_TIMEOUT_MS: bad })).toBe(180_000);
     }
   });
 
-  it("prefers valid explicitTimeoutMs over env and falls back when invalid", () => {
+  it("prefers valid explicitTimeoutMs over env and falls back safely when invalid or sub-1ms", () => {
     expect(resolveLlmTimeoutMs(420_000, DEFAULT_EXTRACTION_LLM_TIMEOUT_MS, { TDAI_LLM_TIMEOUT_MS: "300000" })).toBe(420_000);
     expect(resolveLlmTimeoutMs(0, DEFAULT_EXTRACTION_LLM_TIMEOUT_MS, { TDAI_LLM_TIMEOUT_MS: "300000" })).toBe(300_000);
+    expect(resolveLlmTimeoutMs(0.5, DEFAULT_EXTRACTION_LLM_TIMEOUT_MS, { TDAI_LLM_TIMEOUT_MS: "300000" })).toBe(300_000);
     expect(resolveLlmTimeoutMs(-1, DEFAULT_EXTRACTION_LLM_TIMEOUT_MS, {})).toBe(180_000);
-    expect(resolveLlmTimeoutMs(Number.NaN, 240_000, {})).toBe(240_000);
+    expect(resolveLlmTimeoutMs(Number.NaN, 240_000.9, {})).toBe(240_000);
+    expect(resolveLlmTimeoutMs(undefined, 0.5, {})).toBe(180_000);
+    expect(resolveLlmTimeoutMs(undefined, Number.POSITIVE_INFINITY, {})).toBe(180_000);
   });
 });
 
@@ -241,5 +247,53 @@ describe("configurable LLM timeout propagation (#2070)", () => {
     await genExplicit.generateLocalPersona("test-explicit");
     expect(recExplicit.calls).toHaveLength(1);
     expect(recExplicit.calls[0].timeoutMs).toBe(420_000);
+  });
+
+  it("wires cfg.llm.timeoutMs and TDAI_LLM_TIMEOUT_MS precedence in createL1Runner", async () => {
+    const noopLogger = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} };
+
+    async function runWithConfig(cfgInput: Record<string, unknown>, envTimeout?: string): Promise<number | undefined> {
+      const dataDir = await makeTempDir();
+      const store = new VectorStore(path.join(dataDir, "vectors.db"), 0, noopLogger);
+      try {
+        store.init();
+        const now = Date.now();
+        store.upsertL0(
+          {
+            id: "l0-timeout-wire-1",
+            sessionKey: "sess-wire",
+            sessionId: "sub-1",
+            role: "user",
+            messageText: "Production deployment uses configurable LLM timeouts for long extraction tasks.",
+            recordedAt: new Date(now).toISOString(),
+            timestamp: now,
+          },
+          undefined,
+        );
+        vi.stubEnv("TDAI_LLM_TIMEOUT_MS", envTimeout ?? "");
+        const rec = createRecordingRunner("[]");
+        const runner = createL1Runner({
+          pluginDataDir: dataDir,
+          cfg: parseConfig({ extraction: { enableDedup: false }, ...cfgInput }),
+          openclawConfig: undefined,
+          vectorStore: store,
+          embeddingService: undefined,
+          logger: noopLogger,
+          llmRunner: rec.runner,
+        });
+        await runner({ sessionKey: "sess-wire" });
+        expect(rec.calls).toHaveLength(1);
+        return rec.calls[0].timeoutMs;
+      } finally {
+        store.close();
+      }
+    }
+
+    // Default 120_000 in template/config must not downgrade the 180_000 extraction budget.
+    expect(await runWithConfig({ llm: { enabled: true, timeoutMs: 120_000 } })).toBe(180_000);
+    // Raised YAML timeout (e.g. Docker 300_000) applies when llm.enabled is true.
+    expect(await runWithConfig({ llm: { enabled: true, timeoutMs: 300_000 } })).toBe(300_000);
+    // TDAI_LLM_TIMEOUT_MS always takes precedence over YAML timeoutMs (including lowering below 180s).
+    expect(await runWithConfig({ llm: { enabled: true, timeoutMs: 300_000 } }, "60000")).toBe(60_000);
   });
 });
