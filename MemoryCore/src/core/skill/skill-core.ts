@@ -430,7 +430,12 @@ export class SkillCore {
     }
   }
 
-  async delete(input: DeleteInput): Promise<{ skill_id: string; archived: boolean }> {
+  async delete(input: DeleteInput): Promise<{
+    skill_id: string;
+    archived: boolean;
+    team_id?: string;
+    owner_agent_id?: string;
+  }> {
     // 语义：物理真删除（2026-07 变更，原为软删）。
     // - head 不存在（skill 不存在 / 已被删）→ SKILL_NOT_FOUND
     // - 用 getHeadIncludingArchived 兼容历史遗留 archived 行：老数据里可能还有
@@ -441,18 +446,27 @@ export class SkillCore {
     if (!head) throw new SkillCoreError("SKILL_NOT_FOUND");
     if (input.agent_id) assertOwnerWrap(head, input.agent_id, input.team_id);
 
+    const effectiveTeamId = input.team_id || head.team_id || undefined;
+    const effectiveOwnerAgentId = head.owner_agent_id || undefined;
+
     // 物理删除所有版本 + 清 storage + 汇总上报 shark(-N)
     const deleted = await this.versioning.deleteSkill(input.skill_id, input.team_id);
 
     // fire-and-forget：asset 状态同步失败不回滚 delete
     // deleted > 0 才触发 —— 与 store.deleteAllVersions 语义对齐
     if (deleted > 0 && this.onSkillArchived) {
-      try { this.onSkillArchived({ skill_id: input.skill_id, team_id: input.team_id }); }
+      try { this.onSkillArchived({ skill_id: input.skill_id, team_id: effectiveTeamId }); }
       catch { /* swallow */ }
     }
 
-    // 返回结构保持 wire 兼容：archived=true 表示"已完成删除"（真删也复用该字段）
-    return { skill_id: input.skill_id, archived: deleted > 0 };
+    // 返回结构保持 wire 兼容：gateway 层仅透出 { skill_id, archived }，
+    // 额外返回解析后的 team_id / owner_agent_id 供 asset 同步清理与埋点使用。
+    return {
+      skill_id: input.skill_id,
+      archived: deleted > 0,
+      team_id: effectiveTeamId,
+      owner_agent_id: effectiveOwnerAgentId,
+    };
   }
 
   async writeFiles(input: WriteFilesInput): Promise<Skill> {
