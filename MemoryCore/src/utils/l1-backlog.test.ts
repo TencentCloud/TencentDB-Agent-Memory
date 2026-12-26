@@ -148,8 +148,8 @@ describe("createL1Runner backlog batching & cursor progress with real SqliteMemo
     tempDirs.push(dataDir);
     const { logger, infos, warnings } = createTestLogger();
     const store = new VectorStore(path.join(dataDir, "vectors.db"), 0, logger);
-    store.init();
     openStores.push(store);
+    store.init();
     return { dataDir, store, logger, infos, warnings };
   }
 
@@ -258,8 +258,7 @@ describe("createL1Runner backlog batching & cursor progress with real SqliteMemo
     });
 
     const r1 = await runner({ sessionKey });
-    expect(r1.processedCount).toBeLessThan(L1_BATCH_PROCESS);
-    expect(r1.processedCount).toBeGreaterThanOrEqual(1);
+    expect(r1.processedCount).toBe(5);
     expect(r1.hasFullBacklog).toBe(true);
     expect(r1.hasMore).toBe(false);
   });

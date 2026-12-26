@@ -83,14 +83,16 @@ const TAG = "[memory-tdai] [pipeline-factory]";
 // L1 batch sizing constants
 // ============================
 //
-// Each L1 run consumes at most `L1_BATCH_PROCESS` L0 rows past the cursor.
-// The runner over-fetches `L1_BATCH_QUERY` (= 2 * L1_BATCH_PROCESS) rows so
-// it can detect backlog from the query result without an extra round-trip:
-//   - returned R == L1_BATCH_QUERY → DB very likely has many more rows;
+// Each L1 run consumes a leading slice of L0 rows past the cursor bounded by
+// both `L1_BATCH_PROCESS` and `L1_BATCH_MAX_CHARS` (always taking at least one
+// row and preserving same-ms boundary siblings). The runner over-fetches
+// `L1_BATCH_QUERY` (= 2 * L1_BATCH_PROCESS) rows so it can detect backlog from
+// the query result without an extra round-trip (gated on `cursorAdvanced`):
+//   - R == L1_BATCH_QUERY && sliceEnd < R && cursorAdvanced → `hasFullBacklog`;
 //     pipeline-manager / executor immediately enqueues the next L1 round.
-//   - L1_BATCH_PROCESS < R < L1_BATCH_QUERY → small tail; pipeline-manager
-//     defers via the existing l1Idle timer (reuses the standard idle path).
-//   - R <= L1_BATCH_PROCESS → fully consumed; nothing to do.
+//   - sliceEnd < R < L1_BATCH_QUERY && cursorAdvanced → `hasMore` (tail or
+//     char-capped remainder); defers via the existing l1Idle timer.
+//   - sliceEnd == R or !cursorAdvanced → both flags false; nothing to re-enqueue.
 //
 // Constants live here because both the standalone runner (this file) and
 // the service-mode worker (gateway/server.ts) depend on the same
@@ -418,9 +420,9 @@ export function createL1Runner(opts: {
 }): (params: { sessionKey: string }) => Promise<{
   processedCount: number;
   storedCount: number;
-  /** True iff the over-fetch returned > L1_BATCH_PROCESS rows (i.e. there's residual past the cursor). */
+  /** True iff unprocessed rows remain in a non-full over-fetch (sliceEnd < queriedCount < L1_BATCH_QUERY) and the cursor advanced. */
   hasMore: boolean;
-  /** True iff the over-fetch returned exactly L1_BATCH_QUERY rows (i.e. likely large backlog). */
+  /** True iff the over-fetch returned a full L1_BATCH_QUERY page with unprocessed rows remaining (sliceEnd < queriedCount) and the cursor advanced. */
   hasFullBacklog: boolean;
   profileScopes: string[];
 }> {
