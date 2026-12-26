@@ -235,17 +235,21 @@ export async function commitCandidates(
       ? Math.max(1, Math.floor(pageConcurrency))
       : 1;
 
-  const byPage = new Map<string, Array<{ source: string; content: string }>>();
+  // Guard against case-insensitive filesystems (Windows/macOS): group by lowercased
+  // key so paths differing only in case stay serialized under the first-seen relPath.
+  const byPage = new Map<string, { relPath: string; entries: Array<{ source: string; content: string }> }>();
   for (const { sourceFilename, candidates } of allCandidates) {
     for (const [relPath, content] of candidates) {
-      if (!byPage.has(relPath)) byPage.set(relPath, []);
-      byPage.get(relPath)!.push({ source: sourceFilename, content });
+      const key = relPath.toLowerCase();
+      if (!byPage.has(key)) byPage.set(key, { relPath, entries: [] });
+      byPage.get(key)!.entries.push({ source: sourceFilename, content });
     }
   }
 
+  const pageJobs = [...byPage.values()];
   const pageLimit = pLimit(concurrency);
   const pageResults = await Promise.all(
-    [...byPage.entries()].map(([relPath, entries]) =>
+    pageJobs.map(({ relPath, entries }) =>
       pageLimit(async (): Promise<{ written: boolean; errors: CommitResult["mergeErrors"] }> => {
         const errors: CommitResult["mergeErrors"] = [];
         const fullPath = join(projectPath, relPath);
@@ -262,7 +266,17 @@ export async function commitCandidates(
           log.error("阻断越界落盘路径", { relPath, projectPath });
           return { written: false, errors };
         }
-        let existing = existsSync(fullPath) ? readFileSync(fullPath, "utf-8") : null;
+
+        let existing: string | null;
+        try {
+          existing = existsSync(fullPath) ? readFileSync(fullPath, "utf-8") : null;
+        } catch (err) {
+          for (const entry of entries) {
+            errors.push({ relPath, source: entry.source, error: String(err) });
+          }
+          log.error("页面读取失败", { relPath, error: String(err) });
+          return { written: false, errors };
+        }
         let wrote = false;
 
         for (const entry of entries) {
@@ -299,10 +313,9 @@ export async function commitCandidates(
 
   const written: string[] = [];
   const mergeErrors: CommitResult["mergeErrors"] = [];
-  const relPaths = [...byPage.keys()];
   for (let i = 0; i < pageResults.length; i++) {
     const res = pageResults[i];
-    if (res.written) written.push(relPaths[i]);
+    if (res.written) written.push(pageJobs[i].relPath);
     if (res.errors.length > 0) mergeErrors.push(...res.errors);
   }
 
