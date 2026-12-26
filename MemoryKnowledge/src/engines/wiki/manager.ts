@@ -681,7 +681,7 @@ export async function runIngestIncremental(
     }
   }
 
-  // ── 阶段2：串行落盘合并 ──
+  // ── 阶段2：跨页受限并发合并落盘（同页串行）──
   report?.({
     phase: "merging",
     total: toIngestDisk.length,
@@ -714,6 +714,7 @@ export async function runIngestIncremental(
   // 无成功抽取时仍可能需要在级联删除后重建 index.md；skipLog 避免空 batch 日志
   const { written, mergeErrors } = await commitCandidates(projectPath, allCandidates, llm, {
     globalLlmLimit,
+    pageConcurrency: concurrency,
     skipLog: allCandidates.length === 0,
   });
 
