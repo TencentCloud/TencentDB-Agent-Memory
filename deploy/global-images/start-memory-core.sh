@@ -162,13 +162,24 @@ yaml_string() {
   local value="$1"
   value=${value//\\/\\\\}
   value=${value//\"/\\\"}
+  value=${value//$'\b'/\\b}
+  value=${value//$'\f'/\\f}
   value=${value//$'\n'/\\n}
   value=${value//$'\r'/\\r}
   value=${value//$'\t'/\\t}
+  value=${value//$'\v'/\\u000b}
+  local code oct ch hex
+  for code in 1 2 3 4 5 6 7 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31; do
+    printf -v oct '%03o' "$code"
+    printf -v hex '%02x' "$code"
+    printf -v ch "\\${oct}"
+    value=${value//"$ch"/\\u00${hex}}
+  done
   printf '"%s"' "$value"
 }
 
 MEMORY_EMBEDDING_PROVIDER="${MEMORY_EMBEDDING_PROVIDER:-none}"
+EMBEDDING_ENV_ARGS=()
 case "$MEMORY_EMBEDDING_PROVIDER" in
   none)
     if [[ -n "${MEMORY_EMBEDDING_BASE_URL:-}" || -n "${MEMORY_EMBEDDING_API_KEY:-}" || -n "${MEMORY_EMBEDDING_MODEL:-}" || -n "${MEMORY_EMBEDDING_DIMENSIONS:-}" || -n "${MEMORY_EMBEDDING_PROXY_URL:-}" ]]; then
@@ -194,7 +205,8 @@ case "$MEMORY_EMBEDDING_PROVIDER" in
     EMBEDDING_YAML=$(cat <<YAML
     provider: $(yaml_string "$MEMORY_EMBEDDING_PROVIDER")
     baseUrl: $(yaml_string "$MEMORY_EMBEDDING_BASE_URL")
-    apiKey: $(yaml_string "$MEMORY_EMBEDDING_API_KEY")
+    # Secret 不落盘；Core 启动后从同名环境变量解析。
+    apiKey: "\${TDAI_EMBEDDING_API_KEY}"
     model: $(yaml_string "$MEMORY_EMBEDDING_MODEL")
     dimensions: ${MEMORY_EMBEDDING_DIMENSIONS}
 YAML
@@ -202,6 +214,7 @@ YAML
     if [[ -n "${MEMORY_EMBEDDING_PROXY_URL:-}" ]]; then
       EMBEDDING_YAML+=$'\n'"    proxyUrl: $(yaml_string "$MEMORY_EMBEDDING_PROXY_URL")"
     fi
+    EMBEDDING_ENV_ARGS+=( -e "TDAI_EMBEDDING_API_KEY=$MEMORY_EMBEDDING_API_KEY" )
     ;;
 esac
 
@@ -307,6 +320,7 @@ $DOCKER run -d --name "$CONTAINER" \
   -e ANALYTICS_CLICKHOUSE_PASSWORD \
   -e ANALYTICS_CLICKHOUSE_DATABASE \
   ${JEV_ENV_ARGS[@]+"${JEV_ENV_ARGS[@]}"} \
+  ${EMBEDDING_ENV_ARGS[@]+"${EMBEDDING_ENV_ARGS[@]}"} \
   ${MONGO_ENV_ARGS[@]+"${MONGO_ENV_ARGS[@]}"} \
   "$MEMORY_CORE_IMAGE" >/dev/null
 
