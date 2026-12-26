@@ -29,15 +29,13 @@ MemoryProxy 的 v3 接口信封分两类，**与卷一 MemoryCore、卷二 Memor
 
 成功统一 `code=0, message="ok"`。
 
-### 1.3 鉴权（**仅 1 个接口有鉴权**）
+### 1.3 鉴权
 
 | 接口 | 鉴权 |
 |---|---|
 | `POST /v3/instance/proxy-destroy` | `Authorization: Bearer <admin.apiKey>`；`admin.apiKey` **未配置时公开**（`checkAdminAuth` 空 key 直接放行）。使用 `timingSafeEqual` 常量时间比较 |
 | `admin/rate-limits`（GET/PUT/DELETE） | **无鉴权** |
-| `session/refresh-cache`、`session/force-archive-skill` | **无鉴权** |
-
-> ⚠️ 实现与注释不一致：`session-refresh.ts` / `session-force-archive.ts` 头部注释写"走 admin auth 鉴权（复用 admin-auth.ts 的模式）"，但 **handler 内实际未调用 `checkAdminAuth`**，当前是无鉴权状态。文档按代码实际行为记录，前端/运维若依赖鉴权需另行加固。
+| `session/refresh-cache`、`session/force-archive-skill` | `Authorization: Bearer <admin.apiKey>`；`admin.apiKey` **未配置时公开**（同 `proxy-destroy`）。鉴权失败返回 `401`（`{ code: 401, message }`），在解析 JSON / 访问会话状态之前拒绝 |
 
 ### 1.4 错误 code 特征（**分两组**）
 
