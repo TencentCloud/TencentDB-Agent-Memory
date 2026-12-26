@@ -56,7 +56,7 @@ def _parse_cos_endpoint(cos_url: str) -> tuple[str, str, str]:
 
 
 def _parse_cos_url(cos_url: str) -> tuple[str, str]:
-    """Parse CosUrl like ``https://bucket.cos.region.myqcloud.com`` → (bucket, region)."""
+    """Parse CosUrl into (bucket, region); kept as a backwards-compatible 2-tuple wrapper around _parse_cos_endpoint."""
     bucket, region, _ = _parse_cos_endpoint(cos_url)
     return bucket, region
 
