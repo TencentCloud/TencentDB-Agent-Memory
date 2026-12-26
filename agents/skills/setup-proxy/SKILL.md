@@ -23,7 +23,7 @@ Memory Proxy 是一个 LLM 请求代理，在请求转发到上游 LLM 之前注
 | codebuddy | `~/.codebuddy/models.json` | OpenAI Chat | models 数组追加条目 |
 | codex | `~/.codex/config.toml` | OpenAI Responses | TOML 格式，必须 `wire_api = "responses"` |
 | workbuddy | `~/.workbuddy/models.json` | OpenAI Chat / Responses | 顶层数组 |
-| dsh | `~/.dsh/settings.yaml` + `~/.dsh/.credentials.yaml` | OpenAI Chat (无 /v1) | 两个文件 + chmod 700/600 |
+| dsh | `~/.dsh/profiles/web/cordis.patch.yml` + `~/.dsh/.credentials.yaml` | Anthropic Messages (v0.2+) | 两个文件（`cordis.patch.yml` 数组 + `.credentials.yaml` `refs:`）+ chmod 700/600；桌面版可改用 `profiles/desktop/cordis.patch.yml` |
 | hermes | `~/.hermes/config.yaml` | OpenAI Chat | 需 header 预选 (x-team-id/agent-id/task-id) |
 | openclaw | `~/.openclaw/openclaw.json` | OpenAI Chat | 需 header 预选 + allowPrivateNetwork |
 
@@ -102,10 +102,11 @@ curl -s -w "\n%{http_code}" -X POST "${PROXY_HOST}/${AGENT}/${INSTANCE_ID}/v1/ch
   -H "Authorization: Bearer ${USER_KEY}" \
   -d '{"model":"'${MODEL_ID}'","messages":[{"role":"user","content":"ping"}],"max_tokens":1,"stream":false}'
 
-# dsh → OpenAI Chat 但不带 /v1
-curl -s -w "\n%{http_code}" -X POST "${PROXY_HOST}/dsh/${INSTANCE_ID}/chat/completions" \
+# dsh (v0.2+) → Anthropic Messages
+curl -s -w "\n%{http_code}" -X POST "${PROXY_HOST}/dsh/${INSTANCE_ID}/v1/messages" \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer ${USER_KEY}" \
+  -H "anthropic-version: 2023-06-01" \
   -d '{"model":"'${MODEL_ID}'","messages":[{"role":"user","content":"ping"}],"max_tokens":1,"stream":false}'
 
 # Codex → Responses API
@@ -219,7 +220,7 @@ cat <config_path>
 | CodeBuddy | 对话框中切换模型为 **proxy-memory-agent**（即配置的模型 ID） |
 | Codex | 无需操作，`config.toml` 已指定 model |
 | WorkBuddy | 模型选择器中切换到自定义模型列表里的对应模型 |
-| dsh | 无需操作，`settings.yaml` 已指定模型 |
+| dsh | 无需操作，`cordis.patch.yml` 已指定 `deepseek-official` 与默认模型 |
 | Hermes / OpenClaw | 确保客户端选择的 provider/模型指向 Proxy 配置 |
 
 **务必告知用户**：如果不切换模型，请求不会经过 Proxy，记忆/技能注入不会生效。
@@ -254,5 +255,5 @@ PANEL_URL="${PANEL_URL}" TDAI_SERVICE_ID="${INSTANCE_ID}" TDAI_USER_KEY="${USER_
 - 脚本会自动备份原配置文件为 `.bak.<timestamp>`
 - CC 的所有模型环境变量（HAIKU/SONNET/OPUS/SUBAGENT）都会统一设置为用户选的模型
 - Codex 首次对话前必须切 Plan 模式（Shift+Tab），这是客户端限制
-- dsh 的 URL 不带 `/v1`，这是客户端硬编码的
+- dsh 的 `baseURL` 不带 `/v1`（dsh v0.2+ 内部自动拼 `${baseURL}/v1/messages`）
 - Hermes/OpenClaw 的 x-conversation-id 每次新对话需要手动更换

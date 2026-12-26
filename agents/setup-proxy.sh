@@ -94,7 +94,7 @@ AGENT_LABELS=(
   "CodeBuddy         — OpenAI Chat, ~/.codebuddy/models.json"
   "Codex             — OpenAI Responses, ~/.codex/config.toml"
   "WorkBuddy         — OpenAI Responses/Chat, ~/.workbuddy/models.json"
-  "dsh (DeepSeek)    — OpenAI Chat, ~/.dsh/settings.yaml + .credentials.yaml"
+  "dsh (DeepSeek)    — Anthropic Messages (v0.2+), ~/.dsh/profiles/web/cordis.patch.yml + .credentials.yaml"
   "Hermes            — OpenAI Chat + Header预选, ~/.hermes/config.yaml"
   "OpenClaw          — OpenAI Chat + Header预选, ~/.openclaw/openclaw.json"
 )
@@ -104,13 +104,166 @@ DEFAULT_CONFIG_PATHS=(
   "~/.codebuddy/models.json"
   "~/.codex/config.toml"
   "~/.workbuddy/models.json"
-  "~/.dsh/settings.yaml"
+  "~/.dsh/profiles/web/cordis.patch.yml"
   "~/.hermes/config.yaml"
   "~/.openclaw/openclaw.json"
 )
 
 # Expand ~ to $HOME for actual file operations
 expand_path() { echo "${1/#\~/$HOME}"; }
+
+# Derive dsh root dir from a profile patch path (~/.dsh/profiles/<profile>/cordis.patch.yml → ~/.dsh),
+# falling back to dirname for flat/custom layouts.
+dsh_root_from_config() {
+  local cfg="$1"
+  local profile_dir profiles_dir
+  profile_dir="$(dirname "$cfg")"
+  profiles_dir="$(dirname "$profile_dir")"
+  if [[ "$(basename "$profiles_dir")" == "profiles" ]]; then
+    dirname "$profiles_dir"
+  else
+    echo "$profile_dir"
+  fi
+}
+
+yaml_quote() {
+  # POSIX awk char-by-char emitter: avoids bash 3.2 ${var//\"/...} quoting quirks
+  # and escapes all C0 control characters (0x01-0x1f), backslashes, and quotes.
+  YAML_S="$1" awk '
+    BEGIN {
+      for (k = 1; k < 32; k++) ctrl[sprintf("%c", k)] = sprintf("\\u%04x", k)
+      ctrl["\b"] = "\\b"; ctrl["\t"] = "\\t"; ctrl["\n"] = "\\n"
+      ctrl["\f"] = "\\f"; ctrl["\r"] = "\\r"
+      s = ENVIRON["YAML_S"]; n = length(s); out = "\""
+      for (i = 1; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (c == "\\") out = out "\\\\"
+        else if (c == "\"") out = out "\\\""
+        else if (c in ctrl) out = out ctrl[c]
+        else out = out c
+      }
+      printf "%s\"", out
+    }
+  '
+}
+
+# Shared POSIX awk YAML scalar unquoter (decodes escapes matching yaml_quote,
+# returns empty on unsupported escapes so Step 0 prompts instead of corrupting)
+_YAML_UNQUOTE_AWK='
+  function hexval(h,   k, c, d, v) {
+    v = 0
+    for (k = 1; k <= length(h); k++) {
+      c = substr(h, k, 1)
+      d = index("0123456789abcdef", tolower(c))
+      if (d == 0) return -1
+      v = v * 16 + (d - 1)
+    }
+    return v
+  }
+  function unquote(v,   out, i, ch, n, esc, hv) {
+    sub(/\r$/, "", v); sub(/^[[:space:]]+/, "", v)
+    if (substr(v, 1, 1) == "\"") {
+      out = ""; n = length(v)
+      for (i = 2; i <= n; i++) {
+        ch = substr(v, i, 1)
+        if (ch == "\\" && i < n) {
+          i++; esc = substr(v, i, 1)
+          if (esc == "\\" || esc == "\"" || esc == "/") out = out esc
+          else if (esc == "b") out = out "\b"
+          else if (esc == "t") out = out "\t"
+          else if (esc == "n") out = out "\n"
+          else if (esc == "f") out = out "\f"
+          else if (esc == "r") out = out "\r"
+          else if (esc == "u" && i + 4 <= n) {
+            hv = hexval(substr(v, i + 1, 4))
+            if (hv >= 1 && hv <= 127) { out = out sprintf("%c", hv); i += 4 }
+            else return ""
+          } else if (esc == "x" && i + 2 <= n) {
+            hv = hexval(substr(v, i + 1, 2))
+            if (hv >= 1 && hv <= 127) { out = out sprintf("%c", hv); i += 2 }
+            else return ""
+          } else return ""
+        } else if (ch == "\"") return out
+        else out = out ch
+      }
+      return out
+    }
+    if (substr(v, 1, 1) == "'\''") {
+      out = ""; n = length(v)
+      for (i = 2; i <= n; i++) {
+        ch = substr(v, i, 1)
+        if (ch == "'\''" && substr(v, i + 1, 1) == "'\''") { i++; out = out "'\''" }
+        else if (ch == "'\''") return out
+        else out = out ch
+      }
+      return out
+    }
+    sub(/[[:space:]]+#.*$/, "", v); sub(/[[:space:]]+$/, "", v)
+    return v
+  }
+'
+
+# Validate generated YAML via available parser (repo js-yaml / python3 PyYAML / ruby),
+# reading from stdin so POSIX paths work identically with native Windows runtimes.
+# Returns: 0 = valid, 1 = invalid, 2 = no parser available.
+validate_yaml_file() {
+  local file="$1" expected_kind="$2" expected_key="${3:-}"
+  if command -v node >/dev/null 2>&1 && [[ -n "${BASH_SOURCE[0]:-}" ]]; then
+    local script_dir js_yaml_dir=""
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    for cand in \
+      "${script_dir}/../MemoryProxy/node_modules/js-yaml" \
+      "${script_dir}/../../../MemoryProxy/node_modules/js-yaml"; do
+      if [[ -d "$cand" ]]; then js_yaml_dir="$cand"; break; fi
+    done
+    if [[ -n "$js_yaml_dir" ]]; then
+      if command -v cygpath >/dev/null 2>&1; then js_yaml_dir="$(cygpath -m "$js_yaml_dir")"; fi
+      YAML_MOD="$js_yaml_dir" YAML_KIND="$expected_kind" YAML_EXPECT_KEY="$expected_key" node -e '
+        const fs = require("fs"), yaml = require(process.env.YAML_MOD);
+        const data = yaml.load(fs.readFileSync(0, "utf8"));
+        const k = process.env.YAML_KIND;
+        if (k === "array" && !Array.isArray(data)) process.exit(1);
+        if (k === "object" && (!data || typeof data !== "object" || Array.isArray(data))) process.exit(1);
+        const ek = process.env.YAML_EXPECT_KEY || "";
+        if (ek && (!data.refs || data.refs.PROXY_USER_KEY !== ek)) process.exit(1);
+      ' < "$file" >/dev/null 2>&1
+      return $?
+    fi
+  fi
+  if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then
+    YAML_KIND="$expected_kind" YAML_EXPECT_KEY="$expected_key" python3 -c '
+import os, sys, yaml
+class StrictLoader(yaml.SafeLoader): pass
+def no_dups(loader, node, deep=False):
+    m = {}
+    for kn, vn in node.value:
+        k = loader.construct_object(kn, deep=deep)
+        if k in m: raise ValueError("duplicate key")
+        m[k] = loader.construct_object(vn, deep=deep)
+    return m
+StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, no_dups)
+data = yaml.load(sys.stdin.read(), Loader=StrictLoader)
+k = os.environ["YAML_KIND"]
+if (k == "array" and not isinstance(data, list)) or (k == "object" and not isinstance(data, dict)):
+    sys.exit(1)
+ek = os.environ.get("YAML_EXPECT_KEY", "")
+if ek and (not isinstance(data.get("refs"), dict) or data["refs"].get("PROXY_USER_KEY") != ek):
+    sys.exit(1)
+' < "$file" >/dev/null 2>&1
+    return $?
+  fi
+  if command -v ruby >/dev/null 2>&1; then
+    YAML_KIND="$expected_kind" YAML_EXPECT_KEY="$expected_key" ruby -ryaml -e '
+      data = YAML.safe_load(STDIN.read)
+      k = ENV["YAML_KIND"]
+      exit 1 if (k == "array" && !data.is_a?(Array)) || (k == "object" && !data.is_a?(Hash))
+      ek = ENV["YAML_EXPECT_KEY"].to_s
+      exit 1 if !ek.empty? && (!data["refs"].is_a?(Hash) || data["refs"]["PROXY_USER_KEY"] != ek)
+    ' < "$file" >/dev/null 2>&1
+    return $?
+  fi
+  return 2
+}
 
 # For agents that need header preselect
 HEADER_AGENTS=("hermes" "openclaw")
@@ -200,12 +353,13 @@ if $ARG_NONINTERACTIVE; then
     CONFIG_PATH="$(expand_path "$CHOSEN_CONFIG_PATH")"
   fi
 
-  # dsh dual-file
+  # dsh dual-file (v0.2+ profile patch + shared .credentials.yaml under ~/.dsh)
   if [[ "$CHOSEN_AGENT" == "dsh" ]]; then
     DSH_SETTINGS_PATH="$CONFIG_PATH"
-    DSH_CREDENTIALS_PATH="$(dirname "$CONFIG_PATH")/.credentials.yaml"
+    DSH_ROOT_DIR="$(dsh_root_from_config "$CONFIG_PATH")"
+    DSH_CREDENTIALS_PATH="${DSH_ROOT_DIR}/.credentials.yaml"
     DSH_DISPLAY_SETTINGS="$CONFIG_DISPLAY"
-    DSH_DISPLAY_CREDENTIALS="$(dirname "$CONFIG_DISPLAY")/.credentials.yaml"
+    DSH_DISPLAY_CREDENTIALS="$(dsh_root_from_config "$CONFIG_DISPLAY")/.credentials.yaml"
   fi
 
   USE_SCANNED=false
@@ -291,22 +445,136 @@ if ! $SCAN_FOUND; then
   fi
 fi
 
-# --- Scan dsh (~/.dsh/settings.yaml) ---
+# --- Scan dsh (v0.2+ profiles/*/cordis.patch.yml, fallback legacy settings.yaml) ---
+SCAN_DSH_CONFIG=""
 if ! $SCAN_FOUND; then
-  _dsh_path="$(expand_path "~/.dsh/settings.yaml")"
   _dsh_cred="$(expand_path "~/.dsh/.credentials.yaml")"
-  if [[ -f "$_dsh_path" && -s "$_dsh_path" ]]; then
-    _dsh_url=$(grep -E '^\s*baseURL:' "$_dsh_path" 2>/dev/null | head -1 | sed -E 's/.*baseURL:\s*//')
-    if [[ "$_dsh_url" == *"/dsh/"* ]]; then
-      SCAN_PROXY=$(echo "$_dsh_url" | sed -E 's|(/dsh/.*)$||')
-      SCAN_INSTANCE=$(echo "$_dsh_url" | sed -E 's|.*/dsh/([^/]+).*|\1|')
-      SCAN_MODEL=$(grep -E '^\s*model:' "$_dsh_path" 2>/dev/null | head -1 | sed -E 's/.*model:\s*//')
-      if [[ -f "$_dsh_cred" ]]; then
-        SCAN_KEY=$(grep -E '^\s*PROXY_USER_KEY:' "$_dsh_cred" 2>/dev/null | head -1 | sed -E 's/.*PROXY_USER_KEY:\s*//')
+  for _dsh_candidate in \
+    "~/.dsh/profiles/web/cordis.patch.yml" \
+    "~/.dsh/profiles/desktop/cordis.patch.yml" \
+    "~/.dsh/settings.yaml"; do
+    _dsh_path="$(expand_path "$_dsh_candidate")"
+    if [[ -f "$_dsh_path" && -s "$_dsh_path" ]]; then
+      if [[ ! -r "$_dsh_path" ]]; then
+        warn "无法读取现有 dsh 配置: ${_dsh_path} (跳过扫描)"
+        continue
       fi
-      [[ -n "$SCAN_PROXY" ]] && SCAN_FOUND=true && SCAN_SOURCES+=("dsh → $_dsh_path")
+      _dsh_url="" ; _dsh_model=""
+      _dsh_is_legacy=0
+      [[ "$_dsh_candidate" == *"settings.yaml" ]] && _dsh_is_legacy=1
+      _dsh_scan_out=$(awk -v legacy="$_dsh_is_legacy" "${_YAML_UNQUOTE_AWK}"'
+        function flush_item() {
+          if (!in_item) return
+          if (item_id == "llm-deepseek" || item_name == "@deepseek-ai/dsh-llm-deepseek-api-key") {
+            if (item_url ~ /\/dsh\//) found_url = item_url
+            if (item_model_fb != "" && fallback_model == "") fallback_model = item_model_fb
+          }
+          if (item_id == "agent-default-model" || item_name == "@deepseek-ai/dsh-agent-default-model") {
+            if (item_provider == "deepseek-official" && item_model != "") found_model = item_model
+          }
+          in_item = 0; item_indent = 0; in_cfg = 0; cfg_child_indent = 0; in_models = 0; models_indent = 0
+          item_id = ""; item_name = ""; item_url = ""; item_provider = ""; item_model = ""; item_model_fb = ""
+        }
+        {
+          sub(/\r$/, "")
+          if (legacy) {
+            if ($0 ~ /^llm-deepseek:[[:space:]]*(#.*)?$/) { in_llm = 1; next }
+            if (in_llm && $0 ~ /^[^[:space:]#]/) in_llm = 0
+            if (in_llm && $0 ~ /^[[:space:]]+baseURL:[[:space:]]*/) {
+              v = $0; sub(/^[[:space:]]+baseURL:[[:space:]]*/, "", v); found_url = unquote(v)
+            } else if (in_llm && $0 ~ /^[[:space:]]+model:[[:space:]]*/) {
+              v = $0; sub(/^[[:space:]]+model:[[:space:]]*/, "", v); found_model = unquote(v)
+            }
+            next
+          }
+          if ($0 ~ /^[[:space:]]*$/ || $0 ~ /^[[:space:]]*#/) next
+          if ($0 ~ /^-([[:space:]]|$)/) {
+            flush_item()
+            in_item = 1
+            if (match($0, /^-[[:space:]]+/)) {
+              item_indent = RLENGTH
+              rest = substr($0, RLENGTH + 1)
+              if (rest ~ /^(id|"id"|'\''id'\''):[[:space:]]*/) { sub(/^(id|"id"|'\''id'\''):[[:space:]]*/, "", rest); item_id = unquote(rest) }
+              else if (rest ~ /^(name|"name"|'\''name'\''):[[:space:]]*/) { sub(/^(name|"name"|'\''name'\''):[[:space:]]*/, "", rest); item_name = unquote(rest) }
+              else if (rest ~ /^config:[[:space:]]*(#.*)?$/) { in_cfg = 1; cfg_child_indent = 0 }
+            }
+            next
+          }
+          if (!in_item) next
+          if (!match($0, /^[[:space:]]+/)) { flush_item(); next }
+          ind = RLENGTH
+          if (item_indent == 0) item_indent = ind
+          rest = substr($0, ind + 1)
+          if (ind == item_indent) {
+            in_cfg = 0; cfg_child_indent = 0; in_models = 0
+            if (rest ~ /^(id|"id"|'\''id'\''):[[:space:]]*/) { sub(/^(id|"id"|'\''id'\''):[[:space:]]*/, "", rest); item_id = unquote(rest) }
+            else if (rest ~ /^(name|"name"|'\''name'\''):[[:space:]]*/) { sub(/^(name|"name"|'\''name'\''):[[:space:]]*/, "", rest); item_name = unquote(rest) }
+            else if (rest ~ /^config:[[:space:]]*(#.*)?$/) { in_cfg = 1; cfg_child_indent = 0 }
+            next
+          }
+          if (!in_cfg) next
+          if (cfg_child_indent == 0) cfg_child_indent = ind
+          if (in_models) {
+            if (ind <= models_indent && rest !~ /^-/) in_models = 0
+            else if (item_model_fb == "" && rest ~ /^(-[[:space:]]+)?id:[[:space:]]*/) {
+              sub(/^(-[[:space:]]+)?id:[[:space:]]*/, "", rest); item_model_fb = unquote(rest); next
+            } else next
+          }
+          if (ind != cfg_child_indent) next
+          if (rest ~ /^models:[[:space:]]*(#.*)?$/) { in_models = 1; models_indent = ind; next }
+          if (rest ~ /^baseURL:[[:space:]]*/) { sub(/^baseURL:[[:space:]]*/, "", rest); item_url = unquote(rest) }
+          else if (rest ~ /^provider:[[:space:]]*/) { sub(/^provider:[[:space:]]*/, "", rest); item_provider = unquote(rest) }
+          else if (rest ~ /^model:[[:space:]]*/) { sub(/^model:[[:space:]]*/, "", rest); item_model = unquote(rest) }
+        }
+        END {
+          if (!legacy) flush_item()
+          if (found_url ~ /\/dsh\//) {
+            printf "URL=%s\nMODEL=%s\n", found_url, (found_model != "" ? found_model : fallback_model)
+          }
+        }
+      ' "$_dsh_path")
+
+      while IFS='=' read -r _k _v; do
+        case "$_k" in
+          URL)   _dsh_url="$_v" ;;
+          MODEL) _dsh_model="$_v" ;;
+        esac
+      done <<< "$_dsh_scan_out"
+
+      if [[ "$_dsh_url" == *"/dsh/"* ]]; then
+        SCAN_PROXY=$(echo "$_dsh_url" | sed -E 's|(/dsh/.*)$||')
+        SCAN_INSTANCE=$(echo "$_dsh_url" | sed -E 's|.*/dsh/([^/]+).*|\1|')
+        SCAN_MODEL="$_dsh_model"
+        if [[ -f "$_dsh_cred" && -r "$_dsh_cred" ]]; then
+          SCAN_KEY=$(awk "${_YAML_UNQUOTE_AWK}"'
+            {
+              sub(/\r$/, "")
+              if ($0 ~ /^refs:[[:space:]]*(#.*)?$/) { in_refs = 1; has_refs = 1; next }
+              if (in_refs && $0 ~ /^[^[:space:]#]/) in_refs = 0
+              if (in_refs && $0 ~ /^[[:space:]]+(PROXY_USER_KEY|"PROXY_USER_KEY"|'\''PROXY_USER_KEY'\'')[[:space:]]*:/) {
+                v = $0; sub(/^[[:space:]]+(PROXY_USER_KEY|"PROXY_USER_KEY"|'\''PROXY_USER_KEY'\'')[[:space:]]*:/, "", v)
+                ref_key = unquote(v)
+              }
+              if (!has_refs && $0 ~ /^(PROXY_USER_KEY|"PROXY_USER_KEY"|'\''PROXY_USER_KEY'\'')[[:space:]]*:/) {
+                v = $0; sub(/^(PROXY_USER_KEY|"PROXY_USER_KEY"|'\''PROXY_USER_KEY'\'')[[:space:]]*:/, "", v)
+                flat_key = unquote(v)
+              }
+            }
+            END {
+              if (ref_key != "") print ref_key
+              else if (!has_refs && flat_key != "") print flat_key
+            }
+          ' "$_dsh_cred")
+        fi
+        if [[ -n "$SCAN_PROXY" ]]; then
+          SCAN_FOUND=true
+          SCAN_SOURCES+=("dsh → $_dsh_path")
+          [[ "$_dsh_candidate" != *"settings.yaml" ]] && SCAN_DSH_CONFIG="$_dsh_candidate"
+          break
+        fi
+      fi
     fi
-  fi
+  done
 fi
 
 # --- Scan Hermes (~/.hermes/config.yaml) ---
@@ -361,6 +629,16 @@ if $SCAN_FOUND; then
     USER_KEY="$SCAN_KEY"
     MODEL_ID="$SCAN_MODEL"
     success "已采用现有配置"
+    if [[ -z "$USER_KEY" ]]; then
+      warn "扫描到的配置未包含有效 User Key，请手动输入"
+      while true; do
+        prompt_input USER_KEY "User Key"
+        if [[ -n "$USER_KEY" ]]; then
+          break
+        fi
+        warn "Key 不能为空，请重新输入"
+      done
+    fi
   fi
 else
   info "未检测到现有 Proxy 配置，将引导手动输入"
@@ -439,7 +717,7 @@ else
   case "$CHOSEN_AGENT" in
     claude-code) DEFAULT_MODEL="claude-sonnet-4-20250514" ;;
     codex)       DEFAULT_MODEL="claude-opus-4.7" ;;
-    dsh)         DEFAULT_MODEL="deepseek-r1" ;;
+    dsh)         DEFAULT_MODEL="deepseek-v4-pro" ;;
     *)           DEFAULT_MODEL="claude-sonnet-4-20250514" ;;
   esac
 
@@ -451,10 +729,12 @@ success "模型: ${MODEL_ID}"
 header "Proxy 健康探测"
 
 # Build probe URL based on chosen agent's actual protocol path
+PROBE_EXTRA_HEADERS=()
 case "$CHOSEN_AGENT" in
   claude-code)
     PROBE_URL="${PROXY_HOST}/claude-code/${INSTANCE_ID}/v1/messages"
     PROBE_BODY="{\"model\":\"${MODEL_ID}\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}],\"max_tokens\":1,\"stream\":false}"
+    PROBE_EXTRA_HEADERS=(-H "anthropic-version: 2023-06-01")
     ;;
   codex)
     PROBE_URL="${PROXY_HOST}/codex/${INSTANCE_ID}/v1/responses"
@@ -466,9 +746,10 @@ case "$CHOSEN_AGENT" in
     PROBE_BODY="{\"model\":\"${MODEL_ID}\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}],\"max_tokens\":1,\"stream\":false}"
     ;;
   dsh)
-    # dsh 不带 /v1
-    PROBE_URL="${PROXY_HOST}/dsh/${INSTANCE_ID}/chat/completions"
+    # dsh v0.2+ 走 Anthropic Messages 协议，硬编码 ${baseURL}/v1/messages + anthropic-version
+    PROBE_URL="${PROXY_HOST}/dsh/${INSTANCE_ID}/v1/messages"
     PROBE_BODY="{\"model\":\"${MODEL_ID}\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}],\"max_tokens\":1,\"stream\":false}"
+    PROBE_EXTRA_HEADERS=(-H "anthropic-version: 2023-06-01")
     ;;
   *)
     # codebuddy / hermes / openclaw → OpenAI Chat
@@ -486,6 +767,7 @@ HTTP_CODE=$(curl -s -w "%{http_code}" \
   -X POST "$PROBE_URL" \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer ${USER_KEY}" \
+  ${PROBE_EXTRA_HEADERS[@]+"${PROBE_EXTRA_HEADERS[@]}"} \
   -d "$PROBE_BODY" \
   -o "$PROBE_RESPONSE_FILE" 2>/dev/null || echo "000")
 
@@ -682,19 +964,25 @@ fi
 # ━━━ Config File Path & Write ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 header "写入配置文件"
 
-# dsh has two files
+# dsh has two files (v0.2+ profile patch + shared credentials under ~/.dsh)
 if [[ "$CHOSEN_AGENT" == "dsh" ]]; then
-  DSH_DISPLAY_SETTINGS="~/.dsh/settings.yaml"
-  DSH_DISPLAY_CREDENTIALS="~/.dsh/.credentials.yaml"
-  info "dsh 需要配置两个文件:"
-  echo -e "  1) ${BOLD}${DSH_DISPLAY_SETTINGS}${RESET}"
+  if $USE_SCANNED && [[ -n "$SCAN_DSH_CONFIG" ]]; then
+    DSH_DISPLAY_SETTINGS="$SCAN_DSH_CONFIG"
+  else
+    DSH_DISPLAY_SETTINGS="~/.dsh/profiles/web/cordis.patch.yml"
+  fi
+  DSH_DISPLAY_CREDENTIALS="$(dsh_root_from_config "$DSH_DISPLAY_SETTINGS")/.credentials.yaml"
+  info "dsh (v0.2+) 需要配置两个文件:"
+  echo -e "  1) ${BOLD}${DSH_DISPLAY_SETTINGS}${RESET}  ${DIM}(Web: ~/.dsh/profiles/web/cordis.patch.yml, 桌面版: ~/.dsh/profiles/desktop/cordis.patch.yml)${RESET}"
   echo -e "  2) ${BOLD}${DSH_DISPLAY_CREDENTIALS}${RESET}"
+  warn "注意: ${DSH_DISPLAY_CREDENTIALS} 中的 refs.PROXY_USER_KEY 为 Web/桌面版所有 dsh profile 共享，更新会同时作用于所有使用 PROXY_USER_KEY 的 profile"
   if ! confirm "使用上述默认路径?" "y"; then
-    prompt_input DSH_DISPLAY_SETTINGS "settings.yaml 路径" "$DSH_DISPLAY_SETTINGS"
-    DSH_DISPLAY_CREDENTIALS="$(dirname "$DSH_DISPLAY_SETTINGS")/.credentials.yaml"
-    prompt_input DSH_DISPLAY_CREDENTIALS "credentials.yaml 路径" "$DSH_DISPLAY_CREDENTIALS"
+    prompt_input DSH_DISPLAY_SETTINGS "cordis.patch.yml 路径" "$DSH_DISPLAY_SETTINGS"
+    DSH_DISPLAY_CREDENTIALS="$(dsh_root_from_config "$DSH_DISPLAY_SETTINGS")/.credentials.yaml"
+    prompt_input DSH_DISPLAY_CREDENTIALS ".credentials.yaml 路径" "$DSH_DISPLAY_CREDENTIALS"
   fi
   DSH_SETTINGS_PATH="$(expand_path "$DSH_DISPLAY_SETTINGS")"
+  DSH_ROOT_DIR="$(dsh_root_from_config "$DSH_SETTINGS_PATH")"
   DSH_CREDENTIALS_PATH="$(expand_path "$DSH_DISPLAY_CREDENTIALS")"
   CONFIG_PATH="$DSH_SETTINGS_PATH"
   CONFIG_DISPLAY="$DSH_DISPLAY_SETTINGS"
@@ -928,49 +1216,286 @@ write_workbuddy() {
 }
 
 write_dsh() {
-  local settings_path="$1"
+  local patch_path="$1"
   local credentials_path="$DSH_CREDENTIALS_PATH"
+  local dsh_dir="${DSH_ROOT_DIR:-$(dsh_root_from_config "$patch_path")}"
 
-  local dsh_dir
-  dsh_dir="$(dirname "$settings_path")"
-  mkdir -p "$dsh_dir"
-
-  backup_file "$settings_path"
-  backup_file "$credentials_path"
+  if [[ -z "$USER_KEY" ]]; then
+    error "User Key 不能为空，已中止写入以保护现有配置"
+    return 1
+  fi
+  if [[ -d "$patch_path" || -d "$credentials_path" ]]; then
+    error "目标配置路径不能是目录 (${patch_path} / ${credentials_path})，已中止写入"
+    return 1
+  fi
 
   local base_url="${PROXY_HOST}/dsh/${INSTANCE_ID}"
+  local quoted_model quoted_key
+  quoted_model="$(yaml_quote "$MODEL_ID")"
+  quoted_key="$(yaml_quote "$USER_KEY")"
 
-  cat > "$settings_path" <<EOF
-# Generated by setup-proxy.sh at $(date '+%Y-%m-%d %H:%M:%S')
-llm-deepseek:
-  # dsh 从这个环境变量名里读 proxy user_key
-  apiKeyEnv: PROXY_USER_KEY
+  local tmp_patch tmp_cred
+  tmp_patch=$(mktemp)
+  tmp_cred=$(mktemp)
 
-  # ⚠️ 尾巴不要加 /v1 —— dsh 硬编码 \${baseURL}/chat/completions
-  baseURL: ${base_url}
+  # 1) Stage cordis.patch.yml (dsh v0.2+ top-level block YAML sequence).
+  #    Fail closed if an existing file uses a non-empty flow array ([...]) or non-sequence root
+  #    so we never corrupt user configuration.
+  local preserved_patch=""
+  if [[ -f "$patch_path" && -s "$patch_path" ]]; then
+    if ! awk '
+      {
+        sub(/\r$/, "")
+        if ($0 ~ /^[[:space:]]*$/ || $0 ~ /^[[:space:]]*#/) next
+        if ($0 ~ /^[[:space:]]*\[\][[:space:]]*(#.*)?$/) next
+        if ($0 ~ /^-[[:space:]]*[{[]/) exit 1
+        if (!seen_nonempty) {
+          seen_nonempty = 1
+          if ($0 !~ /^-([[:space:]]|$)/) exit 1
+        } else if ($0 !~ /^[[:space:]]+/ && $0 !~ /^-([[:space:]]|$)/) {
+          exit 1
+        }
+      }
+    ' "$patch_path"; then
+      rm -f "$tmp_patch" "$tmp_cred"
+      error "现有 ${patch_path} 不是标准多行 YAML 数组（例如行内数组/对象、多文档 --- 或旧版非数组结构），为防止损坏配置已中止写入。请手动转换为多行 YAML 数组或备份后重试。"
+      return 1
+    fi
 
-  model: ${MODEL_ID}
+    preserved_patch=$(awk '
+      function flush_item() {
+        if (!in_item) return
+        if (!drop_item) out = out buf
+        buf = ""; in_item = 0; item_indent = 0; drop_item = 0
+      }
+      function is_managed(s) {
+        return (s ~ /^(id|"id"|'\''id'\''):[[:space:]]*["'\'']?(llm-deepseek|agent-default-model)["'\'']?[[:space:]]*(#.*)?$/ ||
+                s ~ /^(name|"name"|'\''name'\''):[[:space:]]*["'\'']?@deepseek-ai\/(dsh-llm-deepseek-api-key|dsh-agent-default-model)["'\'']?[[:space:]]*(#.*)?$/)
+      }
+      {
+        sub(/\r$/, "")
+        if ($0 ~ /^# Generated by setup-proxy\.sh/) next
+        if (!in_item && $0 ~ /^[[:space:]]*\[\][[:space:]]*(#.*)?$/) next
+        if ($0 ~ /^-([[:space:]]|$)/) {
+          flush_item()
+          in_item = 1; buf = $0 "\n"
+          if (match($0, /^-[[:space:]]+/)) {
+            item_indent = RLENGTH
+            if (is_managed(substr($0, RLENGTH + 1))) drop_item = 1
+          }
+          next
+        }
+        if (in_item) {
+          buf = buf $0 "\n"
+          if ($0 ~ /^[[:space:]]*$/ || $0 ~ /^[[:space:]]*#/) next
+          if (!match($0, /^[[:space:]]+/)) next
+          if (item_indent == 0) item_indent = RLENGTH
+          if (RLENGTH == item_indent && is_managed(substr($0, RLENGTH + 1))) drop_item = 1
+        } else {
+          out = out $0 "\n"
+        }
+      }
+      END {
+        flush_item()
+        while (sub(/\n[ \t]*$/, "", out)) {}
+        if (out ~ /[^[:space:]]/) print out
+      }
+    ' "$patch_path")
+  fi
 
-  # thinking 模式
-  reasoningEffort: high
+  {
+    echo "# Generated by setup-proxy.sh at $(date '+%Y-%m-%d %H:%M:%S')"
+    if [[ -n "$preserved_patch" ]]; then
+      printf '%s\n\n' "$preserved_patch"
+    fi
+    cat <<EOF
+- id: llm-deepseek
+  name: "@deepseek-ai/dsh-llm-deepseek-api-key"
+  config:
+    # dsh 从 .credentials.yaml 的 refs 段里读 proxy user_key
+    apiKeyEnv: PROXY_USER_KEY
+    # ⚠️ 尾巴不要加 /v1 —— dsh v0.2+ anthropic adapter 内部拼 \${baseURL}/v1/messages
+    baseURL: ${base_url}
+    reasoningEffort: high
+    models:
+      - id: ${quoted_model}
+        name: ${quoted_model}
+        contextWindow: 128000
+        maxTokens: 8192
+
+- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: deepseek-official
+    model: ${quoted_model}
+    reasoningEffort: high
 EOF
+  } > "$tmp_patch"
 
-  cat > "$credentials_path" <<EOF
-# Generated by setup-proxy.sh at $(date '+%Y-%m-%d %H:%M:%S')
-PROXY_USER_KEY: ${USER_KEY}
-EOF
+  # 2) Stage .credentials.yaml (single-pass classify + transform; fail closed on unsupported YAML).
+  if [[ -f "$credentials_path" && -s "$credentials_path" ]]; then
+    if ! KEYVAL="$quoted_key" awk '
+      BEGIN {
+        keyval = ENVIRON["KEYVAL"]
+        has_refs_block = 0; has_refs_empty = 0; has_refs_bad = 0
+        has_version = 0; has_records = 0; has_indent = 0; has_flow_top = 0; has_unknown = 0
+        in_refs = 0; ref_indent = ""
+      }
+      {
+        sub(/\r$/, ""); lines[NR] = $0
+        if ($0 ~ /^[[:space:]]*$/ || $0 ~ /^[[:space:]]*#/) next
+        if ($0 ~ /^refs:[[:space:]]*(#.*)?$/) {
+          if (has_refs_block || has_refs_empty) has_refs_bad = 1
+          has_refs_block = 1; in_refs = 1; next
+        }
+        if (in_refs && $0 ~ /^[^[:space:]#]/) in_refs = 0
+        if (in_refs) {
+          if ($0 ~ /^[[:space:]]+(PROXY_USER_KEY|"PROXY_USER_KEY"|'\''PROXY_USER_KEY'\'')[[:space:]]*:[[:space:]]*([|>][+0-9-]*([[:space:]]+#.*)?|#.*)?$/) {
+            has_refs_bad = 1; next
+          }
+          if ($0 !~ /^[[:space:]]+([A-Za-z0-9_.-]+|"[^"]+"|'\''[^'\'']+'\'')[[:space:]]*:/) {
+            has_refs_bad = 1; next
+          }
+          match($0, /^[[:space:]]+/)
+          cur_ind = substr($0, RSTART, RLENGTH)
+          if (ref_indent == "") ref_indent = cur_ind
+          else if (cur_ind != ref_indent) has_refs_bad = 1
+          has_indent = 1; next
+        }
+        if ($0 ~ /^refs:[[:space:]]*\{[[:space:]]*\}[[:space:]]*(#.*)?$/) {
+          if (has_refs_block || has_refs_empty) has_refs_bad = 1
+          has_refs_empty = 1; next
+        }
+        if ($0 ~ /^(refs|"refs"|'\''refs'\'')[[:space:]]*:/) { has_refs_bad = 1; next }
+        if ($0 ~ /^(version|"version"|'\''version'\'')[[:space:]]*:/) {
+          if ($0 !~ /^(version|"version"|'\''version'\'')[[:space:]]*:[[:space:]]*1([[:space:]]+#.*)?[[:space:]]*$/) {
+            has_refs_bad = 1
+          }
+          has_version = 1; next
+        }
+        if ($0 ~ /^(records|"records"|'\''records'\'')[[:space:]]*:/) { has_records = 1; next }
+        if ($0 ~ /^[[:space:]]+/) { has_indent = 1; next }
+        if ($0 ~ /^([A-Za-z0-9_.-]+|"[^"]+"|'\''[^'\'']+'\'')[[:space:]]*:[[:space:]]*[{[]/) { has_flow_top = 1; next }
+        if ($0 ~ /^([A-Za-z0-9_.-]+|"[A-Za-z0-9_.-]+"|'\''[A-Za-z0-9_.-]+'\'')[[:space:]]*:/) next
+        has_unknown = 1
+      }
+      END {
+        if (has_refs_bad || has_unknown) exit 2
+        if (has_refs_block) {
+          if (ref_indent == "") ref_indent = "  "
+          if (!has_version) print "version: 1"
+          in_refs = 0; replaced = 0
+          for (i = 1; i <= NR; i++) {
+            line = lines[i]
+            if (line ~ /^refs:[[:space:]]*(#.*)?$/) { print line; in_refs = 1; continue }
+            if (in_refs) {
+              if (line ~ /^[[:space:]]+(PROXY_USER_KEY|"PROXY_USER_KEY"|'\''PROXY_USER_KEY'\'')[[:space:]]*:/) {
+                if (!replaced) {
+                  match(line, /^[[:space:]]+/)
+                  print substr(line, RSTART, RLENGTH) "PROXY_USER_KEY: " keyval
+                  replaced = 1
+                }
+                continue
+              }
+              if (line ~ /^[^[:space:]#]/) {
+                if (!replaced) { print ref_indent "PROXY_USER_KEY: " keyval; replaced = 1 }
+                in_refs = 0
+              }
+            }
+            print line
+          }
+          if (in_refs && !replaced) print ref_indent "PROXY_USER_KEY: " keyval
+        } else if (has_refs_empty) {
+          if (!has_version) print "version: 1"
+          for (i = 1; i <= NR; i++) {
+            if (lines[i] ~ /^refs:[[:space:]]*\{[[:space:]]*\}[[:space:]]*(#.*)?$/) {
+              print "refs:\n  PROXY_USER_KEY: " keyval
+            } else {
+              print lines[i]
+            }
+          }
+        } else if (has_version || has_records) {
+          if (!has_version) print "version: 1"
+          for (i = 1; i <= NR; i++) print lines[i]
+          print "refs:\n  PROXY_USER_KEY: " keyval
+        } else if (!has_indent && !has_flow_top) {
+          print "version: 1\nrefs:\n  PROXY_USER_KEY: " keyval
+          for (i = 1; i <= NR; i++) {
+            if (lines[i] ~ /^[[:space:]]*#/ || lines[i] ~ /^[[:space:]]*$/) continue
+            if (lines[i] ~ /^(PROXY_USER_KEY|"PROXY_USER_KEY"|'\''PROXY_USER_KEY'\'')[[:space:]]*:/) continue
+            print "  " lines[i]
+          }
+        } else {
+          exit 2
+        }
+      }
+    ' "$credentials_path" > "$tmp_cred"; then
+      rm -f "$tmp_patch" "$tmp_cred"
+      error "现有 ${credentials_path} 使用了无法安全无损合并的 YAML 结构（例如行内对象 refs: {...} 或多行块标量）。为避免丢失已有凭据，已保留原文件未做任何修改。"
+      return 1
+    fi
+  else
+    printf 'version: 1\nrefs:\n  PROXY_USER_KEY: %s\n' "$quoted_key" > "$tmp_cred"
+  fi
+
+  # 3) Validate BOTH staged files before touching any target file
+  local v_rc=0
+  validate_yaml_file "$tmp_patch" "array" || v_rc=$?
+  if [[ "$v_rc" -ne 0 && "$v_rc" -ne 2 ]]; then
+    rm -f "$tmp_patch" "$tmp_cred"
+    error "生成的 cordis.patch.yml 未通过 YAML 校验，已中止写入并保留原文件"
+    return 1
+  fi
+  v_rc=0
+  validate_yaml_file "$tmp_cred" "object" "$USER_KEY" || v_rc=$?
+  if [[ "$v_rc" -ne 0 && "$v_rc" -ne 2 ]]; then
+    rm -f "$tmp_patch" "$tmp_cred"
+    error "生成的 .credentials.yaml 未通过 YAML 校验，已中止写入并保留原文件"
+    return 1
+  fi
+
+  # 4) Back up and commit staged files; roll back patch_path if credentials commit fails
+  ensure_dir "$patch_path"
+  ensure_dir "$credentials_path"
+  mkdir -p "$dsh_dir"
+
+  local patch_existed=false patch_bak=""
+  if [[ -f "$patch_path" ]]; then
+    patch_existed=true
+    patch_bak="${patch_path}.bak.$(date +%Y%m%d_%H%M%S)"
+    cp -p "$patch_path" "$patch_bak"
+    info "Backed up: ${DIM}${patch_bak}${RESET}"
+  fi
+  backup_file "$credentials_path"
+
+  if ! mv "$tmp_patch" "$patch_path"; then
+    rm -f "$tmp_patch" "$tmp_cred"
+    error "写入 ${patch_path} 失败，原配置未改动"
+    return 1
+  fi
+  if ! mv "$tmp_cred" "$credentials_path"; then
+    rm -f "$tmp_cred"
+    if $patch_existed && [[ -n "$patch_bak" && -f "$patch_bak" ]]; then
+      cp -p "$patch_bak" "$patch_path" 2>/dev/null || true
+    else
+      rm -f "$patch_path" 2>/dev/null || true
+    fi
+    error "写入 ${credentials_path} 失败，已回滚 ${patch_path}"
+    return 1
+  fi
 
   # Set permissions (dsh hard-checks these)
   chmod 700 "$dsh_dir"
   chmod 600 "$credentials_path"
 
-  success "已写入 ${settings_path}"
+  success "已写入 ${patch_path}"
   success "已写入 ${credentials_path}"
   info "权限已设置: chmod 700 ${dsh_dir}, chmod 600 ${credentials_path}"
+  warn "提示: ${credentials_path} (refs.PROXY_USER_KEY) 为 Web/桌面版所有 dsh profile 共享"
   echo ""
-  info "启动方式:"
-  echo -e "  ${GREEN}dsh${RESET}   ${DIM}# CLI 模式${RESET}"
-  echo -e "  ${GREEN}dsh web --port 3080${RESET}   ${DIM}# Web UI 模式${RESET}"
+  info "启动方式 (dsh v0.2+):"
+  echo -e "  ${GREEN}dsh web --no-open --port 3081 --host 127.0.0.1${RESET}   ${DIM}# Web UI 模式 (读取 profiles/web/cordis.patch.yml)${RESET}"
+  echo -e "  ${DIM}# 桌面版可在「设置 → 模型 → DeepSeek (deepseek-official)」配置，或指定 --config-path ~/.dsh/profiles/desktop/cordis.patch.yml${RESET}"
 }
 
 write_hermes() {
@@ -1109,7 +1634,7 @@ case "$CHOSEN_AGENT" in
     warn "使用时需在 WorkBuddy 模型选择器中切换到自定义模型 ${BOLD}${MODEL_ID}${RESET} 才会走 Proxy"
     ;;
   dsh)
-    warn "使用时直接运行 dsh 即可，settings.yaml 已指定模型"
+    warn "使用时启动 dsh web 或桌面版即可，cordis.patch.yml 已指定 deepseek-official 模型 (${MODEL_ID})"
     ;;
   hermes|openclaw)
     warn "使用时确保客户端选择的模型/provider 指向 Proxy 配置（${MODEL_ID}）"

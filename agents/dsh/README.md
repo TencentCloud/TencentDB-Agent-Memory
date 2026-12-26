@@ -5,8 +5,7 @@
 > 本地历史导入 Memory Hub：见 [资产导入手册](./asset-import.md)。
 
 > ⚠️ **2026-09-29 大改**:dsh v0.2.0-rc.1 起换 adapter 协议 + 换配置入口。
-> 老 `~/.dsh/settings.yaml` 那套姿势(dsh v0.1.x + setup-proxy.sh)**已作废**,
-> 详见下面第 1 节。
+> 老 `~/.dsh/settings.yaml` 那套姿势(dsh v0.1.x)**已作废**；`agents/setup-proxy.sh` 现已更新为生成 v0.2+ 的 `cordis.patch.yml` + `.credentials.yaml` (`refs:`)，详见下面第 1 节。
 
 ---
 

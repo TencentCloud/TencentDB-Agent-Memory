@@ -84,7 +84,7 @@ cp -r agents ~/agents
 | [CodeBuddy](./codebuddy/) | OpenAI Chat Completions | 交互式 Form | `ask_followup_question` | ❌ (无上限) | ❌ | ❌ |
 | [Codex](./codex/) | OpenAI Responses API | 交互式 Form + Default Gate | `request_user_input` | ✅ | ✅ | ❌ |
 | [WorkBuddy](./workbuddy/) | Responses (Desktop) / Chat (Web) | 交互式 Form | `AskUserQuestion` | ✅ (max 4) | ✅ | ✅ (静默透传) |
-| [dsh (DeepSeek Harness)](./dsh/) | OpenAI Chat Completions | 交互式 Form + Headless Bypass | `ask_user_question` | ❌ (无上限) | ❌ | ✅ (无 tool 时) |
+| [dsh (DeepSeek Harness)](./dsh/) | Anthropic Messages (v0.2+) / OpenAI Chat (v0.1.x) | 交互式 Form + Headless Bypass | `ask_user_question` | ❌ (无上限) | ❌ | ✅ (无 tool 时) |
 | [Hermes](./hermes/) | OpenAI Chat Completions | Header 预选（无 Form） | N/A | N/A | N/A | ✅ (header 缺失时) |
 | [OpenClaw](./openclaw/) | OpenAI Chat Completions | Header 预选（无 Form） | N/A | N/A | N/A | ✅ (header 缺失时) |
 
@@ -137,7 +137,7 @@ tsx agents/asset-import.ts --source claude-code --agent-id <id> --team-id <tid> 
 | CodeBuddy | 配置文件 | `~/.codebuddy/models.json` | JSON `apiKey` |
 | Codex | 配置文件 | `~/.codex/config.toml` | TOML `experimental_bearer_token` |
 | WorkBuddy | 配置文件 | `~/.workbuddy/models.json` | JSON `apiKey` |
-| dsh | 配置文件 | `~/.dsh/settings.yaml` + `.credentials.yaml` | YAML 环境变量引用 |
+| dsh | 配置文件 | `~/.dsh/profiles/web/cordis.patch.yml` + `~/.dsh/.credentials.yaml` (v0.2+) | YAML `refs:` 环境变量引用 |
 | Hermes | 配置文件 | `~/.hermes/config.yaml` | YAML `api_key` + headers |
 | OpenClaw | 配置文件 | `~/.openclaw/openclaw.json` | JSON `apiKey` + headers |
 
@@ -146,9 +146,9 @@ tsx agents/asset-import.ts --source claude-code --agent-id <id> --team-id <tid> 
 ## 路由规则
 
 ```
-/:agent/:spaceId/v1/messages          → Anthropic 协议 (CC, CB-Anthropic)
-/:agent/:spaceId/v1/chat/completions  → OpenAI Chat (CB, WB-web, dsh, Hermes, OpenClaw)
-/:agent/:spaceId/chat/completions     → OpenAI Chat 无 v1 前缀 (dsh)
+/:agent/:spaceId/v1/messages          → Anthropic 协议 (CC, CB-Anthropic, dsh v0.2+)
+/:agent/:spaceId/v1/chat/completions  → OpenAI Chat (CB, WB-web, dsh v0.1.x, Hermes, OpenClaw)
+/:agent/:spaceId/chat/completions     → OpenAI Chat 无 v1 前缀 (dsh v0.1.x)
 /:agent/:spaceId/v1/responses         → Responses API (Codex, WB-desktop)
 /:agent/:spaceId/responses            → Responses API 无 v1 前缀 (Codex, WB-desktop)
 ```
