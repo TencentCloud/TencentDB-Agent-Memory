@@ -68,7 +68,7 @@ function applyPragmas(db: Database.Database): void {
   db.pragma("busy_timeout = 5000"); // 写锁最多等 5s，避免偶发 SQLITE_BUSY
 }
 
-/** 建 4 张表（幂等）。仅在 initIndexDb（wiki 显式创建）时调用。 */
+/** 建 4 张表（幂等）。正式索引与临时预览共用。 */
 function initSchema(db: Database.Database): void {
   // ① BM25：FTS5 虚拟表。存预分词后的空格 token 串，中文 bigram 逻辑留在 JS tokenize()，
   //    FTS5 用 unicode61 仅按空格/标点切（与 __tests__/bm25-comparison 验证过的配置一致）。
@@ -120,6 +120,18 @@ function initSchema(db: Database.Database): void {
 
 function dbPath(wikiDir: string): string {
   return join(wikiDir, "index.db");
+}
+
+/** 预览库不进入磁盘连接池。成功后由构建任务负责关闭。 */
+export function createPreviewDb(): Database.Database {
+  const db = new Database(":memory:");
+  try {
+    initSchema(db);
+    return db;
+  } catch (err) {
+    db.close();
+    throw err;
+  }
 }
 
 /**

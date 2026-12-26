@@ -405,6 +405,7 @@ export function createKnowledgeModule(config: KnowledgeModuleConfig): KnowledgeM
     const onProgress = config.tmcCallbackUrl
       ? buildProgressFn(config.tmcCallbackUrl, wikiId, serviceId, teamId, ingestRunId)
       : undefined;
+    const { version } = ctx;
     wikiMgr.init({ name: wikiId, path: dir });
     await wikiMgr.ingest(
       wikiId,
@@ -418,7 +419,10 @@ export function createKnowledgeModule(config: KnowledgeModuleConfig): KnowledgeM
         timeoutMs: effectiveLlm.timeoutMs,
         stream: effectiveLlm.stream ?? false,
       },
-      { onProgress, globalLlmLimit },
+      {
+        onProgress, globalLlmLimit,
+        publication: { version, isCurrent: () => store.getWikiById(serviceId, wikiId)?.version === version },
+      },
     );
     setInternalStatus("rebuilding-index");
 
@@ -436,6 +440,7 @@ export function createKnowledgeModule(config: KnowledgeModuleConfig): KnowledgeM
     store,
     dataRoot: dataDir,
     worker: config.wikiWorker ?? realWikiWorker,
+    previewPages: wikiMgr.previewPages,
     queue: sharedQueue,
     logger: { info: log.info.bind(log), warn: log.warn.bind(log), error: log.error.bind(log) },
     callbackConfig,

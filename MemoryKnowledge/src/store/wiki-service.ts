@@ -12,6 +12,7 @@
  *   lib 层 cascadeDeleteWikiPagesWithRefs 做引用级联。
  */
 
+import type { WikiSourceManager } from "../engines/wiki/manager.js";
 import { join, resolve, normalize, dirname } from "node:path";
 import {
   rmSync,
@@ -49,6 +50,7 @@ import { toSourceText } from "../document-converter/index.js";
 import { ConvertError } from "../document-converter/errors.js";
 
 export interface WikiBuildContext {
+  version: number;
   wikiId: string;
   serviceId: string;
   teamId: string;
@@ -97,6 +99,7 @@ export interface WikiServiceLogger {
 }
 
 export interface WikiServiceOptions {
+  previewPages?: WikiSourceManager["previewPages"];
   store: IKnowledgeStore;
   dataRoot: string;
   worker: WikiWorker;
@@ -283,6 +286,7 @@ export class WikiService {
   private readonly store: IKnowledgeStore;
   private readonly dataRoot: string;
   private readonly worker: WikiWorker;
+  private readonly previewPages: WikiServiceOptions["previewPages"];
   private readonly queue: BuildQueue;
   private readonly logger?: WikiServiceLogger;
   private readonly callbackConfig?: {
@@ -316,6 +320,7 @@ export class WikiService {
     this.store = opts.store;
     this.dataRoot = opts.dataRoot;
     this.worker = opts.worker;
+    this.previewPages = opts.previewPages;
     this.queue = opts.queue ?? new BuildQueue();
     this.logger = opts.logger;
     this.callbackConfig = opts.callbackConfig;
@@ -990,12 +995,17 @@ export class WikiService {
 
   /**
    * 列出 wiki/ 下的 page 文件（recursive 扫描 .md 取 frontmatter）。
-   * status≠ready 时返回空数组。
+   * processing 仅列出当前版本可见的预览页，其余非 ready 状态返回空数组。
    */
   pageLs(serviceId: string, teamId: string, wikiId: string): { id: string; title: string; type: string; path: string; description?: string; locked?: boolean }[] | null {
     const row = this.store.getWiki(serviceId, teamId, wikiId);
     if (!row) return null;
-    if (row.status !== "ready") return [];
+    const preview = this.previewPages?.(row);
+    if (preview && preview !== "disk") {
+      return [...preview.values()].map(({ id, title, type, relPath, description, content }) =>
+        ({ id, title, type, path: relPath, description, locked: parseFrontmatterMin(content).locked }));
+    }
+    if (row.status !== "ready" && !preview) return [];
 
     const projectPath = this.dirFor(serviceId, teamId, wikiId);
     const wikiDir = join(projectPath, "wiki");
@@ -1048,10 +1058,16 @@ export class WikiService {
       if (!safe) return "invalid_path";
       safePaths.push(safe);
     }
+    const preview = this.previewPages?.(row);
     const items: PageReadItem[] = [];
     for (let i = 0; i < refs.length; i++) {
       const ref = refs[i];
       try {
+        if (preview && preview !== "disk") {
+          const page = preview.get(this.absToPageRef(projectPath, safePaths[i]));
+          items.push(page ? { ref, content: page.content } : { ref, not_found: true });
+          continue;
+        }
         const content = readFileSync(safePaths[i], "utf-8");
         items.push({ ref, content });
       } catch {
@@ -1411,6 +1427,7 @@ export class WikiService {
     const ingestRunId = randomUUID();
     try {
       const result = await this.worker({
+        version,
         wikiId,
         serviceId,
         teamId,
