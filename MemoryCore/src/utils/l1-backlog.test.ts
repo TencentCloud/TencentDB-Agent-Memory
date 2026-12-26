@@ -3,52 +3,76 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { parseConfig } from "../config.js";
+import { VectorStore } from "../core/store/sqlite/memory-store.js";
 import { CheckpointManager } from "./checkpoint.js";
-import { computeL1BacklogFlags } from "./l1-backlog.js";
-import { createL1Runner, L1_BATCH_PROCESS, L1_BATCH_QUERY } from "./pipeline-factory.js";
-import type { IMemoryStore } from "../core/store/types.js";
+import { computeL1BacklogFlags, sliceL1Batch } from "./l1-backlog.js";
+import {
+  createL1Runner,
+  L1_BATCH_MAX_CHARS,
+  L1_BATCH_PROCESS,
+  L1_BATCH_QUERY,
+} from "./pipeline-factory.js";
 import type { LLMRunner } from "../core/types.js";
 
 function createTestLogger() {
+  const infos: string[] = [];
   const warnings: string[] = [];
   const logger = {
-    info: () => {},
+    info: (msg: string) => {
+      infos.push(msg);
+    },
     warn: (msg: string) => {
       warnings.push(msg);
     },
     error: () => {},
     debug: () => {},
   };
-  return { logger, warnings };
+  return { logger, infos, warnings };
 }
 
-function makeMessages(count: number, recordedAtFn: (index: number) => number) {
-  return Array.from({ length: count }, (_, i) => ({
-    id: `msg-${i + 1}`,
-    role: "user" as const,
-    content: `Detailed engineering decision number ${i + 1} for production memory extraction pipeline.`,
-    timestamp: 1_700_000_000_000 + i * 1000,
-    recordedAtMs: recordedAtFn(i),
-  }));
-}
+describe("sliceL1Batch", () => {
+  it("slices up to maxRecords when within maxChars", () => {
+    const rows = Array.from({ length: 50 }, (_, i) => ({
+      id: `m-${i}`,
+      recordedAtMs: 1000 + i,
+      content: "short message content",
+    }));
+    const sliced = sliceL1Batch(rows, L1_BATCH_PROCESS, L1_BATCH_MAX_CHARS);
+    expect(sliced).toHaveLength(L1_BATCH_PROCESS);
+    expect(sliced[sliced.length - 1]!.id).toBe(`m-${L1_BATCH_PROCESS - 1}`);
+  });
 
-function makeMockStore(
-  messages: Array<{ id: string; role: string; content: string; timestamp: number; recordedAtMs: number }>,
-): IMemoryStore {
-  return {
-    isDegraded: () => false,
-    queryL0GroupedBySessionId: async () => [
-      {
-        sessionId: "sub-sess-1",
-        teamId: "team-1",
-        taskId: "task-1",
-        userId: "user-1",
-        agentId: "agent-1",
-        messages,
-      },
-    ],
-  } as unknown as IMemoryStore;
-}
+  it("stops before maxRecords when total content exceeds maxChars", () => {
+    const rows = Array.from({ length: 20 }, (_, i) => ({
+      id: `m-${i}`,
+      recordedAtMs: 1000 + i,
+      content: "x".repeat(5_000),
+    }));
+    const sliced = sliceL1Batch(rows, 30, 12_000);
+    expect(sliced).toHaveLength(2);
+  });
+
+  it("always takes at least one message even if it exceeds maxChars", () => {
+    const rows = [
+      { id: "huge", recordedAtMs: 1000, content: "x".repeat(50_000) },
+      { id: "next", recordedAtMs: 1001, content: "small" },
+    ];
+    const sliced = sliceL1Batch(rows, 30, 30_000);
+    expect(sliced.map((r) => r.id)).toEqual(["huge"]);
+  });
+
+  it("extends past boundary siblings sharing the same recordedAtMs", () => {
+    const rows = [
+      { id: "m-0", recordedAtMs: 1000, content: "a" },
+      { id: "m-1", recordedAtMs: 2000, content: "b" },
+      { id: "m-2", recordedAtMs: 2000, content: "c" },
+      { id: "m-3", recordedAtMs: 2000, content: "d" },
+      { id: "m-4", recordedAtMs: 3000, content: "e" },
+    ];
+    const sliced = sliceL1Batch(rows, 2, 10_000);
+    expect(sliced.map((r) => r.id)).toEqual(["m-0", "m-1", "m-2", "m-3"]);
+  });
+});
 
 describe("computeL1BacklogFlags", () => {
   it("flags hasFullBacklog when full page has unprocessed rows and cursor advanced", () => {
@@ -105,116 +129,70 @@ describe("computeL1BacklogFlags", () => {
   });
 });
 
-describe("createL1Runner cursor progress guard (#2069)", () => {
+describe("createL1Runner backlog batching & cursor progress with real SqliteMemoryStore (#2069)", () => {
   const tempDirs: string[] = [];
+  const openStores: VectorStore[] = [];
 
   afterEach(async () => {
+    while (openStores.length > 0) {
+      openStores.pop()!.close();
+    }
     while (tempDirs.length > 0) {
       const dir = tempDirs.pop()!;
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
 
-  async function makeTempDir(): Promise<string> {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "tdai-l1-backlog-test-"));
-    tempDirs.push(dir);
-    return dir;
+  async function setupStore() {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "tdai-l1-backlog-sqlite-"));
+    tempDirs.push(dataDir);
+    const { logger, infos, warnings } = createTestLogger();
+    const store = new VectorStore(path.join(dataDir, "vectors.db"), 0, logger);
+    store.init();
+    openStores.push(store);
+    return { dataDir, store, logger, infos, warnings };
   }
 
-  it("sets hasFullBacklog=true when a full page advances the cursor", async () => {
-    const dataDir = await makeTempDir();
-    const { logger, warnings } = createTestLogger();
-    const messages = makeMessages(L1_BATCH_QUERY, (i) => 1_700_000_000_000 + (i + 1) * 10);
-    const llmRunner: LLMRunner = { async run() { return "[]"; } };
+  function insertL0Rows(
+    store: VectorStore,
+    sessionKey: string,
+    count: number,
+    opts?: {
+      recordedAtFn?: (index: number) => string;
+      contentFn?: (index: number) => string;
+    },
+  ) {
+    const baseMs = 1_700_000_000_000;
+    for (let i = 0; i < count; i++) {
+      const ts = baseMs + (i + 1) * 1000;
+      const recordedAt = opts?.recordedAtFn ? opts.recordedAtFn(i) : new Date(ts).toISOString();
+      const messageText = opts?.contentFn
+        ? opts.contentFn(i)
+        : `Engineering decision #${i + 1}: keep L1 memory extraction reliable under large backlogs.`;
+      store.upsertL0(
+        {
+          id: `l0-${sessionKey}-${String(i + 1).padStart(4, "0")}`,
+          sessionKey,
+          sessionId: "sub-sess-1",
+          role: "user",
+          messageText,
+          recordedAt,
+          timestamp: ts,
+        },
+        undefined,
+      );
+    }
+  }
 
-    const runner = createL1Runner({
-      pluginDataDir: dataDir,
-      cfg: parseConfig({ extraction: { enableDedup: false } }),
-      openclawConfig: undefined,
-      vectorStore: makeMockStore(messages),
-      embeddingService: undefined,
-      logger,
-      llmRunner,
-    });
+  it("drains a 65-row backlog in 3 rounds at L1_BATCH_PROCESS=30 without truncating messages", async () => {
+    const { dataDir, store, logger, warnings } = await setupStore();
+    const sessionKey = "sess-drain";
+    insertL0Rows(store, sessionKey, 65);
 
-    const result = await runner({ sessionKey: "sess-advancing" });
-    expect(result.processedCount).toBe(L1_BATCH_PROCESS);
-    expect(result.hasFullBacklog).toBe(true);
-    expect(result.hasMore).toBe(false);
-    expect(warnings.some((w) => w.includes("Cursor did not advance"))).toBe(false);
-
-    const cp = await new CheckpointManager(dataDir, logger).read();
-    expect(cp.runner_states?.["sess-advancing"]?.last_l1_cursor).toBe(1_700_000_000_000 + L1_BATCH_PROCESS * 10);
-  });
-
-  it("sets hasMore=true (not hasFullBacklog) when a partial tail advances the cursor", async () => {
-    const dataDir = await makeTempDir();
-    const { logger } = createTestLogger();
-    const messages = makeMessages(L1_BATCH_PROCESS + 4, (i) => 1_700_000_000_000 + (i + 1) * 10);
-    const llmRunner: LLMRunner = { async run() { return "[]"; } };
-
-    const runner = createL1Runner({
-      pluginDataDir: dataDir,
-      cfg: parseConfig({ extraction: { enableDedup: false } }),
-      openclawConfig: undefined,
-      vectorStore: makeMockStore(messages),
-      embeddingService: undefined,
-      logger,
-      llmRunner,
-    });
-
-    const result = await runner({ sessionKey: "sess-tail" });
-    expect(result.processedCount).toBe(L1_BATCH_PROCESS);
-    expect(result.hasFullBacklog).toBe(false);
-    expect(result.hasMore).toBe(true);
-  });
-
-  it("suppresses hasFullBacklog when processed rows do not advance the cursor past persisted state", async () => {
-    const dataDir = await makeTempDir();
-    const { logger, warnings } = createTestLogger();
-    const sessionKey = "sess-stuck";
-
-    // Pre-seed cursor at 2000; store returns a full page whose leading slice is stuck at <= 2000
-    // while trailing rows have higher recordedAtMs so boundary alignment keeps sliceEnd < queriedCount.
-    const checkpoint = new CheckpointManager(dataDir, logger);
-    await checkpoint.markL1ExtractionComplete(sessionKey, 0, 2000);
-
-    const messages = makeMessages(L1_BATCH_QUERY, (i) => (i < L1_BATCH_PROCESS ? 2000 : 3000 + i));
-    const llmRunner: LLMRunner = { async run() { return "[]"; } };
-
-    const runner = createL1Runner({
-      pluginDataDir: dataDir,
-      cfg: parseConfig({ extraction: { enableDedup: false } }),
-      openclawConfig: undefined,
-      vectorStore: makeMockStore(messages),
-      embeddingService: undefined,
-      logger,
-      llmRunner,
-    });
-
-    const result = await runner({ sessionKey });
-    expect(result.processedCount).toBe(L1_BATCH_PROCESS);
-    expect(result.hasFullBacklog).toBe(false);
-    expect(result.hasMore).toBe(false);
-    expect(warnings.some((w) => w.includes("Cursor did not advance"))).toBe(true);
-
-    const cp = await checkpoint.read();
-    expect(cp.runner_states?.[sessionKey]?.last_l1_cursor).toBe(2000);
-  });
-
-  it("suppresses hasFullBacklog when another worker concurrently advances the persisted cursor past this batch", async () => {
-    const dataDir = await makeTempDir();
-    const { logger, warnings } = createTestLogger();
-    const sessionKey = "sess-concurrent";
-    const checkpoint = new CheckpointManager(dataDir, logger);
-    await checkpoint.markL1ExtractionComplete(sessionKey, 0, 1000);
-
-    // Leading slice covers 1010..1100; trailing rows go up to 1200.
-    const messages = makeMessages(L1_BATCH_QUERY, (i) => 1000 + (i + 1) * 10);
+    const seenPrompts: string[] = [];
     const llmRunner: LLMRunner = {
-      async run() {
-        // Simulate a concurrent worker advancing the persisted cursor to 5000 while this run is in flight.
-        await checkpoint.markL1ExtractionComplete(sessionKey, 1, 5000);
+      async run(params) {
+        seenPrompts.push(params.prompt);
         return "[]";
       },
     };
@@ -223,7 +201,90 @@ describe("createL1Runner cursor progress guard (#2069)", () => {
       pluginDataDir: dataDir,
       cfg: parseConfig({ extraction: { enableDedup: false } }),
       openclawConfig: undefined,
-      vectorStore: makeMockStore(messages),
+      vectorStore: store,
+      embeddingService: undefined,
+      logger,
+      llmRunner,
+    });
+
+    // Round 1: queries 60 (full page), processes 30 → hasFullBacklog=true
+    const r1 = await runner({ sessionKey });
+    expect(r1.processedCount).toBe(30);
+    expect(r1.hasFullBacklog).toBe(true);
+    expect(r1.hasMore).toBe(false);
+    // Verify the first and 30th messages were both sent to the LLM (no silent slice(-10) truncation).
+    expect(seenPrompts[0]).toContain("l0-sess-drain-0001");
+    expect(seenPrompts[0]).toContain("l0-sess-drain-0030");
+
+    // Round 2: queries 35 (< 60), processes 30 → hasMore=true, hasFullBacklog=false
+    const r2 = await runner({ sessionKey });
+    expect(r2.processedCount).toBe(30);
+    expect(r2.hasFullBacklog).toBe(false);
+    expect(r2.hasMore).toBe(true);
+    expect(seenPrompts[1]).toContain("l0-sess-drain-0031");
+    expect(seenPrompts[1]).toContain("l0-sess-drain-0060");
+
+    // Round 3: queries final 5, processes 5 → fully drained
+    const r3 = await runner({ sessionKey });
+    expect(r3.processedCount).toBe(5);
+    expect(r3.hasFullBacklog).toBe(false);
+    expect(r3.hasMore).toBe(false);
+    expect(seenPrompts[2]).toContain("l0-sess-drain-0061");
+    expect(seenPrompts[2]).toContain("l0-sess-drain-0065");
+
+    // Round 4: cursor is at row 65 → 0 rows left
+    const r4 = await runner({ sessionKey });
+    expect(r4.processedCount).toBe(0);
+    expect(warnings.some((w) => w.includes("reason=cursor_not_advanced"))).toBe(false);
+  });
+
+  it("caps single-batch prompt size via L1_BATCH_MAX_CHARS when messages are large", async () => {
+    const { dataDir, store, logger } = await setupStore();
+    const sessionKey = "sess-large-msgs";
+    // 65 messages x 6,000 chars each → 30 messages would be 180k chars; budget caps at 5 rows (30k chars).
+    insertL0Rows(store, sessionKey, 65, {
+      contentFn: (i) => `Large decision #${i + 1}: ${"a".repeat(5_980)}`,
+    });
+
+    const llmRunner: LLMRunner = { async run() { return "[]"; } };
+    const runner = createL1Runner({
+      pluginDataDir: dataDir,
+      cfg: parseConfig({ extraction: { enableDedup: false } }),
+      openclawConfig: undefined,
+      vectorStore: store,
+      embeddingService: undefined,
+      logger,
+      llmRunner,
+    });
+
+    const r1 = await runner({ sessionKey });
+    expect(r1.processedCount).toBeLessThan(L1_BATCH_PROCESS);
+    expect(r1.processedCount).toBeGreaterThanOrEqual(1);
+    expect(r1.hasFullBacklog).toBe(true);
+    expect(r1.hasMore).toBe(false);
+  });
+
+  it("suppresses re-enqueue on a real SqliteMemoryStore when empty recorded_at prevents cursor advance", async () => {
+    const { dataDir, store, logger, warnings } = await setupStore();
+    const sessionKey = "sess-empty-recorded-at";
+
+    // Reachable non-advancing state in SqliteMemoryStore:
+    // When last_l1_cursor === 0, stmtL0QueryAll runs `ORDER BY recorded_at ASC LIMIT 60`.
+    // Empty `recorded_at` strings sort before ISO timestamps and parse to `recordedAtMs = 0`,
+    // leaving `last_l1_cursor` at 0 after the leading 30 rows are processed.
+    insertL0Rows(store, sessionKey, L1_BATCH_QUERY, {
+      recordedAtFn: (i) =>
+        i < L1_BATCH_PROCESS
+          ? ""
+          : new Date(1_700_000_000_000 + (i + 1) * 1000).toISOString(),
+    });
+
+    const llmRunner: LLMRunner = { async run() { return "[]"; } };
+    const runner = createL1Runner({
+      pluginDataDir: dataDir,
+      cfg: parseConfig({ extraction: { enableDedup: false } }),
+      openclawConfig: undefined,
+      vectorStore: store,
       embeddingService: undefined,
       logger,
       llmRunner,
@@ -233,9 +294,44 @@ describe("createL1Runner cursor progress guard (#2069)", () => {
     expect(result.processedCount).toBe(L1_BATCH_PROCESS);
     expect(result.hasFullBacklog).toBe(false);
     expect(result.hasMore).toBe(false);
-    expect(warnings.some((w) => w.includes("Cursor did not advance"))).toBe(true);
+    expect(warnings.some((w) => w.includes("reason=cursor_not_advanced"))).toBe(true);
+
+    const cp = await new CheckpointManager(dataDir, logger).read();
+    expect(cp.runner_states?.[sessionKey]?.last_l1_cursor ?? 0).toBe(0);
+  });
+
+  it("logs concurrent_cursor_advance (not stuck cursor) when another worker advances persisted cursor", async () => {
+    const { dataDir, store, logger, infos, warnings } = await setupStore();
+    const sessionKey = "sess-concurrent";
+    insertL0Rows(store, sessionKey, L1_BATCH_QUERY);
+
+    const checkpoint = new CheckpointManager(dataDir, logger);
+    const llmRunner: LLMRunner = {
+      async run() {
+        // Simulate a concurrent worker reclaiming the session after lock expiry and advancing past this batch.
+        await checkpoint.markL1ExtractionComplete(sessionKey, 1, 1_800_000_000_000);
+        return "[]";
+      },
+    };
+
+    const runner = createL1Runner({
+      pluginDataDir: dataDir,
+      cfg: parseConfig({ extraction: { enableDedup: false } }),
+      openclawConfig: undefined,
+      vectorStore: store,
+      embeddingService: undefined,
+      logger,
+      llmRunner,
+    });
+
+    const result = await runner({ sessionKey });
+    expect(result.processedCount).toBe(L1_BATCH_PROCESS);
+    expect(result.hasFullBacklog).toBe(false);
+    expect(result.hasMore).toBe(false);
+    expect(infos.some((line) => line.includes("reason=concurrent_cursor_advance"))).toBe(true);
+    expect(warnings.some((w) => w.includes("reason=cursor_not_advanced"))).toBe(false);
 
     const cp = await checkpoint.read();
-    expect(cp.runner_states?.[sessionKey]?.last_l1_cursor).toBe(5000);
+    expect(cp.runner_states?.[sessionKey]?.last_l1_cursor).toBe(1_800_000_000_000);
   });
 });

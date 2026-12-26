@@ -1,19 +1,45 @@
 /**
- * Compute L1 backlog flags (`hasMore`, `hasFullBacklog`) with cursor-progress
- * guarding.
+ * L1 batch slicing and backlog detection helpers.
  *
- * Historically `hasFullBacklog` only checked whether the over-fetch query
- * returned a full page (`queriedCount === batchQueryLimit`) with unprocessed
- * rows remaining (`queriedCount > sliceEnd`). When a round fails to advance
- * the L1 cursor (for example due to non-advancing / zero `recordedAtMs` rows
- * or another worker concurrently advancing the persisted cursor past this
- * batch), returning `hasFullBacklog=true` or `hasMore=true` causes the
- * pipeline to re-enqueue the same stuck/stale batch repeatedly.
+ * - `sliceL1Batch` mirrors `sliceL2Batch`: takes the leading slice of sorted
+ *   L0 rows bounded by both record count and total character budget, always
+ *   taking at least one row and never splitting rows that share the boundary
+ *   `recordedAtMs` (the L1 cursor filter is a strict `>`).
+ * - `computeL1BacklogFlags` gates `hasFullBacklog` / `hasMore` on actual L1
+ *   cursor advancement returned by `CheckpointManager.markL1ExtractionComplete`.
  */
 
 export interface L1BacklogFlags {
   hasMore: boolean;
   hasFullBacklog: boolean;
+}
+
+/**
+ * Take the leading slice of `sorted` (ascending `recordedAtMs`) within both
+ * the record-count and total-character budgets. Always takes at least one row
+ * when `sorted` is non-empty, and extends past trailing siblings that share
+ * the boundary `recordedAtMs` so the next round's strict `>` cursor never
+ * skips same-millisecond rows.
+ */
+export function sliceL1Batch<T extends { recordedAtMs: number; content: string }>(
+  sorted: T[],
+  maxRecords: number,
+  maxChars: number,
+): T[] {
+  let end = 0;
+  let chars = 0;
+  while (end < sorted.length) {
+    const next = sorted[end]!;
+    if (end > 0 && (end >= maxRecords || chars + next.content.length > maxChars)) {
+      break;
+    }
+    chars += next.content.length;
+    end++;
+  }
+  while (end < sorted.length && end > 0 && sorted[end]!.recordedAtMs === sorted[end - 1]!.recordedAtMs) {
+    end++;
+  }
+  return sorted.slice(0, end);
 }
 
 export function computeL1BacklogFlags(params: {
