@@ -1,5 +1,6 @@
 import type { Hono } from "hono";
 import type { PanelDeps } from "../../panel-deps.js";
+import type { MetaEnvelope } from "../../kernel/envelope.js";
 import type { MetaCallContext } from "../../kernel/types.js";
 import { validatePanelMetaHeaders } from "../middleware/validate-panel-headers.js";
 import { respondControlError, respondEnvelope } from "../envelope.js";
@@ -103,8 +104,11 @@ function ownChatMemoryCount(
   return selfMemoryAgentIds.has(agentId) ? 1 : 0;
 }
 
+/** 与内核 fixedAssetSummaryByAgentsSchema.agent_ids 的 max(100) 上限对齐。 */
+const SUMMARY_BY_AGENTS_BATCH_SIZE = 100;
+
 /**
- * 1× summary-by-agents（内核）+ skills 来自 Skill list（语义不变）。
+ * 按 100 分批调用 summary-by-agents（对齐内核 max(100) 上限）+ skills 来自 Skill list（语义不变）。
  * 前端 counts 路径依赖此结果；bootstrap.counts 保留兼容。
  */
 export async function buildMountedCounts(
@@ -115,7 +119,12 @@ export async function buildMountedCounts(
   selfMemoryAgentIds = new Set(agentIds),
 ): Promise<Record<string, AgentMountedCounts>> {
   const counts: Record<string, AgentMountedCounts> = {};
+  const uniqueAgentIds: string[] = [];
+  const seen = new Set<string>();
   for (const agentId of agentIds) {
+    if (!agentId || seen.has(agentId)) continue;
+    seen.add(agentId);
+    uniqueAgentIds.push(agentId);
     counts[agentId] = {
       skills: skillCounts.get(agentId) ?? 0,
       code_graph: 0,
@@ -123,32 +132,52 @@ export async function buildMountedCounts(
       chat_memory: ownChatMemoryCount(agentId, selfMemoryAgentIds),
     };
   }
-  if (agentIds.length === 0) return counts;
+  if (uniqueAgentIds.length === 0) return counts;
 
-  const env = await deps.metaKernel.invoke(
-    "agent-fixed-asset/summary-by-agents",
-    { agent_ids: agentIds },
-    ctx,
-  );
-  if (env.code !== 0 || !env.data || typeof env.data !== "object")
-    return counts;
+  for (let i = 0; i < uniqueAgentIds.length; i += SUMMARY_BY_AGENTS_BATCH_SIZE) {
+    const batch = uniqueAgentIds.slice(i, i + SUMMARY_BY_AGENTS_BATCH_SIZE);
+    let env: MetaEnvelope;
+    try {
+      env = await deps.metaKernel.invoke(
+        "agent-fixed-asset/summary-by-agents",
+        { agent_ids: batch },
+        ctx,
+      );
+    } catch (err) {
+      deps.logger?.warn("[agent-overview] summary-by-agents batch failed", {
+        batchStart: i,
+        batchSize: batch.length,
+        error: String(err),
+      });
+      continue;
+    }
+    if (env.code !== 0 || !env.data || typeof env.data !== "object") {
+      deps.logger?.warn("[agent-overview] summary-by-agents batch returned error", {
+        batchStart: i,
+        batchSize: batch.length,
+        code: env.code,
+        message: env.message,
+      });
+      continue;
+    }
 
-  const items = Array.isArray((env.data as { items?: unknown }).items)
-    ? (env.data as { items: AgentFixedAssetSummary[] }).items
-    : [];
+    const items = Array.isArray((env.data as { items?: unknown }).items)
+      ? (env.data as { items: AgentFixedAssetSummary[] }).items
+      : [];
 
-  for (const row of items) {
-    const fc = row.counts ?? emptyFixedCounts();
-    counts[row.agent_id] = {
-      skills:
-        counts[row.agent_id]?.skills ?? skillCounts.get(row.agent_id) ?? 0,
-      code_graph: fc.code_graph ?? 0,
-      llm_wiki: fc.llm_wiki ?? 0,
-      chat_memory: Math.max(
-        fc.chat_memory ?? 0,
-        ownChatMemoryCount(row.agent_id, selfMemoryAgentIds),
-      ),
-    };
+    for (const row of items) {
+      const fc = row.counts ?? emptyFixedCounts();
+      counts[row.agent_id] = {
+        skills:
+          counts[row.agent_id]?.skills ?? skillCounts.get(row.agent_id) ?? 0,
+        code_graph: fc.code_graph ?? 0,
+        llm_wiki: fc.llm_wiki ?? 0,
+        chat_memory: Math.max(
+          fc.chat_memory ?? 0,
+          ownChatMemoryCount(row.agent_id, selfMemoryAgentIds),
+        ),
+      };
+    }
   }
   return counts;
 }
