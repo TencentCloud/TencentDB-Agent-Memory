@@ -27,7 +27,9 @@ function harness(initial: MemoryRecord | undefined = record()) {
       doc = { ...doc, ...update.$set, version: Number(doc.version) + update.$inc.version };
       return { acknowledged: true, matchedCount: 1, modifiedCount: 1 };
     }),
-    findOne: vi.fn(async () => doc ? { ...doc } : null),
+    findOne: vi.fn(async (filter: Record<string, unknown>) =>
+      doc && Object.entries(filter).every(([key, value]) => doc![key] === value) ? { ...doc } : null,
+    ),
     find: vi.fn(() => ({ toArray: async () => doc ? [{ ...doc }] : [] })),
   };
   const store = new MongoMemoryStore({ pool: {} as any, mongoConfig: { database: "test" } as any });
@@ -66,10 +68,15 @@ describe("MongoMemoryStore.compareAndSwapL1 (deterministic collection fake)", ()
     expect(results.filter((r) => r.status === "conflict")).toEqual([{ status: "conflict", currentVersion: 3 }]);
   });
 
-  it.each(["teamId", "agentId", "userId", "taskId"] as const)("keeps the %s isolation predicate", async (field) => {
-    const { store, read } = harness();
+  it.each(["teamId", "agentId", "userId", "taskId"] as const)("keeps the %s isolation predicate without disclosing another owner's version", async (field) => {
+    const { store, collection, read } = harness();
     expect(await store.compareAndSwapL1(record({ [field]: "other" }), 2))
-      .toEqual({ status: "conflict", currentVersion: 2 });
+      .toEqual({ status: "not_found" });
+    const mongoField = field === "teamId" ? "team_id" : field === "agentId" ? "agent_id" : field === "userId" ? "user_id" : "task_id";
+    expect(collection.findOne).toHaveBeenCalledWith(
+      expect.objectContaining({ _id: "memory-1", [mongoField]: "other" }),
+      { projection: { version: 1 } },
+    );
     expect(read()?.content).toBe("original");
   });
 

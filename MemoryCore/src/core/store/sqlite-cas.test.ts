@@ -74,13 +74,16 @@ describe("VectorStore.compareAndSwapL1", () => {
     const result = await store.compareAndSwapL1(makeRecord({ id: "missing" }), 2, undefined);
     expect(result).toEqual({ status: "not_found" });
   });
-  it("retains isolation predicates and does not modify another owner's record", async () => {
-    const store = makeStore();
-    store.upsertL1(makeRecord(), undefined);
-    expect(store.compareAndSwapL1(makeRecord({ teamId: "other-team" }), 2, undefined))
-      .toEqual({ status: "conflict", currentVersion: 2 });
-    expect((await store.queryL1Records({ recordIds: ["memory-1"] }))[0].content).toBe("original");
-  });
+  it.each(["teamId", "userId", "agentId", "taskId"] as const)(
+    "retains %s isolation predicate without disclosing another owner's version",
+    async (field) => {
+      const store = makeStore();
+      store.upsertL1(makeRecord(), undefined);
+      expect(store.compareAndSwapL1(makeRecord({ [field]: `other-${field}` }), 2, undefined))
+        .toEqual({ status: "not_found" });
+      expect((await store.queryL1Records({ recordIds: ["memory-1"] }))[0].content).toBe("original");
+    },
+  );
 
   it.each([Number.MAX_SAFE_INTEGER, -1, NaN, 1.5])("rejects unsafe internal expected version %s", (version) => {
     const store = makeStore();

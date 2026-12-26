@@ -602,7 +602,7 @@ export class VectorStore implements IMemoryStore {
         AND task_id = ?
     `);
     this.stmtGetL1Version = this.db.prepare(
-      "SELECT version FROM l1_records WHERE record_id = ?",
+      "SELECT version FROM l1_records WHERE record_id = ? AND team_id = ? AND user_id = ? AND agent_id = ? AND task_id = ?",
     );
 
     if (this.dimensions > 0) {
@@ -1372,6 +1372,10 @@ export class VectorStore implements IMemoryStore {
       ? timestamps.reduce((a, b) => (a > b ? a : b))
       : tsStr;
     const nextVersion = expectedVersion + 1;
+    const teamId = record.teamId || DEFAULT_ISOLATION_ID;
+    const userId = record.userId || DEFAULT_ISOLATION_ID;
+    const agentId = record.agentId || DEFAULT_ISOLATION_ID;
+    const taskId = record.taskId || "";
     const skipVec = !embedding || embedding.every((v) => v === 0) || !this.vecTablesReady;
 
     try {
@@ -1382,26 +1386,32 @@ export class VectorStore implements IMemoryStore {
           record.type,
           record.priority,
           record.scene_name,
-          record.teamId || DEFAULT_ISOLATION_ID,
-          record.taskId || "",
+          teamId,
+          taskId,
           nextVersion,
           tsStr,
           tsStart,
           tsEnd,
           record.updatedAt,
           JSON.stringify(record.metadata),
-          record.userId || DEFAULT_ISOLATION_ID,
-          record.agentId || DEFAULT_ISOLATION_ID,
+          userId,
+          agentId,
           recordId,
           expectedVersion,
-          record.teamId || DEFAULT_ISOLATION_ID,
-          record.userId || DEFAULT_ISOLATION_ID,
-          record.agentId || DEFAULT_ISOLATION_ID,
-          record.taskId || "",
+          teamId,
+          userId,
+          agentId,
+          taskId,
         );
 
         if (Number(result.changes) === 0) {
-          const current = this.stmtGetL1Version.get(recordId) as
+          const current = this.stmtGetL1Version.get(
+            recordId,
+            teamId,
+            userId,
+            agentId,
+            taskId,
+          ) as
             | { version: number }
             | undefined;
           this.db.exec("ROLLBACK");
@@ -1431,10 +1441,10 @@ export class VectorStore implements IMemoryStore {
               record.scene_name,
               record.sessionKey,
               record.sessionId || DEFAULT_ISOLATION_ID,
-              record.teamId || DEFAULT_ISOLATION_ID,
-              record.taskId || "",
-              record.userId || DEFAULT_ISOLATION_ID,
-              record.agentId || DEFAULT_ISOLATION_ID,
+              teamId,
+              taskId,
+              userId,
+              agentId,
               nextVersion,
               tsStr,
               tsStart,

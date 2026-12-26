@@ -308,14 +308,17 @@ export class MongoMemoryStore implements IMemoryStore {
     try {
       const coll = await this.coll(COLLECTIONS.L1);
       const { _id, version: _suppliedVersion, created_time: _createdTime, ...fields } = l1RecordToDoc(record);
+      const isolationFilter = {
+        team_id: fields.team_id,
+        agent_id: fields.agent_id,
+        user_id: fields.user_id,
+        task_id: fields.task_id,
+      };
       const result = await coll.updateOne(
         {
           _id,
           version: expectedVersion,
-          team_id: fields.team_id,
-          agent_id: fields.agent_id,
-          user_id: fields.user_id,
-          task_id: fields.task_id,
+          ...isolationFilter,
         } as never,
         { $set: fields, $inc: { version: 1 } },
         { upsert: false },
@@ -327,7 +330,10 @@ export class MongoMemoryStore implements IMemoryStore {
       if (result.matchedCount === 1) {
         return { status: "updated", version: expectedVersion + 1 };
       }
-      const current = await coll.findOne({ _id } as never, { projection: { version: 1 } });
+      const current = await coll.findOne(
+        { _id, ...isolationFilter } as never,
+        { projection: { version: 1 } },
+      );
       return current
         ? { status: "conflict", currentVersion: Number(current.version ?? 0) }
         : { status: "not_found" };

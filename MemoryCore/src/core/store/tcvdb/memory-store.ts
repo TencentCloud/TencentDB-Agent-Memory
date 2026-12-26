@@ -707,18 +707,20 @@ export class TcvdbMemoryStore implements IMemoryStore {
         }
       }
 
+      const isolationConditions = buildIsolationConditions({
+        teamId: record.teamId ?? "",
+        userId: record.userId ?? "",
+        agentId: record.agentId ?? "",
+        taskId: record.taskId ?? "",
+      });
+
       const affected = await this.client.update(
         this.l1Collection,
         {
           documentIds: [record.id],
           filter: joinFilter([
             `version = ${expectedVersion}`,
-            ...buildIsolationConditions({
-              teamId: record.teamId ?? "",
-              userId: record.userId ?? "",
-              agentId: record.agentId ?? "",
-              taskId: record.taskId ?? "",
-            }),
+            ...isolationConditions,
           ]),
           update,
         },
@@ -729,6 +731,7 @@ export class TcvdbMemoryStore implements IMemoryStore {
 
       const current = await this.client.query(this.l1Collection, {
         documentIds: [record.id],
+        filter: joinFilter(isolationConditions),
         retrieveVector: false,
         outputFields: ["version"],
         limit: 1,

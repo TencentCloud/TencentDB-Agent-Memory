@@ -75,6 +75,30 @@ describe("TcvdbMemoryStore.compareAndSwapL1", () => {
     expect(result).toEqual({ status: "conflict", currentVersion: 4 });
     expect(client.query).toHaveBeenCalledWith("test_l1_memories", {
       documentIds: ["memory-1"],
+      filter:
+        'team_id = "team-1" and user_id = "user-1" and agent_id = "agent-1" and task_id = "task-1"',
+      retrieveVector: false,
+      outputFields: ["version"],
+      limit: 1,
+    });
+  });
+
+  it("scopes conflict lookup by isolation filters and returns not_found on mismatch", async () => {
+    const { store, client } = makeStore();
+    client.update.mockResolvedValue(0);
+    client.query.mockResolvedValue({ documents: [] });
+
+    const result = await store.compareAndSwapL1(
+      makeRecord({ teamId: "other-team", version: 999 }),
+      2,
+      undefined,
+    );
+
+    expect(result).toEqual({ status: "not_found" });
+    expect(client.query).toHaveBeenCalledWith("test_l1_memories", {
+      documentIds: ["memory-1"],
+      filter:
+        'team_id = "other-team" and user_id = "user-1" and agent_id = "agent-1" and task_id = "task-1"',
       retrieveVector: false,
       outputFields: ["version"],
       limit: 1,
