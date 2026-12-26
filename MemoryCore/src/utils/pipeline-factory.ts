@@ -15,6 +15,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { MemoryTdaiConfig } from "../config.js";
+import { computeL1BacklogFlags, sliceL1Batch } from "./l1-backlog.js";
 import { sliceL2Batch } from "./l2-batch.js";
 import { MemoryPipelineManager } from "./pipeline-manager.js";
 import type { L2Runner } from "./pipeline-manager.js";
@@ -82,25 +83,29 @@ const TAG = "[memory-tdai] [pipeline-factory]";
 // L1 batch sizing constants
 // ============================
 //
-// Each L1 run consumes at most `L1_BATCH_PROCESS` L0 rows past the cursor.
-// The runner over-fetches `L1_BATCH_QUERY` (= 2 * L1_BATCH_PROCESS) rows so
-// it can detect backlog from the query result without an extra round-trip:
-//   - returned R == L1_BATCH_QUERY → DB very likely has many more rows;
+// Each L1 run consumes a leading slice of L0 rows past the cursor bounded by
+// both `L1_BATCH_PROCESS` and `L1_BATCH_MAX_CHARS` (always taking at least one
+// row and preserving same-ms boundary siblings). The runner over-fetches
+// `L1_BATCH_QUERY` (= 2 * L1_BATCH_PROCESS) rows so it can detect backlog from
+// the query result without an extra round-trip (gated on `cursorAdvanced`):
+//   - R == L1_BATCH_QUERY && sliceEnd < R && cursorAdvanced → `hasFullBacklog`;
 //     pipeline-manager / executor immediately enqueues the next L1 round.
-//   - L1_BATCH_PROCESS < R < L1_BATCH_QUERY → small tail; pipeline-manager
-//     defers via the existing l1Idle timer (reuses the standard idle path).
-//   - R <= L1_BATCH_PROCESS → fully consumed; nothing to do.
+//   - sliceEnd < R < L1_BATCH_QUERY && cursorAdvanced → `hasMore` (tail or
+//     char-capped remainder); defers via the existing l1Idle timer.
+//   - sliceEnd == R or !cursorAdvanced → both flags false; nothing to re-enqueue.
 //
 // Constants live here because both the standalone runner (this file) and
 // the service-mode worker (gateway/server.ts) depend on the same
 // over-fetch-by-1x semantic to recognize backlog.
-// Aligned with l1-extractor's maxMessagesPerExtraction (default 10) so that
-// every L0 row in the batch is seen by the LLM as a "new" message.
-// Previous value of 20 caused the extractor's slice(-10) to silently
-// truncate the first 5 rows per batch. Trade-off: drain rounds double
-// under backlog, but zero data loss.
-export const L1_BATCH_PROCESS = 10;
+// `createL1Runner` forwards `maxMessagesPerExtraction: group.messages.length`
+// to `extractL1Memories` so raising the batch size above the extractor's
+// default of 10 never silently truncates rows, while `L1_BATCH_MAX_CHARS`
+// acts as a soft single-prompt char cap (mirroring L2's char cap; may still
+// be exceeded by same-ms boundary siblings under the current single-field
+// `recorded_at > cursor` query until a composite cursor is adopted).
+export const L1_BATCH_PROCESS = 30;
 export const L1_BATCH_QUERY = L1_BATCH_PROCESS * 2;
+export const L1_BATCH_MAX_CHARS = 30_000;
 
 function supportsProfileSyncWrite(store?: IMemoryStore): boolean {
   return !!(store?.syncProfiles || store?.deleteProfiles);
@@ -417,9 +422,9 @@ export function createL1Runner(opts: {
 }): (params: { sessionKey: string }) => Promise<{
   processedCount: number;
   storedCount: number;
-  /** True iff the over-fetch returned > L1_BATCH_PROCESS rows (i.e. there's residual past the cursor). */
+  /** True iff unprocessed rows remain in a non-full over-fetch (sliceEnd < queriedCount < L1_BATCH_QUERY) and the cursor advanced. */
   hasMore: boolean;
-  /** True iff the over-fetch returned exactly L1_BATCH_QUERY rows (i.e. likely large backlog). */
+  /** True iff the over-fetch returned a full L1_BATCH_QUERY page with unprocessed rows remaining (sliceEnd < queriedCount) and the cursor advanced. */
   hasFullBacklog: boolean;
   profileScopes: string[];
 }> {
@@ -521,27 +526,18 @@ export function createL1Runner(opts: {
       // groupBy may have permuted ordering across groups; this is cheap).
       flat.sort((a, b) => (a.recordedAtMs - b.recordedAtMs) || (a.timestamp - b.timestamp));
 
-      // ── Step 2: slice the first L1_BATCH_PROCESS rows + same-ms boundary alignment ──
+      // ── Step 2: slice within L1_BATCH_PROCESS & L1_BATCH_MAX_CHARS + same-ms boundary alignment ──
       //
       // To advance the cursor safely we must NOT split a group of rows that
       // share the same recorded_at_ms. Otherwise the next round's filter
       // `recorded_at_ms > cursor` would skip the trailing siblings of the
-      // boundary millisecond. Concretely: if rows 20 and 21 carry the same
-      // recordedAtMs, we extend the slice past row 21 (and any further siblings)
-      // until we hit a strictly greater recordedAtMs or exhaust the buffer.
-      //
-      // Cost: at most a handful of extra rows per round (bounded by how many
-      // siblings share one millisecond). Benefit: zero data loss across
-      // millisecond-collision boundaries (e.g. seed bulk-load, multi-message
-      // agent_end where all rows are stamped with one `now`).
-      let sliceEnd = Math.min(L1_BATCH_PROCESS, flat.length);
-      if (sliceEnd < flat.length) {
-        const boundaryMs = flat[sliceEnd - 1].recordedAtMs;
-        while (sliceEnd < flat.length && flat[sliceEnd].recordedAtMs === boundaryMs) {
-          sliceEnd++;
-        }
-      }
-      const processed = flat.slice(0, sliceEnd);
+      // boundary millisecond. `sliceL1Batch` also applies `L1_BATCH_MAX_CHARS`
+      // as a soft char budget (always taking at least one row; same-ms
+      // boundary siblings are still included to avoid data loss and can exceed
+      // `L1_BATCH_MAX_CHARS` until a composite `(recorded_at, record_id)`
+      // cursor is introduced).
+      const processed = sliceL1Batch(flat, L1_BATCH_PROCESS, L1_BATCH_MAX_CHARS);
+      const sliceEnd = processed.length;
 
       // ── Step 3: re-group sliced messages by isolation tuple + sessionId (chronological within each group) ──
       const groupMap = new Map<string, { sessionId: string; teamId?: string; taskId?: string; userId: string; agentId: string; messages: ConversationMessage[] }>();
@@ -564,19 +560,11 @@ export function createL1Runner(opts: {
       // the same order they were captured (matches pre-existing behavior).
       groups.sort((a, b) => a.messages[0].timestamp - b.messages[0].timestamp);
 
-      // ── Step 4: backlog detection ──
+      // ── Step 4: log sliced batch (backlog flags are finalized after checkpoint advance) ──
       //
       // queriedCount is bounded by LIMIT L1_BATCH_QUERY (= 2N).
-      // sliceEnd may exceed L1_BATCH_PROCESS due to boundary alignment but
-      // never exceeds queriedCount.
-      //
-      //   - hasFullBacklog: queriedCount === L1_BATCH_QUERY AND there are
-      //     unprocessed rows in this batch (sliceEnd < queriedCount). DB
-      //     returned a full page → likely many more rows past the cursor;
-      //     pipeline-manager / executor enqueues the next L1 task immediately.
-      //   - hasMore: any unprocessed row in this batch (queriedCount > sliceEnd)
-      //     that is not also flagged as full backlog → small tail; defer to
-      //     the standard l1Idle timer.
+      // sliceEnd may exceed L1_BATCH_PROCESS due to same-ms boundary alignment
+      // or be smaller when `L1_BATCH_MAX_CHARS` caps a long-message batch.
       //
       // EDGE CASE: if queriedCount === L1_BATCH_QUERY and ALL 2N rows share a
       // single recordedAtMs, boundary alignment cannot detect siblings beyond
@@ -589,14 +577,11 @@ export function createL1Runner(opts: {
       // TODO(known-issue): switch to (recorded_at, record_id) composite cursor
       //   to defend against ≥2N rows sharing one recorded_at_ms.
       const hasUnprocessedInBatch = queriedCount > sliceEnd;
-      const hasFullBacklog = queriedCount === L1_BATCH_QUERY && hasUnprocessedInBatch;
-      const hasMore = hasUnprocessedInBatch && !hasFullBacklog;
-
       const totalMessages = processed.length;
+      const processedChars = processed.reduce((sum, m) => sum + m.content.length, 0);
       logger.info(
-        `${TAG} [l1] Processing ${totalMessages} L0 messages across ${groups.length} sessionId group(s) ` +
-        `for session ${sessionKey} (queried=${queriedCount}, sliceEnd=${sliceEnd}, ` +
-        `hasMore=${hasMore}, hasFullBacklog=${hasFullBacklog})`,
+        `${TAG} [l1] Processing ${totalMessages} L0 messages (${processedChars} chars) across ${groups.length} sessionId group(s) ` +
+        `for session ${sessionKey} (queried=${queriedCount}, sliceEnd=${sliceEnd})`,
       );
 
       let totalExtracted = 0;
@@ -626,8 +611,12 @@ export function createL1Runner(opts: {
           baseDir: pluginDataDir,
           config,
           options: {
+            maxMessagesPerExtraction: group.messages.length,
             enableDedup: cfg.extraction.enableDedup,
-            maxMemoriesPerSession: cfg.extraction.maxMemoriesPerSession,
+            // Scale cap at least to the sliced group size so raising L1_BATCH_PROCESS
+            // above the default maxMemoriesPerSession (20) does not drop tail memories
+            // before the cursor advances past the batch.
+            maxMemoriesPerSession: Math.max(cfg.extraction.maxMemoriesPerSession, group.messages.length),
             model: cfg.extraction.model,
             promptMode: cfg.extraction.promptMode,
             memoryPrompt: l1Prompts.get(memoryPromptResolveKey({
@@ -669,9 +658,50 @@ export function createL1Runner(opts: {
       // Use maxRecordedAtMs (write time) of the **processed** slice as cursor —
       // always positive, TCVDB-safe. Boundary alignment guarantees we will not
       // skip same-ms siblings on the next round.
-      await checkpoint.markL1ExtractionComplete(sessionKey, totalStored, maxRecordedAtMs || undefined, lastSceneName);
+      //
+      // Backlog flags are gated on `completion.cursorAdvanced`:
+      //   - Persisted cursor is monotonically non-decreasing (`previousCursor >=
+      //     runnerState.last_l1_cursor`), so `completion.cursorAdvanced` is the
+      //     single source of truth for whether this round moved the cursor.
+      //   - Standalone mode serializes L1 via `MemoryPipelineManager.l1Queue`
+      //     (SerialQueue, concurrency 1); service mode serializes per session
+      //     via `PipelineWorker` locks, where a lock-expiry overlap surfaces as
+      //     `completion.previousCursor > runnerState.last_l1_cursor`.
+      //   - Empty/unparsable `recorded_at` rows (which parse to `0` in SQLite
+      //     when `last_l1_cursor === 0`) surface as `completion.cursorAdvanced === false`
+      //     with `completion.previousCursor <= runnerState.last_l1_cursor`.
+      const completion = await checkpoint.markL1ExtractionComplete(
+        sessionKey,
+        totalStored,
+        maxRecordedAtMs || undefined,
+        lastSceneName,
+      );
+      const { hasMore, hasFullBacklog } = computeL1BacklogFlags({
+        queriedCount,
+        sliceEnd,
+        batchQueryLimit: L1_BATCH_QUERY,
+        cursorAdvanced: completion.cursorAdvanced,
+      });
+      if (hasUnprocessedInBatch && !completion.cursorAdvanced) {
+        if (completion.previousCursor > runnerState.last_l1_cursor) {
+          logger.info(
+            `${TAG} [l1] Concurrent cursor advance detected for session ${sessionKey} ` +
+            `(reason=concurrent_cursor_advance, snapshotCursor=${runnerState.last_l1_cursor}, ` +
+            `maxRecordedAtMs=${maxRecordedAtMs}, persistedCursor=${completion.newCursor}, ` +
+            `queried=${queriedCount}, sliceEnd=${sliceEnd}); suppressing stale backlog re-enqueue`,
+          );
+        } else {
+          logger.warn(
+            `${TAG} [l1] Cursor did not advance for session ${sessionKey} ` +
+            `(reason=cursor_not_advanced, persistedCursor=${completion.newCursor}, ` +
+            `maxRecordedAtMs=${maxRecordedAtMs}, queried=${queriedCount}, sliceEnd=${sliceEnd}); ` +
+            `suppressing backlog re-enqueue`,
+          );
+        }
+      }
       logger.info(
-        `${TAG} [l1] L1 complete: extracted=${totalExtracted}, stored=${totalStored} (${groups.length} group(s)) dur_ms=${Date.now() - l1RunStartMs}`,
+        `${TAG} [l1] L1 complete: extracted=${totalExtracted}, stored=${totalStored} (${groups.length} group(s), ` +
+        `hasMore=${hasMore}, hasFullBacklog=${hasFullBacklog}) dur_ms=${Date.now() - l1RunStartMs}`,
       );
 
       return { processedCount: totalMessages, storedCount: totalStored, hasMore, hasFullBacklog, profileScopes: Array.from(profileScopes) };
