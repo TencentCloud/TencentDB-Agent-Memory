@@ -5,16 +5,21 @@
  * Implements "Plan D" (`before_tool_call` hook + `execute` early-return):
  * - `before_tool_call` has session/turn context (`sessionKey`, `runId`) and
  *   `toolCallId`, so it increments the per-session turn counter and records
- *   an allow/block decision keyed by `toolCallId`.
+ *   an allow/block decision keyed by `(toolCallId, sessionKey)`.
  * - `execute(toolCallId, params)` consumes that decision and early-returns
  *   an instructional message when the limit is exceeded, avoiding DB/embedding
  *   calls without throwing a hard tool error.
  *
  * Key invariants:
- * - Idempotent on `toolCallId`: duplicate `before_tool_call` firings from
- *   coexisting `register()` calls never double-count.
- * - Fail-open when `toolCallId` or `sessionKey` is missing (no cross-session
- *   FIFO queue that could misroute tickets across concurrent sessions).
+ * - Idempotent on `(sessionKey, toolCallId)`: duplicate `before_tool_call`
+ *   firings from coexisting `register()` calls never double-count.
+ * - Idempotent blocking: blocked decisions are retained until TTL/clear so
+ *   retries of the same blocked `toolCallId` stay blocked instead of failing open.
+ * - Safe `before_prompt_build` resets: only resets when a reliable turn identity
+ *   (`currentUserMessageId` or `runId`) is present and differs from the active turn;
+ *   omits reset when no identity is available so mid-turn prompt rebuilds / model
+ *   fallbacks cannot reset the per-turn budget.
+ * - Fail-open when `toolCallId` or `sessionKey` is missing.
  * - Fixed `startedAt` TTL so blocked retries cannot extend a stale lock.
  */
 
@@ -52,6 +57,9 @@ export interface TurnToolCallLimiterOptions {
 
 interface SessionTurnState {
   count: number;
+  /** Stable turn identity from `before_prompt_build` (e.g. `currentUserMessageId`). */
+  turnId?: string;
+  /** Run identity observed in `before_tool_call` (`event.runId ?? ctx.runId`). */
   runId?: string;
   /** Fixed timestamp when this turn's counter started (never extended on blocked retries). */
   startedAt: number;
@@ -71,7 +79,9 @@ export class TurnToolCallLimiter {
   private readonly nowFn: () => number;
 
   private readonly sessions = new Map<string, SessionTurnState>();
-  private readonly decisions = new Map<string, TurnToolCallDecision>();
+  /** Keyed by `toolCallId -> (sessionKey -> decision)` to prevent cross-session collisions. */
+  private readonly decisions = new Map<string, Map<string, TurnToolCallDecision>>();
+  private decisionCount = 0;
 
   constructor(opts: TurnToolCallLimiterOptions = {}) {
     this.maxCallsPerTurn = opts.maxCallsPerTurn ?? DEFAULT_MAX_SEARCH_CALLS_PER_TURN;
@@ -87,31 +97,33 @@ export class TurnToolCallLimiter {
   }
 
   /**
-   * Called at `before_prompt_build`. Resets the session's turn counter unless
-   * a non-empty `runId` matches the turn already in progress (mid-turn retry
-   * or auto-compaction).
+   * Called at `before_prompt_build`.
+   *
+   * Because `before_prompt_build` can fire multiple times within a single turn
+   * (e.g. prompt rebuilds or model fallback attempts), this method only resets
+   * the session's turn counter when a non-empty `turnId` (preferring
+   * `event.currentUserMessageId`, falling back to `runId`) is present and
+   * differs from the active turn's `turnId`. When no reliable identity is
+   * provided, it leaves the counter intact and relies on `agent_end` and
+   * `runId` transitions in `onBeforeToolCall`.
    */
-  onTurnStart(sessionKey: unknown, runId?: unknown): void {
+  onTurnStart(sessionKey: unknown, turnId?: unknown): void {
     const sk = normalizeId(sessionKey);
-    if (!sk) return;
+    const tid = normalizeId(turnId);
+    if (!sk || !tid) return;
 
-    const rid = normalizeId(runId);
     const existing = this.sessions.get(sk);
-    if (existing && rid !== undefined && existing.runId === rid) {
+    if (existing && existing.turnId === tid) {
       return;
     }
 
-    if (rid !== undefined) {
-      this.sessions.set(sk, { count: 0, runId: rid, startedAt: this.nowFn() });
-    } else {
-      this.sessions.delete(sk);
-    }
+    this.sessions.set(sk, { count: 0, turnId: tid, startedAt: this.nowFn() });
   }
 
   /**
    * Called at `agent_end`. Unconditionally clears the session's turn counter
-   * while preserving any pending `toolCallId` decisions so an in-flight
-   * blocked call cannot fail-open.
+   * while preserving any pending/blocked `toolCallId` decisions until TTL so
+   * an in-flight or retried blocked call cannot fail-open.
    */
   onTurnEnd(sessionKey: unknown): void {
     const sk = normalizeId(sessionKey);
@@ -131,14 +143,16 @@ export class TurnToolCallLimiter {
     const sessionKey = normalizeId(input.sessionKey);
     if (!toolCallId || !sessionKey) return undefined;
 
-    // Idempotency: coexisting before_tool_call hooks for the same toolCallId must not double-count.
-    const existingDecision = this.decisions.get(toolCallId);
+    // Idempotency: coexisting before_tool_call hooks for the same (sessionKey, toolCallId)
+    // must not double-count.
+    const existingBySession = this.decisions.get(toolCallId);
+    const existingDecision = existingBySession?.get(sessionKey);
     if (existingDecision) {
       return existingDecision;
     }
 
     const now = this.nowFn();
-    if (this.sessions.size >= this.maxEntries || this.decisions.size >= this.maxEntries) {
+    if (this.sessions.size >= this.maxEntries || this.decisionCount >= this.maxEntries) {
       this.sweep();
     }
 
@@ -169,9 +183,16 @@ export class TurnToolCallLimiter {
       toolName,
       ts: now,
     };
-    this.decisions.set(toolCallId, decision);
 
-    if (this.sessions.size > this.maxEntries || this.decisions.size > this.maxEntries) {
+    let bySession = this.decisions.get(toolCallId);
+    if (!bySession) {
+      bySession = new Map();
+      this.decisions.set(toolCallId, bySession);
+    }
+    bySession.set(sessionKey, decision);
+    this.decisionCount += 1;
+
+    if (this.sessions.size > this.maxEntries || this.decisionCount > this.maxEntries) {
       this.sweep();
     }
 
@@ -179,15 +200,42 @@ export class TurnToolCallLimiter {
   }
 
   /**
-   * Called at tool `execute(toolCallId, params)`. Consumes and returns the
-   * recorded decision for `toolCallId`, or `undefined` (fail-open).
+   * Called at tool `execute(toolCallId, params)`. Returns the recorded decision
+   * for `toolCallId` (optionally scoped to `sessionKey`), or `undefined` (fail-open).
+   *
+   * Allowed decisions are deleted on consumption; blocked decisions are retained
+   * until TTL/clear so duplicate/retried executions of the same blocked
+   * `toolCallId` remain blocked.
    */
-  consumeDecision(toolCallId: unknown): TurnToolCallDecision | undefined {
+  consumeDecision(toolCallId: unknown, sessionKey?: unknown): TurnToolCallDecision | undefined {
     const id = normalizeId(toolCallId);
     if (!id) return undefined;
-    const decision = this.decisions.get(id);
-    if (decision) {
-      this.decisions.delete(id);
+
+    const bySession = this.decisions.get(id);
+    if (!bySession || bySession.size === 0) return undefined;
+
+    const sk = normalizeId(sessionKey);
+    let targetKey: string | undefined;
+    let decision: TurnToolCallDecision | undefined;
+
+    if (sk !== undefined) {
+      decision = bySession.get(sk);
+      targetKey = sk;
+    } else {
+      const first = bySession.entries().next();
+      if (!first.done) {
+        [targetKey, decision] = first.value;
+      }
+    }
+
+    if (!decision || targetKey === undefined) return undefined;
+
+    if (decision.allowed) {
+      bySession.delete(targetKey);
+      this.decisionCount = Math.max(0, this.decisionCount - 1);
+      if (bySession.size === 0) {
+        this.decisions.delete(id);
+      }
     }
     return decision;
   }
@@ -200,8 +248,14 @@ export class TurnToolCallLimiter {
         this.sessions.delete(key);
       }
     }
-    for (const [id, decision] of this.decisions) {
-      if (now - decision.ts > this.ttlMs) {
+    for (const [id, bySession] of this.decisions) {
+      for (const [sk, decision] of bySession) {
+        if (now - decision.ts > this.ttlMs) {
+          bySession.delete(sk);
+          this.decisionCount = Math.max(0, this.decisionCount - 1);
+        }
+      }
+      if (bySession.size === 0) {
         this.decisions.delete(id);
       }
     }
@@ -213,11 +267,24 @@ export class TurnToolCallLimiter {
         this.sessions.delete(oldest[i][0]);
       }
     }
-    if (this.decisions.size > this.maxEntries) {
-      const oldest = [...this.decisions.entries()].sort((a, b) => a[1].ts - b[1].ts);
-      const excess = oldest.length - this.maxEntries;
+    if (this.decisionCount > this.maxEntries) {
+      const flat: Array<{ id: string; sk: string; ts: number }> = [];
+      for (const [id, bySession] of this.decisions) {
+        for (const [sk, decision] of bySession) {
+          flat.push({ id, sk, ts: decision.ts });
+        }
+      }
+      flat.sort((a, b) => a.ts - b.ts);
+      const excess = flat.length - this.maxEntries;
       for (let i = 0; i < excess; i++) {
-        this.decisions.delete(oldest[i][0]);
+        const { id, sk } = flat[i];
+        const bySession = this.decisions.get(id);
+        if (bySession?.delete(sk)) {
+          this.decisionCount = Math.max(0, this.decisionCount - 1);
+          if (bySession.size === 0) {
+            this.decisions.delete(id);
+          }
+        }
       }
     }
   }
@@ -225,12 +292,13 @@ export class TurnToolCallLimiter {
   clear(): void {
     this.sessions.clear();
     this.decisions.clear();
+    this.decisionCount = 0;
   }
 
   getStats(): { sessions: number; pendingDecisions: number } {
     return {
       sessions: this.sessions.size,
-      pendingDecisions: this.decisions.size,
+      pendingDecisions: this.decisionCount,
     };
   }
 }

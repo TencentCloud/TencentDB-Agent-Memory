@@ -394,8 +394,9 @@ export default function register(api: OpenClawPluginApi) {
   // tdai_memory_search — Agent-callable L1 memory search tool
   if (cfg.recall.enabled || cfg.capture.enabled) {
   // Hard per-turn combined call limit (Plan D: before_tool_call + execute early-return).
-  // Registered independently of recall.enabled / capture.enabled and sessionFilter so
-  // turn boundaries always reset reliably even when one feature is disabled or a turn fails.
+  // Registered whenever search tools are enabled (recall or capture), without depending
+  // on both switches being on or passing sessionFilter, so turn boundaries still reset
+  // when only one feature is enabled or a turn fails.
   api.on("before_tool_call", (event, ctx) => {
     try {
       const ev = (event ?? {}) as Record<string, unknown>;
@@ -415,7 +416,12 @@ export default function register(api: OpenClawPluginApi) {
   api.on("before_prompt_build", (event, ctx) => {
     const ev = (event ?? {}) as Record<string, unknown>;
     const c = (ctx ?? {}) as Record<string, unknown>;
-    sharedSearchCallLimiter.onTurnStart(c.sessionKey, ev.runId ?? c.runId);
+    // Prefer event.currentUserMessageId (stable across mid-turn prompt rebuilds / model
+    // fallbacks); fall back to runId. When neither is present, onTurnStart is a no-op.
+    sharedSearchCallLimiter.onTurnStart(
+      c.sessionKey,
+      ev.currentUserMessageId ?? ev.runId ?? c.runId,
+    );
   });
   api.on("agent_end", (_event, ctx) => {
     const c = (ctx ?? {}) as Record<string, unknown>;

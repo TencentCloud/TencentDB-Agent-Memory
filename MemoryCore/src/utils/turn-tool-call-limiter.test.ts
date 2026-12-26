@@ -10,7 +10,7 @@ import register, { resetSearchCallLimiter } from "../../index.js";
 import { TdaiCore } from "../core/tdai-core.js";
 
 describe("TurnToolCallLimiter", () => {
-  it("allows up to 3 calls for a single search tool and blocks the 4th", () => {
+  it("allows up to 3 calls for a single search tool and blocks the 4th (idempotently on retry)", () => {
     const limiter = new TurnToolCallLimiter();
 
     for (let i = 1; i <= 3; i++) {
@@ -22,6 +22,8 @@ describe("TurnToolCallLimiter", () => {
       expect(d?.allowed).toBe(true);
       expect(d?.count).toBe(i);
       expect(limiter.consumeDecision(`tc-${i}`)?.allowed).toBe(true);
+      // Allowed decision is deleted once consumed
+      expect(limiter.consumeDecision(`tc-${i}`)).toBeUndefined();
     }
 
     const d4 = limiter.onBeforeToolCall({
@@ -33,11 +35,9 @@ describe("TurnToolCallLimiter", () => {
     expect(d4?.count).toBe(4);
     expect(d4?.limit).toBe(3);
 
-    const consumed4 = limiter.consumeDecision("tc-4");
-    expect(consumed4?.allowed).toBe(false);
-    expect(consumed4?.count).toBe(4);
-    // Consuming a second time returns undefined (already popped)
-    expect(limiter.consumeDecision("tc-4")).toBeUndefined();
+    // Blocked decision stays blocked if the host retries execute with the same toolCallId
+    expect(limiter.consumeDecision("tc-4")?.allowed).toBe(false);
+    expect(limiter.consumeDecision("tc-4")?.allowed).toBe(false);
   });
 
   it("enforces a combined 3-call limit across tdai_memory_search and tdai_conversation_search", () => {
@@ -77,30 +77,36 @@ describe("TurnToolCallLimiter", () => {
     expect(d1?.count).toBe(1);
   });
 
-  it("isolates counts across concurrent sessions", () => {
+  it("isolates counts and decisions across concurrent sessions even with identical toolCallId shapes", () => {
     const limiter = new TurnToolCallLimiter();
 
-    for (let i = 1; i <= 4; i++) {
-      limiter.onBeforeToolCall({
-        toolName: "tdai_memory_search",
-        toolCallId: `a-${i}`,
-        sessionKey: "session-A",
-      });
-    }
-    expect(limiter.consumeDecision("a-4")?.allowed).toBe(false);
-
-    // session-B should still have its full 3-call budget
     for (let i = 1; i <= 3; i++) {
       limiter.onBeforeToolCall({
         toolName: "tdai_memory_search",
-        toolCallId: `b-${i}`,
-        sessionKey: "session-B",
+        toolCallId: `call_${i}`,
+        sessionKey: "session-A",
       });
-      expect(limiter.consumeDecision(`b-${i}`)?.allowed).toBe(true);
     }
+    // Both sessions emit toolCallId "call_4" concurrently
+    const a4 = limiter.onBeforeToolCall({
+      toolName: "tdai_memory_search",
+      toolCallId: "call_4",
+      sessionKey: "session-A",
+    });
+    const b1 = limiter.onBeforeToolCall({
+      toolName: "tdai_memory_search",
+      toolCallId: "call_4",
+      sessionKey: "session-B",
+    });
+
+    expect(a4?.allowed).toBe(false);
+    expect(b1?.allowed).toBe(true);
+    expect(b1?.count).toBe(1);
+    expect(limiter.consumeDecision("call_4", "session-A")?.allowed).toBe(false);
+    expect(limiter.consumeDecision("call_4", "session-B")?.allowed).toBe(true);
   });
 
-  it("is idempotent on toolCallId when duplicate before_tool_call hooks fire", () => {
+  it("is idempotent on (sessionKey, toolCallId) when duplicate before_tool_call hooks fire", () => {
     const limiter = new TurnToolCallLimiter();
 
     const first = limiter.onBeforeToolCall({
@@ -119,11 +125,34 @@ describe("TurnToolCallLimiter", () => {
     expect(second?.allowed).toBe(true);
   });
 
-  it("handles turn resets via onTurnStart, onTurnEnd, and runId transitions", () => {
+  it("does not reset mid-turn when before_prompt_build fires without turnId/runId (prompt rebuild / fallback)", () => {
     const limiter = new TurnToolCallLimiter();
 
-    // Turn 1 (run-1): use 3 calls
-    limiter.onTurnStart("s1", "run-1");
+    // Realistic OpenClaw shape: before_prompt_build fires with no runId / no currentUserMessageId
+    limiter.onTurnStart("s1", undefined);
+    limiter.onBeforeToolCall({ toolName: "tdai_memory_search", toolCallId: "p-1", sessionKey: "s1" });
+    limiter.onBeforeToolCall({ toolName: "tdai_conversation_search", toolCallId: "p-2", sessionKey: "s1" });
+
+    // Second before_prompt_build mid-turn (model fallback / prompt rebuild) with no identity
+    limiter.onTurnStart("s1", "");
+    limiter.onBeforeToolCall({ toolName: "tdai_memory_search", toolCallId: "p-3", sessionKey: "s1" });
+    const d4 = limiter.onBeforeToolCall({ toolName: "tdai_memory_search", toolCallId: "p-4", sessionKey: "s1" });
+
+    expect(d4?.allowed).toBe(false);
+    expect(d4?.count).toBe(4);
+
+    // agent_end resets for the next turn
+    limiter.onTurnEnd("s1");
+    const nextTurn = limiter.onBeforeToolCall({ toolName: "tdai_memory_search", toolCallId: "p-5", sessionKey: "s1" });
+    expect(nextTurn?.allowed).toBe(true);
+    expect(nextTurn?.count).toBe(1);
+  });
+
+  it("keys turn resets on stable currentUserMessageId and runId transitions", () => {
+    const limiter = new TurnToolCallLimiter();
+
+    // Turn 1 (msg-1): use 3 calls
+    limiter.onTurnStart("s1", "msg-1");
     for (let i = 1; i <= 3; i++) {
       limiter.onBeforeToolCall({
         toolName: "tdai_memory_search",
@@ -133,8 +162,8 @@ describe("TurnToolCallLimiter", () => {
       });
     }
 
-    // Mid-turn before_prompt_build with SAME runId (e.g. compaction/retry) must NOT reset
-    limiter.onTurnStart("s1", "run-1");
+    // Mid-turn rebuild with SAME currentUserMessageId must NOT reset
+    limiter.onTurnStart("s1", "msg-1");
     const blocked = limiter.onBeforeToolCall({
       toolName: "tdai_memory_search",
       toolCallId: "t1-4",
@@ -147,7 +176,8 @@ describe("TurnToolCallLimiter", () => {
     limiter.onTurnEnd("s1");
     expect(limiter.consumeDecision("t1-4")?.allowed).toBe(false);
 
-    // Turn 2: new runId in before_tool_call resets even if before_prompt_build/agent_end were skipped
+    // Turn 2: new currentUserMessageId resets
+    limiter.onTurnStart("s1", "msg-2");
     const t2Call1 = limiter.onBeforeToolCall({
       toolName: "tdai_memory_search",
       toolCallId: "t2-1",
@@ -161,7 +191,7 @@ describe("TurnToolCallLimiter", () => {
     limiter.onBeforeToolCall({ toolName: "tdai_memory_search", toolCallId: "t2-2", sessionKey: "s1", runId: "run-2" });
     limiter.onBeforeToolCall({ toolName: "tdai_memory_search", toolCallId: "t2-3", sessionKey: "s1", runId: "run-2" });
 
-    // Turn 3 starts via runId change directly
+    // Turn 3 starts via runId change directly even without before_prompt_build / agent_end
     const t3Call1 = limiter.onBeforeToolCall({
       toolName: "tdai_conversation_search",
       toolCallId: "t3-1",
@@ -170,30 +200,6 @@ describe("TurnToolCallLimiter", () => {
     });
     expect(t3Call1?.allowed).toBe(true);
     expect(t3Call1?.count).toBe(1);
-  });
-
-  it("normalizes empty/whitespace IDs so empty runId does not prevent turn reset", () => {
-    const limiter = new TurnToolCallLimiter();
-
-    limiter.onTurnStart("s1", "   ");
-    for (let i = 1; i <= 3; i++) {
-      limiter.onBeforeToolCall({
-        toolName: "tdai_memory_search",
-        toolCallId: `e-${i}`,
-        sessionKey: "s1",
-        runId: "",
-      });
-    }
-    // New turn with empty runId must still reset (not treated as "" === "")
-    limiter.onTurnStart("s1", "");
-    const next = limiter.onBeforeToolCall({
-      toolName: "tdai_memory_search",
-      toolCallId: "e-4",
-      sessionKey: "s1",
-      runId: "",
-    });
-    expect(next?.allowed).toBe(true);
-    expect(next?.count).toBe(1);
   });
 
   it("fails open when toolCallId or sessionKey is missing", () => {
@@ -274,7 +280,7 @@ describe("register(api) — Plan D integration", () => {
     }
   });
 
-  it("blocks the 4th combined search call in execute without invoking TdaiCore", async () => {
+  it("blocks the 4th combined search call across mid-turn prompt rebuilds without invoking TdaiCore", async () => {
     tmpStateDir = mkdtempSync(join(tmpdir(), "tdai-limiter-test-"));
 
     vi.spyOn(TdaiCore.prototype, "initialize").mockResolvedValue(undefined);
@@ -327,32 +333,32 @@ describe("register(api) — Plan D integration", () => {
     expect(memTool).toBeDefined();
     expect(convTool).toBeDefined();
 
-    // 3 combined calls succeed
-    await fireHook("before_tool_call", { toolName: "tdai_memory_search", toolCallId: "id-1", params: { query: "q1" } }, { sessionKey: "s-int", runId: "r-1" });
-    const r1 = await memTool.execute("id-1", { query: "q1" });
-    expect(r1.content[0].text).toBe("ok-mem");
+    // Realistic payload: before_prompt_build without runId fires twice mid-turn
+    await fireHook("before_prompt_build", { prompt: "hello" }, { sessionKey: "s-int" });
+    await fireHook("before_tool_call", { toolName: "tdai_memory_search", toolCallId: "id-1", params: { query: "q1" } }, { sessionKey: "s-int" });
+    expect((await memTool.execute("id-1", { query: "q1" })).content[0].text).toBe("ok-mem");
 
-    await fireHook("before_tool_call", { toolName: "tdai_conversation_search", toolCallId: "id-2", params: { query: "q2" } }, { sessionKey: "s-int", runId: "r-1" });
-    const r2 = await convTool.execute("id-2", { query: "q2" });
-    expect(r2.content[0].text).toBe("ok-conv");
+    await fireHook("before_prompt_build", { prompt: "hello" }, { sessionKey: "s-int" });
+    await fireHook("before_tool_call", { toolName: "tdai_conversation_search", toolCallId: "id-2", params: { query: "q2" } }, { sessionKey: "s-int" });
+    expect((await convTool.execute("id-2", { query: "q2" })).content[0].text).toBe("ok-conv");
 
-    await fireHook("before_tool_call", { toolName: "tdai_memory_search", toolCallId: "id-3", params: { query: "q3" } }, { sessionKey: "s-int", runId: "r-1" });
-    const r3 = await memTool.execute("id-3", { query: "q3" });
-    expect(r3.content[0].text).toBe("ok-mem");
+    await fireHook("before_tool_call", { toolName: "tdai_memory_search", toolCallId: "id-3", params: { query: "q3" } }, { sessionKey: "s-int" });
+    expect((await memTool.execute("id-3", { query: "q3" })).content[0].text).toBe("ok-mem");
 
-    // 4th call is blocked via early-return and never hits TdaiCore
-    await fireHook("before_tool_call", { toolName: "tdai_conversation_search", toolCallId: "id-4", params: { query: "q4" } }, { sessionKey: "s-int", runId: "r-1" });
+    // 4th call is blocked via early-return and never hits TdaiCore (even if retried)
+    await fireHook("before_tool_call", { toolName: "tdai_conversation_search", toolCallId: "id-4", params: { query: "q4" } }, { sessionKey: "s-int" });
     const r4 = await convTool.execute("id-4", { query: "q4" });
     expect(r4.content[0].text).toBe(buildSearchLimitReachedText(3));
     expect(r4.details.limitReached).toBe(true);
+    const r4Retry = await convTool.execute("id-4", { query: "q4" });
+    expect(r4Retry.details.limitReached).toBe(true);
     expect(searchMemoriesSpy).toHaveBeenCalledTimes(2);
     expect(searchConversationsSpy).toHaveBeenCalledTimes(1);
 
     // Even when capture.enabled=false and agent_end reports success=false, next turn resets
     await fireHook("agent_end", { success: false, messages: [] }, { sessionKey: "s-int" });
-    await fireHook("before_tool_call", { toolName: "tdai_memory_search", toolCallId: "id-5", params: { query: "q5" } }, { sessionKey: "s-int", runId: "r-2" });
-    const r5 = await memTool.execute("id-5", { query: "q5" });
-    expect(r5.content[0].text).toBe("ok-mem");
+    await fireHook("before_tool_call", { toolName: "tdai_memory_search", toolCallId: "id-5", params: { query: "q5" } }, { sessionKey: "s-int" });
+    expect((await memTool.execute("id-5", { query: "q5" })).content[0].text).toBe("ok-mem");
     expect(searchMemoriesSpy).toHaveBeenCalledTimes(3);
   });
 });
