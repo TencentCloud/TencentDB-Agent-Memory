@@ -44,17 +44,22 @@ def test_sync_concurrent_403_coalesces_single_refresh() -> None:
         time.sleep(0.02)
         return httpx.Response(200, json=_sts_payload(version))
 
-    barrier = threading.Barrier(6)
+    all_arrived = threading.Event()
+    timed_out = False
     first_wave_seen = 0
     wave_lock = threading.Lock()
 
     def cos_handler(request: httpx.Request) -> httpx.Response:
-        nonlocal first_wave_seen
+        nonlocal first_wave_seen, timed_out
         token = request.headers.get("x-cos-security-token")
         if token == "token-1":
             with wave_lock:
                 first_wave_seen += 1
-            barrier.wait(timeout=5)
+                if first_wave_seen == 6:
+                    all_arrived.set()
+            if not all_arrived.wait(timeout=10):
+                with wave_lock:
+                    timed_out = True
             return httpx.Response(403, text="AccessDenied")
         if token == "token-2":
             return httpx.Response(200, text="fresh-content")
@@ -77,6 +82,7 @@ def test_sync_concurrent_403_coalesces_single_refresh() -> None:
             results = list(pool.map(lambda i: reader.read(f"scene_blocks/doc-{i}.md"), range(6)))
 
         assert results == ["fresh-content"] * 6
+        assert not timed_out
         assert first_wave_seen == 6
         assert sts_calls == 2  # 1 initial + 1 coalesced replacement
         assert manager._credential is not None

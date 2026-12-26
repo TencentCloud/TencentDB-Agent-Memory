@@ -130,7 +130,6 @@ class StsCredentialManager:
         self._buffer = buffer_seconds
         self._timeout = timeout
         self._credential: Optional[StsCredential] = None
-        self._epoch: int = 0
         self._lock = threading.Lock()
         self._client: Optional[httpx.Client] = None
 
@@ -154,12 +153,11 @@ class StsCredentialManager:
         with self._lock:
             if credential is not None and self._credential is not credential:
                 return
+            # self._lock serializes _refresh() in the sync manager, so no epoch guard is needed here.
             self._credential = None
-            self._epoch += 1
 
     def _refresh(self) -> StsCredential:
         logger.debug("[cos] Refreshing STS credential via POST /v2/cos/secret ...")
-        started_epoch = self._epoch
         if self._client is None:
             self._client = httpx.Client(timeout=self._timeout)
 
@@ -174,8 +172,7 @@ class StsCredentialManager:
         data = resp.json()
 
         cred = StsCredential(data)
-        if self._epoch == started_epoch:
-            self._credential = cred
+        self._credential = cred
         logger.debug("[cos] STS refreshed: bucket=%s prefix=%s expires=%.0f",
                      cred.bucket, cred.prefix, cred.expires_at_epoch)
         return cred
@@ -190,7 +187,14 @@ class StsCredentialManager:
 # ---------------------------------------------------------------------------
 
 class AsyncStsCredentialManager:
-    """Async variant of StsCredentialManager."""
+    """Async variant of StsCredentialManager.
+
+    Supported contract: one event loop at a time (sequential reuse across
+    ``asyncio.run()`` calls is supported). Not thread-safe and not intended to
+    be shared concurrently across multiple threads or event loops; ``_epoch``
+    guards single-loop interleaving between synchronous ``invalidate()`` and an
+    in-flight ``await`` inside ``_refresh()``.
+    """
 
     def __init__(
         self,
@@ -232,6 +236,11 @@ class AsyncStsCredentialManager:
 
         When ``credential`` is provided, only clear the cache if it still holds
         that exact credential so a late 403 cannot evict a newer replacement.
+
+        Must be called on the same event loop using this manager (single loop at
+        a time, not shared across threads); state updates are atomic between
+        ``await`` points and ``_epoch`` prevents an in-flight ``_refresh()``
+        from repopulating an invalidated cache.
         """
         if credential is not None and self._credential is not credential:
             return
