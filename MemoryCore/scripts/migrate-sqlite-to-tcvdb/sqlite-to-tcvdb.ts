@@ -75,7 +75,7 @@ export interface MigrationPreflightSummary {
     l1Count: number;
     profileCount: number;
     manifestExists: boolean;
-    manifestStoreType: "sqlite" | "tcvdb" | "mongodb" | null;
+    manifestStoreType: "sqlite" | "tcvdb" | "mongodb" | "lancedb" | null;
   };
   target: {
     url: string;
