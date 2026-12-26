@@ -240,7 +240,10 @@ const BY_EXT = new Map(FILE_FORMATS.map((f) => [f.ext, f]));
 
 /** 取扩展名（小写，不含点）；无扩展名返回空串。 */
 export function extOf(filename: string): string {
-  const base = filename.slice(filename.lastIndexOf("/") + 1).slice(filename.lastIndexOf("\\") + 1);
+  // Take the trailing segment after the last separator of either kind; slicing
+  // twice with indices from the original string breaks mixed-separator paths.
+  const lastSep = Math.max(filename.lastIndexOf("/"), filename.lastIndexOf("\\"));
+  const base = filename.slice(lastSep + 1);
   const dot = base.lastIndexOf(".");
   return dot <= 0 ? "" : base.slice(dot + 1).toLowerCase();
 }
