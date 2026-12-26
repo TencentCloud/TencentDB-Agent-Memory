@@ -22,6 +22,8 @@ interface AssetListPanelProps<T> {
   title: ReactNode;
   /** 条数统计文本 */
   count?: ReactNode;
+  /** 位于滚动列表下方的固定区域，例如翻页控件。 */
+  footer?: ReactNode;
   /** 是否加载中 */
   loading?: boolean;
   /** 数据项 */
@@ -43,6 +45,7 @@ interface AssetListPanelProps<T> {
 export function AssetListPanel<T>({
   title,
   count,
+  footer,
   loading,
   items,
   selectedId,
@@ -100,6 +103,7 @@ export function AssetListPanel<T>({
           })}
         </ul>
       )}
+      {footer}
     </div>
   );
 }

@@ -18,6 +18,7 @@ import { useSkillDetailCache } from '@/services/use-skill-detail-cache';
 import { tea } from '@/lib/tea-bridge';
 
 export type Tab = 'team' | 'fixed';
+export const SKILLS_PAGE_SIZE = 10;
 
 export const TAB_I18N_KEY: Record<Tab, string> = {
   team: 'skills.scope.team',
@@ -30,7 +31,19 @@ export function useSkillsPanel() {
   const [tab, setTab] = useState<Tab>('fixed');
   const { activeTeamId, activeTeam } = useTeams();
   const myUserId = getPanelSession()?.user?.user_id ?? '';
-  const [selectedAgent, setSelectedAgent] = useState<string>('');
+  // 团队切换后，等新团队的 Agent 列表就绪再请求，避免带上旧 Agent 或旧页码。
+  const [selection, setSelection] = useState({ teamId: activeTeamId, agentId: '' });
+  const selectedAgent = selection.teamId === activeTeamId ? selection.agentId : '';
+  const [page, setPage] = useState(1);
+  const [agentTotal, setAgentTotal] = useState(0);
+  const setSelectedAgent = useCallback(
+    (agentId: string) => {
+      setSelection({ teamId: activeTeamId, agentId });
+      setPage(1);
+      setAgentTotal(0);
+    },
+    [activeTeamId],
+  );
   const [skills, setSkills] = useState<SkillSummary[]>([]);
 
   // team 内 agent 数据 —— 一次全量拉取，前端派生两份，避免之前分别为
@@ -50,6 +63,7 @@ export function useSkillsPanel() {
     if (!activeTeamId) {
       setAgentNameMap({});
       setTeamAgents([]);
+      setSelectedAgent('');
       setAgentsLoading(false);
       return () => {
         cancelled = true;
@@ -61,11 +75,11 @@ export function useSkillsPanel() {
       .then((agents) => {
         if (cancelled) return;
         setAgentNameMap(Object.fromEntries(agents.map((a) => [a.agent_id, a.name])));
-        setTeamAgents(
-          agents
-            .filter((a) => !!myUserId && a.owner_user_id === myUserId)
-            .map((a) => ({ id: a.agent_id, name: a.name })),
-        );
+        const owned = agents
+          .filter((a) => !!myUserId && a.owner_user_id === myUserId)
+          .map((a) => ({ id: a.agent_id, name: a.name }));
+        setTeamAgents(owned);
+        setSelectedAgent(owned[0]?.id ?? '');
       })
       .catch((err) => {
         if (cancelled) return;
@@ -73,6 +87,7 @@ export function useSkillsPanel() {
         tea.notify.error(err?.message || t('skills.notify.loadAgentsFailed'));
         setAgentNameMap({});
         setTeamAgents([]);
+        setSelectedAgent('');
       })
       .finally(() => {
         if (!cancelled) setAgentsLoading(false);
@@ -80,7 +95,7 @@ export function useSkillsPanel() {
     return () => {
       cancelled = true;
     };
-  }, [activeTeamId, myUserId]);
+  }, [activeTeamId, myUserId, setSelectedAgent]);
 
   const [loading, setLoading] = useState(false);
   const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
@@ -133,13 +148,19 @@ export function useSkillsPanel() {
   // 切 tab / agent 仍按原逻辑清空 + loading（避免看到上一个 tab 的列表）。
   const prevTeamIdRef = useRef(activeTeamId);
 
-  const refresh = useCallback(async () => {
+  const fetchKeyRef = useRef<{ scope: string; page: number }>();
+  const scope = JSON.stringify([activeTeamId, myUserId, tab, tab === 'fixed' ? selectedAgent : null]);
+
+  const refresh = useCallback(async (pageOnly = false) => {
+    // 旧页的删除等操作完成时，不再刷新已离开的页面。
+    if (fetchKeyRef.current?.scope !== scope || fetchKeyRef.current.page !== page) return;
+    const seq = ++refreshSeqRef.current;
     if (!activeTeamId) {
       setSkills([]);
       setVisibilityMap({});
+      setLoading(false);
       return;
     }
-    const seq = ++refreshSeqRef.current;
     const teamChanged = prevTeamIdRef.current !== activeTeamId;
     prevTeamIdRef.current = activeTeamId;
     const silent = teamChanged;
@@ -148,10 +169,11 @@ export function useSkillsPanel() {
       // 立即清空旧数据 —— 否则切 tab 时会先看到上一个 tab 的列表，
       // 新数据到了才突然替换，视觉上就是"闪一下"。
       setSkills([]);
-      setVisibilityMap({});
+      if (!pageOnly) setVisibilityMap({});
     }
     try {
       if (tab === 'team') {
+        setAgentTotal(0);
         // 团队资产 tab 语义：**只显示共享的（visibility=team） skill**，
         // 私密 skill（包括自己 owner 的）都不出现在这里。自己的私密去
         // "我的资产分配" tab 查看和管理。
@@ -227,59 +249,57 @@ export function useSkillsPanel() {
             listSkills({
               team_id: activeTeamId,
               filters: { owner_agent_id: selectedAgent, status: ['active'] },
-              pagination: { limit: 200 },
+              pagination: { limit: SKILLS_PAGE_SIZE, offset: (page - 1) * SKILLS_PAGE_SIZE },
             }),
-            myUserId
+            // 可见性是当前用户的整份资产映射，仅翻页时复用，写操作后的刷新仍重新获取。
+            myUserId && !pageOnly
               ? assetsApi
                   .list(activeTeamId, { asset_type: 'skill', owner_user_id: myUserId })
                   .catch(() => [] as Asset[])
-              : Promise.resolve([] as Asset[]),
+              : null,
           ]);
           if (seq !== refreshSeqRef.current) return; // 已被后续请求取代
-          const vm: Record<string, Asset['visibility']> = {};
-          for (const a of ownedAssets) vm[a.asset_id] = a.visibility;
+          if (ownedAssets) {
+            const vm: Record<string, Asset['visibility']> = {};
+            for (const a of ownedAssets) vm[a.asset_id] = a.visibility;
+            setVisibilityMap(vm);
+          }
+          setAgentTotal(listRes.total);
+          // 删除末页最后一条后，重新请求仍有效的最后一页。
+          const lastPage = Math.max(1, Math.ceil(listRes.total / SKILLS_PAGE_SIZE));
+          if (page > lastPage) {
+            setPage(lastPage);
+            return;
+          }
           setSkills(listRes.items);
-          setVisibilityMap(vm);
         }
       }
     } catch (err) {
       if (seq !== refreshSeqRef.current) return;
       tea.notify.error(err);
       setSkills([]);
-      setVisibilityMap({});
+      if (!pageOnly) {
+        setAgentTotal(0);
+        setVisibilityMap({});
+      }
     } finally {
       if (seq === refreshSeqRef.current) setLoading(false);
     }
-  }, [tab, selectedAgent, activeTeamId, myUserId]);
-
-  // 同步 selectedAgent 到 teamAgents：
-  //   - 切换 team 后，老 selectedAgent 可能已不在新 team 内，需要重置；
-  //   - 首次渲染时也要给 selectedAgent 一个默认值。
-  useEffect(() => {
-    if (teamAgents.length === 0) {
-      if (selectedAgent) setSelectedAgent('');
-      return;
-    }
-    if (!selectedAgent || !teamAgents.some((a) => a.id === selectedAgent)) {
-      setSelectedAgent(teamAgents[0].id);
-    }
-  }, [teamAgents, selectedAgent]);
+  }, [tab, selectedAgent, activeTeamId, myUserId, page, scope]);
 
   // 触发 refresh：依赖原始参数 + refresh，并用 key 去重防止短时间内重复触发。
   // 之前直接 `useEffect(() => refresh(), [refresh])` 会因 refresh 引用变化
   // （selectedAgent 等依赖异步同步）触发多次，导致 asset/list-accessible 等接口被反复请求。
-  const fetchKeyRef = useRef<string>('');
   useEffect(() => {
     // key 中只有 fixed tab 才纳入 selectedAgent —— team tab 的数据源
     // asset/list-accessible 与选中 agent 无关。若把 selectedAgent 纳入 team 的 key，
     // teamAgents 异步加载完后 selectedAgent 会从 '' 变成首个 agent，导致 key 变化、
     // 再触发一次**完全重复**的 list-accessible（进页面即多打一次接口）。
-    const key =
-      tab === 'fixed' ? `${activeTeamId}|${tab}|${selectedAgent}` : `${activeTeamId}|${tab}`;
-    if (fetchKeyRef.current === key) return;
-    fetchKeyRef.current = key;
-    void refresh();
-  }, [activeTeamId, tab, selectedAgent, refresh]);
+    const previous = fetchKeyRef.current;
+    if (previous?.scope === scope && previous.page === page) return;
+    fetchKeyRef.current = { scope, page };
+    void refresh(previous?.scope === scope);
+  }, [scope, page, refresh]);
 
   // 选中项不在列表里时清空选中。
   // 跳过 loading 中间态：refresh 会先 setSkills([]) 再重新拉取，
@@ -433,6 +453,9 @@ export function useSkillsPanel() {
     selectedAgent,
     setSelectedAgent,
     skills,
+    total: tab === 'fixed' ? agentTotal : skills.length,
+    page,
+    setPage,
     loading: listLoading,
     selectedSkillId,
     setSelectedSkillId,

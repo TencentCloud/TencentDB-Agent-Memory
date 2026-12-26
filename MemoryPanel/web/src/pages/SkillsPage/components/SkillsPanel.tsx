@@ -26,7 +26,7 @@
  *
  */
 import { useTranslation } from 'react-i18next';
-import { Button, Select, Segment, Tag, Tooltip } from 'tea-component';
+import { Button, Pagination, Select, Segment, Tag, Tooltip } from 'tea-component';
 import { DeleteIcon } from 'tea-icons-react';
 import { tea } from '@/lib/tea-bridge';
 import { AssetPageHeader } from '@/components/asset/AssetPageHeader';
@@ -43,7 +43,7 @@ import { UserBadge } from '@/components/asset/UserBadge';
 import SkillDetailPane from './SkillDetailPane';
 import ImportSkillDialog from './ImportSkillDialog';
 import ForkSkillDialog from './ForkSkillDialog';
-import { TAB_I18N_KEY, useSkillsPanel, type Tab } from '../hooks/useSkillsPanel';
+import { SKILLS_PAGE_SIZE, TAB_I18N_KEY, useSkillsPanel, type Tab } from '../hooks/useSkillsPanel';
 import '../styles/skills-list.css';
 
 export default function SkillsPanel({
@@ -78,7 +78,9 @@ export default function SkillsPanel({
     deleteLoading,
     exportLoading,
     visibilityMap,
-    skills,
+    total,
+    page,
+    setPage,
     // cache
     skillsWithCache,
     invalidateSkillDetail,
@@ -99,13 +101,16 @@ export default function SkillsPanel({
         title={t('skills.title')}
         subtitle={
           activeTeam
-            ? t('skills.subtitle.team', { name: activeTeam.name, count: skills.length })
-            : t('skills.subtitle.global', { count: skills.length })
+            ? t('skills.subtitle.team', { name: activeTeam.name, count: total })
+            : t('skills.subtitle.global', { count: total })
         }
         scope={
           <Segment
             value={tab}
-            onChange={(v) => setTab(v as Tab)}
+            onChange={(v) => {
+              setPage(1);
+              setTab(v as Tab);
+            }}
             options={(['team', 'fixed'] as Tab[]).map((t2) => ({
               value: t2,
               text: t(TAB_I18N_KEY[t2]),
@@ -119,6 +124,7 @@ export default function SkillsPanel({
               matchButtonWidth
               value={selectedAgent}
               onChange={(value) => {
+                if (value === selectedAgent) return;
                 setSelectedAgent(value);
                 setSelectedSkillId(null);
               }}
@@ -190,7 +196,24 @@ export default function SkillsPanel({
                 )}
               </>
             }
-            count={t('skills.count', { count: skillsWithCache.length })}
+            count={t('skills.count', { count: total })}
+            footer={
+              tab === 'fixed' && total > SKILLS_PAGE_SIZE && (
+                <Pagination
+                  pageIndex={page}
+                  pageSize={SKILLS_PAGE_SIZE}
+                  recordCount={total}
+                  pageSizeVisible={false}
+                  stateTextVisible={false}
+                  endJumpVisible={false}
+                  onPagingChange={({ pageIndex }) => {
+                    if (loading || !pageIndex || pageIndex === page) return;
+                    setSelectedSkillId(null);
+                    setPage(pageIndex);
+                  }}
+                />
+              )
+            }
             loading={loading}
             items={skillsWithCache}
             selectedId={selectedSkillId}
