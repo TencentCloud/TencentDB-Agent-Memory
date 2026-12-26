@@ -334,42 +334,87 @@ describe("createL1Runner backlog batching & cursor progress with real SqliteMemo
     expect(cp.runner_states?.[sessionKey]?.last_l1_cursor).toBe(1_800_000_000_000);
   });
 
-  it("logs a warning when a larger batch extracts more memories than maxMemoriesPerSession", async () => {
-    const { dataDir, store, logger, warnings } = await setupStore();
-    const sessionKey = "sess-truncate-warn";
-    insertL0Rows(store, sessionKey, 3);
+  it("scales maxMemoriesPerSession to group batch size on 30-row batches and warns if still exceeded", async () => {
+    // 1. 30-row batch producing 25 memories with default maxMemoriesPerSession (20) is NOT truncated.
+    {
+      const { dataDir, store, logger, warnings } = await setupStore();
+      const sessionKey = "sess-scale-cap";
+      insertL0Rows(store, sessionKey, L1_BATCH_PROCESS);
 
-    const manyMemories = Array.from({ length: 4 }, (_, i) => ({
-      content: `Extracted engineering fact #${i + 1} for warning coverage.`,
-      type: "episodic",
-      priority: 80,
-      source_message_ids: [`l0-${sessionKey}-0001`],
-      metadata: {},
-    }));
-    const llmRunner: LLMRunner = {
-      async run() {
-        return JSON.stringify([
-          {
-            scene_name: "Testing memory truncation warning",
-            message_ids: [`l0-${sessionKey}-0001`],
-            memories: manyMemories,
-          },
-        ]);
-      },
-    };
+      const memories25 = Array.from({ length: 25 }, (_, i) => ({
+        content: `Extracted engineering fact #${i + 1} from a 30-message batch.`,
+        type: "episodic",
+        priority: 80,
+        source_message_ids: [`l0-${sessionKey}-${String(i + 1).padStart(4, "0")}`],
+        metadata: {},
+      }));
+      const llmRunner: LLMRunner = {
+        async run() {
+          return JSON.stringify([
+            {
+              scene_name: "Large batch memory scaling",
+              message_ids: [`l0-${sessionKey}-0001`],
+              memories: memories25,
+            },
+          ]);
+        },
+      };
 
-    const runner = createL1Runner({
-      pluginDataDir: dataDir,
-      cfg: parseConfig({ extraction: { enableDedup: false, maxMemoriesPerSession: 2 } }),
-      openclawConfig: undefined,
-      vectorStore: store,
-      embeddingService: undefined,
-      logger,
-      llmRunner,
-    });
+      const runner = createL1Runner({
+        pluginDataDir: dataDir,
+        cfg: parseConfig({ extraction: { enableDedup: false } }),
+        openclawConfig: undefined,
+        vectorStore: store,
+        embeddingService: undefined,
+        logger,
+        llmRunner,
+      });
 
-    const result = await runner({ sessionKey });
-    expect(result.storedCount).toBe(2);
-    expect(warnings.some((w) => w.includes("Truncating extracted memories from 4 to 2 (dropped=2"))).toBe(true);
+      const result = await runner({ sessionKey });
+      expect(result.processedCount).toBe(L1_BATCH_PROCESS);
+      expect(result.storedCount).toBe(25);
+      expect(warnings.some((w) => w.includes("Truncating extracted memories"))).toBe(false);
+    }
+
+    // 2. Exceeding Math.max(maxMemoriesPerSession, group.messages.length) truncates and warns.
+    {
+      const { dataDir, store, logger, warnings } = await setupStore();
+      const sessionKey = "sess-truncate-warn";
+      insertL0Rows(store, sessionKey, 3);
+
+      const memories5 = Array.from({ length: 5 }, (_, i) => ({
+        content: `Extracted engineering fact #${i + 1} for warning coverage.`,
+        type: "episodic",
+        priority: 80,
+        source_message_ids: [`l0-${sessionKey}-0001`],
+        metadata: {},
+      }));
+      const llmRunner: LLMRunner = {
+        async run() {
+          return JSON.stringify([
+            {
+              scene_name: "Testing memory truncation warning",
+              message_ids: [`l0-${sessionKey}-0001`],
+              memories: memories5,
+            },
+          ]);
+        },
+      };
+
+      const runner = createL1Runner({
+        pluginDataDir: dataDir,
+        cfg: parseConfig({ extraction: { enableDedup: false, maxMemoriesPerSession: 2 } }),
+        openclawConfig: undefined,
+        vectorStore: store,
+        embeddingService: undefined,
+        logger,
+        llmRunner,
+      });
+
+      const result = await runner({ sessionKey });
+      // Effective cap is Math.max(2, 3) = 3, dropping 2 of 5 extracted memories.
+      expect(result.storedCount).toBe(3);
+      expect(warnings.some((w) => w.includes("Truncating extracted memories from 5 to 3 (dropped=2"))).toBe(true);
+    }
   });
 });

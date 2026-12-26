@@ -613,7 +613,10 @@ export function createL1Runner(opts: {
           options: {
             maxMessagesPerExtraction: group.messages.length,
             enableDedup: cfg.extraction.enableDedup,
-            maxMemoriesPerSession: cfg.extraction.maxMemoriesPerSession,
+            // Scale cap at least to the sliced group size so raising L1_BATCH_PROCESS
+            // above the default maxMemoriesPerSession (20) does not drop tail memories
+            // before the cursor advances past the batch.
+            maxMemoriesPerSession: Math.max(cfg.extraction.maxMemoriesPerSession, group.messages.length),
             model: cfg.extraction.model,
             promptMode: cfg.extraction.promptMode,
             memoryPrompt: l1Prompts.get(memoryPromptResolveKey({
