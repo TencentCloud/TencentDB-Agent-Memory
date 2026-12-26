@@ -668,12 +668,23 @@ export class PanelAuthService {
     // auth_provider / display_name 一并落库，与建号路径保持同一个外部域，
     // 避免"绑定写 A 域、鉴权按 B 域查"导致的 401；展示名让成员列表显示中文名
     // 而非登录名（core 侧仅在目标账号 display_name 为空时补写，不覆盖）。
-    await this.metaKernel.invoke('user/bind-external', {
+    const bound = await this.metaKernel.invoke('user/bind-external', {
       user_id: coreUserId,
       external_id: externalAuthId,
       auth_provider: this.requireWoa().authProviderDomain,
       display_name: identity.displayName?.trim() || undefined,
     }, context);
+    if (bound.code !== 0) {
+      // Core 的 v3 路由目前把 external_id_already_bound 映射为 400。
+      const raw = typeof bound.message === 'string' ? bound.message : '';
+      const conflict = bound.code === 409 ||
+        (bound.code === 400 && raw.startsWith('external_id_already_bound:'));
+      throw new PanelAuthError(
+        conflict ? 'EXTERNAL_AUTH_BIND_CONFLICT' : 'EXTERNAL_AUTH_BIND_FAILED',
+        raw || 'failed to bind external identity',
+        conflict ? 409 : 502,
+      );
+    }
   }
 
   private async provisionIdentity(input: {
