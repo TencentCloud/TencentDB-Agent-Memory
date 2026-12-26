@@ -4,9 +4,11 @@
  * and then registers the corresponding metadata asset via `metaSvc.ensureSkillAsset`.
  *
  * When `ensureSkillAsset` or `getMetadataService` fails, `handleCreate` must
- * best-effort roll back the newly created skill row (and any partial asset row)
- * before returning the original error — otherwise retries with the same skill name
- * fail with `SKILL_NAME_DUPLICATE` and leave ghost rows in `skill/list`.
+ * mirror `handleDelete`: delete the authoritative skill row first, and only then
+ * best-effort clean up any partial asset row via `metaSvc.deleteAssets([skill_id])`
+ * before returning the original error. If deleting the skill row fails with a
+ * non-NOT_FOUND error, `deleteAssets` must be skipped so a later retry/delete can
+ * still converge.
  *
  * Uses real `SqliteSkillStore` (`node:sqlite` `:memory:`) + `LocalStorageBackend`
  * + `SkillVersioning` + `SkillCore` + `handleCreate`.
@@ -18,7 +20,7 @@ import { DatabaseSync } from "node:sqlite";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { SkillCore } from "../core/skill/skill-core.js";
+import { SkillCore, SkillCoreError } from "../core/skill/skill-core.js";
 import { SkillResourceStore } from "../core/skill/skill-resource-store.js";
 import { SkillVersioning } from "../core/skill/skill-versioning.js";
 import { StorageAdapter } from "../core/storage/adapter.js";
@@ -80,38 +82,102 @@ describe("handleCreate — roll back skill row when asset registration fails (#1
     };
   }
 
-  it("rolls back the skill row on ensureSkillAsset failure so retrying with the same name succeeds", async () => {
-    let shouldFail = true;
-    const deleteAssets = vi.fn(async () => {});
-    const ensureSkillAsset = vi.fn(async () => {
-      if (shouldFail) {
-        throw new Error("agent_not_found: cannot ensure skill asset: agent agt-rollback-1 not found");
-      }
+  it("deletes the skill row before calling deleteAssets([skill_id]) and allows retry with a fresh mock", async () => {
+    const order: string[] = [];
+    const origDelete = core.delete.bind(core);
+    vi.spyOn(core, "delete").mockImplementation(async (input) => {
+      order.push("core.delete");
+      return origDelete(input);
     });
 
-    const deps: SkillRouterDeps = {
+    const failDeleteAssets = vi.fn(async (_ids: string[]) => {
+      order.push("metaSvc.deleteAssets");
+    });
+    const failEnsureSkillAsset = vi.fn(async () => {
+      throw new Error("agent_not_found: cannot ensure skill asset: agent agt-rollback-1 not found");
+    });
+
+    const failDeps: SkillRouterDeps = {
       getSkillCore: () => core,
-      getMetadataService: async () => ({ ensureSkillAsset, deleteAssets }) as never,
+      getMetadataService: async () =>
+        ({ ensureSkillAsset: failEnsureSkillAsset, deleteAssets: failDeleteAssets }) as never,
       logger,
     };
 
-    const failed = await handleCreate(createBody(), auth, "req-fail-1", deps);
+    const failed = await handleCreate(createBody(), auth, "req-fail-1", failDeps);
     expect(failed.code).toBe(50001);
     expect(failed.message).toContain("agent_not_found");
-    expect(deleteAssets).toHaveBeenCalledTimes(1);
+    expect(order).toEqual(["core.delete", "metaSvc.deleteAssets"]);
+    expect(failDeleteAssets).toHaveBeenCalledTimes(1);
+    expect(failDeleteAssets).toHaveBeenCalledWith(["skl-rb0000000001"]);
 
     // No half-created ghost row remains in the skills table
     const listedAfterFail = await core.list({ team_id: TEAM, agent_id: AGENT });
     expect(listedAfterFail.total).toBe(0);
 
-    // Retrying once the metadata condition is fixed succeeds instead of hitting SKILL_NAME_DUPLICATE
-    shouldFail = false;
-    const retried = await handleCreate(createBody(), auth, "req-ok-2", deps);
+    // Retrying with a fresh metadata mock succeeds and does not invoke deleteAssets
+    const retryDeleteAssets = vi.fn(async () => {});
+    const retryEnsureSkillAsset = vi.fn(async () => {});
+    const retryDeps: SkillRouterDeps = {
+      getSkillCore: () => core,
+      getMetadataService: async () =>
+        ({ ensureSkillAsset: retryEnsureSkillAsset, deleteAssets: retryDeleteAssets }) as never,
+      logger,
+    };
+
+    const retried = await handleCreate(createBody(), auth, "req-ok-2", retryDeps);
     expect(retried.code).toBe(0);
     expect(retried.data).toMatchObject({ name: NAME, version: 1, team_id: TEAM });
+    expect(retryEnsureSkillAsset).toHaveBeenCalledTimes(1);
+    expect(retryDeleteAssets).not.toHaveBeenCalled();
 
     const listedAfterRetry = await core.list({ team_id: TEAM, agent_id: AGENT });
     expect(listedAfterRetry.total).toBe(1);
+  });
+
+  it("skips deleteAssets when core.delete fails with a non-NOT_FOUND error and returns the original error", async () => {
+    vi.spyOn(core, "delete").mockRejectedValueOnce(new Error("sqlite busy"));
+    const deleteAssets = vi.fn(async () => {});
+    const deps: SkillRouterDeps = {
+      getSkillCore: () => core,
+      getMetadataService: async () =>
+        ({
+          ensureSkillAsset: async () => {
+            throw new Error("primary registration failure");
+          },
+          deleteAssets,
+        }) as never,
+      logger,
+    };
+
+    const res = await handleCreate(createBody(), auth, "req-del-fail", deps);
+    expect(res.code).toBe(50001);
+    expect(res.message).toContain("primary registration failure");
+    expect(deleteAssets).not.toHaveBeenCalled();
+  });
+
+  it("treats SKILL_NOT_FOUND from core.delete as already converged and still cleans up the asset", async () => {
+    vi.spyOn(core, "delete").mockRejectedValueOnce(new SkillCoreError("SKILL_NOT_FOUND"));
+    const deleteAssets = vi.fn(async () => {});
+    const warn = vi.fn();
+    const deps: SkillRouterDeps = {
+      getSkillCore: () => core,
+      getMetadataService: async () =>
+        ({
+          ensureSkillAsset: async () => {
+            throw new Error("primary registration failure");
+          },
+          deleteAssets,
+        }) as never,
+      logger: { debug: noop, info: noop, warn, error: noop },
+    };
+
+    const res = await handleCreate(createBody(), auth, "req-already-gone", deps);
+    expect(res.code).toBe(50001);
+    expect(res.message).toContain("primary registration failure");
+    expect(deleteAssets).toHaveBeenCalledTimes(1);
+    expect(deleteAssets).toHaveBeenCalledWith(["skl-rb0000000001"]);
+    expect(warn).not.toHaveBeenCalled();
   });
 
   it("rolls back the skill row when getMetadataService itself rejects", async () => {
