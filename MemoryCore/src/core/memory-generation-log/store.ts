@@ -75,6 +75,22 @@ export function buildGenerationProvenance(
   };
 }
 
+function compareLogItems(
+  a: Pick<MemoryGenerationLogListItem, "finished_at_ms" | "log_id">,
+  b: Pick<MemoryGenerationLogListItem, "finished_at_ms" | "log_id">,
+): number {
+  if (a.finished_at_ms !== b.finished_at_ms) return b.finished_at_ms - a.finished_at_ms;
+  return a.log_id < b.log_id ? -1 : a.log_id > b.log_id ? 1 : 0;
+}
+
+function isAfterBoundary(
+  item: Pick<MemoryGenerationLogListItem, "finished_at_ms" | "log_id">,
+  boundary: { beforeMs: number; afterLogId: string },
+): boolean {
+  if (item.finished_at_ms !== boundary.beforeMs) return item.finished_at_ms < boundary.beforeMs;
+  return item.log_id > boundary.afterLogId;
+}
+
 function parseListItem(key: string, size: number): MemoryGenerationLogListItem | null {
   const match = key.match(/layer=(l1|l2|l3)\/date=\d{4}-\d{2}-\d{2}\/hour=\d{2}\/\d{13}__mid=([^/]+)__lid=(mgl_(?:l1|l2|l3)_(succeeded|failed)_(\d+)_.*)\.json$/);
   if (!match) return null;
@@ -148,9 +164,15 @@ export class MemoryGenerationLogStore {
       boundary = { beforeMs: Number(decoded.beforeMs), afterLogId: decoded.afterLogId };
     }
     let hourMs = Math.floor(filter.endTimeMs / 3_600_000) * 3_600_000;
+    let hasMore = false;
 
-    while (hourMs + 3_600_000 - 1 >= filter.startTimeMs && items.length <= filter.limit) {
+    // Collect each hour bucket completely (all selected layers and all storage
+    // pages) before deciding whether it fills the page. Layers interleave by
+    // timestamp inside an hour, so stopping mid-bucket can put an older entry
+    // into the page before a newer one from a later layer.
+    while (hourMs + 3_600_000 - 1 >= filter.startTimeMs) {
       const { date, hour } = utcParts(hourMs);
+      const hourItems: MemoryGenerationLogListItem[] = [];
       for (const layer of layers) {
         let marker: string | undefined;
         do {
@@ -162,22 +184,23 @@ export class MemoryGenerationLogStore {
             if (entry.isDirectory) continue;
             const parsed = parseListItem(entry.key, entry.size);
             if (!parsed || parsed.finished_at_ms < filter.startTimeMs || parsed.finished_at_ms > filter.endTimeMs) continue;
-            if (boundary && (
-              parsed.finished_at_ms > boundary.beforeMs ||
-              (parsed.finished_at_ms === boundary.beforeMs && parsed.log_id <= boundary.afterLogId)
-            )) continue;
+            if (boundary && !isAfterBoundary(parsed, boundary)) continue;
             if (filter.status && parsed.status !== filter.status) continue;
-            items.push(parsed);
+            hourItems.push(parsed);
           }
           marker = result.nextMarker;
-        } while (marker && items.length <= filter.limit);
+        } while (marker);
+      }
+      hourItems.sort(compareLogItems);
+      items.push(...hourItems);
+      if (items.length > filter.limit) {
+        hasMore = true;
+        break;
       }
       hourMs -= 3_600_000;
     }
 
-    items.sort((a, b) => b.finished_at_ms - a.finished_at_ms || a.log_id.localeCompare(b.log_id));
     const page = items.slice(0, filter.limit);
-    const hasMore = items.length > filter.limit || hourMs + 3_600_000 - 1 >= filter.startTimeMs;
     const last = page.at(-1);
     return {
       items: page,
