@@ -878,6 +878,8 @@ export const enUS = {
   'memory.notify.l2Failed': 'Failed to load L2 content',
   'memory.notify.copied': 'Copied',
   'memory.notify.copyFailed': 'Copy failed',
+  'memory.notify.versionConflict':
+    'This memory was updated elsewhere. Your draft has been kept; please refresh, reconcile, and save again.',
   'memory.confirm.private':
     'After setting to private, other Agents will no longer be able to use this memory',
   'memory.confirm.private.desc': 'You can switch back to team-visible at any time.',
