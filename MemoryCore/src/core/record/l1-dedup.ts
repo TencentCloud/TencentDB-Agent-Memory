@@ -610,9 +610,9 @@ async function mergeCollidingGroup(params: {
     }
     return {
       merged_content: parsed.merged_content.trim(),
-      merged_type: VALID_TYPES.includes(parsed.merged_type as MemoryType) ? (parsed.merged_type as MemoryType) : undefined,
-      merged_priority: typeof parsed.merged_priority === "number" ? parsed.merged_priority : undefined,
-      merged_timestamps: Array.isArray(parsed.merged_timestamps) ? parsed.merged_timestamps.map(String) : undefined,
+      ...(VALID_TYPES.includes(parsed.merged_type as MemoryType) ? { merged_type: parsed.merged_type as MemoryType } : {}),
+      ...(typeof parsed.merged_priority === "number" ? { merged_priority: parsed.merged_priority } : {}),
+      ...(Array.isArray(parsed.merged_timestamps) && parsed.merged_timestamps.length > 0 ? { merged_timestamps: parsed.merged_timestamps.map(String) } : {}),
     };
   } catch (err) {
     logger?.warn?.(`${TAG} Collision merge failed, skipping colliding group (fail closed): ${err instanceof Error ? err.message : String(err)}`);

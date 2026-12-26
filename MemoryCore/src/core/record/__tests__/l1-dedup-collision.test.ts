@@ -319,7 +319,7 @@ describe("resolveTargetCollisions orthogonal unit edge cases", () => {
     const inputDecisions: DedupDecision[] = [
       { record_id: "m1", action: "update", target_ids: ["t1"], merged_content: "A" },
       { record_id: "m2", action: "merge", target_ids: ["t1", "t2"], merged_content: "B" },
-      { record_id: "m3", action: "update", target_ids: ["t2"], merged_content: "C" },
+      { record_id: "m3", action: "update", target_ids: ["t2"], merged_content: "C", merged_timestamps: ["2026-09-10T00:00:00.000Z"] },
       { record_id: "m4", action: "store", target_ids: [] },
     ];
     const snapshot = structuredClone(inputDecisions);
@@ -343,7 +343,7 @@ describe("resolveTargetCollisions orthogonal unit edge cases", () => {
     expect(ok).toEqual([
       { record_id: "m1", action: "skip", target_ids: [], merged_content: undefined, merged_type: undefined, merged_priority: undefined, merged_timestamps: undefined },
       { record_id: "m2", action: "skip", target_ids: [], merged_content: undefined, merged_type: undefined, merged_priority: undefined, merged_timestamps: undefined },
-      { record_id: "m3", action: "merge", target_ids: ["t1", "t2"], merged_content: "merged A+B+C", merged_type: "episodic", merged_priority: 92 },
+      { record_id: "m3", action: "merge", target_ids: ["t1", "t2"], merged_content: "merged A+B+C", merged_type: "episodic", merged_priority: 92, merged_timestamps: ["2026-09-10T00:00:00.000Z"] },
       { record_id: "m4", action: "store", target_ids: [] },
     ]);
 
