@@ -53,6 +53,49 @@ export interface ReadCosResult {
 // Tool Implementation
 // ============================
 
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const WINDOWS_DRIVE_RE = /^[a-zA-Z]:/;
+
+/**
+ * Normalize and validate a relative storage key for `read_cos`.
+ * Returns the normalized POSIX path when valid, or an error message when rejected.
+ */
+function normalizeAndValidateReadCosPath(
+  path: string,
+): { normalizedPath: string; error: null } | { normalizedPath: ""; error: string } {
+  if (!path || typeof path !== "string" || path.trim().length === 0) {
+    return {
+      normalizedPath: "",
+      error: "Parameter 'path' is required and must be a non-empty string.",
+    };
+  }
+  if (CONTROL_CHAR_RE.test(path)) {
+    return {
+      normalizedPath: "",
+      error: "Invalid path: control characters are not allowed.",
+    };
+  }
+  if (
+    path.startsWith("/") ||
+    path.startsWith("\\") ||
+    WINDOWS_DRIVE_RE.test(path)
+  ) {
+    return {
+      normalizedPath: "",
+      error: "Invalid path: must be a relative path without leading slash or drive prefix.",
+    };
+  }
+  // Align with ScopedStorageBackend.key() (src/core/storage/adapter.ts) which normalizes '\' to '/'.
+  const normalizedPath = path.replace(/\\+/g, "/").replace(/\/+/g, "/");
+  if (normalizedPath.split("/").some((segment) => segment === "..")) {
+    return {
+      normalizedPath: "",
+      error: "Invalid path: must be a relative path without '..' traversal segments.",
+    };
+  }
+  return { normalizedPath, error: null };
+}
+
 /**
  * Execute the read_cos tool: read a file from storage by path.
  *
@@ -68,61 +111,53 @@ export async function executeReadCos(
 ): Promise<ReadCosResult> {
   const { path } = params;
 
-  if (!path || typeof path !== "string") {
+  const { normalizedPath, error: pathError } = normalizeAndValidateReadCosPath(path);
+  if (pathError) {
+    if (typeof path === "string" && path.trim().length > 0) {
+      logger?.warn(`${TAG} Rejected suspicious path: ${path}`);
+    }
     return {
       success: false,
-      path: path ?? "",
+      path: typeof path === "string" ? path : "",
       content: "",
       size: 0,
-      error: "Parameter 'path' is required and must be a non-empty string.",
-    };
-  }
-
-  // Security: prevent path traversal
-  if (path.includes("..") || path.startsWith("/")) {
-    logger?.warn(`${TAG} Rejected suspicious path: ${path}`);
-    return {
-      success: false,
-      path,
-      content: "",
-      size: 0,
-      error: "Invalid path: must be a relative path without '..'.",
+      error: pathError,
     };
   }
 
   try {
-    logger?.info(`${TAG} [COS_TOOL_CALL] >>> path="${path}" timestamp=${new Date().toISOString()}`);
-    const obj = await storage.getObject(path);
+    logger?.info(`${TAG} [COS_TOOL_CALL] >>> path="${normalizedPath}" timestamp=${new Date().toISOString()}`);
+    const obj = await storage.getObject(normalizedPath);
 
     if (!obj) {
-      logger?.info(`${TAG} [COS_TOOL_CALL] <<< NOT_FOUND path="${path}"`);
+      logger?.info(`${TAG} [COS_TOOL_CALL] <<< NOT_FOUND path="${normalizedPath}"`);
       return {
         success: false,
-        path,
+        path: normalizedPath,
         content: "",
         size: 0,
-        error: `File not found: ${path}`,
+        error: `File not found: ${normalizedPath}`,
       };
     }
 
-    const encoding = params.encoding ?? "utf-8";
-    const content = obj.content.toString(encoding as BufferEncoding);
+    const encoding = (params.encoding ?? "utf-8") as BufferEncoding;
+    const content = obj.content.toString(encoding);
 
-    logger?.info(`${TAG} [COS_TOOL_CALL] <<< OK path="${path}" size=${obj.size ?? content.length}B`);
+    logger?.info(`${TAG} [COS_TOOL_CALL] <<< OK path="${normalizedPath}" size=${obj.size ?? content.length}B`);
 
     return {
       success: true,
-      path,
+      path: normalizedPath,
       content,
       size: obj.size ?? content.length,
     };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    logger?.error(`${TAG} Failed to read ${path}: ${message}`);
+    logger?.error(`${TAG} Failed to read ${normalizedPath}: ${message}`);
 
     return {
       success: false,
-      path,
+      path: normalizedPath,
       content: "",
       size: 0,
       error: `Read failed: ${message}`,
