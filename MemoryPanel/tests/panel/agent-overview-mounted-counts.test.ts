@@ -111,28 +111,30 @@ describe('buildMountedCounts', () => {
     expect(counts['agt-80']?.code_graph).toBe(3);
   });
 
-  it('preserves healthy batches and logs a warning when one batch returns an error or throws', async () => {
+  it.each(['error response', 'exception'])('keeps both healthy batches after a middle-batch %s', async (failure) => {
     const invoke = createStrictSummaryInvoke((_batch, callIndex) => {
-      if (callIndex === 0) return { code: 500, message: 'UPSTREAM_ERR', request_id: 'req-1', data: null };
-      if (callIndex === 2) return Promise.reject(new Error('network reset'));
-      return undefined;
+      if (callIndex !== 1) return undefined;
+      if (failure === 'exception') throw new Error('network reset');
+      return { code: 500, message: 'UPSTREAM_ERR', request_id: 'req-1', data: null };
     });
     const { deps, warn } = makeDeps(invoke);
 
     const counts = await buildMountedCounts(
       deps,
       ctx,
-      makeAgentIds(210),
+      makeAgentIds(250),
       new Map([['agt-1', 3], ['agt-101', 4], ['agt-201', 6]]),
       new Set(['agt-1', 'agt-101', 'agt-201']),
     );
 
     expect(invoke).toHaveBeenCalledTimes(3);
-    expect(warn).toHaveBeenCalledTimes(2);
-    expect(counts['agt-1']).toEqual({ skills: 3, code_graph: 0, llm_wiki: 0, chat_memory: 1 });
-    expect(counts['agt-101']).toEqual({ skills: 4, code_graph: 3, llm_wiki: 2, chat_memory: 1 });
-    expect(counts['agt-102']).toEqual({ skills: 0, code_graph: 1, llm_wiki: 1, chat_memory: 3 });
-    expect(counts['agt-201']).toEqual({ skills: 6, code_graph: 0, llm_wiki: 0, chat_memory: 1 });
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ batchStart: 100, batchSize: 100 }));
+    expect(counts['agt-1']).toEqual({ skills: 3, code_graph: 2, llm_wiki: 2, chat_memory: 1 });
+    expect(counts['agt-101']).toEqual({ skills: 4, code_graph: 0, llm_wiki: 0, chat_memory: 1 });
+    expect(counts['agt-102']).toEqual({ skills: 0, code_graph: 0, llm_wiki: 0, chat_memory: 0 });
+    expect(counts['agt-201']).toEqual({ skills: 6, code_graph: 1, llm_wiki: 2, chat_memory: 1 });
+    expect(counts['agt-250']).toEqual({ skills: 0, code_graph: 2, llm_wiki: 1, chat_memory: 3 });
   });
 });
 
