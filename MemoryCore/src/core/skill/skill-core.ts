@@ -433,8 +433,8 @@ export class SkillCore {
   async delete(input: DeleteInput): Promise<{
     skill_id: string;
     archived: boolean;
-    team_id: string;
-    owner_agent_id: string;
+    team_id?: string;
+    owner_agent_id?: string;
   }> {
     // 语义：物理真删除（2026-07 变更，原为软删）。
     // - head 不存在（skill 不存在 / 已被删）→ SKILL_NOT_FOUND
@@ -446,7 +446,8 @@ export class SkillCore {
     if (!head) throw new SkillCoreError("SKILL_NOT_FOUND");
     if (input.agent_id) assertOwnerWrap(head, input.agent_id, input.team_id);
 
-    const effectiveTeamId = input.team_id || head.team_id;
+    const effectiveTeamId = input.team_id || head.team_id || undefined;
+    const effectiveOwnerAgentId = head.owner_agent_id || undefined;
 
     // 物理删除所有版本 + 清 storage + 汇总上报 shark(-N)
     const deleted = await this.versioning.deleteSkill(input.skill_id, input.team_id);
@@ -464,7 +465,7 @@ export class SkillCore {
       skill_id: input.skill_id,
       archived: deleted > 0,
       team_id: effectiveTeamId,
-      owner_agent_id: head.owner_agent_id,
+      owner_agent_id: effectiveOwnerAgentId,
     };
   }
 

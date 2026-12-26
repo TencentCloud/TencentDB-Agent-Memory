@@ -399,8 +399,8 @@ export async function handleDelete(body: unknown, _auth: V2AuthContext, requestI
   if (!pre.ok) { obsLogger.warn("skill.handleDelete.done", { req_id: requestId, code: pre.envelope.code, dur_ms: Date.now() - t0, reason: "precheck" }); return pre.envelope; }
   try {
     const r = await pre.core.delete(pre.data);
-    const effectiveTeamId = pre.data.team_id ?? (r.team_id || undefined);
-    const effectiveAgentId = pre.data.agent_id ?? (r.owner_agent_id || undefined);
+    const effectiveTeamId = r.team_id;
+    const effectiveAgentId = pre.data.agent_id ?? r.owner_agent_id;
 
     // ── asset 物理删除兜底：DELETE meta_assets + 级联清 agent 绑定 / ACL ──
     //

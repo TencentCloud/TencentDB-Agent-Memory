@@ -87,6 +87,7 @@ describe("handleDelete / SkillCore.delete — metadata asset sync when team_id i
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     try { db.close(); } catch { /* ignore */ }
     rmSync(dir, { recursive: true, force: true });
   });
@@ -134,6 +135,7 @@ describe("handleDelete / SkillCore.delete — metadata asset sync when team_id i
       skill_id: created.skill_id,
       team_id: TEAM,
     });
+    expect(traceSpy).toHaveBeenCalledTimes(1);
     expect(traceSpy).toHaveBeenCalledWith("skill.delete", {
       skill_id: created.skill_id,
       team_id: TEAM,
@@ -160,6 +162,7 @@ describe("handleDelete / SkillCore.delete — metadata asset sync when team_id i
       skill_id: created.skill_id,
       team_id: TEAM,
     });
+    expect(traceSpy).toHaveBeenCalledTimes(1);
     expect(traceSpy).toHaveBeenCalledWith("skill.delete", {
       skill_id: created.skill_id,
       team_id: TEAM,
@@ -201,6 +204,33 @@ describe("handleDelete / SkillCore.delete — metadata asset sync when team_id i
     expect(await store.getHeadIncludingArchived(created.skill_id)).toBeNull();
     expect(deleteAssets).toHaveBeenCalledWith([created.skill_id]);
     expect(logger.warn).toHaveBeenCalled();
+    expect(traceSpy).toHaveBeenCalledTimes(1);
+    expect(traceSpy).toHaveBeenCalledWith("skill.delete", {
+      skill_id: created.skill_id,
+      team_id: TEAM,
+      agent_id: AGENT,
+      asset_synced: false,
+    });
+  });
+
+  it("skips deleteAssets and onSkillArchived when a concurrent delete wins the race (deleted === 0)", async () => {
+    const created = await createTeamSkill();
+    vi.spyOn(store, "deleteAllVersions").mockResolvedValueOnce(0);
+    const traceSpy = vi.spyOn(trace, "report").mockImplementation(() => {});
+
+    const res = await handleDelete(
+      { skill_id: created.skill_id },
+      makeAuth(),
+      "req-del-5",
+      makeDeps(),
+    );
+
+    expect(res.code).toBe(0);
+    expect(res.data).toEqual({ skill_id: created.skill_id, archived: false });
+    expect(getMetadataService).not.toHaveBeenCalled();
+    expect(deleteAssets).not.toHaveBeenCalled();
+    expect(onSkillArchived).not.toHaveBeenCalled();
+    expect(traceSpy).toHaveBeenCalledTimes(1);
     expect(traceSpy).toHaveBeenCalledWith("skill.delete", {
       skill_id: created.skill_id,
       team_id: TEAM,
