@@ -643,10 +643,13 @@ export class CheckpointManager {
     memoriesExtracted: number,
     cursorRecordedAtMs?: number,
     lastSceneName?: string,
-  ): Promise<void> {
+  ): Promise<{ cursorAdvanced: boolean; previousCursor: number; newCursor: number }> {
     let regressed = false;
+    let previousCursor = 0;
+    let newCursor = 0;
     await this.mutate((cp) => {
       const state = this.getRunnerState(cp, sessionKey);
+      previousCursor = state.last_l1_cursor;
       if (cursorRecordedAtMs) {
         // P0-2: 单调递增，绝不回退。
         //
@@ -660,6 +663,7 @@ export class CheckpointManager {
           regressed = true;
         }
       }
+      newCursor = state.last_l1_cursor;
       if (lastSceneName !== undefined) {
         state.last_scene_name = lastSceneName;
       }
@@ -678,6 +682,11 @@ export class CheckpointManager {
       `extracted=${memoriesExtracted}, cursor=${cursorRecordedAtMs ?? "(unchanged)"}, ` +
       `lastScene="${lastSceneName ?? "(unchanged)"}"`,
     );
+    return {
+      cursorAdvanced: newCursor > previousCursor,
+      previousCursor,
+      newCursor,
+    };
   }
 
   /**

@@ -15,6 +15,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { MemoryTdaiConfig } from "../config.js";
+import { computeL1BacklogFlags } from "./l1-backlog.js";
 import { sliceL2Batch } from "./l2-batch.js";
 import { MemoryPipelineManager } from "./pipeline-manager.js";
 import type { L2Runner } from "./pipeline-manager.js";
@@ -571,12 +572,16 @@ export function createL1Runner(opts: {
       // never exceeds queriedCount.
       //
       //   - hasFullBacklog: queriedCount === L1_BATCH_QUERY AND there are
-      //     unprocessed rows in this batch (sliceEnd < queriedCount). DB
-      //     returned a full page → likely many more rows past the cursor;
-      //     pipeline-manager / executor enqueues the next L1 task immediately.
+      //     unprocessed rows in this batch (sliceEnd < queriedCount) AND the
+      //     L1 cursor actually advanced this round. DB returned a full page →
+      //     likely many more rows past the cursor; pipeline-manager / executor
+      //     enqueues the next L1 task immediately.
       //   - hasMore: any unprocessed row in this batch (queriedCount > sliceEnd)
-      //     that is not also flagged as full backlog → small tail; defer to
-      //     the standard l1Idle timer.
+      //     with an advancing cursor that is not also flagged as full backlog →
+      //     small tail; defer to the standard l1Idle timer.
+      //   - If the cursor does not advance (e.g. stuck/zero recordedAtMs or a
+      //     concurrent worker already moved the persisted cursor past this
+      //     batch), both flags are suppressed to avoid spin-loop re-enqueues.
       //
       // EDGE CASE: if queriedCount === L1_BATCH_QUERY and ALL 2N rows share a
       // single recordedAtMs, boundary alignment cannot detect siblings beyond
@@ -589,14 +594,20 @@ export function createL1Runner(opts: {
       // TODO(known-issue): switch to (recorded_at, record_id) composite cursor
       //   to defend against ≥2N rows sharing one recorded_at_ms.
       const hasUnprocessedInBatch = queriedCount > sliceEnd;
-      const hasFullBacklog = queriedCount === L1_BATCH_QUERY && hasUnprocessedInBatch;
-      const hasMore = hasUnprocessedInBatch && !hasFullBacklog;
+      const snapshotCursorAdvanced = maxRecordedAtMs > runnerState.last_l1_cursor;
+      const prelimBacklog = computeL1BacklogFlags({
+        queriedCount,
+        sliceEnd,
+        batchQueryLimit: L1_BATCH_QUERY,
+        cursorAdvanced: snapshotCursorAdvanced,
+      });
 
       const totalMessages = processed.length;
       logger.info(
         `${TAG} [l1] Processing ${totalMessages} L0 messages across ${groups.length} sessionId group(s) ` +
         `for session ${sessionKey} (queried=${queriedCount}, sliceEnd=${sliceEnd}, ` +
-        `hasMore=${hasMore}, hasFullBacklog=${hasFullBacklog})`,
+        `hasMore=${prelimBacklog.hasMore}, hasFullBacklog=${prelimBacklog.hasFullBacklog}, ` +
+        `cursorAdvanced=${snapshotCursorAdvanced})`,
       );
 
       let totalExtracted = 0;
@@ -669,7 +680,27 @@ export function createL1Runner(opts: {
       // Use maxRecordedAtMs (write time) of the **processed** slice as cursor —
       // always positive, TCVDB-safe. Boundary alignment guarantees we will not
       // skip same-ms siblings on the next round.
-      await checkpoint.markL1ExtractionComplete(sessionKey, totalStored, maxRecordedAtMs || undefined, lastSceneName);
+      const completion = await checkpoint.markL1ExtractionComplete(
+        sessionKey,
+        totalStored,
+        maxRecordedAtMs || undefined,
+        lastSceneName,
+      );
+      const cursorAdvanced = snapshotCursorAdvanced && completion.cursorAdvanced;
+      const { hasMore, hasFullBacklog } = computeL1BacklogFlags({
+        queriedCount,
+        sliceEnd,
+        batchQueryLimit: L1_BATCH_QUERY,
+        cursorAdvanced,
+      });
+      if (hasUnprocessedInBatch && !cursorAdvanced) {
+        logger.warn(
+          `${TAG} [l1] Cursor did not advance for session ${sessionKey} ` +
+          `(snapshotCursor=${runnerState.last_l1_cursor}, maxRecordedAtMs=${maxRecordedAtMs}, ` +
+          `persistedBefore=${completion.previousCursor}, persistedAfter=${completion.newCursor}, ` +
+          `queried=${queriedCount}, sliceEnd=${sliceEnd}); suppressing backlog re-enqueue`,
+        );
+      }
       logger.info(
         `${TAG} [l1] L1 complete: extracted=${totalExtracted}, stored=${totalStored} (${groups.length} group(s)) dur_ms=${Date.now() - l1RunStartMs}`,
       );
