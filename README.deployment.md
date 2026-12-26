@@ -58,7 +58,7 @@ export TDAI_LLM_API_KEY="sk-xxx"
 export TDAI_LLM_BASE_URL="https://api.deepseek.com/v1"   # 默认 https://api.openai.com/v1
 export TDAI_LLM_MODEL="deepseek-chat"                     # 默认 gpt-4o
 export TDAI_LLM_MAX_TOKENS=4096
-export TDAI_LLM_TIMEOUT_MS=120000
+export TDAI_LLM_TIMEOUT_MS=120000                         # 严格正整数毫秒；未设置时通用默认 120000，L1 抽取/去重与 L3 画像默认 180000
 
 # 可选 — 服务配置
 export TDAI_GATEWAY_PORT=8420            # 监听端口，默认 8420
@@ -457,7 +457,7 @@ memory:
 | `TDAI_LLM_BASE_URL` | `https://api.openai.com/v1` | 全部 | LLM API 地址 |
 | `TDAI_LLM_MODEL` | `gpt-4o` | 全部 | 模型名称 |
 | `TDAI_LLM_MAX_TOKENS` | `4096` | 全部 | 最大输出 token |
-| `TDAI_LLM_TIMEOUT_MS` | `120000` | 全部 | LLM 请求超时 |
+| `TDAI_LLM_TIMEOUT_MS` | `120000`（L1 抽取/去重与 L3 画像默认 `180000`） | 全部 | LLM 请求超时（仅接受严格正整数毫秒）；设置后会覆盖通用 LLM 及 L1/L3 抽取超时（优先级高于 `memory.extraction.llmTimeoutMs` / `memory.persona.personaTimeoutMs`） |
 | **Service 模式** |
 | `STATE_BACKEND` | (auto) | service | `redis` 或 `local` |
 | `REDIS_HOST` | `127.0.0.1` | service | Redis 地址 |
@@ -483,6 +483,11 @@ memory:
 | `CONFIG_MAX_INSTANCES` | `1000` | service | 最大缓存实例数 |
 | `SCANNER_SPACES` | `default` | service | Scanner 扫描空间列表 |
 | `TDAI_SPACE_ID` | `default` | service | 当前空间 ID |
+
+> **关于 `TDAI_LLM_TIMEOUT_MS` 与分阶段抽取超时的说明**：
+> - `TDAI_LLM_TIMEOUT_MS` 仅接受严格正整数毫秒（如 `300000`，带单位后缀如 `120000ms` 会被忽略）。
+> - 未设置 `TDAI_LLM_TIMEOUT_MS` 时，通用 LLM 默认 `120000ms`，L1 抽取 / 冲突去重和 L3 画像生成默认保持 `180000ms`（也支持在配置文件中通过 `memory.extraction.llmTimeoutMs` 和 `memory.persona.personaTimeoutMs` 单独调整各阶段超时）。
+> - **升级行为注意**：此前 L1 抽取 / 冲突去重和 L3 画像硬编码 `180000ms` 且不读取 `TDAI_LLM_TIMEOUT_MS`。若现有部署未导出该环境变量，行为无变化；**若现有部署已显式导出 `TDAI_LLM_TIMEOUT_MS=120000`，升级后 L1 抽取/去重与 L3 画像超时将从原 `180000ms` 降至 `120000ms`**，长会话任务请相应调大该值或取消导出后改用分阶段配置。
 
 ---
 

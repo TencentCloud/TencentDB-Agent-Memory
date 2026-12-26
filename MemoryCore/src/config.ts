@@ -65,6 +65,8 @@ export interface ExtractionConfig {
   maxMemoriesPerSession: number;
   /** LLM model for extraction, format: "provider/model" (falls back to OpenClaw default model when omitted) */
   model?: string;
+  /** Override LLM call timeout for L1 extraction and dedup in milliseconds. Falls back to TDAI_LLM_TIMEOUT_MS / 180000. */
+  llmTimeoutMs?: number;
   /** Prompt family for L1 extraction (default: chat). */
   promptMode: MemoryPromptMode;
 }
@@ -101,6 +103,11 @@ export interface PersonaConfig {
    * exceed worker.lockTtlMs; it only bounds a single LLM run.
    */
   sceneTimeoutMs: number;
+  /**
+   * Override L3 persona-generation LLM timeout in milliseconds.
+   * When omitted, falls back to `TDAI_LLM_TIMEOUT_MS` or 180000ms.
+   */
+  personaTimeoutMs?: number;
   /**
    * Max L1 records fed into a single L2 run (default: 200).
    *
@@ -693,6 +700,7 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
       enableDedup: bool(extractionGroup, "enableDedup") ?? true,
       maxMemoriesPerSession: num(extractionGroup, "maxMemoriesPerSession") ?? 20,
       model: optStr(extractionGroup, "model"),
+      llmTimeoutMs: num(extractionGroup, "llmTimeoutMs") ?? undefined,
       promptMode: normalizePromptMode(str(extractionGroup, "promptMode"), globalPromptMode),
     },
     persona: {
@@ -700,6 +708,7 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
       maxScenes: num(personaGroup, "maxScenes") ?? 15,
       maxSceneBytes: num(personaGroup, "maxSceneBytes") ?? 262144,
       sceneTimeoutMs: num(personaGroup, "sceneTimeoutMs") ?? 480_000,
+      personaTimeoutMs: num(personaGroup, "personaTimeoutMs") ?? undefined,
       l2MaxRecordsPerRun: Math.max(1, num(personaGroup, "l2MaxRecordsPerRun") ?? 200),
       l2MaxCharsPerRun: Math.max(1, num(personaGroup, "l2MaxCharsPerRun") ?? 60_000),
       backupCount: num(personaGroup, "backupCount") ?? 3,

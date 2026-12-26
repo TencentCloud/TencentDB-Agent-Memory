@@ -5,6 +5,7 @@
 
 import type { MemoryPromptMode } from "../../config.js";
 import { CleanContextRunner } from "../../utils/clean-context-runner.js";
+import { resolveLlmTimeoutMs } from "../../utils/llm-timeout.js";
 import { CheckpointManager } from "../../utils/checkpoint.js";
 import { readSceneIndex } from "../scene/scene-index.js";
 import { generateSceneNavigation, stripSceneNavigation } from "../scene/scene-navigation.js";
@@ -33,6 +34,7 @@ export class PersonaGenerator {
   private instanceId: string | undefined;
   private storage: StorageAdapter | undefined;
   private traceContext: TraceContext | undefined;
+  private timeoutMs: number | undefined;
 
   constructor(opts: {
     dataDir: string;
@@ -43,6 +45,8 @@ export class PersonaGenerator {
     /** Resolved custom strategy. Undefined preserves the current system prompt exactly. */
     memoryPrompt?: ResolvedMemoryPrompt;
     backupCount?: number;
+    /** Override LLM call timeout (milliseconds). Falls back to TDAI_LLM_TIMEOUT_MS / 180_000. */
+    timeoutMs?: number;
     logger?: Logger;
     /** Plugin instance ID for metric reporting (optional) */
     instanceId?: string;
@@ -65,6 +69,7 @@ export class PersonaGenerator {
     this.instanceId = opts.instanceId;
     this.storage = opts.storage;
     this.traceContext = opts.traceContext;
+    this.timeoutMs = opts.timeoutMs;
     // Use injected LLMRunner if available, otherwise fall back to CleanContextRunner
     this.runner = opts.llmRunner ?? new CleanContextRunner({
       config: opts.config,
@@ -205,15 +210,16 @@ export class PersonaGenerator {
     // 8. Run LLM agent (sandboxed to dataDir, tools enabled — LLM writes target L3 file directly)
     // 接收返回文本作为兜底来源：模型不调工具、直接输出 persona 文本时，系统可自行落盘
     let llmText = "";
+    const timeoutMs = resolveLlmTimeoutMs(this.timeoutMs);
     try {
-      this.logger?.debug?.(`${TAG} Calling LLM for ${targetFile} generation (timeout=180s, tools=enabled, workspaceDir=${this.dataDir})...`);
+      this.logger?.debug?.(`${TAG} Calling LLM for ${targetFile} generation (timeout=${timeoutMs}ms, tools=enabled, workspaceDir=${this.dataDir})...`);
       // langfuse trace 语义：L3 persona 生成有独立 name / 顶级 user/session 列 / 可筛选 tags。
       const traceParams = buildTraceParams("memory.persona-generate", this.traceContext);
       llmText = (await this.runner.run({
         systemPrompt,
         prompt: userPrompt,
         taskId: "persona-generation",
-        timeoutMs: 180_000,
+        timeoutMs,
         // 显式覆盖模型 catalog 值，与 prompt 的 1200/2000 字约束对齐，防止输出失控被截断（finishReason=length）
         maxTokens: 4000,
         workspaceDir: this.dataDir,
