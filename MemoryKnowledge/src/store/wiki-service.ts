@@ -995,15 +995,15 @@ export class WikiService {
 
   /**
    * 列出 wiki/ 下的 page 文件（recursive 扫描 .md 取 frontmatter）。
-   * status≠ready 时返回空数组。
+   * processing 仅列出当前版本可见的预览页，其余非 ready 状态返回空数组。
    */
   pageLs(serviceId: string, teamId: string, wikiId: string): { id: string; title: string; type: string; path: string; description?: string; locked?: boolean }[] | null {
     const row = this.store.getWiki(serviceId, teamId, wikiId);
     if (!row) return null;
     const preview = this.previewPages?.(row);
     if (preview && preview !== "disk") {
-      return [...preview.values()].map(({ id, title, type, relPath, description }) =>
-        ({ id, title, type, path: relPath, description, locked: false }));
+      return [...preview.values()].map(({ id, title, type, relPath, description, content }) =>
+        ({ id, title, type, path: relPath, description, locked: parseFrontmatterMin(content).locked }));
     }
     if (row.status !== "ready" && !preview) return [];
 

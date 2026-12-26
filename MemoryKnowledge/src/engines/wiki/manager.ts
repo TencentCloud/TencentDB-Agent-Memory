@@ -14,7 +14,7 @@ import { join, basename, relative } from "path";
 import { createHash } from "node:crypto";
 import { readSources } from "./ingest-v2/frontmatter.js";
 import Graph from "graphology";
-import DatabaseType from "better-sqlite3";
+import type DatabaseType from "better-sqlite3";
 import pLimit, { type LimitFunction } from "p-limit";
 import type {
   WikiPage,
@@ -31,7 +31,7 @@ import type {
 import { graphMultiHopSearch } from "./graph-search.js";
 import {
   initIndexDb,
-  initSchema,
+  createPreviewDb,
   getReadDb,
   withWriteDb,
   evictWikiDb,
@@ -151,15 +151,19 @@ export function createThrottledProgressFn(
   };
 }
 
+type Publication = { version: number; isCurrent: () => boolean };
+
 export interface IngestExecOptions {
-  publication?: { version: number; isCurrent: () => boolean };
+  publication?: Publication;
   onProgress?: ProgressFn;
   globalLlmLimit?: LimitFunction;
 }
 
 type WikiVersion = { wiki_id: string; status: string; version: number };
-type Preview = { version: number } & (
-  | { pages: "disk"; db?: never }
+// 每次发布都会重建 FTS 和图，最多预览默认并发量（3）个有效源。
+const MAX_PREVIEW_SOURCES = 3;
+type Preview = Publication & (
+  | { pages?: "disk"; db?: never }
   | { pages: Map<string, WikiPage>; db: DatabaseType.Database }
 );
 
@@ -856,9 +860,18 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     if (preview?.version === row.version) return preview.pages;
   }
 
-  function clearPreview(name: string) {
+  // 构建中没有有效视图时禁止回退到磁盘，直接调用 manager 也遵守版本撤销。
+  function queryDb(name: string, path: string) {
+    const preview = previews.get(name);
+    if (!preview) return getReadDb(name, path);
+    if (!preview.pages || !preview.isCurrent()) return;
+    return preview.db ?? getReadDb(name, path);
+  }
+
+  function clearPreview(name: string, active?: Publication) {
     previews.get(name)?.db?.close();
-    previews.delete(name);
+    if (active) previews.set(name, active);
+    else previews.delete(name);
   }
 
   const stateFile = join(dataDir, "wiki-sources.json");
@@ -928,7 +941,9 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
 
     let db: DatabaseType.Database;
     try {
-      db = previews.get(name)?.db ?? getReadDb(name, state.path);
+      const current = queryDb(name, state.path);
+      if (!current) return { results: [], links: [], count: 0 };
+      db = current;
     } catch {
       // 库不存在（wiki 未 ingest/未建索引）→ 返回空，与旧"无引擎"行为一致。
       return { results: [], links: [], count: 0 };
@@ -1054,28 +1069,28 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
   function createPreview(
     name: string,
     projectPath: string,
-    publication: NonNullable<IngestExecOptions["publication"]>,
+    publication: Publication,
   ): PreviewHooks & { remember(): void } {
+    previews.set(name, publication);
     const previous = manifests.get(name);
     let manifest: string | undefined;
     const seen = new Set<string>();
     const pagesById = new Map<string, WikiPage>();
-    // 每次新增都会重建内存 FTS 和图，限制参与预览的源数量。
-    let remaining = Math.min(getIngestConcurrency(), 3);
+    let remaining = Math.min(getIngestConcurrency(), MAX_PREVIEW_SOURCES);
 
     // 只展示最先完成的几个源。后来的同路径候选撤下冲突页，交由正式 merge 处理。
     function extracted(filename: string, candidates: Map<string, string>) {
       let preview = previews.get(name);
-      if (preview?.pages === "disk") return;
+      if (!preview || preview.pages === "disk") return;
       const include = remaining > 0;
-      if (include) remaining--;
       if (!include && !pagesById.size) return;
       try {
-        let changed = false;
+        let added = false;
+        let removed = false;
         for (const [path, content] of candidates) {
           const id = idFromPath(path);
           if (seen.has(id)) {
-            if (pagesById.delete(id)) changed = true;
+            if (pagesById.delete(id)) removed = true;
             continue;
           }
           if (!include) continue;
@@ -1086,25 +1101,24 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
           const sources = readSources(content);
           if (sources.length !== 1 || sources[0] !== basename(filename)) continue;
           pagesById.set(id, toPage(full, path.slice(5), content));
-          changed = true;
+          added = true;
         }
-        if (!changed) return;
+        if (!added && !removed) return;
+        if (added) remaining--;
         if (!pagesById.size || !publication.isCurrent()) {
-          clearPreview(name);
+          clearPreview(name, publication);
           return;
         }
-        if (!preview) {
-          const db = new DatabaseType(":memory:");
-          preview = { db, version: publication.version, pages: pagesById };
+        if (!preview.db) {
+          preview = { ...publication, db: createPreviewDb(), pages: pagesById };
           previews.set(name, preview);
-          initSchema(db);
         }
         const { db } = preview;
         db.transaction(() => writeIndex(db, [...pagesById.values()]))();
       } catch (err) {
         remaining = 0;
         pagesById.clear();
-        clearPreview(name);
+        clearPreview(name, publication);
         log.warn("预览索引不可用，继续正式构建", { error: String(err) });
       }
     }
@@ -1122,12 +1136,13 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
         }
         if (disk.length) manifest = all.digest("hex");
         if (previous === unchanged.digest("hex") && publication.isCurrent()) {
-          previews.set(name, { version: publication.version, pages: "disk" });
+          previews.set(name, { ...publication, pages: "disk" });
         }
       },
       beforeCommit() {
-        // 开始合并后，磁盘正文可能领先于旧索引。
-        if (previews.get(name)?.pages === "disk") clearPreview(name);
+        // 纯追加仅抽取阶段可查旧索引。合并会改写磁盘正文，直到索引提交前暂停检索。
+        // 首次构建的正文和索引都在内存中，合并期间仍可一起读取。
+        if (previews.get(name)?.pages === "disk") clearPreview(name, publication);
       },
       remember() {
         if (manifest && publication.isCurrent()) manifests.set(name, manifest);
@@ -1236,7 +1251,8 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       const state = sources.get(name);
       if (!state) return { nodes: [], edges: [], communities: [] };
       try {
-        const db = previews.get(name)?.db ?? getReadDb(name, state.path);
+        const db = queryDb(name, state.path);
+        if (!db) return { nodes: [], edges: [], communities: [] };
         return loadReadModel(db).pg.view;
       } catch {
         return { nodes: [], edges: [], communities: [] };
