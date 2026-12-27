@@ -48,6 +48,13 @@ require_vars() {
   fi
 }
 
+# The shared ClickHouse settings drive the Proxy writer and the Core reader.
+check_analytics_clickhouse() {
+  if [[ "${ANALYTICS_CLICKHOUSE_ENABLED:-false}" == "true" ]]; then
+    require_vars ANALYTICS_CLICKHOUSE_ENDPOINT
+  fi
+}
+
 # 找到可用 docker 命令（兼容 Homebrew 独立安装 + colima）
 # 优先级：PATH 中的 docker → Homebrew apple silicon → Homebrew intel → /usr/local
 # Homebrew Cellar 路径下按版本 glob，取最新（sort -V），避免硬编码具体小版本号。
@@ -178,7 +185,7 @@ check_llm_openai() {
     if grep -q "\"$model\"" "$body_file" 2>/dev/null; then
       ok "$label OpenAI 协议通路 OK（$model 在 /models 列表内）"
     else
-      ok "$label OpenAI 协议通路 OK（未在 /models 里显式列出 $model，业务侧仍可能可用）"
+      ok "$label OpenAI 协议通路 OK（未在 /models 里显式列出 ${model}，业务侧仍可能可用）"
     fi
   elif [[ "$code" == "401" || "$code" == "403" ]]; then
     warn "$label API key 无效（HTTP ${code}）：$url"
@@ -338,7 +345,7 @@ ensure_knowledge_service_key() {
     fi
     KNOWLEDGE_SERVICE_KEY="ks-svc-${rand}"
     set_env_value KNOWLEDGE_SERVICE_KEY "$KNOWLEDGE_SERVICE_KEY" "$ENV_FILE"
-    info "已生成 KNOWLEDGE_SERVICE_KEY 并写回 $ENV_FILE（Panel 与 Knowledge 共用）"
+    info "已生成 KNOWLEDGE_SERVICE_KEY 并写回 ${ENV_FILE}（Panel 与 Knowledge 共用）"
   fi
 }
 

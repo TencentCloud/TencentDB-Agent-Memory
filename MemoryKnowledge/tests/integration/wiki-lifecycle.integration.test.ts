@@ -47,9 +47,14 @@ describe('Wiki route, storage and build lifecycle integration', () => {
     return id;
   }
 
+  // /raw/write defaults to base64, even for Markdown files.
+  function textFile(filename: string, content: string) {
+    return { filename, content, encoding: 'utf8' };
+  }
+
   async function upload(id: string, content = 'source text') {
     const result = await post('/raw/write', {
-      wiki_id: id, team_id: 'team-a', files: [{ filename: 'source.md', content }],
+      wiki_id: id, team_id: 'team-a', files: [textFile('source.md', content)],
     });
     expect(result.status).toBe(200);
   }
@@ -92,21 +97,24 @@ describe('Wiki route, storage and build lifecycle integration', () => {
     const id = await create();
     await upload(id);
     expect((await post('/get', { wiki_id: id }, 'tenant-b')).status).toBe(404);
-    expect((await post('/raw/write', { wiki_id: id, team_id: 'team-b', files: [{ filename: 'source.md', content: 'wrong' }] })).status).toBe(404);
+    expect((await post('/raw/write', { wiki_id: id, team_id: 'team-b', files: [textFile('source.md', 'wrong')] })).status).toBe(404);
     const deletion = await post('/delete', { wiki_ids: [id] }, 'tenant-b');
     expect(deletion.body.data).toEqual({ deleted_ids: [], failed: [{ id, reason: 'not found' }] });
     store.updateWikiStatus('tenant-b', id, { status: 'failed' });
     expect(store.getWikiById('tenant-a', id)?.status).toBe('draft');
     const read = await post('/raw/read', { wiki_id: id, filenames: ['source.md'] });
-    expect(read.body.data.items).toEqual([{ filename: 'source.md', content: 'source text' }]);
+    expect(read.body.data.items).toEqual([
+      { filename: 'source.md', content: 'source text', preview_format: 'markdown' },
+    ]);
   });
 
   it('rejects a bad file in a batch before writing any files or source index rows', async () => {
     const id = await create();
     const result = await post('/raw/write', { wiki_id: id, team_id: 'team-a', files: [
-      { filename: 'good.md', content: 'good' }, { filename: '../escape.md', content: 'bad' },
+      textFile('good.md', 'good'), textFile('../escape.md', 'bad'),
     ] });
     expect(result.status).toBe(400);
+    expect(result.body.message).toContain('invalid path');
     expect((await post('/raw/ls', { wiki_id: id })).body.data.items).toEqual([]);
     expect(existsSync(join(service.dirFor('tenant-a', 'team-a', id), 'raw', 'sources', 'good.md'))).toBe(false);
   });
@@ -117,9 +125,10 @@ describe('Wiki route, storage and build lifecycle integration', () => {
     const dir = join(service.dirFor('tenant-a', 'team-a', id), 'raw', 'sources');
     mkdirSync(join(dir, 'blocked.md'));
     const result = await post('/raw/write', { wiki_id: id, team_id: 'team-a', files: [
-      { filename: 'source.md', content: 'overwritten' }, { filename: 'blocked.md', content: 'cannot write over directory' },
+      textFile('source.md', 'overwritten'), textFile('blocked.md', 'cannot write over directory'),
     ] });
     expect(result.status).toBe(400);
+    expect(result.body.message).toContain('blocked.md');
     expect(readFileSync(join(dir, 'source.md'), 'utf8')).toBe('original');
     expect(service.rawLs('tenant-a', 'team-a', id)?.map((file) => file.filename)).toEqual(['source.md']);
   });
@@ -127,7 +136,7 @@ describe('Wiki route, storage and build lifecycle integration', () => {
   it('enforces byte-size limits, including multibyte text, before touching storage', async () => {
     const id = await create();
     const result = await post('/raw/write', { wiki_id: id, team_id: 'team-a', files: [
-      { filename: 'large.md', content: '中'.repeat(180_000) },
+      textFile('large.md', '中'.repeat(180_000)),
     ] });
     expect(result.status).toBe(413);
     expect(service.rawLs('tenant-a', 'team-a', id)).toEqual([]);

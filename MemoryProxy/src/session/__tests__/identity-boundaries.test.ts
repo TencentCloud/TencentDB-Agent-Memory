@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Context } from "hono";
+import { Context } from "hono";
 import { deriveTdaiIdentity, getTdaiIdentity } from "../../tdai/identity.js";
 import { restoreSessionSpaceId } from "../restore-space-id.js";
 import { isFreshConversation, resolveConversationId } from "../session-key.js";
@@ -69,9 +69,8 @@ describe("restored tenant identity", () => {
 });
 
 describe("conversation routing", () => {
-  const context = (headers: Record<string, string>) => ({
-    req: { header: (name: string) => headers[name] },
-  }) as unknown as Context;
+  const context = (headers: Record<string, string>) =>
+    new Context(new Request("http://unit.test", { headers }));
 
   it("prioritizes explicit conversation IDs over client-specific aliases", () => {
     expect(resolveConversationId(context({
