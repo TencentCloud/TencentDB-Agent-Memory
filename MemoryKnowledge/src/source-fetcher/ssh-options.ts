@@ -34,13 +34,19 @@ export function isSshUrl(url: string): boolean {
  */
 export function buildSshCommand(opts: SshFetchOptions, sshBinary = "ssh"): string {
   return [
-    sshBinary,
-    "-i", opts.keyPath,
+    quoteShellArg(sshBinary),
+    "-i", quoteShellArg(opts.keyPath),
     "-o", "IdentitiesOnly=yes",
     "-o", "StrictHostKeyChecking=accept-new",
-    "-o", `UserKnownHostsFile=${opts.knownHostsPath}`,
+    "-o", quoteShellArg(`UserKnownHostsFile=${opts.knownHostsPath}`),
     "-o", "BatchMode=yes",
   ].join(" ");
+}
+
+/** Git parses GIT_SSH_COMMAND through its shell; quote any argument the shell would split or expand. */
+function quoteShellArg(value: string): string {
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(value)) return value;
+  return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
 /**
