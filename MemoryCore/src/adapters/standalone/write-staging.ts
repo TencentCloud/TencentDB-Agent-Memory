@@ -8,8 +8,18 @@
  * modified store. Buffering every write/edit and committing only after a clean
  * run keeps storage untouched on failure (#1997 review).
  *
- * Reads within the same run see staged content, so a model that writes a file
- * and then reads it back (or edits after writing) observes a consistent view.
+ * Reads within the same run see staged content from *earlier* SDK steps, so a
+ * model that writes a file in one step and reads it in a later step observes a
+ * consistent view. Mutations staged during the current step are deliberately
+ * not visible to sibling reads in the same assistant response: otherwise a
+ * same-turn `write(notes.md)` before `read(notes.md)` would hide the original
+ * oversized file from the read limiter.
+ *
+ * Commit boundary: `commitAll()` persists entries sequentially and is NOT a
+ * multi-file transaction. Refusals or any failure before `commitAll()` leave
+ * the backend untouched. If a write fails partway through `commitAll()`, paths
+ * already written earlier in that call remain changed (StorageAdapter has no
+ * cross-object rollback); callers should treat the run as failed.
  */
 export interface StagedEntry {
   content: string;
@@ -17,32 +27,50 @@ export interface StagedEntry {
 }
 
 export class WriteStaging {
-  private entries = new Map<string, StagedEntry>();
+  /** Latest staged content across all steps of the run. */
+  private staged = new Map<string, StagedEntry>();
+  /** Snapshot of `staged` taken at the start of the current SDK step. */
+  private visible = new Map<string, StagedEntry>();
 
-  /** Staged content for `key`, or undefined when the backend still holds the truth. */
+  /**
+   * Refresh the read view before an SDK step starts (wired via AI SDK
+   * `prepareStep`). Writes staged during this step become visible to reads
+   * starting from the next step.
+   */
+  beginStep(): void {
+    this.visible = new Map(this.staged);
+  }
+
+  /** Staged content visible to reads in the current step, or undefined. */
   get(key: string): string | undefined {
-    return this.entries.get(key)?.content;
+    return this.visible.get(key)?.content;
   }
 
   get size(): number {
-    return this.entries.size;
+    return this.staged.size;
   }
 
   /** Buffer `content` for `key`; `commit` is invoked only in `commitAll()`. */
   stage(key: string, content: string, commit: (content: string) => Promise<void>): void {
-    this.entries.set(key, { content, commit });
+    this.staged.set(key, { content, commit });
   }
 
-  /** Persist every staged write. Call only after the tool loop completes cleanly. */
+  /**
+   * Persist every staged write sequentially. On success the buffer is cleared;
+   * on failure the error propagates and the caller should `discard()`. Paths
+   * written before the failing entry are not rolled back.
+   */
   async commitAll(): Promise<void> {
-    for (const entry of this.entries.values()) {
+    for (const entry of this.staged.values()) {
       await entry.commit(entry.content);
     }
-    this.entries.clear();
+    this.staged.clear();
+    this.visible.clear();
   }
 
   /** Drop all staged writes without touching the backend. */
   discard(): void {
-    this.entries.clear();
+    this.staged.clear();
+    this.visible.clear();
   }
 }

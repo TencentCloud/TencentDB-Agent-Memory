@@ -2,13 +2,16 @@
  * Regression for #1997: a single assistant turn can contain several tool calls
  * (e.g. read + write). The tool loop executes them concurrently, so a mutation
  * sibling can start before an asynchronous read refusal sets the in-run guard.
- * Writes must be staged and committed only after a clean run, otherwise the
- * runner's later throw cannot undo the mutation (storage has no backup).
+ * Writes must be staged and committed only after a clean run, and mutations
+ * staged in the current step must not be visible to sibling reads in the same
+ * step — otherwise `write(notes.md)` before `read(notes.md)` would hide the
+ * oversized original from the limiter and destroy it on commit.
  *
  * Uses a loopback OpenAI-compatible chat-completions server and the real AI
- * SDK + StandaloneLLMRunner, so the same-response tool-call path is exercised.
+ * SDK + StandaloneLLMRunner, so the same-response tool-call path (streaming and
+ * non-streaming) is exercised.
  */
-import { createServer, type Server } from "node:http";
+import { createServer, type Server, type ServerResponse } from "node:http";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,14 +29,81 @@ interface Fixture {
   close: () => Promise<void>;
 }
 
+interface ToolCallSpec {
+  name: string;
+  arguments: string;
+}
+
 /** Serve one assistant message with the given tool_calls, then plain text. */
-async function startFixture(toolCalls: Array<{ name: string; arguments: string }>): Promise<Fixture> {
+async function startFixture(
+  toolCalls: ToolCallSpec[],
+  opts: { stream?: boolean } = {},
+): Promise<Fixture> {
   let requests = 0;
   const server: Server = createServer((req, res) => {
     req.resume();
     req.on("end", () => {
       requests++;
-      const body = requests === 1
+      const first = requests === 1;
+      if (opts.stream) {
+        res.writeHead(200, {
+          "content-type": "text/event-stream",
+          "cache-control": "no-cache",
+          connection: "keep-alive",
+        });
+        if (first) {
+          for (const [index, call] of toolCalls.entries()) {
+            const chunk = {
+              id: "chatcmpl-test",
+              object: "chat.completion.chunk",
+              created: 1,
+              model: "test-model",
+              choices: [{
+                index: 0,
+                delta: {
+                  ...(index === 0 ? { role: "assistant", content: null } : {}),
+                  tool_calls: [{
+                    index,
+                    id: `call_${index}`,
+                    type: "function",
+                    function: call,
+                  }],
+                },
+                finish_reason: null,
+              }],
+            };
+            res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+          }
+          res.write(`data: ${JSON.stringify({
+            id: "chatcmpl-test",
+            object: "chat.completion.chunk",
+            created: 1,
+            model: "test-model",
+            choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+            usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+          })}\n\n`);
+        } else {
+          res.write(`data: ${JSON.stringify({
+            id: "chatcmpl-test-2",
+            object: "chat.completion.chunk",
+            created: 2,
+            model: "test-model",
+            choices: [{ index: 0, delta: { role: "assistant", content: "done" }, finish_reason: null }],
+          })}\n\n`);
+          res.write(`data: ${JSON.stringify({
+            id: "chatcmpl-test-2",
+            object: "chat.completion.chunk",
+            created: 2,
+            model: "test-model",
+            choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+            usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 },
+          })}\n\n`);
+        }
+        res.write("data: [DONE]\n\n");
+        res.end();
+        return;
+      }
+      const body = first
         ? {
             id: "chatcmpl-test",
             object: "chat.completion",
@@ -47,7 +117,7 @@ async function startFixture(toolCalls: Array<{ name: string; arguments: string }
                 tool_calls: toolCalls.map((call, i) => ({
                   id: `call_${i}`,
                   type: "function",
-                  function: { name: call.name, arguments: call.arguments },
+                  function: call,
                 })),
               },
               finish_reason: "tool_calls",
@@ -66,8 +136,7 @@ async function startFixture(toolCalls: Array<{ name: string; arguments: string }
             }],
             usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 },
           };
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify(body));
+      writeJson(res, body);
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -80,91 +149,232 @@ async function startFixture(toolCalls: Array<{ name: string; arguments: string }
   };
 }
 
-function makeRunner(baseUrl: string): StandaloneLLMRunner {
+function writeJson(res: ServerResponse, body: unknown): void {
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify(body));
+}
+
+function makeRunner(baseUrl: string, stream: boolean): StandaloneLLMRunner {
   return new StandaloneLLMRunner({
-    config: { baseUrl, apiKey: "test-key", model: "test-model", timeoutMs: 10_000 },
+    config: { baseUrl, apiKey: "test-key", model: "test-model", timeoutMs: 10_000, stream },
     enableTools: true,
     logger,
   });
 }
 
-describe("StandaloneLLMRunner same-response read refusal", () => {
-  let dir: string | undefined;
+/** Write `OVER_LIMIT` at `path`, run a same-response tool call pair, assert intact. */
+async function runRefusalCase(opts: {
+  label: string;
+  toolCalls: ToolCallSpec[];
+  stream: boolean;
+  storage: boolean;
+}): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), `runner-refusal-${opts.label}-`));
   let fixture: Fixture | undefined;
+  try {
+    const fileDir = opts.storage ? join(dir, "scene_blocks") : dir;
+    mkdirSync(fileDir, { recursive: true });
+    const filePath = join(fileDir, "notes.md");
+    writeFileSync(filePath, OVER_LIMIT, "utf-8");
+    fixture = await startFixture(opts.toolCalls, { stream: opts.stream });
 
-  afterEach(async () => {
+    const runner = makeRunner(fixture.baseUrl, opts.stream);
+    await expect(runner.run({
+      prompt: "update the scene",
+      taskId: `test-${opts.label}`,
+      workspaceDir: dir,
+      ...(opts.storage
+        ? {
+            storage: new StorageAdapter(new LocalStorageBackend({ rootDir: dir })),
+            storagePrefix: "scene_blocks/",
+          }
+        : {}),
+    })).rejects.toThrow(/read tool refused/);
+
+    expect(fixture.requests()).toBe(1);
+    expect(readFileSync(filePath, "utf-8")).toBe(OVER_LIMIT);
+  } finally {
     if (fixture) await fixture.close().catch(() => {});
-    fixture = undefined;
-    if (dir) rmSync(dir, { recursive: true, force: true });
-    dir = undefined;
-  });
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
-  it("keeps the storage-backed file intact when read and write share one assistant turn", async () => {
-    dir = mkdtempSync(join(tmpdir(), "runner-refusal-storage-"));
-    mkdirSync(join(dir, "scene_blocks"), { recursive: true });
-    writeFileSync(join(dir, "scene_blocks", "notes.md"), OVER_LIMIT, "utf-8");
-    fixture = await startFixture([
-      { name: "read", arguments: JSON.stringify({ path: "notes.md" }) },
-      { name: "write", arguments: JSON.stringify({ path: "notes.md", content: "updated" }) },
-    ]);
+describe("StandaloneLLMRunner same-response read refusal", () => {
+  for (const stream of [false, true]) {
+    const mode = stream ? "stream" : "non-stream";
 
-    const runner = makeRunner(fixture.baseUrl);
-    await expect(runner.run({
-      prompt: "update the scene",
-      taskId: "test-read-write-refusal",
-      workspaceDir: dir,
-      storage: new StorageAdapter(new LocalStorageBackend({ rootDir: dir })),
-      storagePrefix: "scene_blocks/",
-    })).rejects.toThrow(/read tool refused/);
+    it(`keeps storage file intact for read then write (${mode})`, async () => {
+      await runRefusalCase({
+        label: `storage-read-write-${mode}`,
+        stream,
+        storage: true,
+        toolCalls: [
+          { name: "read", arguments: JSON.stringify({ path: "notes.md" }) },
+          { name: "write", arguments: JSON.stringify({ path: "notes.md", content: "updated" }) },
+        ],
+      });
+    });
 
-    expect(fixture.requests()).toBe(1);
-    expect(readFileSync(join(dir, "scene_blocks", "notes.md"), "utf-8")).toBe(OVER_LIMIT);
-  });
+    it(`keeps storage file intact for write then read (${mode})`, async () => {
+      await runRefusalCase({
+        label: `storage-write-read-${mode}`,
+        stream,
+        storage: true,
+        toolCalls: [
+          { name: "write", arguments: JSON.stringify({ path: "notes.md", content: "updated" }) },
+          { name: "read", arguments: JSON.stringify({ path: "notes.md" }) },
+        ],
+      });
+    });
 
-  it("keeps the storage-backed file intact when read and edit share one assistant turn", async () => {
-    dir = mkdtempSync(join(tmpdir(), "runner-refusal-edit-"));
-    mkdirSync(join(dir, "scene_blocks"), { recursive: true });
-    writeFileSync(join(dir, "scene_blocks", "notes.md"), OVER_LIMIT, "utf-8");
-    fixture = await startFixture([
-      { name: "read", arguments: JSON.stringify({ path: "notes.md" }) },
-      {
-        name: "edit",
-        arguments: JSON.stringify({
-          path: "notes.md",
-          edits: [{ oldText: "-tail", newText: "-changed" }],
-        }),
-      },
-    ]);
+    it(`keeps storage file intact for read then edit (${mode})`, async () => {
+      await runRefusalCase({
+        label: `storage-read-edit-${mode}`,
+        stream,
+        storage: true,
+        toolCalls: [
+          { name: "read", arguments: JSON.stringify({ path: "notes.md" }) },
+          {
+            name: "edit",
+            arguments: JSON.stringify({
+              path: "notes.md",
+              edits: [{ oldText: "-tail", newText: "-changed" }],
+            }),
+          },
+        ],
+      });
+    });
 
-    const runner = makeRunner(fixture.baseUrl);
-    await expect(runner.run({
-      prompt: "edit the scene",
-      taskId: "test-read-edit-refusal",
-      workspaceDir: dir,
-      storage: new StorageAdapter(new LocalStorageBackend({ rootDir: dir })),
-      storagePrefix: "scene_blocks/",
-    })).rejects.toThrow(/read tool refused/);
+    it(`keeps storage file intact for edit then read (${mode})`, async () => {
+      await runRefusalCase({
+        label: `storage-edit-read-${mode}`,
+        stream,
+        storage: true,
+        toolCalls: [
+          {
+            name: "edit",
+            arguments: JSON.stringify({
+              path: "notes.md",
+              edits: [{ oldText: "-tail", newText: "-changed" }],
+            }),
+          },
+          { name: "read", arguments: JSON.stringify({ path: "notes.md" }) },
+        ],
+      });
+    });
 
-    expect(fixture.requests()).toBe(1);
-    expect(readFileSync(join(dir, "scene_blocks", "notes.md"), "utf-8")).toBe(OVER_LIMIT);
-  });
+    it(`keeps local workspace file intact for read then write (${mode})`, async () => {
+      await runRefusalCase({
+        label: `local-read-write-${mode}`,
+        stream,
+        storage: false,
+        toolCalls: [
+          { name: "read", arguments: JSON.stringify({ path: "notes.md" }) },
+          { name: "write", arguments: JSON.stringify({ path: "notes.md", content: "updated" }) },
+        ],
+      });
+    });
 
-  it("keeps the sandboxed local file intact when read and write share one assistant turn", async () => {
-    dir = mkdtempSync(join(tmpdir(), "runner-refusal-local-"));
-    writeFileSync(join(dir, "notes.md"), OVER_LIMIT, "utf-8");
-    fixture = await startFixture([
-      { name: "read", arguments: JSON.stringify({ path: "notes.md" }) },
-      { name: "write", arguments: JSON.stringify({ path: "notes.md", content: "updated" }) },
-    ]);
+    it(`keeps local workspace file intact for write then read (${mode})`, async () => {
+      await runRefusalCase({
+        label: `local-write-read-${mode}`,
+        stream,
+        storage: false,
+        toolCalls: [
+          { name: "write", arguments: JSON.stringify({ path: "notes.md", content: "updated" }) },
+          { name: "read", arguments: JSON.stringify({ path: "notes.md" }) },
+        ],
+      });
+    });
+  }
 
-    const runner = makeRunner(fixture.baseUrl);
-    await expect(runner.run({
-      prompt: "update the scene",
-      taskId: "test-local-read-write-refusal",
-      workspaceDir: dir,
-    })).rejects.toThrow(/read tool refused/);
+  it("shows a write staged in an earlier step to a read in the next step", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "runner-staged-later-step-"));
+    let requests = 0;
+    const server = createServer((req, res) => {
+      let raw = "";
+      req.on("data", (chunk) => { raw += chunk; });
+      req.on("end", () => {
+        requests++;
+        if (requests === 1) {
+          writeJson(res, {
+            id: "chatcmpl-1",
+            object: "chat.completion",
+            created: 1,
+            model: "test-model",
+            choices: [{
+              index: 0,
+              message: {
+                role: "assistant",
+                content: null,
+                tool_calls: [{
+                  id: "call_write",
+                  type: "function",
+                  function: {
+                    name: "write",
+                    arguments: JSON.stringify({ path: "notes.md", content: "staged-hello" }),
+                  },
+                }],
+              },
+              finish_reason: "tool_calls",
+            }],
+            usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+          });
+        } else if (requests === 2) {
+          writeJson(res, {
+            id: "chatcmpl-2",
+            object: "chat.completion",
+            created: 2,
+            model: "test-model",
+            choices: [{
+              index: 0,
+              message: {
+                role: "assistant",
+                content: null,
+                tool_calls: [{
+                  id: "call_read",
+                  type: "function",
+                  function: { name: "read", arguments: JSON.stringify({ path: "notes.md" }) },
+                }],
+              },
+              finish_reason: "tool_calls",
+            }],
+            usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+          });
+        } else {
+          // The read tool result must carry the write staged in the previous step.
+          writeJson(res, {
+            id: "chatcmpl-3",
+            object: "chat.completion",
+            created: 3,
+            model: "test-model",
+            choices: [{
+              index: 0,
+              message: { role: "assistant", content: raw.includes("staged-hello") ? "saw-staged" : "missed" },
+              finish_reason: "stop",
+            }],
+            usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 },
+          });
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("server did not bind a port");
 
-    expect(fixture.requests()).toBe(1);
-    expect(readFileSync(join(dir, "notes.md"), "utf-8")).toBe(OVER_LIMIT);
+    try {
+      const runner = makeRunner(`http://127.0.0.1:${address.port}/v1`, false);
+      const text = await runner.run({
+        prompt: "write then read",
+        taskId: "test-later-step-staged-read",
+        workspaceDir: dir,
+      });
+      expect(text).toBe("saw-staged");
+      expect(requests).toBe(3);
+      expect(readFileSync(join(dir, "notes.md"), "utf-8")).toBe("staged-hello");
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

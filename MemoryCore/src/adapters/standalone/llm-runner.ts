@@ -417,7 +417,17 @@ export class StandaloneLLMRunner implements LLMRunner {
         // (or even a tools-only-with-`read`) makes some OpenAI-compatible
         // backends emit spurious tool calls on pure-text tasks.
         ...(tools && Object.keys(tools).length > 0
-          ? { tools, stopWhen: stepCountIs(maxIterations) }
+          ? {
+              tools,
+              stopWhen: stepCountIs(maxIterations),
+              // Snapshot staged writes at the start of each SDK step so a
+              // sibling read in the same assistant turn cannot see (and thus
+              // mask the size of) a write staged earlier in that same step.
+              prepareStep: () => {
+                writeStaging.beginStep();
+                return {};
+              },
+            }
           : {}),
         maxOutputTokens: maxTokens,
         abortSignal: combinedSignal,
@@ -510,7 +520,9 @@ export class StandaloneLLMRunner implements LLMRunner {
       // Commit buffered write/edit mutations only now that the tool loop
       // completed without a refusal (or any other error). A storage-backed run
       // has no BackupManager rollback, so committing earlier could leave
-      // partial changes behind on a failed run.
+      // partial changes behind on a failed run. Note commitAll() is sequential,
+      // not a multi-file transaction: if a storage write fails partway through,
+      // earlier paths are already committed (documented in write-staging.ts).
       await writeStaging.commitAll();
 
       // Metric

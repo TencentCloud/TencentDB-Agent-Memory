@@ -108,14 +108,19 @@ describe("storage read tool size cap", () => {
     expect(files["scene_blocks/b.md"]).toBe("b".repeat(9));
   });
 
-  it("stages write/edit until commitAll and lets later reads see staged content", async () => {
+  it("stages write/edit until commitAll and lets later steps read staged content", async () => {
     const files: Record<string, string> = { "scene_blocks/a.md": "old" };
     const staging = new WriteStaging();
     const tools = createStorageTools(storageWithFiles(files), "scene_blocks/", undefined, { staging }) as any;
 
+    staging.beginStep(); // step 1
     const write = await tools.write.execute({ path: "a.md", content: "new content" });
     expect(JSON.parse(write).success).toBe(true);
     expect(files["scene_blocks/a.md"]).toBe("old");
+    // Same-step reads do not see a sibling write.
+    await expect(tools.read.execute({ path: "a.md" })).resolves.toBe("old");
+
+    staging.beginStep(); // step 2
     await expect(tools.read.execute({ path: "a.md" })).resolves.toBe("new content");
 
     const edit = await tools.edit.execute({
@@ -124,10 +129,42 @@ describe("storage read tool size cap", () => {
     });
     expect(JSON.parse(edit).success).toBe(true);
     expect(files["scene_blocks/a.md"]).toBe("old");
+
+    staging.beginStep(); // step 3
     await expect(tools.read.execute({ path: "a.md" })).resolves.toBe("edited content");
 
     await staging.commitAll();
     expect(files["scene_blocks/a.md"]).toBe("edited content");
+  });
+
+  it("does not roll back paths already written when a later commit write fails", async () => {
+    const files: Record<string, string> = {
+      "scene_blocks/a.md": "old-a",
+      "scene_blocks/b.md": "old-b",
+    };
+    const backend = {
+      type: "local",
+      getObject: async (key: string) =>
+        Object.prototype.hasOwnProperty.call(files, key)
+          ? { key, content: Buffer.from(files[key]!, "utf8") }
+          : null,
+      putObject: async (key: string, content: string | Buffer) => {
+        if (key === "scene_blocks/b.md") throw new Error("simulated storage failure");
+        files[key] = typeof content === "string" ? content : content.toString("utf8");
+      },
+    } as unknown as IStorageBackend;
+    const staging = new WriteStaging();
+    const tools = createStorageTools(new StorageAdapter(backend), "scene_blocks/", undefined, { staging }) as any;
+
+    staging.beginStep();
+    await tools.write.execute({ path: "a.md", content: "new-a" });
+    await tools.write.execute({ path: "b.md", content: "new-b" });
+
+    await expect(staging.commitAll()).rejects.toThrow("simulated storage failure");
+    // Documented boundary: the first file was already written and is not rolled back.
+    expect(files["scene_blocks/a.md"]).toBe("new-a");
+    expect(files["scene_blocks/b.md"]).toBe("old-b");
+    staging.discard();
   });
 
   it("discards writes staged before an oversized read refusal", async () => {
