@@ -137,7 +137,7 @@ describe("storage read tool size cap", () => {
     expect(files["scene_blocks/a.md"]).toBe("edited content");
   });
 
-  it("does not roll back paths already written when a later commit write fails", async () => {
+  it("rolls back paths already written when a later commit write fails", async () => {
     const files: Record<string, string> = {
       "scene_blocks/a.md": "old-a",
       "scene_blocks/b.md": "old-b",
@@ -161,8 +161,8 @@ describe("storage read tool size cap", () => {
     await tools.write.execute({ path: "b.md", content: "new-b" });
 
     await expect(staging.commitAll()).rejects.toThrow("simulated storage failure");
-    // Documented boundary: the first file was already written and is not rolled back.
-    expect(files["scene_blocks/a.md"]).toBe("new-a");
+    // commitAll restores the entry already written before the failure.
+    expect(files["scene_blocks/a.md"]).toBe("old-a");
     expect(files["scene_blocks/b.md"]).toBe("old-b");
     staging.discard();
   });

@@ -128,7 +128,16 @@ export function createStorageTools(
         }
         try {
           if (staging) {
-            staging.stage(key, args.content, (content) => storage.writeFile(key, content));
+            const original = await storage.readFile(key);
+            staging.stage(
+              key,
+              args.content,
+              async (content) => {
+                if (content === null) await storage.unlink(key);
+                else await storage.writeFile(key, content);
+              },
+              original,
+            );
             logger?.debug?.(`${TAG} write: "${args.path}" → ${Buffer.byteLength(args.content, "utf8")} bytes (staged)`);
             return JSON.stringify({ success: true });
           }
@@ -172,8 +181,9 @@ export function createStorageTools(
         }
         if (!args.edits || args.edits.length === 0) return JSON.stringify({ error: "edits array cannot be empty." });
         try {
+          const original = await storage.readFile(key);
           const stagedExisting = staging?.get(key);
-          const existing = stagedExisting !== undefined ? stagedExisting : await storage.readFile(key);
+          const existing = stagedExisting !== undefined ? stagedExisting : original;
           if (existing === null) {
             logger?.debug?.(`${TAG} edit: "${args.path}" → not found`);
             return JSON.stringify({ error: `File not found: ${args.path}` });
@@ -191,7 +201,15 @@ export function createStorageTools(
             content = content.replace(edit.oldText, () => edit.newText);
           }
           if (staging) {
-            staging.stage(key, content, (stagedContent) => storage.writeFile(key, stagedContent));
+            staging.stage(
+              key,
+              content,
+              async (stagedContent) => {
+                if (stagedContent === null) await storage.unlink(key);
+                else await storage.writeFile(key, stagedContent);
+              },
+              original,
+            );
             logger?.debug?.(
               `${TAG} edit: "${args.path}" → ${args.edits.length} replacement(s), ${Buffer.byteLength(content, "utf8")} bytes (staged)`,
             );

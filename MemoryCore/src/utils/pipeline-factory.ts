@@ -855,6 +855,9 @@ export function createL2Runner(opts: {
         })),
         maxScenes: cfg.persona.maxScenes,
         maxSceneBytes: cfg.persona.maxSceneBytes,
+        // Effective read cap is derived as max(readMaxBytes, maxSceneBytes) in
+        // SceneExtractor so a valid scene is never refused by a lower global cap.
+        readMaxBytes: cfg.llm.readMaxBytes,
         timeoutMs: cfg.persona.sceneTimeoutMs,
         sceneBackupCount: cfg.persona.sceneBackupCount,
         logger,

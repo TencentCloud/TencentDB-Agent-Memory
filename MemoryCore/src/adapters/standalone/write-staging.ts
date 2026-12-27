@@ -15,15 +15,20 @@
  * same-turn `write(notes.md)` before `read(notes.md)` would hide the original
  * oversized file from the read limiter.
  *
- * Commit boundary: `commitAll()` persists entries sequentially and is NOT a
- * multi-file transaction. Refusals or any failure before `commitAll()` leave
- * the backend untouched. If a write fails partway through `commitAll()`, paths
- * already written earlier in that call remain changed (StorageAdapter has no
- * cross-object rollback); callers should treat the run as failed.
+ * Failure boundaries:
+ * - Refusal (or any error) before `commitAll()`: `discard()` drops the buffer
+ *   and the backend is untouched.
+ * - A write throws during `commitAll()`: entries already committed in that
+ *   call are restored, in reverse order, from the content snapshotted at their
+ *   first `stage()`. Restoration is best-effort — a restore that throws is
+ *   swallowed and the original commit error propagates. This is not a
+ *   cross-object transaction.
  */
 export interface StagedEntry {
   content: string;
-  commit: (content: string) => Promise<void>;
+  commit: (content: string | null) => Promise<void>;
+  /** Content before the first stage; null = the key did not exist. */
+  original: string | null;
 }
 
 export class WriteStaging {
@@ -50,19 +55,50 @@ export class WriteStaging {
     return this.staged.size;
   }
 
-  /** Buffer `content` for `key`; `commit` is invoked only in `commitAll()`. */
-  stage(key: string, content: string, commit: (content: string) => Promise<void>): void {
-    this.staged.set(key, { content, commit });
+  /**
+   * Buffer `content` for `key`; `commit` is invoked only in `commitAll()`.
+   * `original` is the content before the first stage (null = did not exist);
+   * it is kept from the first call for the same key so rollback restores the
+   * pre-run state.
+   */
+  stage(
+    key: string,
+    content: string,
+    commit: (content: string | null) => Promise<void>,
+    original: string | null,
+  ): void {
+    const existing = this.staged.get(key);
+    if (existing) {
+      existing.content = content;
+      existing.commit = commit;
+    } else {
+      this.staged.set(key, { content, commit, original });
+    }
   }
 
   /**
-   * Persist every staged write sequentially. On success the buffer is cleared;
-   * on failure the error propagates and the caller should `discard()`. Paths
-   * written before the failing entry are not rolled back.
+   * Persist every staged write sequentially. On success the buffer is cleared.
+   * On failure the entries already written during this call are restored from
+   * their original content in reverse order (best-effort), then the error
+   * propagates.
    */
   async commitAll(): Promise<void> {
-    for (const entry of this.staged.values()) {
-      await entry.commit(entry.content);
+    const committed: StagedEntry[] = [];
+    try {
+      for (const entry of this.staged.values()) {
+        await entry.commit(entry.content);
+        committed.push(entry);
+      }
+    } catch (err) {
+      for (let i = committed.length - 1; i >= 0; i--) {
+        const entry = committed[i]!;
+        try {
+          await entry.commit(entry.original);
+        } catch {
+          // best-effort: keep the original commit error
+        }
+      }
+      throw err;
     }
     this.staged.clear();
     this.visible.clear();

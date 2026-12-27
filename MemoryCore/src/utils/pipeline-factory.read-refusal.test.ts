@@ -3,7 +3,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { parseConfig } from "../config.js";
+import { effectiveReadMaxBytes } from "../core/scene/scene-extractor.js";
 import { createL2Runner } from "./pipeline-factory.js";
+
+describe("effectiveReadMaxBytes", () => {
+  it("never derives a read cap below the configured maxSceneBytes", () => {
+    expect(effectiveReadMaxBytes(undefined, 1024 * 1024)).toBe(1024 * 1024);
+    expect(effectiveReadMaxBytes(256 * 1024, 1024 * 1024)).toBe(1024 * 1024);
+    expect(effectiveReadMaxBytes(2 * 1024 * 1024, 1024 * 1024)).toBe(2 * 1024 * 1024);
+  });
+});
 
 describe("L2 runner when a tool read is refused", () => {
   let dir: string | undefined;
@@ -15,7 +24,14 @@ describe("L2 runner when a tool read is refused", () => {
 
   it("does not return a cursor and leaves scene bytes intact", async () => {
     dir = mkdtempSync(join(tmpdir(), "l2-read-refusal-"));
-    const sceneDir = join(dir, "scene_blocks");
+    // This record has no team/agent ids, so its profile scope is
+    // team:default|agent:default and the runner's workspace is under profiles/.
+    const sceneDir = join(
+      dir,
+      "profiles",
+      encodeURIComponent("team:default|agent:default"),
+      "scene_blocks",
+    );
     mkdirSync(sceneDir, { recursive: true });
     const original = "existing scene bytes";
     writeFileSync(join(sceneDir, "existing.md"), original, "utf-8");

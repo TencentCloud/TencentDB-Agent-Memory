@@ -206,10 +206,23 @@ function createSandboxedTools(workspaceDir: string, logger?: Logger, options?: R
         }
         try {
           if (staging) {
-            staging.stage(resolved, args.content, async (content) => {
-              await fsPromises.mkdir(path.dirname(resolved), { recursive: true });
-              await fsPromises.writeFile(resolved, content, "utf-8");
-            });
+            let original: string | null = null;
+            try {
+              original = await fsPromises.readFile(resolved, "utf-8");
+            } catch { /* file did not exist */ }
+            staging.stage(
+              resolved,
+              args.content,
+              async (content) => {
+                if (content === null) {
+                  await fsPromises.rm(resolved, { force: true });
+                } else {
+                  await fsPromises.mkdir(path.dirname(resolved), { recursive: true });
+                  await fsPromises.writeFile(resolved, content, "utf-8");
+                }
+              },
+              original,
+            );
             logger?.debug?.(`${TAG} write: "${args.path}" → ${Buffer.byteLength(args.content, "utf8")} bytes (staged)`);
             return JSON.stringify({ success: true });
           }
@@ -254,8 +267,15 @@ function createSandboxedTools(workspaceDir: string, logger?: Logger, options?: R
         }
         if (!args.edits || args.edits.length === 0) return JSON.stringify({ error: "edits array cannot be empty." });
         try {
+          let original: string | null = null;
+          try {
+            original = await fsPromises.readFile(resolved, "utf-8");
+          } catch { /* file did not exist */ }
           const stagedExisting = staging?.get(resolved);
-          let content = stagedExisting !== undefined ? stagedExisting : await fsPromises.readFile(resolved, "utf-8");
+          let content = stagedExisting !== undefined ? stagedExisting : original;
+          if (content === null) {
+            throw new Error(`File not found: ${args.path}`);
+          }
           for (const edit of args.edits) {
             if (!edit.oldText) return JSON.stringify({ error: "oldText cannot be empty." });
             if (!content.includes(edit.oldText)) {
@@ -268,10 +288,19 @@ function createSandboxedTools(workspaceDir: string, logger?: Logger, options?: R
             content = content.replace(edit.oldText, () => edit.newText);
           }
           if (staging) {
-            staging.stage(resolved, content, async (stagedContent) => {
-              await fsPromises.mkdir(path.dirname(resolved), { recursive: true });
-              await fsPromises.writeFile(resolved, stagedContent, "utf-8");
-            });
+            staging.stage(
+              resolved,
+              content,
+              async (stagedContent) => {
+                if (stagedContent === null) {
+                  await fsPromises.rm(resolved, { force: true });
+                } else {
+                  await fsPromises.mkdir(path.dirname(resolved), { recursive: true });
+                  await fsPromises.writeFile(resolved, stagedContent, "utf-8");
+                }
+              },
+              original,
+            );
             logger?.debug?.(
               `${TAG} edit: "${args.path}" → ${args.edits.length} replacement(s), ${Buffer.byteLength(content, "utf8")} bytes (staged)`,
             );
@@ -378,7 +407,7 @@ export class StandaloneLLMRunner implements LLMRunner {
     const refusalAbort = new AbortController();
     const writeStaging = new WriteStaging();
     const readToolOptions: ReadToolOptions = {
-      readMaxBytes: this.config.readMaxBytes,
+      readMaxBytes: params.readMaxBytes ?? this.config.readMaxBytes,
       readBudgetBytes: this.config.readBudgetBytes,
       onReadRefused: (kind, totalBytes) => {
         readRefusal ??= { kind, totalBytes };

@@ -106,6 +106,12 @@ export interface SceneExtractorOptions {
    * (oversized scenes are called out) and at write-back (growth rejected).
    */
   maxSceneBytes?: number;
+  /**
+   * Configured per-call read limit. The effective limit passed to the runner
+   * is max(this, maxSceneBytes) so a valid scene file is never refused just
+   * because the two limits were configured independently.
+   */
+  readMaxBytes?: number;
   timeoutMs?: number;
   logger?: ExtractorLogger;
   /** Plugin instance ID for metric reporting (optional) */
@@ -145,11 +151,23 @@ export function parsePersonaUpdateSignal(text: string): { reason: string } | nul
   return null;
 }
 
+/**
+ * Effective read-tool cap for an L2 scene extraction run: the configured
+ * readMaxBytes must not be lower than the scene size the extractor accepts.
+ */
+export function effectiveReadMaxBytes(
+  readMaxBytes: number | undefined,
+  maxSceneBytes: number,
+): number {
+  return Math.max(readMaxBytes ?? 0, maxSceneBytes);
+}
+
 export class SceneExtractor {
   private dataDir: string;
   private runner: LLMRunner;
   private maxScenes: number;
   private maxSceneBytes: number;
+  private readMaxBytes: number;
   /**
    * Count of scene rewrites driven entirely by late-arriving (older) memories
    * since this extractor was created. Observability only — such rewrites are
@@ -174,6 +192,7 @@ export class SceneExtractor {
     this.dataDir = opts.dataDir;
     this.maxScenes = opts.maxScenes ?? 15;
     this.maxSceneBytes = opts.maxSceneBytes ?? 262144;
+    this.readMaxBytes = opts.readMaxBytes ?? 0;
     this.promptMode = opts.promptMode ?? "chat";
     this.memoryPrompt = opts.memoryPrompt;
     this.sceneBackupCount = opts.sceneBackupCount ?? 10;
@@ -356,6 +375,9 @@ export class SceneExtractor {
         // Service mode: LLM tools read/write via StorageAdapter (COS) instead of local FS
         storage: this.storage,
         storagePrefix: this.storage ? StoragePaths.sceneBlocksDir : undefined,
+        // Never refuse a scene the extractor itself considers valid: the
+        // effective read cap must cover the configured maxSceneBytes.
+        readMaxBytes: effectiveReadMaxBytes(this.readMaxBytes, this.maxSceneBytes),
         ...traceParams,
       }) ?? "";
       llmDurationMs = Date.now() - runnerStartMs;
