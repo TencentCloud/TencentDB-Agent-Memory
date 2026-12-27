@@ -27,6 +27,15 @@ export function getRateLimitStore(config: ProxyConfig): RedisRateLimitStore {
   return store;
 }
 
+/**
+ * The limiter is on when either YAML default is positive. The limits that apply
+ * may still come from the admin API (Redis), so checking and recording share
+ * this condition instead of looking at one YAML field each.
+ */
+function isLimiterEnabled(config: ProxyConfig): boolean {
+  return !!config.rateLimit && (config.rateLimit.tpm > 0 || config.rateLimit.qpm > 0);
+}
+
 export async function enforceRateLimit(params: {
   config: ProxyConfig;
   instanceId?: string;
@@ -34,7 +43,7 @@ export async function enforceRateLimit(params: {
   protocol: RateLimitProtocol;
 }): Promise<void> {
   const { config, instanceId, modelId, protocol } = params;
-  if (!config.rateLimit || (config.rateLimit.tpm <= 0 && config.rateLimit.qpm <= 0) || !instanceId) return;
+  if (!isLimiterEnabled(config) || !instanceId) return;
 
   const rateLimitStore = getRateLimitStore(config);
   const decision = await rateLimitStore.checkRequest(instanceId, modelId);
@@ -93,7 +102,7 @@ export async function recordInputTokenUsage(params: {
   protocol: UsageProtocol;
 }): Promise<void> {
   const { config, instanceId, modelId, usage, protocol } = params;
-  if (!config.rateLimit || config.rateLimit.tpm <= 0 || !instanceId) return;
+  if (!isLimiterEnabled(config) || !instanceId) return;
   const inputTokens = getActualInputTokens(usage, protocol);
   if (inputTokens <= 0) return;
   const recorded = await getRateLimitStore(config).recordInputTokens(instanceId, modelId, inputTokens);

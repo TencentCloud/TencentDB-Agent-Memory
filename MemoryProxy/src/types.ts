@@ -150,11 +150,14 @@ export interface RedisConfig {
   turnSeqTtlDays?: number;
 }
 
-/** Per-Memory-instance input-token rate limiting. */
+/**
+ * Default limits per Memory instance × model; the admin API can override them.
+ * When both are 0 the limiter is off and admin limits have no effect either.
+ */
 export interface RateLimitConfig {
-  /** Input tokens per rolling minute. 0 disables the limiter. */
+  /** Input tokens per rolling minute. 0 = no token limit by default. */
   tpm: number;
-  /** Requests per rolling minute, using the same instance × model dimension. */
+  /** Requests per rolling minute, using the same dimension. 0 = no request limit by default. */
   qpm: number;
 }
 
