@@ -334,11 +334,11 @@ describe("createL1Runner backlog batching & cursor progress with real SqliteMemo
     expect(cp.runner_states?.[sessionKey]?.last_l1_cursor).toBe(1_800_000_000_000);
   });
 
-  it("scales maxMemoriesPerSession to group batch size on 30-row batches and warns if still exceeded", async () => {
-    // 1. 30-row batch producing 25 memories with default maxMemoriesPerSession (20) is NOT truncated.
+  it("defaults maxMemoriesPerSession to 30 for 30-row batches while strictly respecting explicit caps", async () => {
+    // 1. Default config (maxMemoriesPerSession = 30) handles a 30-row batch producing 25 memories without truncation.
     {
       const { dataDir, store, logger, warnings } = await setupStore();
-      const sessionKey = "sess-scale-cap";
+      const sessionKey = "sess-default-cap-30";
       insertL0Rows(store, sessionKey, L1_BATCH_PROCESS);
 
       const memories25 = Array.from({ length: 25 }, (_, i) => ({
@@ -352,7 +352,7 @@ describe("createL1Runner backlog batching & cursor progress with real SqliteMemo
         async run() {
           return JSON.stringify([
             {
-              scene_name: "Large batch memory scaling",
+              scene_name: "Large batch default cap",
               message_ids: [`l0-${sessionKey}-0001`],
               memories: memories25,
             },
@@ -360,9 +360,12 @@ describe("createL1Runner backlog batching & cursor progress with real SqliteMemo
         },
       };
 
+      const cfg = parseConfig({ extraction: { enableDedup: false } });
+      expect(cfg.extraction.maxMemoriesPerSession).toBe(30);
+
       const runner = createL1Runner({
         pluginDataDir: dataDir,
-        cfg: parseConfig({ extraction: { enableDedup: false } }),
+        cfg,
         openclawConfig: undefined,
         vectorStore: store,
         embeddingService: undefined,
@@ -376,14 +379,15 @@ describe("createL1Runner backlog batching & cursor progress with real SqliteMemo
       expect(warnings.some((w) => w.includes("Truncating extracted memories"))).toBe(false);
     }
 
-    // 2. Exceeding Math.max(maxMemoriesPerSession, group.messages.length) truncates and warns.
+    // 2. An explicit maxMemoriesPerSession (2) is strictly enforced even when the input batch is larger (16 rows),
+    //    storing only 2 memories and emitting a truncation warning.
     {
       const { dataDir, store, logger, warnings } = await setupStore();
-      const sessionKey = "sess-truncate-warn";
-      insertL0Rows(store, sessionKey, 3);
+      const sessionKey = "sess-explicit-cap-warn";
+      insertL0Rows(store, sessionKey, 16);
 
-      const memories5 = Array.from({ length: 5 }, (_, i) => ({
-        content: `Extracted engineering fact #${i + 1} for warning coverage.`,
+      const memories4 = Array.from({ length: 4 }, (_, i) => ({
+        content: `Extracted engineering fact #${i + 1} for explicit cap coverage.`,
         type: "episodic",
         priority: 80,
         source_message_ids: [`l0-${sessionKey}-0001`],
@@ -393,9 +397,9 @@ describe("createL1Runner backlog batching & cursor progress with real SqliteMemo
         async run() {
           return JSON.stringify([
             {
-              scene_name: "Testing memory truncation warning",
+              scene_name: "Testing explicit output cap warning",
               message_ids: [`l0-${sessionKey}-0001`],
-              memories: memories5,
+              memories: memories4,
             },
           ]);
         },
@@ -412,9 +416,9 @@ describe("createL1Runner backlog batching & cursor progress with real SqliteMemo
       });
 
       const result = await runner({ sessionKey });
-      // Effective cap is Math.max(2, 3) = 3, dropping 2 of 5 extracted memories.
-      expect(result.storedCount).toBe(3);
-      expect(warnings.some((w) => w.includes("Truncating extracted memories from 5 to 3 (dropped=2"))).toBe(true);
+      expect(result.processedCount).toBe(16);
+      expect(result.storedCount).toBe(2);
+      expect(warnings.some((w) => w.includes("Truncating extracted memories from 4 to 2 (dropped=2"))).toBe(true);
     }
   });
 });
