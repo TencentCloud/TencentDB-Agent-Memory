@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { StorageAdapter } from "../../core/storage/adapter.js";
 import type { IStorageBackend } from "../../core/storage/types.js";
 import { createStorageTools } from "./storage-tools.js";
+import { WriteStaging } from "./write-staging.js";
 
 function storageWithFiles(files: Record<string, string>): StorageAdapter {
   const backend = {
@@ -105,6 +106,77 @@ describe("storage read tool size cap", () => {
     const write = await tools.write.execute({ path: "b.md", content: "updated" });
     expect(JSON.parse(write).error).toMatch(/refused/i);
     expect(files["scene_blocks/b.md"]).toBe("b".repeat(9));
+  });
+
+  it("stages write/edit until commitAll and lets later reads see staged content", async () => {
+    const files: Record<string, string> = { "scene_blocks/a.md": "old" };
+    const staging = new WriteStaging();
+    const tools = createStorageTools(storageWithFiles(files), "scene_blocks/", undefined, { staging }) as any;
+
+    const write = await tools.write.execute({ path: "a.md", content: "new content" });
+    expect(JSON.parse(write).success).toBe(true);
+    expect(files["scene_blocks/a.md"]).toBe("old");
+    await expect(tools.read.execute({ path: "a.md" })).resolves.toBe("new content");
+
+    const edit = await tools.edit.execute({
+      path: "a.md",
+      edits: [{ oldText: "new", newText: "edited" }],
+    });
+    expect(JSON.parse(edit).success).toBe(true);
+    expect(files["scene_blocks/a.md"]).toBe("old");
+    await expect(tools.read.execute({ path: "a.md" })).resolves.toBe("edited content");
+
+    await staging.commitAll();
+    expect(files["scene_blocks/a.md"]).toBe("edited content");
+  });
+
+  it("discards writes staged before an oversized read refusal", async () => {
+    const original = "x".repeat(100);
+    const files: Record<string, string> = {
+      "scene_blocks/big.md": original,
+      "scene_blocks/other.md": "old",
+    };
+    const staging = new WriteStaging();
+    const tools = createStorageTools(storageWithFiles(files), "scene_blocks/", undefined, {
+      readMaxBytes: 32,
+      staging,
+    }) as any;
+
+    await tools.write.execute({ path: "other.md", content: "updated" });
+    expect(staging.size).toBe(1);
+    const read = await tools.read.execute({ path: "big.md" });
+    expect(JSON.parse(read).error).toContain("too large");
+
+    // Runner calls discard() on a refused read; nothing may have reached storage.
+    staging.discard();
+    await staging.commitAll();
+    expect(staging.size).toBe(0);
+    expect(files["scene_blocks/big.md"]).toBe(original);
+    expect(files["scene_blocks/other.md"]).toBe("old");
+  });
+
+  it("discards writes staged before a per-run budget refusal", async () => {
+    const files: Record<string, string> = {
+      "scene_blocks/a.md": "a".repeat(12),
+      "scene_blocks/b.md": "b".repeat(9),
+    };
+    const staging = new WriteStaging();
+    const tools = createStorageTools(storageWithFiles(files), "scene_blocks/", undefined, {
+      readMaxBytes: 16,
+      readBudgetBytes: 20,
+      staging,
+    }) as any;
+
+    await expect(tools.read.execute({ path: "a.md" })).resolves.toBe("a".repeat(12));
+    await tools.write.execute({ path: "c.md", content: "updated" });
+    const b = await tools.read.execute({ path: "b.md" });
+    expect(JSON.parse(b).error).toContain("budget exhausted");
+
+    staging.discard();
+    await staging.commitAll();
+    expect(files["scene_blocks/a.md"]).toBe("a".repeat(12));
+    expect(files["scene_blocks/b.md"]).toBe("b".repeat(9));
+    expect(files["scene_blocks/c.md"]).toBeUndefined();
   });
 
   it("leaves not-found and sandbox errors unchanged", async () => {

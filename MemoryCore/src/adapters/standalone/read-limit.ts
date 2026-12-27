@@ -38,6 +38,12 @@ export interface ReadToolOptions {
    * records that were never processed.
    */
   onReadRefused?: (kind: ReadRefusalKind, totalBytes: number) => void;
+  /**
+   * Optional write buffer. When provided, write/edit stage their changes here
+   * and the runner commits them only after a clean tool loop; a failed or
+   * refused run leaves the backend untouched.
+   */
+  staging?: import("./write-staging.js").WriteStaging;
 }
 
 export interface ReadLimiterOptions {

@@ -30,6 +30,7 @@ import type {
 } from "../../core/types.js";
 import type { LLMUsage } from "../../core/report/metric-tracking-runner.js";
 import { ReadLimiter, type ReadRefusalKind, type ReadToolOptions } from "./read-limit.js";
+import { WriteStaging } from "./write-staging.js";
 
 const TAG = "[memory-tdai] [standalone-runner]";
 
@@ -146,9 +147,11 @@ function createSandboxedTools(workspaceDir: string, logger?: Logger, options?: R
     totalBudgetBytes: options?.readBudgetBytes,
     onReadRefused: options?.onReadRefused,
   });
+  const staging = options?.staging;
   // Once a read is refused in this tool set (one run), all later write/edit
   // calls must be inert: the model could otherwise overwrite a file it never
-  // read (e.g. write a 7-byte string over a 100 KiB scene).
+  // read (e.g. write a 7-byte string over a 100 KiB scene). With staging,
+  // earlier writes are buffered and discarded by the runner on failure too.
   let readRefused = false;
   return {
     read: tool({
@@ -166,7 +169,8 @@ function createSandboxedTools(workspaceDir: string, logger?: Logger, options?: R
         const resolved = resolveSandboxedPath(workspaceDir, args.path);
         if (!resolved) return JSON.stringify({ error: `Path "${args.path}" escapes workspace boundary.` });
         try {
-          const content = await fsPromises.readFile(resolved, "utf-8");
+          const staged = staging?.get(resolved);
+          const content = staged !== undefined ? staged : await fsPromises.readFile(resolved, "utf-8");
           const result = readLimiter.read(content);
           if (result.error) {
             readRefused = true;
@@ -201,6 +205,14 @@ function createSandboxedTools(workspaceDir: string, logger?: Logger, options?: R
           return JSON.stringify({ error: "Write refused: an earlier read was refused in this run; no files were changed." });
         }
         try {
+          if (staging) {
+            staging.stage(resolved, args.content, async (content) => {
+              await fsPromises.mkdir(path.dirname(resolved), { recursive: true });
+              await fsPromises.writeFile(resolved, content, "utf-8");
+            });
+            logger?.debug?.(`${TAG} write: "${args.path}" → ${Buffer.byteLength(args.content, "utf8")} bytes (staged)`);
+            return JSON.stringify({ success: true });
+          }
           await fsPromises.mkdir(path.dirname(resolved), { recursive: true });
           await fsPromises.writeFile(resolved, args.content, "utf-8");
           logger?.debug?.(`${TAG} write: "${args.path}" → ${Buffer.byteLength(args.content, "utf8")} bytes`);
@@ -242,7 +254,8 @@ function createSandboxedTools(workspaceDir: string, logger?: Logger, options?: R
         }
         if (!args.edits || args.edits.length === 0) return JSON.stringify({ error: "edits array cannot be empty." });
         try {
-          let content = await fsPromises.readFile(resolved, "utf-8");
+          const stagedExisting = staging?.get(resolved);
+          let content = stagedExisting !== undefined ? stagedExisting : await fsPromises.readFile(resolved, "utf-8");
           for (const edit of args.edits) {
             if (!edit.oldText) return JSON.stringify({ error: "oldText cannot be empty." });
             if (!content.includes(edit.oldText)) {
@@ -253,6 +266,16 @@ function createSandboxedTools(workspaceDir: string, logger?: Logger, options?: R
             // special patterns -- `$'` (matched substring's suffix) duplicates the rest
             // of the file on every edit, growing scene blocks exponentially.
             content = content.replace(edit.oldText, () => edit.newText);
+          }
+          if (staging) {
+            staging.stage(resolved, content, async (stagedContent) => {
+              await fsPromises.mkdir(path.dirname(resolved), { recursive: true });
+              await fsPromises.writeFile(resolved, stagedContent, "utf-8");
+            });
+            logger?.debug?.(
+              `${TAG} edit: "${args.path}" → ${args.edits.length} replacement(s), ${Buffer.byteLength(content, "utf8")} bytes (staged)`,
+            );
+            return JSON.stringify({ success: true });
           }
           await fsPromises.writeFile(resolved, content, "utf-8");
           logger?.debug?.(
@@ -353,6 +376,7 @@ export class StandaloneLLMRunner implements LLMRunner {
     // SkillExtractor to inject domain-specific tools (skill_list, etc.).
     let readRefusal: { kind: ReadRefusalKind; totalBytes: number } | undefined;
     const refusalAbort = new AbortController();
+    const writeStaging = new WriteStaging();
     const readToolOptions: ReadToolOptions = {
       readMaxBytes: this.config.readMaxBytes,
       readBudgetBytes: this.config.readBudgetBytes,
@@ -360,6 +384,7 @@ export class StandaloneLLMRunner implements LLMRunner {
         readRefusal ??= { kind, totalBytes };
         refusalAbort.abort();
       },
+      staging: writeStaging,
     };
     let tools: Record<string, unknown> | undefined;
     if (callerProvidedTools && effectiveEnableTools) {
@@ -472,13 +497,21 @@ export class StandaloneLLMRunner implements LLMRunner {
 
       // A refused read must not be swallowed as an ordinary tool result:
       // SceneExtractor would see success and the L2 cursor would advance past
-      // records that were never processed. Surface it as a failed run.
+      // records that were never processed. Surface it as a failed run, and
+      // discard any writes staged before the refusal.
       if (readRefusal) {
+        writeStaging.discard();
         throw new Error(
           `read tool refused a file (${readRefusal.kind}, ${readRefusal.totalBytes} bytes): ` +
           `the tool loop could not complete, so this batch must not be treated as processed`,
         );
       }
+
+      // Commit buffered write/edit mutations only now that the tool loop
+      // completed without a refusal (or any other error). A storage-backed run
+      // has no BackupManager rollback, so committing earlier could leave
+      // partial changes behind on a failed run.
+      await writeStaging.commitAll();
 
       // Metric
       if (params.instanceId) {
@@ -496,6 +529,7 @@ export class StandaloneLLMRunner implements LLMRunner {
 
       return text;
     } catch (err) {
+      writeStaging.discard();
       const totalMs = Date.now() - runStartMs;
       let errMsg = err instanceof Error ? err.message : String(err);
       if (readRefusal) {
