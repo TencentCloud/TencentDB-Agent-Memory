@@ -98,7 +98,7 @@
             "type": "array",
             "items": { "type": "string" },
             "default": [],
-            "description": "允许使用插件的 runtime agent id。非空时，其他 agent 和未知 agent 均跳过"
+            "description": "允许使用插件的 runtime agent id。省略或 [] 时不限制；非空数组只允许匹配的 agent，全部为空白项时拒绝所有 agent"
           },
           "exclude": {
             "type": "array",

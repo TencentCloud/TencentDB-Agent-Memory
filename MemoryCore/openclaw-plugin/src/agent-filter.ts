@@ -29,7 +29,8 @@ export function isAgentAllowed(
   if (agentId && exclude.has(agentId)) {
     return false;
   }
-  if (include.size > 0) {
+  // A non-empty allowlist must fail closed even if every entry trims to blank.
+  if (filter.include?.length) {
     return Boolean(agentId && include.has(agentId));
   }
   return true;

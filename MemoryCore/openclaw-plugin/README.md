@@ -151,9 +151,10 @@ The installer writes config by default. Edit manually only when using `WRITE_OPE
 ```
 
 `agentFilter` scopes automatic recall, automatic capture, and the remote memory
-tools to specific OpenClaw runtime agent ids. When `include` is non-empty,
-unknown or unlisted agents are denied. `exclude` takes precedence over
-`include`. Leave both lists empty to preserve the previous all-agent behavior.
+tools to specific OpenClaw runtime agent IDs. `exclude` always takes precedence.
+Omit `include` or set it to `[]` to allow all agents except those excluded.
+A non-empty `include` requires a matching runtime agent ID. Blank entries are
+ignored, so `include: ["", "   "]` denies all agents, including unknown agents.
 
 **Example B — OpenClaw `< 2026.4.24`:** omit the `hooks` block entirely; keep the same `config` (including isolation).
 

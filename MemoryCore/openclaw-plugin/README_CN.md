@@ -151,9 +151,10 @@ openclaw plugins install -l .
 ```
 
 `agentFilter` 用于把自动召回、自动捕获和远端记忆工具限制到指定的
-OpenClaw runtime agent id。`include` 非空时，未列出的 agent 和无法识别
-agent id 的上下文都会被拒绝；`exclude` 的优先级高于 `include`。两个列表
-均为空时保持原有的“所有 Agent 可用”行为。
+OpenClaw 运行时 Agent。`exclude` 始终优先。省略 `include` 或设为 `[]` 时，
+除被排除的 Agent 外，其余均可使用。`include` 为非空数组时，只有 ID 匹配的
+Agent 才能使用，未知 Agent 会被拒绝。空白项不参与匹配，因此
+`include: ["", "   "]` 会拒绝所有 Agent。
 
 **示例 B —— OpenClaw `< 2026.4.24`：** 完全省略 `hooks` 块；`config`（含 isolation）保持一致。
 
