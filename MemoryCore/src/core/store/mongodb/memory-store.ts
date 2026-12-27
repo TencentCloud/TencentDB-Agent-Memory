@@ -45,6 +45,7 @@ import type {
   ProfileSyncRecord,
   ProfileFilter,
   IsolationFilter,
+  SearchFilter,
   AuditEntry,
   AuditQueryFilter,
   KnowledgeEntity,
@@ -400,12 +401,12 @@ export class MongoMemoryStore implements IMemoryStore {
     return [];
   }
 
-  async searchL1Fts(ftsQuery: string, limit = 10, filter?: IsolationFilter): Promise<L1FtsResult[]> {
+  async searchL1Fts(ftsQuery: string, limit = 10, filter?: SearchFilter): Promise<L1FtsResult[]> {
     if (!this.searchIndexReady) return [];
     const searchText = ftsQueryToSearchText(ftsQuery);
     if (!searchText) return [];
     const coll = await this.coll(COLLECTIONS.L1);
-    const docs = await this.runSearch(coll, searchText, limit, filter);
+    const docs = await this.runSearch(coll, searchText, limit, "updated_time_ms", filter);
     return docs.map(({ doc, score }) => docToL1FtsResult(doc as unknown as L1Doc, score));
   }
 
@@ -577,12 +578,12 @@ export class MongoMemoryStore implements IMemoryStore {
     return [];
   }
 
-  async searchL0Fts(ftsQuery: string, limit = 10, filter?: IsolationFilter): Promise<L0FtsResult[]> {
+  async searchL0Fts(ftsQuery: string, limit = 10, filter?: SearchFilter): Promise<L0FtsResult[]> {
     if (!this.searchIndexReady) return [];
     const searchText = ftsQueryToSearchText(ftsQuery);
     if (!searchText) return [];
     const coll = await this.coll(COLLECTIONS.L0);
-    const docs = await this.runSearch(coll, searchText, limit, filter);
+    const docs = await this.runSearch(coll, searchText, limit, "timestamp", filter);
     return docs.map(({ doc, score }) => docToL0FtsResult(doc as unknown as L0Doc, score));
   }
 
@@ -592,15 +593,21 @@ export class MongoMemoryStore implements IMemoryStore {
     coll: Collection,
     searchText: string,
     limit: number,
-    filter?: IsolationFilter,
+    timeField: "timestamp" | "updated_time_ms",
+    filter?: SearchFilter,
   ): Promise<Array<{ doc: Document; score: number }>> {
     const filters = isolationToSearchFilters(filter);
     const compound: Record<string, unknown> = {
       must: [{ text: { query: searchText, path: "tokens" } }],
     };
     if (filters.length > 0) compound.filter = filters;
+    const range: Record<string, number> = {};
+    if (filter?.timeStartMs !== undefined) range.$gte = filter.timeStartMs;
+    if (filter?.timeEndMs !== undefined) range.$lte = filter.timeEndMs;
     const pipeline: Record<string, unknown>[] = [
       { $search: { index: MEMORY_SEARCH_INDEX, compound } },
+      // The search index does not cover the time fields, so filter here, before the limit.
+      ...(Object.keys(range).length > 0 ? [{ $match: { [timeField]: range } }] : []),
       { $limit: Math.max(1, limit) },
       { $addFields: { __searchScore: { $meta: "searchScore" } } },
     ];

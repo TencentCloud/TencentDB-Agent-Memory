@@ -46,6 +46,20 @@ export interface IsolationFilter {
   sessionKey?: string;
 }
 
+/**
+ * Filter for relevance search: isolation plus an optional, inclusive time range
+ * in epoch ms. A store applies the range to the same time as its query and
+ * count do, and before it trims the hits to the requested limit.
+ */
+export interface SearchFilter extends IsolationFilter {
+  timeStartMs?: number;
+  timeEndMs?: number;
+}
+
+export function hasTimeRange(filter: SearchFilter | undefined): filter is SearchFilter {
+  return filter?.timeStartMs !== undefined || filter?.timeEndMs !== undefined;
+}
+
 /** Runtime config governing isolation enforcement. */
 export interface IsolationConfig {
   /** When true (default) writes without full IsolationContext throw. */

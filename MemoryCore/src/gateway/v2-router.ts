@@ -17,7 +17,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type http from "node:http";
 import { classifyError } from "./error-handler.js";
-import type { IMemoryStore, L0Record, ProfileSyncRecord } from "../core/store/types.js";
+import type { IMemoryStore, L0Record, ProfileSyncRecord, SearchFilter } from "../core/store/types.js";
 import type { EmbeddingService } from "../core/store/embedding.js";
 import { createScopedStorageAdapter, scopeProfileStorageView, type StorageAdapter } from "../core/storage/adapter.js";
 import { StoragePaths } from "../core/storage/types.js";
@@ -924,6 +924,19 @@ async function handleConversationCount(body: unknown, _auth: V2AuthContext, requ
   return successEnvelope<CountData>({ total: filtered.length }, requestId);
 }
 
+/** Adds the time range of a search request to its filter. */
+function withTimeRange(
+  filter: SearchFilter | undefined,
+  { time_start, time_end }: { time_start?: string; time_end?: string },
+): SearchFilter | undefined {
+  if (!time_start && !time_end) return filter;
+  return {
+    ...filter,
+    timeStartMs: time_start ? new Date(time_start).getTime() : undefined,
+    timeEndMs: time_end ? new Date(time_end).getTime() : undefined,
+  };
+}
+
 async function handleConversationSearch(body: unknown, auth: V2AuthContext, requestId: string, deps: V2RouterDeps): Promise<ApiResponseEnvelope> {
   const parsed = conversationSearchRequestSchema.safeParse(body);
   if (!parsed.success) return errorEnvelope(400, formatZodError(parsed.error), requestId);
@@ -945,7 +958,7 @@ async function handleConversationSearch(body: unknown, auth: V2AuthContext, requ
     query,
     limit,
     sessionKey: session_id,
-    filter: searchFilter,
+    filter: withTimeRange(searchFilter, parsed.data),
     vectorStore: deps.getStore(),
     embeddingService: deps.getEmbedding(),
     logger: deps.logger,
@@ -1221,7 +1234,7 @@ async function handleAtomicSearch(body: unknown, auth: V2AuthContext, requestId:
   } : undefined;
   const result = await executeMemorySearch({
     query, limit, type,
-    filter: searchFilter,
+    filter: withTimeRange(searchFilter, parsed.data),
     vectorStore: deps.getStore(),
     embeddingService: deps.getEmbedding(),
     logger: deps.logger,

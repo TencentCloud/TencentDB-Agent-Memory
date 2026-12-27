@@ -9,7 +9,7 @@
  * gate so NoopEmbeddingService does not block server-side search.
  */
 
-import type { IMemoryStore, IsolationFilter, L1FtsResult, L1SearchResult } from "../store/types.js";
+import type { IMemoryStore, L1FtsResult, L1SearchResult, SearchFilter } from "../store/types.js";
 import { buildFtsQuery } from "../store/tokenize.js";
 import { hasClientEmbedding, type EmbeddingService } from "../store/embedding.js";
 import type { Logger } from "../types.js";
@@ -27,7 +27,7 @@ export interface RecallL1CandidatesParams {
   vectorStore: IMemoryStore;
   embeddingService?: EmbeddingService;
   logger?: Logger;
-  filter?: IsolationFilter;
+  filter?: SearchFilter;
   /** Precomputed query vector; skips embed() on the client-vector path. */
   queryEmbedding?: Float32Array;
   embeddingTimeoutMs?: number;
@@ -177,7 +177,7 @@ async function recallFts(
   topK: number,
   vectorStore: IMemoryStore,
   hasFts: boolean,
-  filter: IsolationFilter | undefined,
+  filter: SearchFilter | undefined,
   logger: Logger | undefined,
   tag: string,
 ): Promise<L1SearchResult[]> {
@@ -207,7 +207,7 @@ async function recallVector(
   topK: number,
   vectorStore: IMemoryStore,
   embeddingService: EmbeddingService | undefined,
-  filter: IsolationFilter | undefined,
+  filter: SearchFilter | undefined,
   queryEmbedding: Float32Array | undefined,
   embeddingTimeoutMs: number | undefined,
   logger: Logger | undefined,

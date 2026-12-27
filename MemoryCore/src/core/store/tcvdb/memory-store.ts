@@ -36,6 +36,7 @@ import type {
   L1PaginatedResult,
   ProfileFilter,
   IsolationFilter,
+  SearchFilter,
   L0Record,
   AuditEntry,
   AuditQueryFilter,
@@ -198,6 +199,17 @@ function buildIsolationConditions(filter?: IsolationFilter): string[] {
   if (filter.taskId !== undefined) conditions.push(eqFilter("task_id", filter.taskId));
   if (filter.sessionKey !== undefined) conditions.push(eqFilter("session_key", filter.sessionKey));
   return conditions;
+}
+
+/** `timeField` is the field that query and count of the same layer filter by. */
+function buildSearchFilterExpr(
+  filter: SearchFilter | undefined,
+  timeField: "recorded_at_ms" | "updated_time_ms",
+): string | undefined {
+  const conditions = buildIsolationConditions(filter);
+  if (filter?.timeStartMs !== undefined) conditions.push(`${timeField} >= ${filter.timeStartMs}`);
+  if (filter?.timeEndMs !== undefined) conditions.push(`${timeField} <= ${filter.timeEndMs}`);
+  return joinFilter(conditions);
 }
 
 function joinFilter(conditions: string[]): string | undefined {
@@ -965,7 +977,7 @@ export class TcvdbMemoryStore implements IMemoryStore {
     queryText: string,
     topK: number,
     outputFields: string[],
-    filter?: IsolationFilter,
+    filterExpr?: string,
   ): Promise<Array<Array<Record<string, unknown>>>> {
     if (!queryText.trim() || topK === 0) return [[]];
     try {
@@ -977,7 +989,6 @@ export class TcvdbMemoryStore implements IMemoryStore {
       if (!this.bm25Encoder) throw new Error("BM25 encoder is not configured");
       const sparseVec = this.bm25Encoder.encodeQueries([queryText])[0];
       if (!sparseVec?.length) return [[]];
-      const filterExpr = joinFilter(buildIsolationConditions(filter));
       const resp = await this.client.fullTextSearch(collection, {
         match: { fieldName: "sparse_vector", data: [sparseVec] },
         limit: topK,
@@ -1010,7 +1021,7 @@ export class TcvdbMemoryStore implements IMemoryStore {
 
   // ── L1 Search Operations ─────────────────────────────────
 
-  async searchL1Vector(_queryEmbedding: Float32Array, topK?: number, queryText?: string, filter?: IsolationFilter): Promise<L1SearchResult[]> {
+  async searchL1Vector(_queryEmbedding: Float32Array, topK?: number, queryText?: string, filter?: SearchFilter): Promise<L1SearchResult[]> {
     // TCVDB uses server-side embedding — delegate to hybrid search with text
     if (queryText) {
       return this.searchL1HybridAsync({ queryText, topK, filter });
@@ -1020,7 +1031,7 @@ export class TcvdbMemoryStore implements IMemoryStore {
     return [];
   }
 
-  async searchL1Fts(ftsQuery: string, limit?: number, filter?: IsolationFilter): Promise<L1FtsResult[]> {
+  async searchL1Fts(ftsQuery: string, limit?: number, filter?: SearchFilter): Promise<L1FtsResult[]> {
     // Native BM25 callers pass raw text; embedding-enabled stores retain hybrid search.
     if (!ftsQuery) return [];
     const results = await this.searchL1HybridAsync({ queryText: ftsQuery, topK: limit, filter });
@@ -1033,7 +1044,7 @@ export class TcvdbMemoryStore implements IMemoryStore {
     queryEmbedding?: Float32Array;
     sparseVector?: SparseVector;
     topK?: number;
-    filter?: IsolationFilter;
+    filter?: SearchFilter;
   }): Promise<L1SearchResult[]> {
     const queryText = params.query;
     if (!queryText) return [];
@@ -1047,19 +1058,18 @@ export class TcvdbMemoryStore implements IMemoryStore {
   async searchL1HybridAsync(params: {
     queryText: string;
     topK?: number;
-    filter?: IsolationFilter;
+    filter?: SearchFilter;
   }): Promise<L1SearchResult[]> {
     const { queryText, topK = 10, filter } = params;
     if (!queryText) return [];
+    const filterExpr = buildSearchFilterExpr(filter, "updated_time_ms");
     if (!this.embeddingEnabled) {
-      return this._parseL1SearchResults(await this._searchBm25(this.l1Collection, queryText, topK, L1_OUTPUT_FIELDS, filter));
+      return this._parseL1SearchResults(await this._searchBm25(this.l1Collection, queryText, topK, L1_OUTPUT_FIELDS, filterExpr));
     }
 
     try {
       await this._ensureInit();
       if (this.degraded) return [];
-
-      const filterExpr = joinFilter(buildIsolationConditions(filter));
 
       // Build search params
       const searchParams: Record<string, unknown> = {
@@ -1389,7 +1399,7 @@ export class TcvdbMemoryStore implements IMemoryStore {
 
   // ── L0 Search Operations ─────────────────────────────────
 
-  async searchL0Vector(_queryEmbedding: Float32Array, topK?: number, queryText?: string, filter?: IsolationFilter): Promise<L0SearchResult[]> {
+  async searchL0Vector(_queryEmbedding: Float32Array, topK?: number, queryText?: string, filter?: SearchFilter): Promise<L0SearchResult[]> {
     // TCVDB uses server-side embedding — delegate to hybrid search with text
     if (queryText) {
       return this.searchL0HybridAsync({ queryText, topK, filter });
@@ -1397,7 +1407,7 @@ export class TcvdbMemoryStore implements IMemoryStore {
     return [];
   }
 
-  async searchL0Fts(ftsQuery: string, limit?: number, filter?: IsolationFilter): Promise<L0FtsResult[]> {
+  async searchL0Fts(ftsQuery: string, limit?: number, filter?: SearchFilter): Promise<L0FtsResult[]> {
     if (!ftsQuery) return [];
     // Use hybrid search; L0SearchResult and L0FtsResult have identical shapes
     return this.searchL0HybridAsync({ queryText: ftsQuery, topK: limit, filter });
@@ -1408,7 +1418,7 @@ export class TcvdbMemoryStore implements IMemoryStore {
     queryEmbedding?: Float32Array;
     sparseVector?: SparseVector;
     topK?: number;
-    filter?: IsolationFilter;
+    filter?: SearchFilter;
   }): Promise<L0SearchResult[]> {
     const queryText = params.query;
     if (!queryText) return [];
@@ -1421,19 +1431,18 @@ export class TcvdbMemoryStore implements IMemoryStore {
   async searchL0HybridAsync(params: {
     queryText: string;
     topK?: number;
-    filter?: IsolationFilter;
+    filter?: SearchFilter;
   }): Promise<L0SearchResult[]> {
     const { queryText, topK = 10, filter } = params;
     if (!queryText) return [];
+    const filterExpr = buildSearchFilterExpr(filter, "recorded_at_ms");
     if (!this.embeddingEnabled) {
-      return this._parseL0SearchResults(await this._searchBm25(this.l0Collection, queryText, topK, L0_OUTPUT_FIELDS, filter));
+      return this._parseL0SearchResults(await this._searchBm25(this.l0Collection, queryText, topK, L0_OUTPUT_FIELDS, filterExpr));
     }
 
     try {
       await this._ensureInit();
       if (this.degraded) return [];
-
-      const filterExpr = joinFilter(buildIsolationConditions(filter));
 
       const searchParams: Record<string, unknown> = {
         limit: topK,
