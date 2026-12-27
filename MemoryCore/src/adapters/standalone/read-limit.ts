@@ -16,10 +16,13 @@
  * treat a partial file as complete.
  */
 
-/** Default per-call cap for one tool result (~16K tokens for ASCII). */
-export const DEFAULT_READ_MAX_BYTES = 64 * 1024;
+/**
+ * Default per-call cap for one tool result. Must not be below the default
+ * `maxSceneBytes` (256 KiB) or a valid scene file could never be read.
+ */
+export const DEFAULT_READ_MAX_BYTES = 256 * 1024;
 /** Default cumulative cap for all reads within one LLM run. */
-export const DEFAULT_READ_BUDGET_BYTES = 256 * 1024;
+export const DEFAULT_READ_BUDGET_BYTES = 512 * 1024;
 
 export type ReadRefusalKind = "too-large" | "budget-exhausted";
 

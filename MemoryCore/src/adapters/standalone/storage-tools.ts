@@ -65,6 +65,11 @@ export function createStorageTools(
     totalBudgetBytes: options?.readBudgetBytes,
     onReadRefused: options?.onReadRefused,
   });
+  // Once a read is refused in this tool set (one run), all later write/edit
+  // calls must be inert: the model could otherwise overwrite a file it never
+  // read (e.g. write a 7-byte string over a 100 KiB scene) — the run's later
+  // failure cannot undo that storage write.
+  let readRefused = false;
   return {
     read: tool({
       description:
@@ -88,6 +93,7 @@ export function createStorageTools(
           }
           const result = readLimiter.read(content);
           if (result.error) {
+            readRefused = true;
             logger?.warn(
               `${TAG} read: "${args.path}" refused (${result.error}): ${result.bytes} bytes exceeds the read limit`,
             );
@@ -115,6 +121,9 @@ export function createStorageTools(
       execute: (async (args: { path: string; content: string }) => {
         const key = resolveStorageKey(prefix, args.path);
         if (!key) return JSON.stringify({ error: `Path "${args.path}" escapes workspace boundary.` });
+        if (readRefused) {
+          return JSON.stringify({ error: "Write refused: an earlier read was refused in this run; no files were changed." });
+        }
         try {
           await storage.writeFile(key, args.content);
           logger?.debug?.(`${TAG} write: "${args.path}" → ${Buffer.byteLength(args.content, "utf8")} bytes`);
@@ -151,6 +160,9 @@ export function createStorageTools(
       execute: (async (args: { path: string; edits: Array<{ oldText: string; newText: string }> }) => {
         const key = resolveStorageKey(prefix, args.path);
         if (!key) return JSON.stringify({ error: `Path "${args.path}" escapes workspace boundary.` });
+        if (readRefused) {
+          return JSON.stringify({ error: "Edit refused: an earlier read was refused in this run; no files were changed." });
+        }
         if (!args.edits || args.edits.length === 0) return JSON.stringify({ error: "edits array cannot be empty." });
         try {
           const existing = await storage.readFile(key);

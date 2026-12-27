@@ -298,9 +298,9 @@ export interface StandaloneLLMOverrideConfig {
    * 等待完整文本",给只接受流式的兼容后端做兼容层用。
    */
   stream?: boolean;
-  /** Max UTF-8 bytes returned by one tool `read` call (default 64 KiB). */
+  /** Max UTF-8 bytes returned by one tool `read` call (default 256 KiB, matching the default scene limit). */
   readMaxBytes?: number;
-  /** Cumulative byte budget for `read` results in one LLM run (default 256 KiB). */
+  /** Cumulative byte budget for `read` results in one LLM run (default 512 KiB). */
   readBudgetBytes?: number;
 }
 

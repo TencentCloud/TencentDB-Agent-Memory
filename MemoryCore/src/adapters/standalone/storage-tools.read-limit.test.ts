@@ -10,6 +10,9 @@ function storageWithFiles(files: Record<string, string>): StorageAdapter {
       Object.prototype.hasOwnProperty.call(files, key)
         ? { key, content: Buffer.from(files[key]!, "utf8") }
         : null,
+    putObject: async (key: string, content: string | Buffer) => {
+      files[key] = typeof content === "string" ? content : content.toString("utf8");
+    },
   } as unknown as IStorageBackend;
   return new StorageAdapter(backend);
 }
@@ -60,6 +63,48 @@ describe("storage read tool size cap", () => {
     const d = await execute({ path: "d.md" });
     expect(JSON.parse(d).error).toContain("budget exhausted");
     expect(d).not.toContain("dddd");
+  });
+
+  it("accepts a valid scene file larger than 64 KiB with the default limit", async () => {
+    const content = "a".repeat(100 * 1024);
+    const execute = readTool(storageWithFiles({ "scene_blocks/big.md": content }));
+    await expect(execute({ path: "big.md" })).resolves.toBe(content);
+  });
+
+  it("blocks write/edit after a refused read and keeps the original bytes", async () => {
+    const original = "x".repeat(100);
+    const files: Record<string, string> = { "scene_blocks/big.md": original };
+    const tools = createStorageTools(storageWithFiles(files), "scene_blocks/", undefined, { readMaxBytes: 32 }) as any;
+
+    const read = await tools.read.execute({ path: "big.md" });
+    expect(JSON.parse(read).error).toContain("too large");
+
+    const write = await tools.write.execute({ path: "big.md", content: "updated" });
+    expect(JSON.parse(write).error).toMatch(/refused/i);
+    expect(files["scene_blocks/big.md"]).toBe(original);
+
+    const edit = await tools.edit.execute({ path: "big.md", edits: [{ oldText: "x", newText: "y" }] });
+    expect(JSON.parse(edit).error).toMatch(/refused/i);
+    expect(files["scene_blocks/big.md"]).toBe(original);
+  });
+
+  it("blocks writes after a per-run budget refusal too", async () => {
+    const files: Record<string, string> = {
+      "scene_blocks/a.md": "a".repeat(12),
+      "scene_blocks/b.md": "b".repeat(9),
+    };
+    const tools = createStorageTools(storageWithFiles(files), "scene_blocks/", undefined, {
+      readMaxBytes: 16,
+      readBudgetBytes: 20,
+    }) as any;
+
+    await expect(tools.read.execute({ path: "a.md" })).resolves.toBe("a".repeat(12));
+    const b = await tools.read.execute({ path: "b.md" });
+    expect(JSON.parse(b).error).toContain("budget exhausted");
+
+    const write = await tools.write.execute({ path: "b.md", content: "updated" });
+    expect(JSON.parse(write).error).toMatch(/refused/i);
+    expect(files["scene_blocks/b.md"]).toBe("b".repeat(9));
   });
 
   it("leaves not-found and sandbox errors unchanged", async () => {

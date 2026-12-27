@@ -108,6 +108,10 @@ describe("ReadLimiter", () => {
     expect(invalid.totalBudgetBytes).toBe(DEFAULT_READ_BUDGET_BYTES);
   });
 
+  it("default cap covers the default maxSceneBytes (256 KiB)", () => {
+    expect(DEFAULT_READ_MAX_BYTES).toBeGreaterThanOrEqual(256 * 1024);
+  });
+
   it("keeps the budget at least as large as a custom per-call cap", () => {
     const limiter = new ReadLimiter({ maxBytes: 1024 * 1024 });
     expect(limiter.totalBudgetBytes).toBe(1024 * 1024);

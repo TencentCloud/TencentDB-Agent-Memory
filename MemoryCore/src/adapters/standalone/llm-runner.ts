@@ -111,7 +111,7 @@ export interface StandaloneLLMConfig {
    */
   stream?: boolean;
   /**
-   * Max UTF-8 bytes returned by one tool `read` call (default 64 KiB).
+   * Max UTF-8 bytes returned by one tool `read` call (default 256 KiB, matching the default scene limit).
    * Oversized files are refused with an explicit error instead of being
    * injected verbatim, which otherwise wedges the tool loop in 400
    * context_length_exceeded errors (#1997).
@@ -119,7 +119,7 @@ export interface StandaloneLLMConfig {
   readMaxBytes?: number;
   /**
    * Cumulative byte budget for `read` results within one LLM run
-   * (default 256 KiB). Bounds a loop that reads several large files.
+   * (default 512 KiB). Bounds a loop that reads several large files.
    */
   readBudgetBytes?: number;
 }
@@ -146,6 +146,10 @@ function createSandboxedTools(workspaceDir: string, logger?: Logger, options?: R
     totalBudgetBytes: options?.readBudgetBytes,
     onReadRefused: options?.onReadRefused,
   });
+  // Once a read is refused in this tool set (one run), all later write/edit
+  // calls must be inert: the model could otherwise overwrite a file it never
+  // read (e.g. write a 7-byte string over a 100 KiB scene).
+  let readRefused = false;
   return {
     read: tool({
       description:
@@ -165,6 +169,7 @@ function createSandboxedTools(workspaceDir: string, logger?: Logger, options?: R
           const content = await fsPromises.readFile(resolved, "utf-8");
           const result = readLimiter.read(content);
           if (result.error) {
+            readRefused = true;
             logger?.warn?.(
               `${TAG} read: "${args.path}" refused (${result.error}): ${result.bytes} bytes exceeds the read limit`,
             );
@@ -192,6 +197,9 @@ function createSandboxedTools(workspaceDir: string, logger?: Logger, options?: R
       execute: (async (args: { path: string; content: string }) => {
         const resolved = resolveSandboxedPath(workspaceDir, args.path);
         if (!resolved) return JSON.stringify({ error: `Path "${args.path}" escapes workspace boundary.` });
+        if (readRefused) {
+          return JSON.stringify({ error: "Write refused: an earlier read was refused in this run; no files were changed." });
+        }
         try {
           await fsPromises.mkdir(path.dirname(resolved), { recursive: true });
           await fsPromises.writeFile(resolved, args.content, "utf-8");
@@ -229,6 +237,9 @@ function createSandboxedTools(workspaceDir: string, logger?: Logger, options?: R
       execute: (async (args: { path: string; edits: Array<{ oldText: string; newText: string }> }) => {
         const resolved = resolveSandboxedPath(workspaceDir, args.path);
         if (!resolved) return JSON.stringify({ error: `Path "${args.path}" escapes workspace boundary.` });
+        if (readRefused) {
+          return JSON.stringify({ error: "Edit refused: an earlier read was refused in this run; no files were changed." });
+        }
         if (!args.edits || args.edits.length === 0) return JSON.stringify({ error: "edits array cannot be empty." });
         try {
           let content = await fsPromises.readFile(resolved, "utf-8");
@@ -341,11 +352,13 @@ export class StandaloneLLMRunner implements LLMRunner {
     // Caller-provided tools (params.tools) override the defaults — used by
     // SkillExtractor to inject domain-specific tools (skill_list, etc.).
     let readRefusal: { kind: ReadRefusalKind; totalBytes: number } | undefined;
+    const refusalAbort = new AbortController();
     const readToolOptions: ReadToolOptions = {
       readMaxBytes: this.config.readMaxBytes,
       readBudgetBytes: this.config.readBudgetBytes,
       onReadRefused: (kind, totalBytes) => {
         readRefusal ??= { kind, totalBytes };
+        refusalAbort.abort();
       },
     };
     let tools: Record<string, unknown> | undefined;
@@ -368,8 +381,8 @@ export class StandaloneLLMRunner implements LLMRunner {
       // AbortSignal.any (Node 20+) aborts when ANY of the listed signals abort.
       const timeoutSignal = AbortSignal.timeout(timeoutMs);
       const combinedSignal = params.abortSignal
-        ? AbortSignal.any([timeoutSignal, params.abortSignal])
-        : timeoutSignal;
+        ? AbortSignal.any([timeoutSignal, params.abortSignal, refusalAbort.signal])
+        : AbortSignal.any([timeoutSignal, refusalAbort.signal]);
 
       const callParams = {
         model: provider.chat(this.model),
@@ -485,7 +498,12 @@ export class StandaloneLLMRunner implements LLMRunner {
     } catch (err) {
       const totalMs = Date.now() - runStartMs;
       let errMsg = err instanceof Error ? err.message : String(err);
-      if (APICallError.isInstance(err)) {
+      if (readRefusal) {
+        errMsg =
+          `read tool refused a file (${readRefusal.kind}, ${readRefusal.totalBytes} bytes): ` +
+          `the tool loop was aborted, so this batch must not be treated as processed`;
+      }
+      if (!readRefusal && APICallError.isInstance(err)) {
         // err.message alone can be as terse as "Not Found"; the failing URL,
         // status and response body only exist on APICallError, so surface them
         // here (preview + remainder counter, same convention as l1-extractor).
@@ -513,7 +531,7 @@ export class StandaloneLLMRunner implements LLMRunner {
         });
       }
 
-      throw err;
+      throw readRefusal ? new Error(errMsg) : err;
     }
   }
 }
