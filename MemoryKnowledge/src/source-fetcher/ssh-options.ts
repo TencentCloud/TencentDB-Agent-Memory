@@ -30,7 +30,11 @@ export function isSshUrl(url: string): boolean {
  *   - `UserKnownHostsFile=<path>`         独立 known_hosts，不污染 ~/.ssh
  *   - `BatchMode=yes`                     禁止一切交互提示（密码/passphrase 询问）
  *
- * 参数以数组形态存在，最终由 simple-git 以 spawn + argv 传给 git，不经 shell。
+ * Git 会把 `GIT_SSH_COMMAND` 交给 shell 解析，而 ssh 还会用 `argv_split` 再次解析
+ * `-o` 的参数值：路径先按 POSIX shell 规则引用，`UserKnownHostsFile` 的值再按 ssh
+ * 规则加双引号，避免带空格、引号或 shell 元字符的路径被拆分或展开。
+ *
+ * @param sshBinary ssh 可执行文件路径（不含额外参数），会作为一个 shell 单词转义。
  */
 export function buildSshCommand(opts: SshFetchOptions, sshBinary = "ssh"): string {
   return [
@@ -38,7 +42,7 @@ export function buildSshCommand(opts: SshFetchOptions, sshBinary = "ssh"): strin
     "-i", quoteShellArg(opts.keyPath),
     "-o", "IdentitiesOnly=yes",
     "-o", "StrictHostKeyChecking=accept-new",
-    "-o", quoteShellArg(`UserKnownHostsFile=${opts.knownHostsPath}`),
+    "-o", quoteShellArg(`UserKnownHostsFile=${quoteSshConfigValue(opts.knownHostsPath)}`),
     "-o", "BatchMode=yes",
   ].join(" ");
 }
@@ -47,6 +51,11 @@ export function buildSshCommand(opts: SshFetchOptions, sshBinary = "ssh"): strin
 function quoteShellArg(value: string): string {
   if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(value)) return value;
   return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/** ssh re-parses -o values with argv_split; double quotes keep spaces and escaped quotes/backslashes intact. */
+function quoteSshConfigValue(value: string): string {
+  return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
 
 /**
