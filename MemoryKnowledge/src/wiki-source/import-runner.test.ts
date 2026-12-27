@@ -105,6 +105,46 @@ describe("runImport import name map", () => {
     vi.unstubAllEnvs();
   });
 
+  it.each([
+    ["short", "short.md", "short-2.md"],
+    ["文".repeat(85), "文".repeat(84) + ".md", "文".repeat(83) + "-2.md"],
+  ])("reserves space for the extension and suffix for %s", async (title, first, second) => {
+    const provider = makeProvider();
+    provider.listPages = async () => PAGES.map((page) => ({ ...page, title }));
+    const fake = makeWikiService();
+
+    await runImport(importParams(provider, fake.service));
+
+    expect(fake.writes).toEqual([first, second]);
+  });
+
+  it("shortens the stem when the counter gains another digit", async () => {
+    const provider = makeProvider();
+    const stem = "文".repeat(83);
+    provider.listPages = async () => Array.from({ length: 10 }, (_, i) => ({
+      externalId: String(i), path: "/" + i, title: stem + "a",
+    }));
+    const fake = makeWikiService();
+
+    await runImport(importParams(provider, fake.service));
+
+    expect(fake.writes[8]).toBe(stem + "a-9.md");
+    expect(fake.writes[9]).toBe(stem + "-10.md");
+  });
+
+  it("keeps whole code points at the title length limit", async () => {
+    const provider = makeProvider();
+    provider.listPages = async () => [
+      { ...PAGES[0], title: "a".repeat(119) + "😀" },
+      { ...PAGES[1], title: "b".repeat(118) + "😀" },
+    ];
+    const fake = makeWikiService();
+
+    await runImport(importParams(provider, fake.service));
+
+    expect(fake.writes).toEqual(["a".repeat(119) + ".md", "b".repeat(118) + "😀.md"]);
+  });
+
   it("keeps the import when both map load and save fail", async () => {
     const provider = makeProvider();
     const fake = makeWikiService({
