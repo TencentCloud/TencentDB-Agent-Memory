@@ -67,7 +67,9 @@ class WireServer:
                 body = json.loads(
                     self.rfile.read(int(self.headers["Content-Length"]))
                 )
-                owner.seen.append((self.path, body, dict(self.headers)))
+                # Header names are case-insensitive; a plain dict is not.
+                headers = {k.lower(): v for k, v in self.headers.items()}
+                owner.seen.append((self.path, body, headers))
                 data = json.dumps(owner.envelope).encode()
                 self.send_response(owner.status)
                 self.send_header("Content-Type", "application/json")
