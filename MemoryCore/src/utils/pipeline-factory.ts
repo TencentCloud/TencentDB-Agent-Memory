@@ -88,10 +88,11 @@ const TAG = "[memory-tdai] [pipeline-factory]";
 // row and preserving same-ms boundary siblings). The runner over-fetches
 // `L1_BATCH_QUERY` (= 2 * L1_BATCH_PROCESS) rows so it can detect backlog from
 // the query result without an extra round-trip (gated on `cursorAdvanced`):
-//   - R == L1_BATCH_QUERY && sliceEnd < R && cursorAdvanced → `hasFullBacklog`;
-//     pipeline-manager / executor immediately enqueues the next L1 round.
-//   - sliceEnd < R < L1_BATCH_QUERY && cursorAdvanced → `hasMore` (tail or
-//     char-capped remainder); defers via the existing l1Idle timer.
+//   - (R == L1_BATCH_QUERY || sliceEnd < L1_BATCH_PROCESS) && sliceEnd < R && cursorAdvanced →
+//     `hasFullBacklog`; pipeline-manager / executor immediately enqueues the next L1 round
+//     (preventing char-capped batches from stalling on the 600s l1Idle timer).
+//   - L1_BATCH_PROCESS <= sliceEnd < R < L1_BATCH_QUERY && cursorAdvanced → `hasMore`
+//     (ordinary small tail); defers via the existing l1Idle timer.
 //   - sliceEnd == R or !cursorAdvanced → both flags false; nothing to re-enqueue.
 //
 // Constants live here because both the standalone runner (this file) and
@@ -422,9 +423,9 @@ export function createL1Runner(opts: {
 }): (params: { sessionKey: string }) => Promise<{
   processedCount: number;
   storedCount: number;
-  /** True iff unprocessed rows remain in a non-full over-fetch (sliceEnd < queriedCount < L1_BATCH_QUERY) and the cursor advanced. */
+  /** True iff unprocessed rows remain in a non-full, non-char-capped over-fetch (L1_BATCH_PROCESS <= sliceEnd < queriedCount < L1_BATCH_QUERY) and the cursor advanced. */
   hasMore: boolean;
-  /** True iff the over-fetch returned a full L1_BATCH_QUERY page with unprocessed rows remaining (sliceEnd < queriedCount) and the cursor advanced. */
+  /** True iff unprocessed rows remain in a full L1_BATCH_QUERY page or a char-capped slice (sliceEnd < L1_BATCH_PROCESS) and the cursor advanced. */
   hasFullBacklog: boolean;
   profileScopes: string[];
 }> {
@@ -681,6 +682,7 @@ export function createL1Runner(opts: {
         sliceEnd,
         batchQueryLimit: L1_BATCH_QUERY,
         cursorAdvanced: completion.cursorAdvanced,
+        charCapped: hasUnprocessedInBatch && sliceEnd < L1_BATCH_PROCESS,
       });
       if (hasUnprocessedInBatch && !completion.cursorAdvanced) {
         if (completion.previousCursor > runnerState.last_l1_cursor) {

@@ -51,7 +51,7 @@ memory:
   extraction:
     enabled: true
     enableDedup: true
-    maxMemoriesPerSession: 20
+    maxMemoriesPerSession: 30
 
   persona:
     triggerEveryN: 50

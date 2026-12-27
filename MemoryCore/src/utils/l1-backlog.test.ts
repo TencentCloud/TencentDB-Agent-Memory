@@ -6,6 +6,7 @@ import { parseConfig } from "../config.js";
 import { VectorStore } from "../core/store/sqlite/memory-store.js";
 import { CheckpointManager } from "./checkpoint.js";
 import { computeL1BacklogFlags, sliceL1Batch } from "./l1-backlog.js";
+import { sliceL2Batch } from "./l2-batch.js";
 import {
   createL1Runner,
   L1_BATCH_MAX_CHARS,
@@ -72,6 +73,17 @@ describe("sliceL1Batch", () => {
     const sliced = sliceL1Batch(rows, 2, 10_000);
     expect(sliced.map((r) => r.id)).toEqual(["m-0", "m-1", "m-2", "m-3"]);
   });
+
+  it("shares sliceBatchByBudget behavior with sliceL2Batch on updatedAt boundaries", () => {
+    const rows = [
+      { id: "l2-0", updatedAt: "2026-01-01T00:00:00.000Z", content: "a".repeat(5_000) },
+      { id: "l2-1", updatedAt: "2026-01-01T00:00:01.000Z", content: "b".repeat(5_000) },
+      { id: "l2-2", updatedAt: "2026-01-01T00:00:01.000Z", content: "c".repeat(5_000) },
+      { id: "l2-3", updatedAt: "2026-01-01T00:00:02.000Z", content: "d".repeat(5_000) },
+    ];
+    const sliced = sliceL2Batch(rows, 10, 10_000);
+    expect(sliced.map((r) => r.id)).toEqual(["l2-0", "l2-1", "l2-2"]);
+  });
 });
 
 describe("computeL1BacklogFlags", () => {
@@ -124,6 +136,28 @@ describe("computeL1BacklogFlags", () => {
         sliceEnd: L1_BATCH_PROCESS,
         batchQueryLimit: L1_BATCH_QUERY,
         cursorAdvanced: false,
+      }),
+    ).toEqual({ hasMore: false, hasFullBacklog: false });
+  });
+
+  it("flags hasFullBacklog when char-capped below batchQueryLimit (while still gating on cursorAdvanced)", () => {
+    expect(
+      computeL1BacklogFlags({
+        queriedCount: 50,
+        sliceEnd: 5,
+        batchQueryLimit: L1_BATCH_QUERY,
+        cursorAdvanced: true,
+        charCapped: true,
+      }),
+    ).toEqual({ hasMore: false, hasFullBacklog: true });
+
+    expect(
+      computeL1BacklogFlags({
+        queriedCount: 50,
+        sliceEnd: 5,
+        batchQueryLimit: L1_BATCH_QUERY,
+        cursorAdvanced: false,
+        charCapped: true,
       }),
     ).toEqual({ hasMore: false, hasFullBacklog: false });
   });
@@ -238,11 +272,13 @@ describe("createL1Runner backlog batching & cursor progress with real SqliteMemo
     expect(warnings.some((w) => w.includes("reason=cursor_not_advanced"))).toBe(false);
   });
 
-  it("caps single-batch prompt size via L1_BATCH_MAX_CHARS when messages are large", async () => {
+  it("caps single-batch prompt size via L1_BATCH_MAX_CHARS and continues immediately when < 60 rows remain", async () => {
     const { dataDir, store, logger } = await setupStore();
     const sessionKey = "sess-large-msgs";
-    // 65 messages x 6,000 chars each → 30 messages would be 180k chars; budget caps at 5 rows (30k chars).
-    insertL0Rows(store, sessionKey, 65, {
+    // 50 messages (< L1_BATCH_QUERY = 60) x 6,000 chars each → 30k budget slices 5 rows per round.
+    // Char-capped rounds must flag hasFullBacklog=true so all 50 rows drain consecutively instead
+    // of deferring every remaining round to the 600s l1Idle timer.
+    insertL0Rows(store, sessionKey, 50, {
       contentFn: (i) => `Large decision #${i + 1}: ${"a".repeat(5_980)}`,
     });
 
@@ -257,10 +293,21 @@ describe("createL1Runner backlog batching & cursor progress with real SqliteMemo
       llmRunner,
     });
 
-    const r1 = await runner({ sessionKey });
-    expect(r1.processedCount).toBe(5);
-    expect(r1.hasFullBacklog).toBe(true);
-    expect(r1.hasMore).toBe(false);
+    for (let round = 1; round <= 9; round++) {
+      const res = await runner({ sessionKey });
+      expect(res.processedCount).toBe(5);
+      expect(res.hasFullBacklog).toBe(true);
+      expect(res.hasMore).toBe(false);
+    }
+
+    // Round 10 consumes the final 5 rows and finishes cleanly.
+    const last = await runner({ sessionKey });
+    expect(last.processedCount).toBe(5);
+    expect(last.hasFullBacklog).toBe(false);
+    expect(last.hasMore).toBe(false);
+
+    const after = await runner({ sessionKey });
+    expect(after.processedCount).toBe(0);
   });
 
   it("suppresses re-enqueue on a real SqliteMemoryStore when empty recorded_at prevents cursor advance", async () => {

@@ -1,10 +1,12 @@
+import { sliceBatchByBudget } from "./batch-slice.js";
+
 /**
  * L1 batch slicing and backlog detection helpers.
  *
- * - `sliceL1Batch` mirrors `sliceL2Batch`: takes the leading slice of sorted
- *   L0 rows bounded by both record count and total character budget, always
- *   taking at least one row and never splitting rows that share the boundary
- *   `recordedAtMs` (the L1 cursor filter is a strict `>`).
+ * - `sliceL1Batch` shares `sliceBatchByBudget` with `sliceL2Batch`: takes the
+ *   leading slice of sorted L0 rows bounded by both record count and total
+ *   character budget, always taking at least one row and never splitting rows
+ *   that share the boundary `recordedAtMs` (the L1 cursor filter is strict `>`).
  * - `computeL1BacklogFlags` gates `hasFullBacklog` / `hasMore` on actual L1
  *   cursor advancement returned by `CheckpointManager.markL1ExtractionComplete`.
  */
@@ -31,20 +33,7 @@ export function sliceL1Batch<T extends { recordedAtMs: number; content: string }
   maxRecords: number,
   maxChars: number,
 ): T[] {
-  let end = 0;
-  let chars = 0;
-  while (end < sorted.length) {
-    const next = sorted[end]!;
-    if (end > 0 && (end >= maxRecords || chars + next.content.length > maxChars)) {
-      break;
-    }
-    chars += next.content.length;
-    end++;
-  }
-  while (end < sorted.length && end > 0 && sorted[end]!.recordedAtMs === sorted[end - 1]!.recordedAtMs) {
-    end++;
-  }
-  return sorted.slice(0, end);
+  return sliceBatchByBudget(sorted, maxRecords, maxChars, (item) => item.recordedAtMs);
 }
 
 export function computeL1BacklogFlags(params: {
@@ -52,12 +41,19 @@ export function computeL1BacklogFlags(params: {
   sliceEnd: number;
   batchQueryLimit: number;
   cursorAdvanced: boolean;
+  /**
+   * True when the char budget truncated the slice below `L1_BATCH_PROCESS`.
+   * Continues immediately via `hasFullBacklog` instead of deferring remaining
+   * rows to the 600s `l1Idle` timer.
+   */
+  charCapped?: boolean;
 }): L1BacklogFlags {
   const hasUnprocessedInBatch = params.queriedCount > params.sliceEnd;
   if (!hasUnprocessedInBatch || !params.cursorAdvanced) {
     return { hasMore: false, hasFullBacklog: false };
   }
-  const hasFullBacklog = params.queriedCount === params.batchQueryLimit;
+  const hasFullBacklog =
+    params.queriedCount === params.batchQueryLimit || Boolean(params.charCapped);
   return {
     hasMore: !hasFullBacklog,
     hasFullBacklog,
