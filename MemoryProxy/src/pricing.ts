@@ -144,6 +144,15 @@ const WEEKDAY_BY_SHORT_NAME: Record<string, PricingWeekday> = {
   Fri: "fri",
   Sat: "sat",
 };
+const PREVIOUS_WEEKDAY: Record<PricingWeekday, PricingWeekday> = {
+  sun: "sat",
+  mon: "sun",
+  tue: "mon",
+  wed: "tue",
+  thu: "wed",
+  fri: "thu",
+  sat: "fri",
+};
 
 /**
  * Select the time-based rule that applies to this request.
@@ -203,18 +212,34 @@ function getLocalPricingTime(requestTime: Date): { weekday: PricingWeekday; minu
   };
 }
 
+function weekdayMatches(weekdays: PricingWeekday[] | undefined, day: PricingWeekday): boolean {
+  return !weekdays?.length || weekdays.includes(day);
+}
+
 function ruleMatches(rule: PricingRule, localTime: { weekday: PricingWeekday; minuteOfDay: number }): boolean {
   const when = rule.when;
   if (!when) return true;
-  if (when.weekdays?.length && !when.weekdays.includes(localTime.weekday)) return false;
-  if (!when.timeRanges?.length) return true;
+  if (!when.timeRanges?.length) {
+    return weekdayMatches(when.weekdays, localTime.weekday);
+  }
+  const prevWeekday = PREVIOUS_WEEKDAY[localTime.weekday];
   return when.timeRanges.some((range) => {
     const start = parseTime(range.start);
     const end = parseTime(range.end);
     if (start === null || end === null || start === end) return false;
-    return start < end
-      ? localTime.minuteOfDay >= start && localTime.minuteOfDay < end
-      : localTime.minuteOfDay >= start || localTime.minuteOfDay < end;
+    if (start < end) {
+      return (
+        weekdayMatches(when.weekdays, localTime.weekday) &&
+        localTime.minuteOfDay >= start &&
+        localTime.minuteOfDay < end
+      );
+    }
+    // Overnight range (e.g. 22:00 -> 06:00): the [start, 24:00) half belongs to
+    // today's weekday, while the [00:00, end) continuation belongs to yesterday's.
+    return (
+      (localTime.minuteOfDay >= start && weekdayMatches(when.weekdays, localTime.weekday)) ||
+      (localTime.minuteOfDay < end && weekdayMatches(when.weekdays, prevWeekday))
+    );
   });
 }
 
