@@ -135,6 +135,7 @@ export interface EffectivePricing {
 
 /** Billing rules are defined in Beijing time and must not be configurable. */
 const BEIJING_TIMEZONE = "Asia/Shanghai";
+const WEEKDAYS: readonly PricingWeekday[] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
 const WEEKDAY_BY_SHORT_NAME: Record<string, PricingWeekday> = {
   Sun: "sun",
   Mon: "mon",
@@ -144,15 +145,10 @@ const WEEKDAY_BY_SHORT_NAME: Record<string, PricingWeekday> = {
   Fri: "fri",
   Sat: "sat",
 };
-const PREVIOUS_WEEKDAY: Record<PricingWeekday, PricingWeekday> = {
-  sun: "sat",
-  mon: "sun",
-  tue: "mon",
-  wed: "tue",
-  thu: "wed",
-  fri: "thu",
-  sat: "fri",
-};
+
+function previousWeekday(day: PricingWeekday): PricingWeekday {
+  return WEEKDAYS[(WEEKDAYS.indexOf(day) + WEEKDAYS.length - 1) % WEEKDAYS.length];
+}
 
 /**
  * Select the time-based rule that applies to this request.
@@ -222,7 +218,7 @@ function ruleMatches(rule: PricingRule, localTime: { weekday: PricingWeekday; mi
   if (!when.timeRanges?.length) {
     return weekdayMatches(when.weekdays, localTime.weekday);
   }
-  const prevWeekday = PREVIOUS_WEEKDAY[localTime.weekday];
+  const prevWeekday = previousWeekday(localTime.weekday);
   return when.timeRanges.some((range) => {
     const start = parseTime(range.start);
     const end = parseTime(range.end);
