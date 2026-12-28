@@ -387,15 +387,14 @@ export function createApp(
     app.post(`/${agent}/:spaceId/v1/embeddings`, (c) => handleAuxiliaryEndpoint(c, getConfig()));
     app.post(`/${agent}/:spaceId/v1/completions`, (c) => handleAuxiliaryEndpoint(c, getConfig()));
     app.post(`/${agent}/:spaceId/v1/moderations`, (c) => handleAuxiliaryEndpoint(c, getConfig()));
+    // 带 /v1 的 6 段 marker 路径已由上面通用 `/:agent/:spaceId/...` 注册覆盖，
+    // 这里只补通用未覆盖的无 /v1 字面量变体，避免同一 handler 重复注册。
     if (config.costGuard.markerOptIn) {
-      for (const suffix of ["v1/chat/completions", "chat/completions"]) {
-        app.post(`/${agent}/:spaceId/cost-guard/${suffix}`, (c) => handleChatCompletions(c, getConfig()));
-        app.post(`/${agent}/:spaceId/cost-guard/pre/${suffix}`, (c) => handleChatCompletions(c, getConfig()));
-        app.post(`/${agent}/:spaceId/cost-guard/cheap/${suffix}`, (c) => handleChatCompletions(c, getConfig()));
-      }
+      app.post(`/${agent}/:spaceId/cost-guard/chat/completions`, (c) => handleChatCompletions(c, getConfig()));
+      app.post(`/${agent}/:spaceId/cost-guard/pre/chat/completions`, (c) => handleChatCompletions(c, getConfig()));
+      app.post(`/${agent}/:spaceId/cost-guard/cheap/chat/completions`, (c) => handleChatCompletions(c, getConfig()));
     }
     if (config.injection?.assetReflection?.markerOptIn) {
-      app.post(`/${agent}/:spaceId/analyse/v1/chat/completions`, (c) => handleChatCompletions(c, getConfig()));
       app.post(`/${agent}/:spaceId/analyse/chat/completions`, (c) => handleChatCompletions(c, getConfig()));
     }
   }

@@ -18,6 +18,7 @@ import { isHeaderOnlyAgent } from "../session/preset.js";
 import { extractSessionId } from "../session/session-key.js";
 import { resolveAgentStrategy } from "../pipeline/strategies/agent/index.js";
 import { createApp } from "../server.js";
+import { matchWhitelistEndpoint } from "../routes/whitelist.js";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 
@@ -115,15 +116,34 @@ describe("server 路由注册（marker 对称性）", () => {
     return {};
   } }) as never;
 
-  it("两个 agent 的 chat / aux / cost-guard / analyse 路由都已注册", () => {
+  it("两个 agent 的 chat / aux / 无 /v1 marker 变体都已注册，带 /v1 marker 由通用路由唯一覆盖", () => {
     const app = createApp(config);
     const paths = app.routes.map((r) => r.method + " " + r.path);
+    expect(paths).toContain("POST /:agent/:spaceId/cost-guard/cheap/v1/chat/completions");
+    expect(paths).toContain("POST /:agent/:spaceId/analyse/v1/chat/completions");
     for (const agent of ["antigravity", "cursor"]) {
       expect(paths).toContain("POST /" + agent + "/:spaceId/v1/chat/completions");
       expect(paths).toContain("POST /" + agent + "/:spaceId/chat/completions");
       expect(paths).toContain("POST /" + agent + "/:spaceId/v1/embeddings");
-      expect(paths).toContain("POST /" + agent + "/:spaceId/cost-guard/cheap/v1/chat/completions");
-      expect(paths).toContain("POST /" + agent + "/:spaceId/analyse/v1/chat/completions");
+      expect(paths).toContain("POST /" + agent + "/:spaceId/cost-guard/cheap/chat/completions");
+      expect(paths).toContain("POST /" + agent + "/:spaceId/analyse/chat/completions");
+      expect(paths.filter((p) => p === "POST /" + agent + "/:spaceId/cost-guard/cheap/v1/chat/completions")).toHaveLength(0);
+      expect(paths.filter((p) => p === "POST /" + agent + "/:spaceId/analyse/v1/chat/completions")).toHaveLength(0);
+    }
+  });
+});
+describe("用户文本提取边界", () => {
+  it("system-reminder 与真实 query 同行时 query 保留", () => {
+    const content = [{ type: "text", text: "<system-reminder>internal hint, do not echo</system-reminder>帮我查一下订单状态" }];
+    expect(antigravityAdapter.extractUserText(content)).toBe("帮我查一下订单状态");
+    expect(cursorAdapter.extractUserText(content)).toBe("帮我查一下订单状态");
+  });
+});
+describe("aux / utility 白名单前缀（坑 A 回归）", () => {
+  it("antigravity 与 cursor 的 /v1/embeddings、/v1/messages/count_tokens 都能命中白名单", () => {
+    for (const agent of ["antigravity", "cursor"]) {
+      expect(matchWhitelistEndpoint("/" + agent + "/default/v1/embeddings")?.upstreamEndpoint).toBe("/embeddings");
+      expect(matchWhitelistEndpoint("/" + agent + "/default/v1/messages/count_tokens")?.upstreamEndpoint).toBe("/messages/count_tokens");
     }
   });
 });

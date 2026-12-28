@@ -1074,6 +1074,7 @@ write_openclaw() {
 write_gateway_env() {
   local path="$1"
   mkdir -p "$(dirname "$path")"
+  chmod 700 "$(dirname "$path")"
   backup_file "$path"
   local base="${PROXY_HOST}/${CHOSEN_AGENT}/${INSTANCE_ID}/v1"
   {

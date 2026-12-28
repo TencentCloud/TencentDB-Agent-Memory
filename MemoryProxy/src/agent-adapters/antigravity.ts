@@ -1,7 +1,7 @@
 /**
  * Antigravity (Google) 客户端适配器。
  *
- * 接入面（实测自 llm-gateway-injection 的本地网关注入链路）：
+ * 接入面（客户端暴露的企业自建 LLM Gateway 配置面）：
  *   - Antigravity App / CLI / SDK 的模型后端由同一个 Go language_server 提供；
  *   - 产品内置的企业自建 LLM Gateway 配置面是 AGY_LLM_GATEWAY_*，
  *     WIRE_PROTOCOL=openai 时走标准 OpenAI Chat Completions；
@@ -20,32 +20,13 @@
  *   - extractUserText: 字符串 / content blocks 一律走 extractUserQueryText
  *     剥离 harness 上下文，供 mem 命令、L0 与 skill buffer 使用。
  *
- * 参考：agents/adapter-agent-development.md 的 7.2 两适配点 + 坑 A/D。
+ * 参考：agents/adapter-agent-development.md 的「阶段 2 代码改动 checklist」
+ * 与「阶段 3 常见坑速查」坑 A / 坑 E。
  */
 import { extractUserQueryText } from "../common/user-query-extractor.js";
+import { auxFromHeaders, auxFromSystem } from "./aux-request.js";
 import { defaultAdapter } from "./default.js";
 import type { AgentAdapter } from "./types.js";
-
-export const AUX_KIND = /^(?:auxiliary|sidequery|title|summary|summarization|compact|compaction|context_summary)$/i;
-export const AUX_SYSTEM_MARKER = /\b(?:title generator|conversation summar(?:y|ization)|context summar(?:y|ization)|compact(?:ion)? (?:the )?conversation)\b/i;
-
-/** 网关/客户端显式声明的请求类别（header 名大小写不敏感）。 */
-export function auxFromHeaders(headers: Record<string, string> | undefined, names: readonly string[]): boolean {
-  if (!headers) return false;
-  for (const [key, value] of Object.entries(headers)) {
-    const k = key.toLowerCase();
-    if (names.includes(k) && AUX_KIND.test((value ?? "").trim())) return true;
-  }
-  return false;
-}
-
-/** 短请求里的标题/压缩/总结生成标记；多轮主请求不参与判定。 */
-export function auxFromSystem(messages: unknown[]): boolean {
-  if (messages.length > 2) return false;
-  const first = messages[0] as Record<string, unknown> | undefined;
-  const text = typeof first?.content === "string" ? first.content : "";
-  return first?.role === "system" && AUX_SYSTEM_MARKER.test(text);
-}
 
 export const AGY_AUX_HEADERS = ["x-antigravity-request-kind", "x-agy-request-purpose"] as const;
 

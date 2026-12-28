@@ -28,7 +28,7 @@ export CURSOR_LOCAL_AGENT_API_KEY="<user_key>"
 ```
 
 请求头（由网关或客户端注入）：`x-team-id` / `x-agent-id` / `x-task-id` / `x-conversation-id`。
-模型清单由网关 `GET /v1/models` 供给，可用 `GW_MODEL_ORDER` / `GW_MODEL_FILTER` 控制下拉顺序与精简集合。
+模型下拉取自网关 `GET /v1/models` 返回的清单；如需精简，请在自有网关侧按 provider 分组或白名单过滤，Proxy 不提供专用环境变量。
 
 ## 适配实现
 

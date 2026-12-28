@@ -1,7 +1,7 @@
 /**
  * Cursor (localMode 自建网关通道) 客户端适配器。
  *
- * 接入面（实测自 llm-gateway-injection / cursor-gateway-maintenance）：
+ * 接入面（客户端 localMode 直连配置面）：
  *   - Cursor 原生 Agent 面板在 localMode 通道下走客户端直连，
  *     由 CURSOR_LOCAL_AGENT_BASE_URL 指向 OpenAI 兼容网关的 /v1；
  *   - 模型清单由网关 GET /v1/models 供给，wire 是标准 OpenAI Chat Completions；
@@ -16,12 +16,13 @@
  *     title/summarization system marker 判 auxiliary（抓包特化前保守）。
  *   - extractUserText: 字符串 / content blocks → extractUserQueryText。
  *
- * 参考：agents/adapter-agent-development.md 的 7.2 两适配点 + 坑 A/D。
+ * 参考：agents/adapter-agent-development.md 的「阶段 2 代码改动 checklist」
+ * 与「阶段 3 常见坑速查」坑 A / 坑 E。
  */
 import { extractUserQueryText } from "../common/user-query-extractor.js";
 import { defaultAdapter } from "./default.js";
 import type { AgentAdapter } from "./types.js";
-import { auxFromHeaders, auxFromSystem } from "./antigravity.js";
+import { auxFromHeaders, auxFromSystem } from "./aux-request.js";
 
 export const CURSOR_AUX_HEADERS = ["x-cursor-request-purpose", "x-cursor-request-kind"] as const;
 
