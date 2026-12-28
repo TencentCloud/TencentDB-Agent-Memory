@@ -268,14 +268,12 @@ function manualPatch(logger: Logger): void {
 function replaceFileAtomically(filePath: string, content: string): void {
   const targetPath = fs.realpathSync(filePath);
   const dir = path.dirname(targetPath);
-  const tmpPath = path.join(
-    dir,
-    `.${path.basename(targetPath)}.tmp-${process.pid}-${randomUUID()}`,
-  );
+  // A valid config basename can already be close to the filesystem's component limit.
+  const tmpPath = path.join(dir, `.tmp-${randomUUID()}`);
   const mode = fs.statSync(targetPath).mode & 0o777;
+  const fd = fs.openSync(tmpPath, "wx", mode);
 
   try {
-    const fd = fs.openSync(tmpPath, "wx", mode);
     try {
       fs.writeFileSync(fd, content, "utf8");
       fs.fsyncSync(fd);
