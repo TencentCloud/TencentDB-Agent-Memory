@@ -380,19 +380,24 @@ export class TcvdbSkillStore implements ISkillStore {
 
     // name_prefix: VDB filter 语法不支持 LIKE / 字符串前缀匹配，
     // 改为拉取符合其余条件的 head 行后在内存里做前缀过滤再分页。
-    // (head 行数量级小，一次性拉取上限 1000 可接受)
+    // 必须扫描全部分页，避免旧 skill 被前 1000 行截断。
     if (opts.name_prefix) {
       const prefix = opts.name_prefix;
       try {
-        const resp = await this.client.query(this.skillsCollection, {
-          filter,
-          limit: 1000,
-          outputFields: SKILL_OUTPUT_FIELDS,
-          sort: [{ fieldName: "updated_at_ms", direction: "desc" }],
-        });
-        const filtered = (resp.documents ?? [])
-          .map((d) => this._docToSkill(d))
-          .filter((s) => s.name.startsWith(prefix));
+        const filtered: Skill[] = [];
+        const pageSize = 1000;
+        for (let pageOffset = 0; ; pageOffset += pageSize) {
+          const resp = await this.client.query(this.skillsCollection, {
+            filter,
+            limit: pageSize,
+            offset: pageOffset,
+            outputFields: SKILL_OUTPUT_FIELDS,
+            sort: [{ fieldName: "updated_at_ms", direction: "desc" }],
+          });
+          const documents = resp.documents ?? [];
+          filtered.push(...documents.map((d) => this._docToSkill(d)).filter((s) => s.name.startsWith(prefix)));
+          if (documents.length < pageSize) break;
+        }
         // 2026-09-02 auto-heal: 前缀过滤完再 dedup, 保证 UI 只看到 winner
         const deduped = this._autoHealListSkills(filtered);
         return { items: deduped.slice(offset, offset + limit), total: deduped.length };
