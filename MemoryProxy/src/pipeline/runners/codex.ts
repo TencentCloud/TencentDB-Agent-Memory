@@ -34,6 +34,10 @@ import { poolServiceRejection } from "../../pool-service.js";
 import { extractSpaceIdFromPath } from "../../credit-reporter.js";
 import { joinUrl } from "../../guard-adapter.js";
 import {
+  prependNoticeToResponsesStream,
+  prependNoticeToResponsesJson,
+} from "./default-binding-notice.js";
+import {
   prepareUpstreamRequest,
   notifyUpstreamResponse,
   type UpstreamToolCall,
@@ -41,8 +45,9 @@ import {
 import {
   createCfqStripStream,
   createCfqStripObserver,
-  stripCfqFromResponseText,
+  settleAndStripCfqFromResponseText,
 } from "../../common/cfq-strip.js";
+import { withStreamIdleWarning } from "../../common/stream-idle-watchdog.js";
 import {
   collectResponsesOutputText,
   collectResponsesToolCalls,
@@ -68,6 +73,10 @@ import {
 } from "../../session/codex/form.js";
 import { buildCodexInjectionBlock, type CodexInjectionInput } from "../../common/codex-injection.js";
 import { log } from "../../report/log.js";
+import { readIncomingRequestId, withRequestId } from "../../request-id.js";
+import { buildSafeTraceRequestBody, writeRequestLog } from "../../requestLog.js";
+import { extractSessionId, resolveSessionKeyFallback } from "../../session/session-key.js";
+import { logPipelineUpstreamError } from "../../upstream-error-log.js";
 import {
   langfuseReportGeneration,
   langfuseReportFailure,
@@ -78,13 +87,14 @@ import { TdaiClient, buildTdaiClientForRequest } from "../../tdai/client.js";
 import { deriveTdaiIdentity } from "../../tdai/identity.js";
 import {
   ResponsesAssembler,
-  buildSessionTurnContext,
-  createSessionTurnSeed,
+  buildSessionCallContext,
+  createSessionCallSeed,
+  sessionTraceDir,
   parseSseData,
-  responsesReplyFromJson,
-  submitSessionTurn,
-  type PendingSessionTurn,
-  type SessionTurnContext,
+  responseFromText,
+  submitSessionCall,
+  type PendingSessionCall,
+  type SessionCallContext,
 } from "../../session-trace/index.js";
 import type { TdaiIdentity, TdaiMessage } from "../../tdai/types.js";
 import { stageArchive } from "../stages/archive.js";
@@ -97,6 +107,7 @@ import {
 } from "../stages/stream-finalize.js";
 import { stagePrewarmInjection } from "../stages/prewarm-injection.js";
 import { stageAssetCapabilities } from "../stages/asset-capabilities.js";
+import { stageTeamMemorySwitch } from "../stages/team-memory-switch.js";
 import { stageSessionBypass } from "../stages/session-bypass.js";
 import { stageSessionInitOrchestrate } from "../stages/session-init-orchestrate.js";
 import {
@@ -197,13 +208,7 @@ export function extractCodexSessionId(
   headers: Record<string, string>,
   body: Record<string, unknown>,
 ): string | null {
-  const parentId = headers["x-parent-conversation-id"] ?? headers["X-Parent-Conversation-Id"];
-  if (typeof parentId === "string" && parentId.length > 0) return parentId;
-
-  if (headers["session-id"]) return headers["session-id"];
-  const meta = body.client_metadata as { session_id?: string } | undefined;
-  if (typeof meta?.session_id === "string") return meta.session_id;
-  return null;
+  return extractSessionId(headers, body);
 }
 
 // ── Default mode gate detection (exported for unit tests) ────────────────────
@@ -298,8 +303,10 @@ export async function runCodexPipeline(
   c: Context,
   config: ProxyConfig,
 ): Promise<Response> {
-  const traceId = uuidv7();
+  // 客户端/网关 x-request-id 作为 trace 主键，缺失才走 uuidv7。see request-id.ts。
+  const traceId = readIncomingRequestId(c.req) ?? uuidv7();
   const startTime = new Date().toISOString();
+  const requestStartMono = performance.now();
   const path = c.req.path;
 
   // ── 1. Auth (via shared stageAuth) ─────────────────────────────────────
@@ -310,7 +317,7 @@ export async function runCodexPipeline(
   if (auth.rejected) {
     return c.json(
       { error: `Authentication failed: ${auth.rejectReason ?? "unknown"}` },
-      401,
+      auth.failureStatus ?? 401,
     );
   }
   const keyId = auth.keyId;
@@ -318,7 +325,8 @@ export async function runCodexPipeline(
   // ── 2. Read body (via shared stageParseBody) ─────────────────────────
   const parseResult = await stageParseBody(c);
   if (!parseResult.ok) {
-    return c.json({ error: "Invalid JSON body" }, 400);
+    c.header("x-request-id", traceId);
+    return c.json(withRequestId({ error: "Invalid JSON body" }, traceId), 400);
   }
   // ⚠️ `let` 不能改回 `const`: 下面 § 9 注入阶段 (line 770 附近)
   // 会 `body = injectCodexAssets(body, ...)` 原地替换为注入后的新对象。
@@ -334,7 +342,10 @@ export async function runCodexPipeline(
     wecomName = wecomIdentity.name;
   }
   const poolRejection = poolServiceRejection(config, body.model);
-  if (poolRejection) return c.json(poolRejection, 400);
+  if (poolRejection) {
+    c.header("x-request-id", traceId);
+    return c.json(withRequestId(poolRejection, traceId), 400);
+  }
   applyMainModel(body);
 
   // ── 3. Extract headers as plain object ─────────────────────────────────────
@@ -397,11 +408,12 @@ export async function runCodexPipeline(
     if (!_codexIsCustomUpstream) {
       const gateResult = stageModelGate(requestedModel, config, false);
       if (!gateResult.ok) {
-        return c.json({
+        c.header("x-request-id", traceId);
+        return c.json(withRequestId({
           type: "error",
           error: { type: "invalid_request_error",
             message: `Model '${requestedModel}' is not a registered display name in the credit pricing table` },
-        }, 400);
+        }, traceId), 400);
       }
     }
   }
@@ -412,7 +424,13 @@ export async function runCodexPipeline(
     body.model = modelId;
   }
 
-  const pipe = createPipeline(config, traceId, modelId);
+  const pipe = createPipeline(config, traceId, modelId, {
+    spaceId: _spaceIdForGate,
+    protocol: "responses",
+    startedAt: startTime,
+    startedMono: requestStartMono,
+  });
+  pipe.requestReceived(Array.isArray(body.input) ? body.input.length : 0, body.stream !== false);
 
   // ── 5. Aux passthrough ─────────────────────────────────────────────────────
   if (isAuxiliary) {
@@ -423,10 +441,14 @@ export async function runCodexPipeline(
 
   // ── 6. Session ID extraction ───────────────────────────────────────────────
   const sessionId = extractCodexSessionId(headers, body);
-  const sessionKey = sessionId ?? `${keyId}:${traceId}`;
   const agentSource = "codex";
+  const sessionKey = resolveSessionKeyFallback(
+    sessionId,
+    keyId,
+    { protocol: "responses", agentSource },
+  );
   const isStream = body.stream !== false;
-  const sessionTurnSeed = createSessionTurnSeed(config, {
+  const sessionCallSeed = createSessionCallSeed(config, {
     agent: agentSource,
     path,
     protocol: "responses",
@@ -473,7 +495,7 @@ export async function runCodexPipeline(
   if (isLegacyProxyPath(path)) {
     pipe.info("CODEX_LEGACY_PROXY", `legacy /proxy prefix → route+compress only (path=${path})`);
     return forwardToUpstream(c, config, body, traceId, startTime, keyId, wecomName || keyId, modelId, pipe, lf, null, {
-      seed: sessionTurnSeed,
+      seed: sessionCallSeed,
       authUserId: userId,
     });
   }
@@ -483,6 +505,13 @@ export async function runCodexPipeline(
   let assetCapabilities: import("../../injection/types.js").AssetCapabilityFlags | undefined;
   let injectionSkipped = false;
   let sessionJustRegistered = false;
+  /**
+   * v3.3 user-session-default: 命中账户默认时, 由 session-init 填充的用户可见
+   * 绑定提示文本 (markdown)。见 session/user-default.ts。
+   * runner 层在响应最前面插一段 output_text 片段 / content block, 和 LLM 回复独立。
+   * null = 不插 (非命中默认 / 后续轮次 / bypass)。
+   */
+  let defaultBindingNotice: string | null = null;
   let _resetFlowResult: { agentName: string; agentIdShort: string; teamName?: string; teamId: string; taskName?: string | null; bypassed?: boolean } | null = null;
   // 存 initResult 的 agent/task detail 供 § 9 注入阶段构造 <session_context>。
   // handleSessionInit 内部本会通过 messages[0] 塞进 session_context，但那份
@@ -494,6 +523,17 @@ export async function runCodexPipeline(
 
   const input = Array.isArray(body.input) ? body.input : [];
 
+  // Instance-level team_memory master switch. Flipping to "0" at Core bypasses
+  // session_init + mem commands + injection; cost-guard / credit / forward
+  // untouched. See MemoryProxy/docs/design/2026-10-13-team-memory-master-switch.md §6.
+  const teamMemoryEnabled = await stageTeamMemorySwitch({
+    config, spaceId, userKey: callerUserKey, userId,
+  });
+  if (!teamMemoryEnabled) {
+    console.log(`[team-memory-switch] disabled: spaceId=${spaceId} user=${userId} → team memory off (codex)`);
+    injectionSkipped = true;
+  }
+
   // ── mem:session-reset pre-hook (via shared stage) ──
   {
     const { codexAdapter } = await import("../../agent-adapters/codex.js");
@@ -501,7 +541,7 @@ export async function runCodexPipeline(
     const _resetResp = await stageSessionResetPreHook({
       c, config, body: body as Record<string, unknown>, agentSource, sessionKey, spaceId, userId,
       isAuxiliary: false, dshHeadless: false, isStream,
-      protocol: "responses", userText, enabled: true,
+      protocol: "responses", userText, enabled: teamMemoryEnabled,
     });
     if (_resetResp) return _resetResp;
   }
@@ -513,7 +553,7 @@ export async function runCodexPipeline(
   // 负责把 body.input[] 透传给 reqCtx.codexAnswerInput 让状态机自己识别 gate/MORE。
   // 首次 Default gate 命中会拿到 initResult.bypassReason === "default-gate", 由
   // 本 handler 返一次 Plan 模式提示；后续同 session 请求 bypass 稳态透传。
-  if (config.sessionInit?.enabled && sessionId) {
+  if (config.sessionInit?.enabled && sessionId && teamMemoryEnabled) {
     try {
       // Round 18: session-init 主编排走 shared stageSessionInitOrchestrate;
       // codex 4 个 callback:
@@ -567,6 +607,8 @@ export async function runCodexPipeline(
             teamPage: initResult.formData.teamPage ?? 0,
             agentPage: initResult.formData.agentPage ?? 0,
             taskPage: initResult.formData.taskPage ?? 0,
+            // v3.3: 账户默认失效原因透传给 codex form（同 WB/DSH/opencode 段）。
+            notice: initResult.formData.notice,
             // Override stream with 当前请求的 stream flag (form 建时的值可能过期)
             stream: isStream,
             modelId: initResult.formData.modelId ?? (modelId as string),
@@ -600,6 +642,15 @@ export async function runCodexPipeline(
       }
 
       if (initResult.justRegistered) sessionJustRegistered = true;
+
+      // v3.3 user-session-default: 命中账户默认时, Proxy 在首次响应最前面插一段
+      // 绑定提示。只在 justRegistered 的那一次插; 后续轮次 initResult.defaultBindingNotice
+      // 为 null, 不插。见 session/user-default.ts。
+      if (initResult.justRegistered && (initResult as any).defaultBindingNotice) {
+        defaultBindingNotice = (initResult as any).defaultBindingNotice as string;
+        console.log(`[session-init] session=${sessionKey} default-binding-notice staged (len=${defaultBindingNotice.length})`);
+      }
+
       // Bypass path → skip injection (via shared stageSessionBypass)
       const _bypassResult = stageSessionBypass({
         bypassed: !!initResult.bypassed,
@@ -707,7 +758,7 @@ export async function runCodexPipeline(
     if (userText) {
       const { extractSimpleMessages } = await import("../../mem-command/index.js");
       const memResp = await stageMemCommandIntercept({
-        enabled: true,
+        enabled: teamMemoryEnabled,
         body: body as Record<string, unknown>,
         agentSource: "codex", sessionKey,
         sessionInfo: sessionInfo as Record<string, unknown> | null | undefined,
@@ -865,10 +916,10 @@ export async function runCodexPipeline(
 
   // ── 11. Forward to upstream ────────────────────────────────────────────────
   return forwardToUpstream(c, config, body, traceId, startTime, keyId, wecomName || keyId, modelId, pipe, lf, archiveCtx, {
-    seed: sessionTurnSeed,
+    seed: sessionCallSeed,
     sessionInfo,
     authUserId: userId,
-  });
+  }, defaultBindingNotice);
 }
 
 // ── Archive context (skill/conversation/add + TDAI L0 write) ─────────────────
@@ -998,7 +1049,13 @@ async function forwardToUpstream(
   pipe: ReturnType<typeof createPipeline>,
   lf: LangfuseTurnContext | null,
   archiveCtx: CodexArchiveCtx | null = null,
-  sessionTurn: PendingSessionTurn | null = null,
+  sessionCall: PendingSessionCall | null = null,
+  /**
+   * v3.3 user-session-default: 命中账户默认时, Proxy 在客户端响应最前面插的
+   * ✅ 绑定提示文本(markdown)。null = 不插(非命中默认 / 后续轮次 / aux)。
+   * 实现见 pipeline/runners/default-binding-notice.ts。
+   */
+  defaultBindingNotice: string | null = null,
 ): Promise<Response> {
   // Per-agent upstream override (upstream.agents.codex.url) 优先于全局 url。
   // 对齐 anthropicHandler.ts:1029 的解析姿势。codex 通常需要单独指向支持
@@ -1033,7 +1090,8 @@ async function forwardToUpstream(
     forceOfficial: isLegacyProxyPath(c.req.path),
   });
   if (isInstanceUpstreamBlocked(_upstreamResolve)) {
-    return c.json(_upstreamResolve.errorBody, 400);
+    c.header("x-request-id", traceId);
+    return c.json(withRequestId(_upstreamResolve.errorBody as Record<string, unknown>, traceId), 400);
   }
   if (_upstreamResolve.overrideUrl) {
     upstreamUrl = _upstreamResolve.overrideUrl;
@@ -1054,6 +1112,7 @@ async function forwardToUpstream(
   // Auxiliary turns are excluded for the same reason they skip langfuse and
   // archive: they are client-driven background calls, not dialogue turns.
   let preparedStats: Record<string, unknown> | null = null;
+  let compressionObservations: Record<string, unknown>[] | undefined;
   if (lf && Array.isArray(body.input)) {
     preparedStats = await prepareUpstreamRequest({
       config,
@@ -1073,19 +1132,31 @@ async function forwardToUpstream(
       lf,
       opikTraceId: traceId,
       opikKeyId: obsProjectName,
+      sessionTraceDir: sessionCall
+        ? sessionTraceDir(config, sessionCall.seed, {
+            spaceId,
+            sessionInfo: sessionCall.sessionInfo,
+            authUserId: sessionCall.authUserId,
+          })
+        : undefined,
+      ...(sessionCall?.seed ? { onCompressionObservations: (o: Record<string, unknown>[]) => { compressionObservations = o; } } : {}),
     });
   }
 
-  const sessionTurnCtx = sessionTurn
-    ? buildSessionTurnContext(config, sessionTurn.seed, {
+  const sessionCallCtx = sessionCall
+    ? buildSessionCallContext(config, sessionCall.seed, {
         spaceId,
-        sessionInfo: sessionTurn.sessionInfo,
-        authUserId: sessionTurn.authUserId,
-        upstreamBody: body,
+        sessionInfo: sessionCall.sessionInfo,
+        authUserId: sessionCall.authUserId,
+        request: body,
+        traceId,
+        compressionObservations,
       })
     : null;
 
   pipe.forwardStart(upstreamUrl);
+  const traceRequestBody = buildSafeTraceRequestBody(body);
+  writeRequestLog(config, body, traceId, c.req.header("x-request-id"));
 
   // ── Opik: create trace (bug B7 fix 迁移时丢失, 本次补回) ──────────────────
   // 与 anthropic.ts / openai-chat.ts 对齐: 必须在 span 之前 create trace,
@@ -1101,7 +1172,7 @@ async function forwardToUpstream(
       projectName: obsProjectName,
       name: `${modelId} / ${obsProjectName}`,
       startTime,
-      input: { messages: inputMessages },
+      input: { messages: inputMessages, request: traceRequestBody },
       tags: lf?.tags ?? [],
       forkProjectName: "request_log",
       forkMetadata: {
@@ -1117,7 +1188,7 @@ async function forwardToUpstream(
 
   // Bug B9 fix (handler-audit): 老 codex 无 AbortSignal.timeout, 上游卡死时 fetch
   // 永久 hang, pod OOM 才终止。加超时兜底 (跟 openai-chat/anthropic 对齐)。
-  const forwardTimeoutMs = config.server?.forwardTimeoutMs ?? 600_000;
+  const forwardTimeoutMs = config.server?.forwardTimeoutMs ?? 3_600_000;
 
   // Bug B1 fix (handler-audit): 老 codex 完全不接 enforceRateLimit, 上游 quota 被
   // 打爆时无法保护自家运营账号。由 codex agent.stageGates.rateLimit 门控 (现走 full
@@ -1162,6 +1233,7 @@ async function forwardToUpstream(
       try {
         langfuseReportFailure({
           lf,
+          requestId: traceId,
           model: modelId,
           startTime,
           endTime: new Date().toISOString(),
@@ -1174,13 +1246,20 @@ async function forwardToUpstream(
         pipe.error("LANGFUSE_SPAN", lfErr);
       }
     }
+    submitSessionCall(sessionCallCtx, {
+      status: 0,
+      response: { error: err instanceof Error ? err.message : String(err) },
+      model: modelId,
+    });
     return c.json(
       { error: "Upstream request failed", detail: err instanceof Error ? err.message : String(err) },
       502,
     );
   }
 
+  const upstreamRequestId = upstreamResp.headers.get("x-request-id") ?? "";
   pipe.forwardDone(upstreamResp.status, upstreamResp.headers.get("x-request-id") ?? undefined);
+  await logPipelineUpstreamError(pipe, upstreamResp);
 
   // Log usage
   writeLog(config, {
@@ -1199,10 +1278,13 @@ async function forwardToUpstream(
   if (upstreamResp.status >= 400) {
     // 4xx/5xx 通常返 JSON error（很小），完整读出来带进 langfuse 便于排查
     const errText = await upstreamResp.text();
+    submitSessionCall(sessionCallCtx, { status: upstreamResp.status, response: responseFromText(errText), model: modelId, upstreamRequestId });
     if (lf) {
       try {
         langfuseReportFailure({
           lf,
+          requestId: traceId,
+          upstreamRequestId,
           model: modelId,
           startTime,
           endTime: new Date().toISOString(),
@@ -1224,10 +1306,10 @@ async function forwardToUpstream(
 
   const responseHeaders = filterResponseHeaders(upstreamResp.headers);
   // 上游请求 id —— 跨系统追溯用：客户端拿到的 x-request-id → 我方 usage_logs → 上游日志。
-  const upstreamRequestId = upstreamResp.headers.get("x-request-id") ?? "";
   const contentType = upstreamResp.headers.get("content-type") ?? "";
   if (!contentType.includes("text/event-stream")) {
     const responseText = await upstreamResp.text();
+    submitSessionCall(sessionCallCtx, { status: upstreamResp.status, response: responseFromText(responseText), model: modelId, upstreamRequestId });
     let usage: Record<string, unknown> | undefined;
     let toolCalls: UpstreamToolCall[] = [];
     let outputText = "";
@@ -1238,7 +1320,6 @@ async function forwardToUpstream(
       }
       toolCalls = collectResponsesToolCalls(responseBody.output);
       outputText = collectResponsesOutputText(responseBody);
-      submitSessionTurn(sessionTurnCtx, responsesReplyFromJson(responseBody), modelId);
     } catch {
       // Preserve an unexpected non-JSON response without billing it.
     }
@@ -1252,7 +1333,7 @@ async function forwardToUpstream(
         text: outputText,
         toolCalls,
         usage: usage ?? {},
-      }, pipe);
+      }, pipe, preparedStats);
     }
     if (usage && Object.keys(usage).length > 0) {
       writeLog(config, {
@@ -1299,13 +1380,27 @@ async function forwardToUpstream(
       }
     }
     // 最后一公里：notify / 日志 / 计费都已经看过原始响应，这里才动给客户端的那份。
-    const clientResponseText = stripCfqFromResponseText(
+    // 先结算本轮 CFQ 再返回：客户端拿到响应才会发下一轮，下一轮因此一定读得到。
+    const clientResponseText = await settleAndStripCfqFromResponseText(
       "responses",
       responseText,
       preparedStats,
       createCfqStripObserver(pipe),
     );
-    return new Response(clientResponseText, {
+    // v3.3 user-session-default: 命中账户默认时, 把 ✅ 绑定提示作为**新的 message
+    // item** 插到 output[] 最前面(非流式)。json 解析失败或非标准结构时原样返回, 不破坏客户端。
+    let finalResponseText = clientResponseText;
+    if (defaultBindingNotice) {
+      try {
+        const parsed = JSON.parse(clientResponseText);
+        const patched = prependNoticeToResponsesJson(parsed, defaultBindingNotice);
+        finalResponseText = JSON.stringify(patched);
+      } catch {
+        // 非 JSON (理论上不该出现) → 保留原文, 丢掉 notice 但不破坏响应
+      }
+    }
+    pipe.responseDone(usage ?? null);
+    return new Response(finalResponseText, {
       status: upstreamResp.status,
       headers: responseHeaders,
     });
@@ -1317,16 +1412,24 @@ async function forwardToUpstream(
   // Main turns are tapped for observability/archive; auxiliary Responses calls
   // are tapped for credit only.
   const needTap = Boolean(lf) || Boolean(archiveCtx) || !skipCreditReport;
+  if (!upstreamResp.body) {
+    submitSessionCall(sessionCallCtx, { status: upstreamResp.status, response: "", model: modelId, upstreamRequestId });
+  }
   if (!needTap || !upstreamResp.body) {
     // 不 tap 也要剥离：注入与否跟观测无关，客户端校验一样会拒。
+    // v3.3: 若命中账户默认, 同样在最前面插 ✅ 绑定提示。
+    const stripped = upstreamResp.body
+      ? upstreamResp.body.pipeThrough(createCfqStripStream(
+          "responses",
+          preparedStats,
+          createCfqStripObserver(pipe),
+        ))
+      : null;
+    const clientStream = stripped
+      ? prependNoticeToResponsesStream(stripped, defaultBindingNotice)
+      : null;
     return new Response(
-      upstreamResp.body
-        ? upstreamResp.body.pipeThrough(createCfqStripStream(
-            "responses",
-            preparedStats,
-            createCfqStripObserver(pipe),
-          ))
-        : null,
+      clientStream,
       {
         status: upstreamResp.status,
         headers: filterResponseHeaders(upstreamResp.headers),
@@ -1334,7 +1437,16 @@ async function forwardToUpstream(
     );
   }
 
-  const [rawClientStream, tapStream] = upstreamResp.body.tee();
+  const observedStream = withStreamIdleWarning(upstreamResp.body, {
+    spaceId,
+    traceId,
+    requestId: traceId,
+    upstreamRequestId,
+    model: modelId,
+    protocol: "responses",
+    branch: "upstream_body",
+  });
+  const [rawClientStream, tapStream] = observedStream.tee();
   consumeCodexStream(tapStream, {
     lf,
     modelId,
@@ -1356,16 +1468,24 @@ async function forwardToUpstream(
     skipCreditReport,
     preparedStats,
     archiveCtx,
-    sessionTurnCtx,
+    sessionCallCtx,
+    upstreamStatus: upstreamResp.status,
   });
 
   // CFQ 剥离排在最后：tap 走的是另一条 tee 分支，读到的仍是模型原始输出。
-  return new Response(
+  // v3.3 user-session-default: 命中账户默认时, 在客户端那份流最前面插 ✅ 绑定
+  // 提示事件(Responses API output_item + text delta)。prepend 在 strip 之后,
+  // 原因与 openai-chat 相同: tap/strip 不感知 Proxy 自造事件, 日志/埋点干净。
+  const clientStream = prependNoticeToResponsesStream(
     rawClientStream.pipeThrough(createCfqStripStream(
       "responses",
       preparedStats,
       createCfqStripObserver(pipe),
     )),
+    defaultBindingNotice,
+  );
+  return new Response(
+    clientStream,
     {
     status: upstreamResp.status,
     headers: filterResponseHeaders(upstreamResp.headers),
@@ -1386,11 +1506,7 @@ export { countHumanTurnsResponses as countHumanTurnsCodex } from "../../turnSeq.
  * 补齐上下文（codex 的 system prompt 在 body.instructions 而非 input）。
  */
 function buildCodexLangfuseInput(body: Record<string, unknown>): unknown {
-  const out: Record<string, unknown> = { input: body.input };
-  if (typeof body.instructions === "string" && body.instructions.length > 0) {
-    out.instructions = body.instructions;
-  }
-  return out;
+  return buildSafeTraceRequestBody(body);
 }
 
 export interface CodexTapContext {
@@ -1432,7 +1548,8 @@ export interface CodexTapContext {
    */
   archiveCtx?: CodexArchiveCtx | null;
   /** Online session trace for this call; null when it is not recorded. */
-  sessionTurnCtx?: SessionTurnContext | null;
+  sessionCallCtx?: SessionCallContext | null;
+  upstreamStatus?: number;
 }
 
 /**
@@ -1457,23 +1574,19 @@ export function consumeCodexStream(stream: ReadableStream<Uint8Array>, ctx: Code
     let toolCalls: UpstreamToolCall[] = [];
     let stopReason: string | undefined;
     let streamCompleted = false;
-    const replyAssembler = ctx.sessionTurnCtx ? new ResponsesAssembler() : null;
-    // 5 分钟兜底：客户端断开可能让上游流卡住，这里超时也强制收尾一次。
-    const timeoutHandle = setTimeout(() => {
-      if (!streamCompleted) {
-        pipe.error("STREAM_TIMEOUT", "Codex stream reading exceeded 5 minutes");
-        void completeStream().catch((err) => pipe.error("STREAM_TIMEOUT_COMPLETE", err));
-      }
-    }, 5 * 60 * 1000);
-
+    const replyAssembler = ctx.sessionCallCtx ? new ResponsesAssembler() : null;
     async function completeStream(): Promise<void> {
       if (streamCompleted) return;
       streamCompleted = true;
-      clearTimeout(timeoutHandle);
 
       if (replyAssembler) {
         parseSseData(sseBuf).forEach((evt) => replyAssembler.push(evt));
-        submitSessionTurn(ctx.sessionTurnCtx, replyAssembler.result(), modelId);
+        submitSessionCall(ctx.sessionCallCtx ?? null, {
+          status: ctx.upstreamStatus ?? 200,
+          response: replyAssembler.result(),
+          model: modelId,
+          upstreamRequestId: ctx.upstreamRequestId,
+        });
       }
 
       const endTime = new Date().toISOString();
@@ -1487,7 +1600,7 @@ export function consumeCodexStream(stream: ReadableStream<Uint8Array>, ctx: Code
           text: outputText,
           toolCalls,
           usage,
-        }, pipe);
+        }, pipe, ctx.preparedStats);
       }
       if (ctx.config && Object.keys(usage).length > 0) {
         // codex 老行为: writeLog(usage) 无 gate 恒写 (B6 已在 pipeline 迁移时补齐,
@@ -1535,6 +1648,8 @@ export function consumeCodexStream(stream: ReadableStream<Uint8Array>, ctx: Code
               : undefined;
           langfuseReportGeneration({
             traceId: lf.traceId,
+            requestId: ctx.traceId,
+            upstreamRequestId: ctx.upstreamRequestId,
             name: modelId,
             model: modelId,
             startTime,
@@ -1629,6 +1744,7 @@ export function consumeCodexStream(stream: ReadableStream<Uint8Array>, ctx: Code
           pipe.error("CODEX_ARCHIVE", archiveErr instanceof Error ? archiveErr : new Error(String(archiveErr)));
         }
       }
+      pipe.streamDone(Object.keys(usage).length > 0 ? usage : null);
     }
 
     try {
