@@ -44,6 +44,12 @@ import {
 
 const TAG = "[memory-tdai][l1-extractor]";
 
+// Raw JSONL roles are arbitrary input. Only log fixed, recognized labels;
+// bucket everything else without echoing the value.
+const DIAGNOSTIC_L0_ROLES: ReadonlySet<string> = new Set([
+  "human", "ai", "system", "developer", "tool", "tool_call", "tool_result", "toolResult",
+]);
+
 /** Persisted L0 rows may carry non-conversation roles at runtime. */
 export type L1InputMessage = Omit<ConversationMessage, "role"> & { role: string };
 
@@ -86,7 +92,11 @@ export interface L1ExtractionResult {
 /**
  * Run the full L1 extraction pipeline on conversation messages.
  *
- * @param messages - L0 or hook messages; only user/assistant turns are eligible
+ * L1 accepts only canonical `user` and `assistant` roles. Import adapters
+ * must normalize conversation aliases before writing L0. Other roles are
+ * excluded from extraction (not deleted from L0) and counted in debug logs.
+ *
+ * @param messages - L0 or hook messages
  * @param sessionKey - The session key
  * @param baseDir - Base data directory (~/.openclaw/memory-tdai/)
  * @param config - OpenClaw config (for LLM access)
@@ -164,19 +174,31 @@ export async function extractL1Memories(params: {
   // Apply the role gate before slicing the LLM's context windows. Stored or
   // imported tool events must not occupy either window, even if their text passes
   // the quality filter. Keep the L0 records and its checkpoint processing intact.
-  const qualifiedMessages = messages.filter(
-    (m): m is ConversationMessage =>
-      (m.role === "user" || m.role === "assistant") && shouldExtractL1(m.content),
-  );
-  if (qualifiedMessages.length < messages.length) {
+  const qualifiedMessages: ConversationMessage[] = [];
+  const droppedRoles = new Map<string, number>();
+  let roleDropped = 0;
+  let qualityDropped = 0;
+  for (const message of messages) {
+    const { role } = message;
+    if (role !== "user" && role !== "assistant") {
+      roleDropped++;
+      const category = DIAGNOSTIC_L0_ROLES.has(role) ? role : "other";
+      droppedRoles.set(category, (droppedRoles.get(category) ?? 0) + 1);
+    } else if (!shouldExtractL1(message.content)) {
+      qualityDropped++;
+    } else {
+      qualifiedMessages.push({ ...message, role });
+    }
+  }
+  if (roleDropped > 0 || qualityDropped > 0) {
+    const roles = [...droppedRoles.entries()].map(([role, count]) => `${role}=${count}`).join(",");
     logger?.debug?.(
-      `${TAG} L1 quality filter: ${messages.length} → ${qualifiedMessages.length} messages ` +
-      `(${messages.length - qualifiedMessages.length} filtered out)`,
+      `${TAG} L1 filter: roleDropped=${roleDropped} qualityDropped=${qualityDropped}` +
+      (roles ? ` droppedRoles=${roles}` : ""),
     );
   }
 
   if (qualifiedMessages.length === 0) {
-    logger?.debug?.(`${TAG} All messages filtered out by L1 quality gate`);
     return { success: true, extractedCount: 0, storedCount: 0, records: [], sceneNames: [] };
   }
 
