@@ -10,17 +10,16 @@
  *
  * Data model (two collections in the instance DB):
  *   fs_objects  { _id: key, generation?, size, version, nextSeq, contentType?, metadata?, updatedAt }
- *   fs_chunks   { _id: "{key} @{generation} {seq}", key, generation?, seq, data: BinData, createdAt }
+ *   fs_chunks   { _id: "{key} @{generation} {seq}", key, generation?, seq, appendId?, data: BinData, createdAt }
  *
  * Legacy chunk ids remain `"{key} {seq}"` when `generation` is absent.
  * All content lives in chunks (uniform model), which is what makes the two
  * contract-relevant behaviours natural:
  *   - append-after-put works (contract clause "appends to an existing
  *     object"): put writes chunks 0..n-1, append continues at n;
- *   - atomic concurrent appends (COS position-check equivalence): the seq
- *     range is allocated by a single atomic findOneAndUpdate on the metadata
- *     doc ($inc nextSeq) before chunks are inserted, so concurrent appenders
- *     get disjoint, ordered ranges.
+ *   - atomic concurrent appends: stage chunks at the observed tail, then
+ *     publish by advancing the metadata version. Conflicts retry from a
+ *     fresh snapshot without removing another writer's chunks.
  *
  * Chunking at 1 MiB also keeps every document far under Mongo's 16 MiB limit,
  * so object size is practically unbounded (skill resources cap at 5 MB by
@@ -70,6 +69,8 @@ interface ChunkDoc {
   key: string;
   seq: number;
   generation?: string;
+  /** Identifies the append attempt that may discard this chunk on conflict. */
+  appendId?: string;
   /** Written as Buffer (driver serializes to BinData); read back as Binary. */
   data: Buffer | Binary;
   createdAt: Date;
@@ -213,27 +214,49 @@ export class MongoFSBackend implements IStorageBackend {
 
     for (let attempt = 0; attempt < 3; attempt++) {
       const current = await this.objects().findOne({ _id: key });
-      if (!current) {
-        await this.putObject(key, buf);
-        return;
-      }
-      const generation = current.generation;
-      const baseSeq = current.nextSeq;
+      const generation = current ? current.generation : randomUUID();
+      const baseSeq = current?.nextSeq ?? 0;
+      const appendId = randomUUID();
       const newChunks = MongoFSBackend.toChunks(key, buf, now, generation).map(
         (chunk, index) => ({
           ...chunk,
+          appendId,
           _id: MongoFSBackend.chunkId(key, generation, baseSeq + index),
           seq: baseSeq + index,
         }),
       );
-      const chunkIds = newChunks.map((chunk) => chunk._id);
+      // Two writers at the same tail have identical chunk IDs. Only discard
+      // chunks we actually inserted, even after a partial insertMany failure.
+      const discard = () => this.chunks().deleteMany({
+        _id: { $in: newChunks.map((chunk) => chunk._id) },
+        appendId,
+      }).catch((err) => {
+        this.logger?.warn?.(`${TAG} appendObject cleanup failed for ${key}: ${String(err)}`);
+      });
 
       try {
         await this.chunks().insertMany(newChunks);
       } catch (err) {
-        await this.chunks().deleteMany({ _id: { $in: chunkIds } }).catch(() => {});
+        await discard();
         if ((err as { code?: number }).code === 11000) continue;
         throw err;
+      }
+
+      if (!current) {
+        // Publish the first append only if the key is still missing. A racing
+        // creator wins the insert; retry against its now-visible generation.
+        try {
+          await this.objects().insertOne({
+            _id: key, generation, size: buf.length, nextSeq: chunkCount, version: 1, updatedAt: now,
+          });
+          return;
+        } catch (err) {
+          // A network error may hide a successful commit. Only a duplicate
+          // proves this private generation failed to become visible.
+          if ((err as { code?: number }).code !== 11000) throw err;
+          await discard();
+          continue;
+        }
       }
 
       const generationFilter = generation
@@ -247,7 +270,7 @@ export class MongoFSBackend implements IStorageBackend {
         },
       );
       if (updated.modifiedCount !== 1) {
-        await this.chunks().deleteMany({ _id: { $in: chunkIds } }).catch(() => {});
+        await discard();
         continue;
       }
       this.logger?.debug?.(`${TAG} appendObject: ${key} (+${buf.length} bytes @seq ${baseSeq})`);
