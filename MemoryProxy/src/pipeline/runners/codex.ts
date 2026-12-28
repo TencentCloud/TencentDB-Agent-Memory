@@ -849,6 +849,8 @@ export async function runCodexPipeline(
         // 条 codex trace 都丢注入段 (CC/workbuddy 都是用本地权威值, 不是 0)。
         turnSeq: lf.turnSeq,
         requestPath: c.req.path,
+        // Synthetic Chat body is only read for injection text; it is not forwarded upstream.
+        openaiWireFormat: "chat",
         // 合成 body 只抽取 system 文本，消息级注入（selected skill）无处落地。
         custom: { session: sessionInfo, userKey: callerUserKey ?? undefined, assetCapabilities, messageInjection: false },
       });

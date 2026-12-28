@@ -11,6 +11,8 @@
 import type { ProxyConfig } from "../../types.js";
 import { countHumanTurns } from "../../turnSeq.js";
 import type { AssetCapabilityFlags } from "../../injection/types.js";
+import { OpenAIAdapter } from "../../injection/adapters/openai.js";
+import { matchWhitelistEndpoint } from "../../routes/whitelist.js";
 
 export interface InjectionRunnerInput {
   /** injection 被跳过的所有 gate 汇总 (injectedSkipped, requestKind, etc.) */
@@ -63,8 +65,39 @@ export async function stageInjectionRunner(
   input: InjectionRunnerInput,
 ): Promise<InjectionRunnerResult> {
   const { skip, config, body, protocol, messages } = input;
+  // Responses wire family: `/responses/compact` shares the same wire schema.
+  const upstreamEndpoint = matchWhitelistEndpoint(input.requestPath)?.upstreamEndpoint;
+  const openaiWireFormat = protocol === "openai"
+    ? (upstreamEndpoint === "/responses" || upstreamEndpoint === "/responses/compact" ? "responses" : "chat")
+    : undefined;
   if (skip || !config.injection?.enabled || (config.injection?.injectors?.length ?? 0) === 0) {
-    return { body, messages };
+    if (openaiWireFormat !== "responses") {
+      return { body, messages };
+    }
+    // Skip gates disable asset injection, but Responses wire bodies still need
+    // adapter normalization (flat tools, non-blank names, no top-level messages).
+    try {
+      const adapter = new OpenAIAdapter();
+      const normalized = adapter.serialize(
+        adapter.parse(body, {
+          protocol,
+          traceId: input.traceId,
+          keyId: input.keyId,
+          modelId: input.modelId,
+          stream: input.isStream,
+          agentSource: input.agentSource,
+          userId: input.userId,
+          spaceId: input.spaceId,
+          sessionKey: input.sessionKey,
+          requestPath: input.requestPath,
+          openaiWireFormat: "responses",
+        }),
+      );
+      return { body: normalized, messages };
+    } catch (err: unknown) {
+      console.error(`[injection] ${protocol} skip normalization error:`, err instanceof Error ? err.message : String(err));
+      return { body, messages };
+    }
   }
 
   try {
@@ -87,6 +120,7 @@ export async function stageInjectionRunner(
       sessionKey: input.sessionKey,
       turnSeq: injectionTurnSeq,
       requestPath: input.requestPath,
+      ...(openaiWireFormat ? { openaiWireFormat } : {}),
       custom: input.sessionInfo
         ? {
             session: input.sessionInfo,
