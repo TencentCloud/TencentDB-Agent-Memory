@@ -10,7 +10,12 @@
 
 import type { WikiSourceRegistry } from "./registry.js";
 import type { RemotePageContent, SourceContext, WikiSourceProvider } from "./types.js";
-import type { RawWriteManyItem, WriteOutcome } from "../store/wiki-service.js";
+import type {
+  ImportNameMapReadResult,
+  ImportNameMapWriteResult,
+  RawWriteManyItem,
+  WriteOutcome,
+} from "../store/wiki-service.js";
 
 /**
  * 落盘的 wiki 服务最小接口（便于测试替身）。
@@ -43,20 +48,24 @@ export interface WikiServiceLike {
    *   新标题 → 新建文件；另一篇仍用旧标题 → 复用旧名并覆盖 → 内容串档 + 残留。
    *
    * 未实现（测试替身/旧实现）→ 退化为按标题生成的旧行为。
+   *
+   * 读取失败（文件损坏/不可读）必须通过 `ok: false` 回传，不能静默返回空映射：
+   * 否则调用方会误以为"没有历史映射"并在末尾写回，把损坏文件连同其他 provider
+   * 的条目一起覆盖掉。
    */
   readImportNameMap?(
     serviceId: string,
     teamId: string,
     wikiId: string,
     providerId: string,
-  ): Record<string, string>;
+  ): ImportNameMapReadResult;
   writeImportNameMap?(
     serviceId: string,
     teamId: string,
     wikiId: string,
     providerId: string,
     map: Record<string, string>,
-  ): void;
+  ): ImportNameMapWriteResult;
 }
 
 const BATCH_SIZE = 20;
@@ -83,7 +92,7 @@ export interface ImportParams {
   teamId: string;
   wikiId: string;
   sourceUrl: string;
-  /** 指定导入的页；省略 → 全部非目录节点。 */
+  /** 指定导入的页；省略 → 全部非目录节点；空数组 → 不导入。 */
   pageIds?: string[];
 }
 
@@ -100,16 +109,26 @@ export async function runImport(p: ImportParams): Promise<ImportResult> {
   const root = await provider.resolveRoot(ctx, p.sourceUrl);
   const all = await provider.listPages(ctx, root);
 
-  // 目录节点不可下载
-  const targets = p.pageIds?.length
-    ? all.filter((n) => !n.isDir && p.pageIds!.includes(n.externalId))
-    : all.filter((n) => !n.isDir);
-  const skippedDirs = all.length - targets.length;
-
-  const pageDelayMs = Number(process.env.WIKI_IMPORT_PAGE_DELAY_MS ?? 200) || 0;
-
   const failed: Array<{ id: string; error: string }> = [];
   const warnings: string[] = [];
+  const pages = all.filter((node) => !node.isDir);
+  const skippedDirs = all.length - pages.length;
+  const requested = p.pageIds === undefined ? undefined : new Set(p.pageIds);
+  if (requested) {
+    const nodesById = new Map(all.map((node) => [node.externalId, node]));
+    for (const id of requested) {
+      const node = nodesById.get(id);
+      if (!node) {
+        failed.push({ id, error: "requested page not found in current source listing" });
+      } else if (node.isDir) {
+        failed.push({ id, error: "requested page is a directory" });
+      }
+    }
+  }
+  const targets = requested ? pages.filter((node) => requested.has(node.externalId)) : pages;
+  if (targets.length === 0) return { imported: 0, skippedDirs, failed, warnings };
+
+  const pageDelayMs = Number(process.env.WIKI_IMPORT_PAGE_DELAY_MS ?? 200) || 0;
   let imported = 0;
   // 整轮导入内保持，避免不同批次产出同名文件互相覆盖
   const usedNames = new Set<string>();
@@ -122,9 +141,24 @@ export async function runImport(p: ImportParams): Promise<ImportResult> {
   const canUseMap =
     typeof p.wikiService.readImportNameMap === "function" &&
     typeof p.wikiService.writeImportNameMap === "function";
-  const nameByExternalId: Record<string, string> | null = canUseMap
-    ? p.wikiService.readImportNameMap!(p.serviceId, p.teamId, p.wikiId, p.providerId)
-    : null;
+  let nameByExternalId: Record<string, string> | null = null;
+  if (canUseMap) {
+    let loaded: ImportNameMapReadResult;
+    try {
+      loaded = p.wikiService.readImportNameMap!(p.serviceId, p.teamId, p.wikiId, p.providerId);
+    } catch (err) {
+      loaded = { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+    if (loaded.ok) {
+      nameByExternalId = loaded.map;
+    } else {
+      // 读不到旧映射只影响文件名复用，不能阻断本轮导入；也不要写回，
+      // 否则会用不完整映射覆盖已有的 import-map。
+      warnings.push(
+        `import name map load failed, falling back to title-based names: ${loaded.error}`,
+      );
+    }
+  }
   if (nameByExternalId) {
     // 历史文件名先占座：防止新文档生成同名文件，顶掉旧文档的位置
     for (const fn of Object.values(nameByExternalId)) {
@@ -152,22 +186,22 @@ export async function runImport(p: ImportParams): Promise<ImportResult> {
       contents = await fetchOneByOne(provider, ctx, ids, failed, pageDelayMs);
     }
 
+    // 落盘：文件名用标题（可读），外部 id 仅用于重名兜底
+    const files: Array<{ filename: string; content: string }> = [];
     for (const c of contents) {
       if (c.fidelity === "lossy") warnings.push(`${c.externalId}: content lossy`);
+      if (!c.markdown.trim()) {
+        failed.push({ id: c.externalId, error: "empty markdown" });
+        continue;
+      }
+      // c.title 可能为空（provider 只回正文），用列表阶段标题兜底
+      const title = c.title || titleById.get(c.externalId);
+      // 已导入过 → 复用历史文件名：远端改名也不串档、不新建垃圾文件
+      const known = nameByExternalId?.[c.externalId];
+      const filename = known || buildFilename(title, c.externalId, usedNames);
+      if (nameByExternalId) nameByExternalId[c.externalId] = filename;
+      files.push({ filename, content: c.markdown });
     }
-
-    // 落盘：文件名用标题（可读），外部 id 仅用于重名兜底
-    const files = contents
-      .filter((c) => c.markdown)
-      .map((c) => {
-        // c.title 可能为空（provider 只回正文），用列表阶段标题兜底
-        const title = c.title || titleById.get(c.externalId);
-        // 已导入过 → 复用历史文件名：远端改名也不串档、不新建垃圾文件
-        const known = nameByExternalId?.[c.externalId];
-        const filename = known || buildFilename(title, c.externalId, usedNames);
-        if (nameByExternalId) nameByExternalId[c.externalId] = filename;
-        return { filename, content: c.markdown };
-      });
 
     for (const writeBatch of packByLimit(files, WRITE_BATCH_FILES, WRITE_BATCH_BYTES)) {
       const res = await p.wikiService.rawWriteMany(
@@ -190,13 +224,21 @@ export async function runImport(p: ImportParams): Promise<ImportResult> {
 
   // 映射落盘：文件已写完，保存失败不阻断本轮结果（只影响下一轮复用）
   if (canUseMap && nameByExternalId) {
-    p.wikiService.writeImportNameMap!(
-      p.serviceId,
-      p.teamId,
-      p.wikiId,
-      p.providerId,
-      nameByExternalId,
-    );
+    let saved: ImportNameMapWriteResult;
+    try {
+      saved = p.wikiService.writeImportNameMap!(
+        p.serviceId,
+        p.teamId,
+        p.wikiId,
+        p.providerId,
+        nameByExternalId,
+      );
+    } catch (err) {
+      saved = { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+    if (!saved.ok) {
+      warnings.push(`import name map save failed: ${saved.error}`);
+    }
   }
 
   return { imported, skippedDirs, failed, warnings };
