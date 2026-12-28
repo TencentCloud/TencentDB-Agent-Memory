@@ -4,10 +4,11 @@
  * 文档 §3.1 第 ⑤ 步规约：
  *   - 分批拉取：每批 20 个（fetchPages 批量优先，不支持则逐个降级）
  *   - 落盘文件名 `<标题>.md`：可读优先；标题重复/为空时去重或回退外部 id（见 buildFilename）
- *   - 分批写盘：≤10 文件 / ≤5MB（受 wikiService.rawWriteMany 约束）
+ *   - 分批写盘：每批最多 10 个文件，按 5MB 分包；单文件可独占一批，受 raw 写入上限约束
  *   - 文档间延迟：WIKI_IMPORT_PAGE_DELAY_MS（默认 200ms，防外部 API 限流）
  */
 
+import { getWikiBinaryFileMaxBytes } from "../config.js";
 import type { WikiSourceRegistry } from "./registry.js";
 import type { RemotePageContent, SourceContext, WikiSourceProvider } from "./types.js";
 import type {
@@ -72,6 +73,8 @@ const BATCH_SIZE = 20;
 const WRITE_BATCH_FILES = 10;
 const WRITE_BATCH_BYTES = 5 * 1024 * 1024;
 
+type ImportFile = { filename: string; content: string; size: number };
+
 function chunk<T>(arr: T[], size: number): T[][] {
   const out: T[][] = [];
   for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
@@ -129,6 +132,8 @@ export async function runImport(p: ImportParams): Promise<ImportResult> {
   if (targets.length === 0) return { imported: 0, skippedDirs, failed, warnings };
 
   const pageDelayMs = Number(process.env.WIKI_IMPORT_PAGE_DELAY_MS ?? 200) || 0;
+  // 与 WikiService.rawWriteMany 的单文件上限一致，区别于分包用的 WRITE_BATCH_BYTES。
+  const maxFileBytes = getWikiBinaryFileMaxBytes();
   let imported = 0;
   // 整轮导入内保持，避免不同批次产出同名文件互相覆盖
   const usedNames = new Set<string>();
@@ -187,11 +192,17 @@ export async function runImport(p: ImportParams): Promise<ImportResult> {
     }
 
     // 落盘：文件名用标题（可读），外部 id 仅用于重名兜底
-    const files: Array<{ filename: string; content: string }> = [];
+    const files: ImportFile[] = [];
     for (const c of contents) {
       if (c.fidelity === "lossy") warnings.push(`${c.externalId}: content lossy`);
       if (!c.markdown.trim()) {
         failed.push({ id: c.externalId, error: "empty markdown" });
+        continue;
+      }
+      // rawWriteMany 整批校验，先剔除超限页，避免连累其他页或占用文件名。
+      const size = Buffer.byteLength(c.markdown, "utf-8");
+      if (size > maxFileBytes) {
+        failed.push({ id: c.externalId, error: `markdown too large: ${size} bytes (max ${maxFileBytes})` });
         continue;
       }
       // c.title 可能为空（provider 只回正文），用列表阶段标题兜底
@@ -200,7 +211,7 @@ export async function runImport(p: ImportParams): Promise<ImportResult> {
       const known = nameByExternalId?.[c.externalId];
       const filename = known || buildFilename(title, c.externalId, usedNames);
       if (nameByExternalId) nameByExternalId[c.externalId] = filename;
-      files.push({ filename, content: c.markdown });
+      files.push({ filename, content: c.markdown, size });
     }
 
     for (const writeBatch of packByLimit(files, WRITE_BATCH_FILES, WRITE_BATCH_BYTES)) {
@@ -303,7 +314,7 @@ function buildFilename(
 
 /** 按「文件数 + 字节数」双上限分包。 */
 function packByLimit(
-  files: Array<{ filename: string; content: string }>,
+  files: ImportFile[],
   maxFiles: number,
   maxBytes: number,
 ): Array<Array<{ filename: string; content: string }>> {
@@ -311,8 +322,7 @@ function packByLimit(
   let cur: Array<{ filename: string; content: string }> = [];
   let curBytes = 0;
 
-  for (const f of files) {
-    const size = Buffer.byteLength(f.content, "utf-8");
+  for (const { size, ...file } of files) {
     if (
       cur.length > 0 &&
       (cur.length + 1 > maxFiles || curBytes + size > maxBytes)
@@ -321,7 +331,7 @@ function packByLimit(
       cur = [];
       curBytes = 0;
     }
-    cur.push(f);
+    cur.push(file);
     curBytes += size;
   }
   if (cur.length > 0) out.push(cur);
