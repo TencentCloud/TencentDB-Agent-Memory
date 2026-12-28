@@ -911,6 +911,18 @@ export class MetadataService {
     return this.store.getTeamById(teamId);
   }
 
+  /**
+   * Caller-scoped team read. Plain getTeamById has no membership check, so any
+   * authenticated key holder can load arbitrary team rows by id. Denial returns
+   * null (router maps to team_not_found) rather than becoming an existence oracle.
+   * Uses canReadTeamResource so a system admin can read, matching agent/get.
+   */
+  async getTeamForCaller(teamId: string, ctx: V3AuthContext): Promise<TeamEntity | null> {
+    const team = await this.getTeamById(teamId);
+    if (!team || !await this.canReadTeamResource(ctx, teamId, team.owner_user_id)) return null;
+    return team;
+  }
+
   async updateTeam(teamId: string, patch: Partial<TeamEntity>): Promise<TeamEntity> {
     if (!(await this.getTeamById(teamId))) throw new MetadataError("team_not_found", `team not found: ${teamId}`);
     const updated = await this.store.updateTeam(teamId, patch);
