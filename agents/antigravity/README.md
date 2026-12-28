@@ -65,6 +65,8 @@ curl -s -X POST http://<proxy-host>:8096/antigravity/default/v1/chat/completions
 
 单测：`cd MemoryProxy && npm test`（`src/__tests__/agent-adapters-gateway-clients.test.ts`）。
 
+**首次请求必须带 `x-team-id` / `x-agent-id` / `x-task-id`**：这两个 agent 没有交互式 form UI，header 缺失时 session-init 走 `no-preset-headers` bypass，记忆注入与归档不生效。`setup-proxy.sh` 生成的 env 里提供可 source 的 `TDAI_HEADER_TEAM_ID` / `TDAI_HEADER_AGENT_ID` / `TDAI_HEADER_TASK_ID` / `TDAI_HEADER_CONVERSATION_ID`，由网关或客户端注入同名 header（见 SKILL.md Step 6/8）。
+
 ## 已知限制
 
 - **模型清单上限 32**：`AGY_LLM_GATEWAY_MODELS` 是纯逗号列表；走网关 discovery 超限时整批丢弃。

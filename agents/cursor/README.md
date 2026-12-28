@@ -55,6 +55,8 @@ curl -s -X POST http://<proxy-host>:8096/cursor/default/v1/chat/completions \
 在 Agent 面板发一句话后看网关日志：出现 `chat model=... ua=cursor ... -> 200` 即请求真的打到本地网关。
 单测：`cd MemoryProxy && npm test`。
 
+**首次请求必须带 `x-team-id` / `x-agent-id` / `x-task-id`**：身份走 header 预选，`setup-proxy.sh` 生成的 env 里提供可 source 的 `TDAI_HEADER_*` 变量，由网关或客户端注入同名 header（见 SKILL.md Step 6/8）；缺失时 session bypass，记忆注入与归档不生效。
+
 ## 已知限制
 
 - **无交互 Form**：客户端不识别 Proxy 伪造的 `ask_followup_question` / `ask_user_question` tool_call，因此身份必须走 header 预选；缺失时 session bypass，记忆注入与归档不生效。

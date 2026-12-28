@@ -67,6 +67,31 @@ describe.each([
   });
 });
 
+describe("AUX_SYSTEM_MARKER 行首锚定（review 负向回归）", () => {
+  it("正常主请求的 system 含 conversation summary / title 子串时不误判 auxiliary", () => {
+    for (const adapter of [antigravityAdapter, cursorAdapter]) {
+      expect(adapter.classifyRequest({
+        messages: [
+          { role: "system", content: "You are a coding assistant. Keep a conversation summary in memory when the user asks; cite the conversation summary if helpful." },
+          { role: "user", content: "帮我实现这个函数" },
+        ],
+      })).toBe("main");
+      expect(adapter.classifyRequest({
+        messages: [
+          { role: "system", content: "You are a helpful assistant. Generate a short conversation title for this chat later, but first answer the question." },
+          { role: "user", content: "继续" },
+        ],
+      })).toBe("main");
+      expect(adapter.classifyRequest({
+        messages: [
+          { role: "system", content: "You are a title generator. You output ONLY a thread title." },
+          { role: "user", content: "the conversation so far" },
+        ],
+      })).toBe("auxiliary");
+    }
+  });
+});
+
 describe("supported-agents 事实源与 Core yaml 同步", () => {
   it("两个 agent 都是 openai-chat 且受支持", () => {
     for (const source of ["antigravity", "cursor"]) {
@@ -80,6 +105,17 @@ describe("supported-agents 事实源与 Core yaml 同步", () => {
     for (const agent of DEFAULT_SUPPORTED_AGENTS) {
       expect(yaml).toContain(`- agent_source: ${agent.agent_source}`);
     }
+  });
+
+  it("Core fallback 常量与 Proxy 事实源一一对应（yaml 未配置时不会漏 agent）", () => {
+    const file = readFileSync(resolve(repoRoot, "MemoryCore/src/metadata/default-supported-agents.ts"), "utf8");
+    const body = file.slice(file.indexOf("export const DEFAULT_SUPPORTED_AGENTS_FALLBACK"));
+    const sources = [...body.matchAll(/agent_source:\s*"([^"]+)"/g)].map((m) => m[1]);
+    const protocols = [...body.matchAll(/protocol:\s*"([^"]+)"/g)].map((m) => m[1]);
+    expect(sources).toEqual(DEFAULT_SUPPORTED_AGENTS.map((a) => a.agent_source));
+    expect(protocols).toEqual(DEFAULT_SUPPORTED_AGENTS.map((a) => a.protocol));
+    expect(sources).toContain("antigravity");
+    expect(sources).toContain("cursor");
   });
 });
 

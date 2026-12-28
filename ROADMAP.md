@@ -75,7 +75,7 @@ v2.0.1-beta.1 added filtering the memory list by time range. Time narrows down *
 
 A Cursor adapter, reusing the same injection and write-back path as other clients.
 
-> 2026-12-28: basic adapter implemented locally (agent-sources `antigravity` / `cursor`, header-only contract, unit tests and docs); pending PR.
+> 2026-12-28: basic adapter submitted in PR #2316 (agent-sources `antigravity` / `cursor`, header-only contract, unit tests and docs); see [CHANGELOG.md](./CHANGELOG.md) `[Unreleased]`.
 
 ---
 

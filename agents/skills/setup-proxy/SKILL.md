@@ -11,7 +11,7 @@ triggers:
 
 # Setup Proxy — Agent 接入配置向导
 
-你正在帮助用户将一个 AI Agent 客户端（Claude Code / CodeBuddy / Codex / WorkBuddy / dsh / Hermes / OpenClaw）接入 Memory Proxy。
+你正在帮助用户将一个 AI Agent 客户端（Claude Code / CodeBuddy / Codex / WorkBuddy / dsh / Hermes / OpenClaw / Antigravity / Cursor）接入 Memory Proxy。
 
 ## 背景知识
 
@@ -26,6 +26,8 @@ Memory Proxy 是一个 LLM 请求代理，在请求转发到上游 LLM 之前注
 | dsh | `~/.dsh/settings.yaml` + `~/.dsh/.credentials.yaml` | OpenAI Chat (无 /v1) | 两个文件 + chmod 700/600 |
 | hermes | `~/.hermes/config.yaml` | OpenAI Chat | 需 header 预选 (x-team-id/agent-id/task-id) |
 | openclaw | `~/.openclaw/openclaw.json` | OpenAI Chat | 需 header 预选 + allowPrivateNetwork |
+| antigravity | `~/.config/agy-gateway/memory-proxy.env` (可 source 的 env) | OpenAI Chat | 需 header 预选 + 模型清单；无客户端配置文件 |
+| cursor | `~/.cursor/memory-proxy.env` (可 source 的 env) | OpenAI Chat | 需 header 预选 + localMode 补丁 |
 
 ## 脚本位置
 
@@ -129,9 +131,11 @@ curl -s -w "\n%{http_code}" -X POST "${PROXY_HOST}/workbuddy/${INSTANCE_ID}/v1/c
 - 4xx → proxy 可达（可能是 session-init 返回的 form 或 auth 问题），**展示响应体给用户参考**，继续
 - 5xx → proxy 有问题，**展示完整错误响应**，询问用户是否继续
 
-### Step 6: Header 预选（仅 Hermes / OpenClaw）
+### Step 6: Header 预选（Hermes / OpenClaw / Antigravity / Cursor）
 
-如果选的是 hermes 或 openclaw，需要额外收集 header 预选信息。这些 agent 不支持交互式 form，必须在配置中预填 team/agent/task ID。
+如果选的是 hermes / openclaw / antigravity / cursor，需要额外收集 header 预选信息。这些 agent 不支持交互式 form，必须在首次请求里预填 team/agent/task ID；header 全缺时 session-init 会走 `no-preset-headers` bypass，记忆注入与归档不生效。
+
+Hermes / OpenClaw 由脚本把值写进各自配置文件；Antigravity / Cursor 没有客户端配置文件，脚本会在 env 文件里写入可 source 的 `TDAI_HEADER_TEAM_ID` / `TDAI_HEADER_AGENT_ID` / `TDAI_HEADER_TASK_ID` / `TDAI_HEADER_CONVERSATION_ID`，需由网关或客户端注入 `x-team-id` / `x-agent-id` / `x-task-id` / `x-conversation-id`（见 `agents/<agent>/README.md` 的验证 curl）。
 
 **优先方案：通过面板 API 拉取列表让用户选择**
 
@@ -192,7 +196,7 @@ bash agents/skills/setup-proxy/setup-proxy.sh --non-interactive \
   --config-path "${CONFIG_PATH}"
 ```
 
-如果是 Hermes/OpenClaw，追加：
+如果是 Hermes / OpenClaw / Antigravity / Cursor，追加（后两者用于生成 `TDAI_HEADER_*` 变量）：
 ```bash
   --team-id "${TEAM_ID}" \
   --agent-id "${AGENT_ID}" \
@@ -257,4 +261,4 @@ PANEL_URL="${PANEL_URL}" TDAI_SERVICE_ID="${INSTANCE_ID}" TDAI_USER_KEY="${USER_
 - CC 的所有模型环境变量（HAIKU/SONNET/OPUS/SUBAGENT）都会统一设置为用户选的模型
 - Codex 首次对话前必须切 Plan 模式（Shift+Tab），这是客户端限制
 - dsh 的 URL 不带 `/v1`，这是客户端硬编码的
-- Hermes/OpenClaw 的 x-conversation-id 每次新对话需要手动更换
+- Hermes / OpenClaw / Antigravity / Cursor 的 x-conversation-id 每次新对话需要手动更换

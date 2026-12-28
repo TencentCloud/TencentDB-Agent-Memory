@@ -9,7 +9,12 @@
  * 短请求里带明确 title/summarization 语义的 system 消息。
  */
 export const AUX_KIND = /^(?:auxiliary|sidequery|title|summary|summarization|compact|compaction|context_summary)$/i;
-export const AUX_SYSTEM_MARKER = /\b(?:title generator|conversation summar(?:y|ization)|context summar(?:y|ization)|compact(?:ion)? (?:the )?conversation)\b/i;
+/**
+ * 只认「整条短指令以 title/summary/compaction 生成器句式开头」的 system 文本。
+ * 行首锚定 + 短句约束：避免正常 system prompt 里出现 `conversation summary`
+ * 之类子串就把 2 条消息的主请求误判成 auxiliary。
+ */
+export const AUX_SYSTEM_MARKER = /^(?:you are (?:a|an) |you're (?:a|an) )?(?:conversation |context )?(?:title generator|summar(?:y|ization) (?:generator|assistant)|compact(?:ion)? (?:assistant|generator))\b[\s\S]{0,120}$/i;
 
 /** 网关/客户端显式声明的请求类别（header 名大小写不敏感）。 */
 export function auxFromHeaders(headers: Record<string, string> | undefined, names: readonly string[]): boolean {
@@ -21,10 +26,10 @@ export function auxFromHeaders(headers: Record<string, string> | undefined, name
   return false;
 }
 
-/** 短请求里的标题/压缩/总结生成标记；多轮主请求不参与判定。 */
+/** 短请求里的标题/压缩/总结生成标记；多轮主请求与长 system prompt 不参与判定。 */
 export function auxFromSystem(messages: unknown[]): boolean {
   if (messages.length > 2) return false;
   const first = messages[0] as Record<string, unknown> | undefined;
-  const text = typeof first?.content === "string" ? first.content : "";
-  return first?.role === "system" && AUX_SYSTEM_MARKER.test(text);
+  const text = typeof first?.content === "string" ? first.content.trim() : "";
+  return first?.role === "system" && text.length <= 200 && AUX_SYSTEM_MARKER.test(text);
 }

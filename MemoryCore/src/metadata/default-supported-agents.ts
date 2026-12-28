@@ -22,7 +22,7 @@
  * ## 与 yaml 混用的语义
  *
  * yaml 里配一个 agent(比如只留 claude-code)= 运维显式声明 "本 Core 只支持这些",
- * 即使 fallback 常量有 8 agent 也**不 fallback**。yaml 非空 = 完整覆盖,不是叠加。
+ * 即使 fallback 常量有 11 agent 也**不 fallback**。yaml 非空 = 完整覆盖,不是叠加。
  */
 
 import type { SupportedAgent } from "./types.js";
@@ -49,4 +49,6 @@ export const DEFAULT_SUPPORTED_AGENTS_FALLBACK: readonly SupportedAgent[] = Obje
   { agent_source: "pi",          protocol: "openai-chat",      display_name: "Pi" },
   { agent_source: "hermes",      protocol: "anthropic",        display_name: "Hermes" },
   { agent_source: "openclaw",    protocol: "anthropic",        display_name: "OpenClaw" },
+  { agent_source: "antigravity", protocol: "openai-chat",      display_name: "Antigravity" },
+  { agent_source: "cursor",      protocol: "openai-chat",      display_name: "Cursor" },
 ]) as readonly SupportedAgent[];
