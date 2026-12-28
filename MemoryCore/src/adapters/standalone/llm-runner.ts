@@ -21,6 +21,7 @@ import path from "node:path";
 import { APICallError, generateText, streamText, tool, stepCountIs, jsonSchema } from "ai";
 import { createOpenAI } from "@ai-sdk/openai";
 import { report } from "../../core/report/reporter.js";
+import { resolveSandboxedPath } from "./sandboxed-path.js";
 import type {
   LLMRunner,
   LLMRunParams,
@@ -109,18 +110,6 @@ export interface StandaloneLLMConfig {
    * 透传给调用方,只是"以流式协议请求上游后等待完整文本"的兼容层。
    */
   stream?: boolean;
-}
-
-// ============================
-// Sandboxed tool execution helpers
-// ============================
-
-function resolveSandboxedPath(workspaceDir: string, relativePath: string): string | null {
-  const resolved = path.resolve(workspaceDir, relativePath);
-  if (!resolved.startsWith(path.resolve(workspaceDir))) {
-    return null;
-  }
-  return resolved;
 }
 
 // ============================
