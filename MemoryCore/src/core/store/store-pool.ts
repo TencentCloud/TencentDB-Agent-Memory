@@ -93,6 +93,8 @@ export interface StorePoolOptions {
 
 export class StorePool {
   private pool = new Map<string, PoolEntry>();
+  // 初始化中的实例不对外可见。同配置请求共享结果，驱逐或换配置后旧实例失去入池资格。
+  private readonly initializing = new Map<string, { entry: PoolEntry; promise: Promise<PooledStore> }>();
   private maxStores: number;
   readonly mode: StoreMode;
   private memoryCfg: MemoryTdaiConfig;
@@ -116,7 +118,7 @@ export class StorePool {
    * 而是延迟 graceCloseDelayMs 后再 close, 让 in-flight 请求(同步路径 recall/capture
    * <100ms; 异步 worker 路径 L1/L2/L3 受 maxRetries=3 + 指数退避兜底)有时间完成.
    */
-  private pendingCloses = new Set<Promise<void>>();
+  private pendingCloses = new Set<Promise<unknown>>();
   /** Grace period 默认 30s, 远大于同步路径墙钟 (recall ~49ms / capture ~54ms),
    *  且 worker 路径即使撞上也有 reEnqueue 重试机制 (5s/15s/45s). */
   private graceCloseDelayMs = 30_000;
@@ -191,6 +193,9 @@ export class StorePool {
       backend === "mongodb" && mongoConfig ? this.computeMongoFingerprint(mongoConfig)
       : backend === "tcvdb" && vdbConfig ? this.computeFingerprint(vdbConfig)
       : `sqlite:${instanceId}`;
+    const pending = this.initializing.get(instanceId);
+    if (pending?.entry.configFingerprint === fingerprint) return pending.promise;
+    if (pending) this.initializing.delete(instanceId);
     const cached = this.pool.get(instanceId);
 
     // 命中且配置未变，且实例没有进入 degraded/no-op 模式
@@ -207,12 +212,7 @@ export class StorePool {
     if (cached) {
       const reason = cached.configFingerprint === fingerprint ? "degraded" : "config changed";
       this.logger.info(`${TAG} ${reason} for ${instanceId}, recreating store`);
-      await this.closeEntry(instanceId, cached);
-    }
-
-    // LRU 淘汰
-    if (this.pool.size >= this.maxStores) {
-      await this.evictLru();
+      this.closeEntry(instanceId, cached);
     }
 
     // 创建新 Store
@@ -225,9 +225,28 @@ export class StorePool {
       backend === "mongodb" && mongoConfig ? `mongodb ${mongoConfig.endpoint} / ${mongoConfig.database}`
       : backend === "tcvdb" && vdbConfig ? `${vdbConfig.url} / ${vdbConfig.database}`
       : `sqlite @ ${this.getSqlitePath(instanceId)}`;
-    // 先初始化；失败或 degraded 的实例不进入可复用池。
+    const entry = { pooledStore, configFingerprint: fingerprint, lastAccessedAt: now };
+    const promise = this.initializeStore(instanceId, entry, backend, storeDesc);
+    this.initializing.set(instanceId, { entry, promise });
+    // 即使被驱逐，Mongo 初始化仍可能打开共享连接。关停时先等它结束再断连。
+    if (backend === "mongodb") this.pendingCloses.add(promise);
+    try {
+      return await promise;
+    } finally {
+      this.pendingCloses.delete(promise);
+      if (this.initializing.get(instanceId)?.entry === entry) this.initializing.delete(instanceId);
+    }
+  }
+
+  private async initializeStore(
+    instanceId: string, entry: PoolEntry, backend: StoreMode, storeDesc: string,
+  ): Promise<PooledStore> {
+    const { pooledStore } = entry;
     try {
       await pooledStore.store.init();
+      if (this.initializing.get(instanceId)?.entry !== entry) {
+        throw new Error(`store initialization cancelled for ${instanceId}`);
+      }
       if (pooledStore.store.isDegraded()) {
         throw new Error("store init left store in degraded mode");
       }
@@ -241,11 +260,9 @@ export class StorePool {
       throw e instanceof Error ? e : new Error(String(e));
     }
 
-    this.pool.set(instanceId, {
-      pooledStore,
-      configFingerprint: fingerprint,
-      lastAccessedAt: now,
-    });
+    // 初始化可能并发完成，在真正入池时才检查容量。
+    if (this.pool.size >= this.maxStores) this.evictLru();
+    this.pool.set(instanceId, entry);
     this.logger.info(
       `${TAG} Created ${backend} store for ${instanceId}: ${storeDesc} (pool size: ${this.pool.size})`,
     );
@@ -257,9 +274,11 @@ export class StorePool {
    * 移除指定实例的 Store (实例下线时调用)
    */
   async evict(instanceId: string): Promise<void> {
+    // init 不支持中断。立即解除共享，晚到的实例由 initializeStore 关闭。
+    this.initializing.delete(instanceId);
     const entry = this.pool.get(instanceId);
     if (entry) {
-      await this.closeEntry(instanceId, entry);
+      this.closeEntry(instanceId, entry);
     }
   }
 
@@ -273,12 +292,13 @@ export class StorePool {
    * 进程关停场景下, 调用方可以选择缩短 grace 时间避免阻塞: setGraceCloseDelay(0)
    */
   async closeAll(): Promise<void> {
+    this.initializing.clear();
     // 关闭 Memory store pool
     const entries = [...this.pool.entries()];
     this.pool.clear();
     // 触发延迟关闭 (这些 promise 会自动加入 pendingCloses)
     for (const [id, entry] of entries) {
-      await this.closeEntry(id, entry);  // closeEntry 内部不阻塞, 立即返回
+      this.closeEntry(id, entry);
     }
 
     // 关闭 Skill store 缓存
@@ -516,7 +536,7 @@ export class StorePool {
     return `tcvdb:${cfg.url}|${cfg.database}|${cfg.apiKey}`;
   }
 
-  private async closeEntry(instanceId: string, entry: PoolEntry): Promise<void> {
+  private closeEntry(instanceId: string, entry: PoolEntry): void {
     // CR-5 mitigation: 立刻从 pool 移除 (新请求拿不到这个 entry, 会创建一个新 store),
     // 但底层 store.close() 推迟 graceCloseDelayMs 才执行, 让任何持有此 entry 引用
     // 的 in-flight 请求有时间完成. 不加引用计数避免修改所有调用方;
@@ -547,7 +567,7 @@ export class StorePool {
     // 不 await — 调用方立即返回, 真 close 在后台进行
   }
 
-  private async evictLru(): Promise<void> {
+  private evictLru(): void {
     let oldestKey: string | null = null;
     let oldestTime = Infinity;
 
@@ -560,7 +580,7 @@ export class StorePool {
 
     if (oldestKey) {
       const entry = this.pool.get(oldestKey)!;
-      await this.closeEntry(oldestKey, entry);
+      this.closeEntry(oldestKey, entry);
       this.logger.debug?.(`${TAG} LRU evicted store for ${oldestKey}`);
     }
   }
