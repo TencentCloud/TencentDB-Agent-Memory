@@ -3,8 +3,9 @@
 import type { Context } from "hono";
 import { createHash } from "node:crypto";
 import { writeLog, createPipeline } from "../../logger.js";
+import { readIncomingRequestId, withRequestId } from "../../request-id.js";
 import { applyMainModel } from "../../mainModel.js";
-import { applyPoolService } from "../../pool-service.js";
+import { applyPoolService, poolRouteReason } from "../../pool-service.js";
 import {
   apiKeyToKeyId,
   extractBearerToken,
@@ -20,7 +21,6 @@ import {
   type LangfuseTurnContext,
 } from "../../langfuse.js";
 import {
-  buildLangfuseInputChat,
   buildRequestDebugMetadata,
 } from "../../common/langfuse-debug.js";
 import { countHumanTurns, resolveMonotonicTurnSeq } from "../../turnSeq.js";
@@ -33,13 +33,14 @@ import {
   type ForwardTarget,
 } from "../../guard-adapter.js";
 import { hasCostGuardMarker, isLegacyProxyPath, matchWhitelistEndpoint, resolveCostGuardMode } from "../../routes/whitelist.js";
-import { writeRequestLog } from "../../requestLog.js";
+import { buildSafeTraceRequestBody, writeRequestLog } from "../../requestLog.js";
 import { prepareUpstreamRequest, notifyUpstreamResponse } from "../../request-prepare-adapter.js";
 import {
   createCfqStripStream,
   createCfqStripObserver,
-  stripCfqFromResponseText,
+  settleAndStripCfqFromResponseText,
 } from "../../common/cfq-strip.js";
+import { withStreamIdleWarning } from "../../common/stream-idle-watchdog.js";
 import { tryReportCreditFromPath, extractSpaceIdFromPath } from "../../credit-reporter.js";
 import {
   getInstanceUpstreamConfigs,
@@ -70,6 +71,7 @@ import {
 } from "../stages/stream-finalize.js";
 import { stagePrewarmInjection } from "../stages/prewarm-injection.js";
 import { stageAssetCapabilities } from "../stages/asset-capabilities.js";
+import { stageTeamMemorySwitch } from "../stages/team-memory-switch.js";
 import { stageSessionBypass } from "../stages/session-bypass.js";
 import { stageSessionInitOrchestrate } from "../stages/session-init-orchestrate.js";
 import { stageInjectionRunner } from "../stages/injection-runner.js";
@@ -77,7 +79,11 @@ import { stageInstanceUpstreamEarly } from "../stages/instance-upstream-early.js
 import { stageInstanceUpstreamOverride } from "../stages/instance-upstream-override.js";
 import { stageResolveTargetFull } from "../stages/resolve-target-full.js";
 import { stageResolveUserId } from "../stages/resolve-user-id.js";
-import { stageForwardWithRetry } from "../stages/forward-with-retry.js";
+import { stageForwardWithRetry, type ForwardWithRetryResult } from "../stages/forward-with-retry.js";
+import {
+  prependNoticeToOpenAIStream,
+  prependNoticeToOpenAIJson,
+} from "./default-binding-notice.js";
 import { resolveAgentStrategy } from "../strategies/agent/index.js";
 import { matchSystemUserByUserId, hasSystemUsers } from "../../systemUser.js";
 import { handleSystemUserPassthrough } from "../../systemUserPassthrough.js";
@@ -90,12 +96,14 @@ import { trackWrite, withL0Retry } from "../../tdai/pending-writes.js";
 import type { TdaiIdentity, TdaiMessage } from "../../tdai/types.js";
 import {
   OpenAIChatAssembler,
-  buildSessionTurnContext,
-  createSessionTurnSeed,
-  openaiReplyFromJson,
+  buildSessionCallContext,
+  createSessionCallSeed,
+  sessionTraceDir,
   parseSseData,
-  submitSessionTurn,
-  type SessionTurnContext,
+  responseFromText,
+  submitSessionCall,
+  teeErrorBodyToSessionCall,
+  type SessionCallContext,
 } from "../../session-trace/index.js";
 import { triggerSkillExtractIfReady } from "../../skill/handler-glue.js";
 import { emitModelIntentTelemetry } from "../../session/model-intent-telemetry.js";
@@ -336,7 +344,7 @@ async function forwardWithRetry(
   forwardTimeoutMs: number,
   sessionKeyForDebug?: string,
   rateLimitContext?: { config: ProxyConfig; instanceId?: string },
-): Promise<{ resp: Response; retried: boolean }> {
+): Promise<ForwardWithRetryResult> {
   // ── Optional full-body dump (dev only) ── PROXY_DEBUG_DUMP_BODY=/tmp/xxx
   if (process.env.PROXY_DEBUG_DUMP_BODY) {
     try {
@@ -375,7 +383,6 @@ async function forwardWithRetry(
     target, upstreamHeaders, upstreamBody, originalBody, originalHeaders,
     pipe, forwardTimeoutMs, sessionKeyForDebug, rateLimitContext,
     protocol: "openai",
-    timeoutBehavior: "gated",
     buildRetryBody: (orig, retryModel) => ({ ...orig, model: retryModel }),
   });
 }
@@ -386,7 +393,9 @@ export async function runOpenaiChatPipeline(
   config: ProxyConfig,
 ): Promise<Response> {
   const startTime = new Date().toISOString();
-  const traceId = uuidv7();
+  const requestStartMono = performance.now();
+  // 客户端/网关 x-request-id 作为 trace 主键，缺失才走 uuidv7。see request-id.ts。
+  const traceId = readIncomingRequestId(c.req) ?? uuidv7();
 
   // ── Early auth (via shared stageAuth) ────────────────────────────────────
   // Verify BEFORE parsing the body so a rejected caller never triggers body
@@ -398,7 +407,8 @@ export async function runOpenaiChatPipeline(
   const earlySpaceId = earlyAuth.spaceId;
   const earlyVerify = { userId: earlyAuth.userId, rejected: earlyAuth.rejected, rejectReason: earlyAuth.rejectReason };
   if (earlyAuth.rejected) {
-    return c.json({ error: `Authentication failed: ${earlyAuth.rejectReason ?? "unknown"}` }, 401);
+    c.header("x-request-id", traceId);
+    return c.json(withRequestId({ error: `Authentication failed: ${earlyAuth.rejectReason ?? "unknown"}` }, traceId), earlyAuth.failureStatus ?? 401);
   }
 
   // ── Parse body ──────────────────────────────────────────────────────────
@@ -409,10 +419,12 @@ export async function runOpenaiChatPipeline(
   // Parse via shared stage (also handles PROXY_DEBUG_DUMP_INBOUND dev-only dump)
   const parseResult = await stageParseBody(c);
   if (!parseResult.ok) {
-    return c.json({ error: "Invalid JSON body" }, 400);
+    c.header("x-request-id", traceId);
+    return c.json(withRequestId({ error: "Invalid JSON body" }, traceId), 400);
   }
   // eslint-disable-next-line prefer-const
   let body = parseResult.body;
+  const clientModel = typeof body.model === "string" ? body.model : "";
   const poolService = applyPoolService(config, body);
   if (poolService.clientFacingModel) c.set("clientFacingModel", poolService.clientFacingModel);
   const mainModelFrom = poolService.routed ? null : applyMainModel(body);
@@ -549,7 +561,8 @@ export async function runOpenaiChatPipeline(
   } else if (_gates.modelGate) {
     const gateResult = stageModelGate(requestedModel, config, _isCustomUpstream);
     if (!gateResult.ok) {
-      return c.json(buildUnregisteredModelErrorBody(requestedModel), 400);
+      c.header("x-request-id", traceId);
+      return c.json(withRequestId(buildUnregisteredModelErrorBody(requestedModel), traceId), 400);
     }
     modelId = gateResult.modelId;
     const modelAliasApplied = gateResult.aliasApplied && typeof body.model === "string";
@@ -628,9 +641,14 @@ export async function runOpenaiChatPipeline(
   }
 
   // ── Session key: prefer conversation header, fallback to agent profile ───────────
-  const { resolveConversationId } = await import("../../session/session-key.js");
-  const conversationId = resolveConversationId(c);
-  const sessionKey = conversationId ?? resolveSessionKey(config, lcHeaders, c.req.path, body, keyId);
+  const { resolveConversationId, resolveSessionKeyFallback } = await import("../../session/session-key.js");
+  const conversationId = resolveConversationId(c, body);
+  const profileSessionId = resolveSessionKey(config, lcHeaders, c.req.path, body, "");
+  const sessionKey = resolveSessionKeyFallback(
+    conversationId ?? profileSessionId,
+    keyId,
+    { protocol: "openai", agentSource },
+  );
 
   // ── Auth verification (user_key → user_id) ──────────────────────────────────────
   // Reuse the early verify result — it ran before body parse to decide the
@@ -663,7 +681,7 @@ export async function runOpenaiChatPipeline(
     console.log(`[request-classify] session=${sessionKey} agent=${agentSource} → ${_reason} (skip session-init/mem/injection/L0/skill)`);
   }
 
-  const sessionTurnSeed = createSessionTurnSeed(config, {
+  const sessionCallSeed = createSessionCallSeed(config, {
     agent: agentSource,
     path: c.req.path,
     protocol: "openai",
@@ -717,22 +735,40 @@ export async function runOpenaiChatPipeline(
     console.log(`[request-classify] session=${sessionKey} agent=workbuddy no-AskUserQuestion tool → text-mode session-init`);
   }
 
+  // Instance-level team_memory master switch. Flipping to "0" at Core bypasses
+  // session_init + mem commands + injection; cost-guard / credit / forward
+  // untouched. See MemoryProxy/docs/design/2026-10-13-team-memory-master-switch.md §6.
+  const teamMemoryEnabled = await stageTeamMemorySwitch({
+    config, spaceId, userKey: apiKey, userId,
+  });
+  if (!teamMemoryEnabled) {
+    console.log(`[team-memory-switch] disabled: spaceId=${spaceId} user=${userId} → team memory off (openai-chat)`);
+  }
+
   // ── mem:session-reset pre-hook (via shared stage) ──
   const resetResp = await stageSessionResetPreHook({
     c, config, body, agentSource, sessionKey, spaceId, userId,
     isAuxiliary, dshHeadless: _dshHeadless, isStream,
     protocol: "openai",
+    enabled: !isAuxiliary && !_dshHeadless && teamMemoryEnabled,
   });
   if (resetResp) return resetResp;
 
   // ── Session Init (before injection pipeline) ─────────────────────────────
   let sessionInfo: Record<string, unknown> | null | undefined;
   let assetCapabilities: import("../../injection/types.js").AssetCapabilityFlags | undefined;
-  let injectedSkipped = !conversationId || isAuxiliary || _dshHeadless;
+  // Team memory off → force the full injection skip too.
+  let injectedSkipped = !conversationId || isAuxiliary || _dshHeadless || !teamMemoryEnabled;
   let sessionJustRegistered = false;
+  /**
+   * v3.3 user-session-default: 命中账户默认时, 由 session-init 填充的用户可见
+   * 绑定提示文本(markdown)。runner 层在转发 SSE / 非流响应时, 由 Proxy 自己
+   * 把它拼到响应正文最前面, 和 LLM 回复独立。null = 不插。
+   */
+  let defaultBindingNotice: string | null = null;
   let _resetFlowResult: { agentName: string; agentIdShort: string; teamName?: string; teamId: string; taskName?: string | null; bypassed?: boolean } | null = null;
-  console.log(`[injection-debug] conversationId=${conversationId} sessionKey=${sessionKey} userId=${userId} agentSource=${agentSource} kind=${_requestKind} dshHeadless=${_dshHeadless} sessionInitEnabled=${config.sessionInit?.enabled} injectionEnabled=${config.injection?.enabled} injectors=${JSON.stringify(config.injection?.injectors)} injectedSkipped=${injectedSkipped} spaceId=${spaceId}`);
-  if (config.sessionInit?.enabled && conversationId && !isAuxiliary && !_dshHeadless) {
+  console.log(`[injection-debug] conversationId=${conversationId} sessionKey=${sessionKey} userId=${userId} agentSource=${agentSource} kind=${_requestKind} dshHeadless=${_dshHeadless} sessionInitEnabled=${config.sessionInit?.enabled} injectionEnabled=${config.injection?.enabled} injectors=${JSON.stringify(config.injection?.injectors)} injectedSkipped=${injectedSkipped} spaceId=${spaceId} teamMemoryEnabled=${teamMemoryEnabled}`);
+  if (config.sessionInit?.enabled && conversationId && !isAuxiliary && !_dshHeadless && teamMemoryEnabled) {
     try {
       // Round 18: session-init 主编排走 shared stageSessionInitOrchestrate;
       // openai-chat 4 个 callback:
@@ -793,6 +829,15 @@ export async function runOpenaiChatPipeline(
       console.log(`[injection-debug] initResult session=${sessionKey} intercepted=${initResult.intercepted} bypassed=${initResult.bypassed} justRegistered=${initResult.justRegistered} resetFlow=${(initResult as any).resetFlow} hasSessionInfo=${!!initResult.sessionInfo} hasAgentDetail=${!!initResult.agentDetail}`);
       // 见 anthropicHandler 对称位置：只在真正走 sessionInit state machine 时继承。
       if (wentThroughSessionInitStateMachine && initResult.justRegistered) sessionJustRegistered = true;
+
+      // v3.3 user-session-default: 命中账户默认时, Proxy 在首次响应 SSE 流最前面
+      // 插一段 Markdown 提示 (由 session-init 层组装, 见 user-default.ts)。
+      // 只在 justRegistered 的那一次(即首次完成绑定的请求)插; 后续轮次 initResult
+      // 走 recover 分支, defaultBindingNotice 为 null, 不插。
+      if (initResult.justRegistered && (initResult as any).defaultBindingNotice) {
+        defaultBindingNotice = (initResult as any).defaultBindingNotice as string;
+        console.log(`[session-init] session=${sessionKey} default-binding-notice staged (len=${defaultBindingNotice.length})`);
+      }
 
       // Case 1.5: Bypass path → skip ALL injection hooks (via shared stageSessionBypass)
       const _bypassResult = stageSessionBypass({
@@ -948,7 +993,7 @@ export async function runOpenaiChatPipeline(
   {
     const { extractSimpleMessages } = await import("../../mem-command/index.js");
     const memResp = await stageMemCommandIntercept({
-      enabled: !isAuxiliary && !_dshHeadless,
+      enabled: !isAuxiliary && !_dshHeadless && teamMemoryEnabled,
       body: body as Record<string, unknown>,
       agentSource, sessionKey,
       sessionInfo: sessionInfo as Record<string, unknown> | null | undefined,
@@ -1076,7 +1121,12 @@ export async function runOpenaiChatPipeline(
   }
 
   // ── Create pipeline logger ──────────────────────────────────────────────
-  const pipe = createPipeline(config, traceId, target.model);
+  const pipe = createPipeline(config, traceId, target.model, {
+    spaceId,
+    protocol: "openai",
+    startedAt: startTime,
+    startedMono: requestStartMono,
+  });
   pipe.requestReceived(messages.length, isStream);
   if (target.logLine) pipe.info("COST_GUARD", target.logLine);
   if (target.logLineExtra) pipe.info("COST_GUARD_DETAIL", target.logLineExtra);
@@ -1120,6 +1170,7 @@ export async function runOpenaiChatPipeline(
   // 结构 + 客户端指纹塞进 Langfuse observationMetadata，供抓包分析用。
   // 默认关（{}），不污染线上 trace。详见 common/langfuse-debug.ts。
   const langfuseDebug = config.langfuse.debug === true;
+  let traceRequestBody = buildSafeTraceRequestBody(body);
   const debugMetadata = buildRequestDebugMetadata({
     debug: langfuseDebug,
     body: body as Record<string, unknown>,
@@ -1132,13 +1183,12 @@ export async function runOpenaiChatPipeline(
     protocol: "openai",
   });
 
-  // ── Opik: create trace (gated by stageGates.opik) ─────────────────────
   const forkTraceId = _gates.opik ? opikCreateTrace(config, {
     traceId,
     projectName: wecomName || keyId,
     name: `${target.model} / ${wecomName || keyId}`,
     startTime,
-    input: { messages: flattenMessagesForOpik(messages) },
+    input: { messages: flattenMessagesForOpik(messages), request: traceRequestBody },
     tags: [...traceTags, ...target.tags],
     forkProjectName: "request_log",
     forkMetadata: {
@@ -1149,9 +1199,6 @@ export async function runOpenaiChatPipeline(
     },
   }) : undefined;
 
-  // ── Request debug log ────────────────────────────────────────────────────
-  writeRequestLog(config, body);
-
   // ── Build upstream request ───────────────────────────────────────────────
   const upstreamHeaders = buildUpstreamHeaders(c, config, target, sessionKey, effectiveApiKey);
 
@@ -1159,6 +1206,7 @@ export async function runOpenaiChatPipeline(
   // place, so it has to land after every host-side mutation (injection, agent
   // overrides) and before the upstream body is assembled below. The host does
   // not interpret the returned stats — see request-prepare-adapter.ts.
+  let compressionObservations: Record<string, unknown>[] | undefined;
   const preparedStats = await prepareUpstreamRequest({
     config,
     protocol: "openai",
@@ -1178,15 +1226,21 @@ export async function runOpenaiChatPipeline(
     lf,
     opikTraceId: traceId,
     opikKeyId: wecomName || keyId,
+    sessionTraceDir: sessionTraceDir(config, sessionCallSeed, { spaceId, sessionInfo, authUserId: userId }),
+    ...(sessionCallSeed ? { onCompressionObservations: (o: Record<string, unknown>[]) => { compressionObservations = o; } } : {}),
     skipPrepare: costGuardMode === "cheap" || target.skipPrepare === true,
   });
 
   const upstreamBody = buildUpstreamBody(body, target);
-  const sessionTurnCtx = buildSessionTurnContext(config, sessionTurnSeed, {
+  traceRequestBody = buildSafeTraceRequestBody(upstreamBody);
+  writeRequestLog(config, upstreamBody, traceId, c.req.header("x-request-id"));
+  const sessionCallCtx = buildSessionCallContext(config, sessionCallSeed, {
     spaceId,
     sessionInfo,
     authUserId: userId,
-    upstreamBody,
+    request: upstreamBody,
+    traceId,
+    compressionObservations,
   });
   // Retry headers: preserve original client headers (x-request-id, user-agent,
   // etc.), then force the primary upstream's auth — retry always goes to the
@@ -1217,8 +1271,8 @@ export async function runOpenaiChatPipeline(
   }
 
   // ── Forward to upstream (with automatic retry if configured) ──────────────
-  // forwardTimeout gate 关闭 → 传 0 使 stageForwardWithRetry 的 timeoutBehavior='gated' 分支不设 AbortSignal
-  const forwardTimeoutMs = _gates.forwardTimeout ? (config.server.forwardTimeoutMs ?? 600_000) : 0;
+  // 所有协议统一由 server.forwardTimeoutMs 控制；0 表示不主动超时。
+  const forwardTimeoutMs = config.server.forwardTimeoutMs ?? 3_600_000;
   // Pass target.url so the FORWARD log reflects the actual per-agent upstream
   // (otherwise it prints the global default and misleads triage).
   pipe.forwardStart(target.url);
@@ -1240,22 +1294,27 @@ export async function runOpenaiChatPipeline(
     );
     upstreamResp = result.resp;
     retried = result.retried;
+    if (sessionCallCtx) sessionCallCtx.request = result.sentBody;
   } catch (err: unknown) {
     if (isRateLimitExceededError(err)) {
       pipe.info("RATE_LIMIT", "TPM/QPM exceeded");
       return err.response;
     }
+    const statusMessage = err instanceof Error ? err.message : "Upstream request failed";
     langfuseReportFailure({
       lf,
+      requestId: traceId,
       model: target.model,
       startTime,
       endTime: new Date().toISOString(),
-      input: buildLangfuseInputChat(messages, langfuseDebug, flattenMessagesForOpik),
-      statusMessage: err instanceof Error ? err.message : "Upstream request failed",
+      input: traceRequestBody,
+      statusMessage,
       extraTags: ["error"],
       observationMetadata: { stage: "forward", ...debugMetadata },
     });
-    return c.json({ error: "Upstream request failed" }, 502);
+    submitSessionCall(sessionCallCtx, { status: 0, response: { error: statusMessage }, model: target.model });
+    c.header("x-request-id", traceId);
+    return c.json(withRequestId({ error: "Upstream request failed" }, traceId), 502);
   }
 
   // Build response headers (strip hop-by-hop) — via shared filterResponseHeaders
@@ -1276,14 +1335,18 @@ export async function runOpenaiChatPipeline(
   // normalized post-retry value authoritative so fallback requests never book
   // savings or carry stale route attribution.
   const { routedFrom: _ignoredRoutedFrom, ...routeLogMeta } = target.logMeta;
+  const routeReason = poolService.routed ? poolRouteReason(target.tags, retried) : "";
   const responseLogMeta = {
     ...routeLogMeta,
+    ...(clientModel ? { requestedModel: clientModel } : {}),
+    ...(routeReason ? { routeReason } : {}),
     ...(retried ? { retrySuccess: true } : {}),
   };
 
   // ── Streaming response ───────────────────────────────────────────────────
   if (isStream) {
     if (!upstreamResp.body) {
+      submitSessionCall(sessionCallCtx, { status: upstreamResp.status, response: "", model: effectiveModel, upstreamRequestId });
       pipe.streamDone(null);
       return new Response(null, { status: upstreamResp.status, headers: respHeaders });
     }
@@ -1292,7 +1355,7 @@ export async function runOpenaiChatPipeline(
     if (!retried && upstreamResp.status >= 400 && upstreamResp.status < 500) {
       const [errBodyStream, clientPassStream] = upstreamResp.body.tee();
       const errText = await new Response(errBodyStream).text();
-      pipe.error("UPSTREAM_4xx", `status=${upstreamResp.status} body=${errText.slice(0, 1000)}`);
+      submitSessionCall(sessionCallCtx, { status: upstreamResp.status, response: responseFromText(errText), model: effectiveModel, upstreamRequestId });
       writeLog(config, {
         timestamp: new Date().toISOString(),
         event: "usage",
@@ -1309,10 +1372,12 @@ export async function runOpenaiChatPipeline(
       });
       langfuseReportFailure({
         lf,
+        requestId: traceId,
+        upstreamRequestId,
         model: effectiveModel,
         startTime,
         endTime: new Date().toISOString(),
-        input: buildLangfuseInputChat(messages, langfuseDebug, flattenMessagesForOpik),
+        input: traceRequestBody,
         status: upstreamResp.status,
         statusMessage: errText.slice(0, 500),
         extraTags: ["error"],
@@ -1354,15 +1419,29 @@ export async function runOpenaiChatPipeline(
       upstreamRequestId,
       langfuseDebug,
       debugMetadata,
+      traceRequestBody,
       preparedStats,
       skipCreditReport,
       isCustomUpstream: _isCustomUpstream,
       gates: _gates,
-      sessionTurnCtx: upstreamResp.ok ? sessionTurnCtx : null,
+      sessionCallCtx: upstreamResp.ok ? sessionCallCtx : null,
+      upstreamStatus: upstreamResp.status,
     };
     const passthrough = createUsageTapTransform(tapCtx);
+    const upstreamStream = upstreamResp.ok
+      ? upstreamResp.body
+      : teeErrorBodyToSessionCall(sessionCallCtx, upstreamResp.body, { status: upstreamResp.status, model: effectiveModel, upstreamRequestId });
     // 顺序要紧：tap 在前，读到的是模型原始输出；剥离在后，只影响客户端那一份。
-    const tappedStream = upstreamResp.body
+    const observedStream = withStreamIdleWarning(upstreamStream, {
+      spaceId,
+      traceId,
+      requestId: traceId,
+      upstreamRequestId,
+      model: effectiveModel,
+      protocol: "openai",
+      branch: "client_pipeline",
+    });
+    const tappedStream = observedStream
       .pipeThrough(passthrough)
       .pipeThrough(createCfqStripStream(
         "openai",
@@ -1370,12 +1449,27 @@ export async function runOpenaiChatPipeline(
         createCfqStripObserver(pipe),
       ));
 
-    return new Response(tappedStream, { status: upstreamResp.status, headers: respHeaders });
+    // v3.3 user-session-default: 命中账户默认时, Proxy 在客户端那份流最前面拼
+    // 一段 markdown 绑定提示(✅ Team/Agent/Task)。放在 tap/strip 之后是为了:
+    //   - tap 读的是上游原始 token/content, Proxy 自加的前缀不该算进 completion_tokens;
+    //   - strip 只处理上游输出, 不碰 Proxy 自加的前缀;
+    //   - 该流仅给客户端, 不被日志/埋点消费。
+    const clientStream = prependNoticeToOpenAIStream(
+      tappedStream, defaultBindingNotice, effectiveModel,
+    );
+
+    return new Response(clientStream, { status: upstreamResp.status, headers: respHeaders });
   }
 
   // ── Non-streaming response ───────────────────────────────────────────────
   const respText = await upstreamResp.text();
   const endTime = new Date().toISOString();
+  submitSessionCall(sessionCallCtx, {
+    status: upstreamResp.status,
+    response: responseFromText(respText),
+    model: effectiveModel || requestedModel,
+    upstreamRequestId,
+  });
 
   let usage: Record<string, unknown> | null = null;
   let assistantMessage: Record<string, unknown> | null = null;
@@ -1390,9 +1484,6 @@ export async function runOpenaiChatPipeline(
       if (msg && typeof msg === "object") {
         assistantMessage = msg as Record<string, unknown>;
       }
-    }
-    if (upstreamResp.ok) {
-      submitSessionTurn(sessionTurnCtx, openaiReplyFromJson(respJson), effectiveModel || requestedModel);
     }
   } catch {
     // non-JSON upstream response
@@ -1426,6 +1517,7 @@ export async function runOpenaiChatPipeline(
       usage: usage ?? {},
     },
     pipe,
+    preparedStats,
   );
 
   // 内部使用埋点：非流式响应里的 tool_calls 逐个记 model_intent。
@@ -1554,11 +1646,13 @@ export async function runOpenaiChatPipeline(
     // Langfuse: report this LLM call as a generation under the turn trace.
     langfuseReportGeneration({
       traceId: lf.traceId,
+      requestId: traceId,
+      upstreamRequestId,
       name: effectiveModel,
       model: effectiveModel,
       startTime,
       endTime,
-      input: buildLangfuseInputChat(messages, langfuseDebug, flattenMessagesForOpik),
+      input: traceRequestBody,
       output: assistantMessage,
       usage: usage ?? undefined,
       traceName: lf.traceName,
@@ -1572,21 +1666,20 @@ export async function runOpenaiChatPipeline(
       observationMetadata: { retried, ...logMeta, ...debugMetadata },
     });
   } else if (upstreamResp.status >= 400) {
-    pipe.error("UPSTREAM_4xx", `status=${upstreamResp.status} body=${respText.slice(0, 1000)}`);
     langfuseReportFailure({
       lf,
+      requestId: traceId,
+      upstreamRequestId,
       model: effectiveModel,
       startTime,
       endTime,
-      input: buildLangfuseInputChat(messages, langfuseDebug, flattenMessagesForOpik),
+      input: traceRequestBody,
       status: upstreamResp.status,
       statusMessage: respText.slice(0, 500),
       extraTags: ["error"],
       observationMetadata: { stage: "upstream", stream: false, ...debugMetadata },
     });
   }
-
-  pipe.responseDone(usage);
 
   // Skill extract trigger — count tool calls + buffer conversation.
   // 同步 await：直到 store 落盘再继续，保证下一轮跨节点读到最新数据。
@@ -1630,15 +1723,29 @@ export async function runOpenaiChatPipeline(
       respHeaders.set("x-credit-report-error", creditResult.responseErrorHeader);
     }
   }
+  pipe.responseDone(usage);
 
   // 最后一公里：notify / 日志 / 计费都已经看过原始响应，这里才动给客户端的那份。
-  const clientRespText = stripCfqFromResponseText(
+  // 先结算本轮 CFQ 再返回：客户端拿到响应才会发下一轮，下一轮因此一定读得到。
+  const clientRespText = await settleAndStripCfqFromResponseText(
     "openai",
     respText,
     preparedStats,
     createCfqStripObserver(pipe),
   );
-  return new Response(clientRespText, {
+  // v3.3 user-session-default: 命中账户默认时, 把 ✅ 绑定提示拼到 message.content
+  // 最前面(非流式路径)。json parse 失败或非标准响应时 helper 原样返回不动, 不会抛。
+  let finalRespText = clientRespText;
+  if (defaultBindingNotice) {
+    try {
+      const parsed = JSON.parse(clientRespText);
+      const patched = prependNoticeToOpenAIJson(parsed, defaultBindingNotice);
+      finalRespText = JSON.stringify(patched);
+    } catch {
+      // 响应非 JSON (理论上不该出现) → 保留原文本, 用户看不到 notice 但也不破坏响应
+    }
+  }
+  return new Response(finalRespText, {
     status: upstreamResp.status,
     headers: respHeaders,
   });
@@ -1710,6 +1817,8 @@ interface TapContext {
   langfuseDebug: boolean;
   /** buildRequestDebugMetadata 结果；debug=false 时为 {}。 */
   debugMetadata: Record<string, unknown>;
+  /** Final sanitized outbound request, stored once as the Langfuse generation input. */
+  traceRequestBody: Record<string, unknown>;
   /** Opaque counters from the request-preparation stage; null when it didn't run. */
   preparedStats: Record<string, unknown> | null;
   /** Instance upstream config: skip credit reporting for custom model. */
@@ -1719,7 +1828,8 @@ interface TapContext {
   /** stageGates — 决定 stream 尾部各 stage 是否触发 */
   gates?: import("../strategies/agent/types.js").StageGates;
   /** Online session trace for this call; null when it is not recorded. */
-  sessionTurnCtx: SessionTurnContext | null;
+  sessionCallCtx: SessionCallContext | null;
+  upstreamStatus: number;
 }
 
 /** Accumulated tool call state during SSE streaming. */
@@ -1806,7 +1916,14 @@ function createUsageTapTransform(ctx: TapContext): TransformStream<Uint8Array, U
   let lastUsage: Record<string, unknown> | null = null;
   let assistantContent = "";
   const toolCallAccumulators = new Map<number, ToolCallAccumulator>();
-  const replyAssembler = ctx.sessionTurnCtx ? new OpenAIChatAssembler() : null;
+  const replyAssembler = ctx.sessionCallCtx ? new OpenAIChatAssembler() : null;
+  let sessionCallSubmitted = false;
+
+  function submitSessionRecord(): void {
+    if (!replyAssembler || sessionCallSubmitted) return;
+    sessionCallSubmitted = true;
+    submitSessionCall(ctx.sessionCallCtx, { status: ctx.upstreamStatus, response: replyAssembler.result(), model: modelId, upstreamRequestId: ctx.upstreamRequestId });
+  }
 
   function processSseChunk(chunk: string): void {
     sseBuf += chunk;
@@ -1832,7 +1949,7 @@ function createUsageTapTransform(ctx: TapContext): TransformStream<Uint8Array, U
       if (replyAssembler) parseSseData(sseBuf).forEach((evt) => replyAssembler.push(evt));
     }
 
-    if (replyAssembler) submitSessionTurn(ctx.sessionTurnCtx, replyAssembler.result(), modelId);
+    submitSessionRecord();
 
     const endTime = new Date().toISOString();
 
@@ -1873,6 +1990,7 @@ function createUsageTapTransform(ctx: TapContext): TransformStream<Uint8Array, U
         usage: lastUsage ?? {},
       },
       pipe,
+      ctx.preparedStats,
     );
 
     // 内部使用埋点：每个 tool_use 意图一条 model_intent（fan-out）。
@@ -1928,11 +2046,13 @@ function createUsageTapTransform(ctx: TapContext): TransformStream<Uint8Array, U
         : {};
       langfuseReportGeneration({
         traceId: lf.traceId,
+        requestId: traceId,
+        upstreamRequestId,
         name: modelId,
         model: modelId,
         startTime,
         endTime,
-        input: buildLangfuseInputChat(inputMessages, ctx.langfuseDebug, flattenMessagesForOpik),
+        input: ctx.traceRequestBody,
         output: outputMessage,
         usage: lastUsage ?? undefined,
         traceName: lf.traceName,
@@ -1969,8 +2089,6 @@ function createUsageTapTransform(ctx: TapContext): TransformStream<Uint8Array, U
     } else if (ctx.tdaiClient) {
       logExtractionSkipped(ctx.config, "tdai-memory", ctx.sessionKeyForSkill);
     }
-
-    pipe.streamDone(lastUsage);
 
     // Skill extract trigger — after stream finalization.
     // 同步 await：直到 store 落盘再继续，保证下一轮跨节点读到最新数据。
@@ -2011,9 +2129,12 @@ function createUsageTapTransform(ctx: TapContext): TransformStream<Uint8Array, U
         routedFrom: ctx.routedFrom,
       }, pipe).catch((err: unknown) => pipe.error("CREDIT_REPORT", err));
     }
+    pipe.streamDone(lastUsage);
   }
 
-  return new TransformStream<Uint8Array, Uint8Array>({
+  // `cancel` is part of the Streams spec and implemented by Node 22, but not yet
+  // declared in the bundled `Transformer` type.
+  const transformer: Transformer<Uint8Array, Uint8Array> & { cancel?: (reason: unknown) => void } = {
     transform(chunk, controller) {
       controller.enqueue(chunk);
       try {
@@ -2029,5 +2150,15 @@ function createUsageTapTransform(ctx: TapContext): TransformStream<Uint8Array, U
         pipe.error("STREAM_FINALIZE", err);
       }
     },
-  });
+    // A client disconnect or an upstream stream error skips flush(); the
+    // session record still keeps the part of the reply that arrived.
+    cancel() {
+      try {
+        submitSessionRecord();
+      } catch (err: unknown) {
+        pipe.error("STREAM_CANCEL", err);
+      }
+    },
+  };
+  return new TransformStream<Uint8Array, Uint8Array>(transformer);
 }
