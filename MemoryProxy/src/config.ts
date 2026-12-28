@@ -48,7 +48,7 @@ const DEFAULT_SKILL_SELECTION: SkillSelectionConfig = {
 };
 
 export const DEFAULT_CONFIG: ProxyConfig = {
-  server: { host: "0.0.0.0", port: 8096, forwardTimeoutMs: 600_000 },
+  server: { host: "0.0.0.0", port: 8096, forwardTimeoutMs: 3_600_000 },
   upstream: { url: DEFAULT_UPSTREAM, apiKey: "", agents: {} },
   log: {
     file: "",
@@ -70,6 +70,7 @@ export const DEFAULT_CONFIG: ProxyConfig = {
     flushIntervalMs: 5000,
     flushThreshold: 50,
     ttlDays: 0,
+    cluster: "",
   },
   wecomIdentity: {
     enabled: false,
@@ -236,6 +237,16 @@ export function loadYamlConfig(filePath: string): RawYamlConfig {
   }
 }
 
+/** Reload-time loader: unlike startup, never falls back when the file is absent/empty. */
+export function loadYamlConfigStrict(filePath: string): RawYamlConfig {
+  const text = readFileSync(filePath, "utf-8");
+  const parsed = yamlLoad(text);
+  if (parsed == null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Config ${filePath} must contain a non-empty YAML object`);
+  }
+  return parsed as RawYamlConfig;
+}
+
 /** CLI override options (all optional). */
 export interface CliOverrides {
   configFile?: string;
@@ -330,9 +341,14 @@ function parseUpstreamAgents(
  * Build the final ProxyConfig.
  * Priority (high → low): CLI overrides > YAML config file > defaults.
  */
-export function buildConfig(overrides: CliOverrides = {}): ProxyConfig {
+export function buildConfig(
+  overrides: CliOverrides = {},
+  options: { strict?: boolean } = {},
+): ProxyConfig {
   const configPath = overrides.configFile || "config.yaml";
-  const yaml = loadYamlConfig(configPath);
+  const yaml = options.strict
+    ? loadYamlConfigStrict(configPath)
+    : loadYamlConfig(configPath);
   const defaultWecomIdentity = DEFAULT_CONFIG.wecomIdentity!;
 
   const selection = buildSelectionConfig(yaml.selection, configPath);
@@ -345,6 +361,13 @@ export function buildConfig(overrides: CliOverrides = {}): ProxyConfig {
       forwardTimeoutMs:
         yaml.server?.forwardTimeoutMs ??
         DEFAULT_CONFIG.server.forwardTimeoutMs,
+      // 缺省交给 installUpstreamDispatcher 取默认值（30min / 10min）。
+      ...(yaml.server?.upstreamBodyTimeoutMs !== undefined
+        ? { upstreamBodyTimeoutMs: yaml.server.upstreamBodyTimeoutMs }
+        : {}),
+      ...(yaml.server?.upstreamHeadersTimeoutMs !== undefined
+        ? { upstreamHeadersTimeoutMs: yaml.server.upstreamHeadersTimeoutMs }
+        : {}),
     },
     upstream: {
       url:
@@ -402,6 +425,7 @@ export function buildConfig(overrides: CliOverrides = {}): ProxyConfig {
       flushIntervalMs: yaml.clickhouse?.flushIntervalMs ?? DEFAULT_CONFIG.clickhouse.flushIntervalMs,
       flushThreshold: yaml.clickhouse?.flushThreshold ?? DEFAULT_CONFIG.clickhouse.flushThreshold,
       ttlDays: yaml.clickhouse?.ttlDays ?? DEFAULT_CONFIG.clickhouse.ttlDays,
+      cluster: yaml.clickhouse?.cluster ?? DEFAULT_CONFIG.clickhouse.cluster,
     },
     wecomIdentity: {
       enabled: yaml.wecomIdentity?.enabled ?? defaultWecomIdentity.enabled,

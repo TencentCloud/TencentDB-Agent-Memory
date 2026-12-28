@@ -1,24 +1,5 @@
 # MemoryProxy
 
-## Hermes / 自定义客户端的动态话题会话
-
-OpenAI chat 和 Anthropic 请求均可在**每次请求**中传入当前话题的唯一 ID，
-例如 `"metadata": { "session_id": "topic-42" }`。代理将其用于会话路由、
-初始化、记忆注入和回写，同时用于身份检查。支持顶层及 `metadata` 中的
-`session_id`/`sessionId`、`conversation_id`/`conversationId`、`thread_id`/`threadId`；
-空白或非字符串值会被忽略。
-
-已有会话请求头（含父会话归一规则）优先。使用动态 body 字段时应移除固定的
-session/conversation 请求头，否则仍会被固定值覆盖。同一话题的 ID 应保持稳定，
-不同话题使用不同 ID；不要每次请求随机生成新 ID。
-
-Hermes 的静态 `extra_headers` / `extra_body` 配置不能提供当前会话 ID。
-需要在客户端请求中间件中取得当前 session ID，仅对配置的 Proxy 端点设置
-`request.metadata.session_id`。报告者已在其部署中验证 `llm_request` middleware
-可完成注入，`pre_api_request` 不能改写请求，详见
-[实测反馈](https://github.com/TencentCloud/TencentDB-Agent-Memory/issues/1764#issuecomment-6350968243)。
-代理升级不会自动安装客户端中间件；客户端不能动态传入 ID 时，多话题场景请使用其记忆插件。
-
 MemoryProxy 是一个**透明的 LLM 请求代理**：把编码 Agent（Claude Code / CodeBuddy 等）原本直连大模型的请求，改为先经过它中转。它在转发前后自动完成会话初始化、记忆注入、对话回流等动作，让 Agent **无需改动一行代码**就能用上 [MemoryCore](../MemoryCore/README_CN.md) 提供的团队记忆、Skill 和 Knowledge。
 
 对客户端和上游模型来说，它是“透明”的——不改变任何协议，原样转发 OpenAI `/v1/chat/completions` 和 Anthropic `/v1/messages`，只是在中转的这一进一出里，顺手做了这些事：**会话初始化、上下文注入、对话回流、鉴权与用量上报**。
@@ -50,7 +31,7 @@ MemoryProxy 是一个**透明的 LLM 请求代理**：把编码 Agent（Claude C
 - **系统用户短路透传**：内部服务账号（如 memory / wiki 内部调用）命中后跳过 session init 和注入，只做透明转发 + 计费。
 - **Skill Bridge / Memory Bridge**：反向代理 MemoryCore 的 skill / memory HTTP 工具，转发时注入 `serviceToken`，避免凭据出现在 LLM 可见的 prompt 中。
 - **统一存储抽象（ProxyStorage）**：会话初始化状态、注入缓存与 Skill 状态（`inj:*` / `sk:*` / `vpin:*`）支持 Redis、COS（kernel-sts）、SQLite、FS、Memory 五种后端，多节点部署首选 COS。
-- **Input TPM / QPM 限流**：按 `spaceId × 最终模型` 在 Redis 上做 60 秒滑动窗口限流，可通过 `/v3/admin/rate-limits` 动态调整。
+- **Input TPM / QPM 限流**：按 `spaceId × 最终模型` 在 Redis 上做 60 秒滑动窗口限流，可通过 `/v3/admin/rate-limits` 动态调整。启用 ClickHouse 后每次限流判定写一行到 `rate_limit_logs`（`decision` 为 allowed / rejected_qpm / rejected_tpm / degraded，另有判定时 60 秒窗口用量 `window_requests` / `window_tokens` 与生效限额 `limit_qpm` / `limit_tpm`），供外部监控平台画曲线。
 - **可观测与用量上报**：Opik trace、Langfuse（一个 trace = 一个 turn）、ClickHouse（按 turn 记录 token 明细）三路互相独立，任一失败不影响业务。
 - **Credit 计费上报**：每次上游响应完成后按定价表计算 CreditDelta 上报到计费服务；仅识别路径带 `/proxy/<spaceId>/` 的请求。
 - **多节点部署**：结合外部 gateway 与 COS 后端支持多实例水平扩展；`/skill-bridge` 与 `/memory-bridge` 前缀由 gateway 原样透传到 proxy 实例。
@@ -202,6 +183,25 @@ Anthropic Messages 客户端：
 }
 ```
 
+### Hermes / 自定义客户端的动态话题会话
+
+OpenAI chat 和 Anthropic 请求均可在**每次请求**中传入当前话题的唯一 ID，
+例如 `"metadata": { "session_id": "topic-42" }`。代理将其用于会话路由、
+初始化、记忆注入和回写，同时用于身份检查。支持顶层及 `metadata` 中的
+`session_id`/`sessionId`、`conversation_id`/`conversationId`、`thread_id`/`threadId`。
+空白或非字符串值会被忽略。
+
+代理依次检查会话请求头（父会话优先）、`client_metadata.session_id`、顶层字段和
+`metadata`。使用动态话题 ID 时，应移除更高优先级字段中的固定值。
+同一话题的 ID 应保持稳定，不同话题使用不同 ID。
+
+Hermes 的静态 `extra_headers` / `extra_body` 配置不能提供当前会话 ID。
+需要在客户端请求中间件中取得当前 session ID，仅对配置的 Proxy 端点设置
+`request.metadata.session_id`。报告者已在其部署中验证 `llm_request` middleware
+可完成注入，`pre_api_request` 不能改写请求，详见
+[实测反馈](https://github.com/TencentCloud/TencentDB-Agent-Memory/issues/1764#issuecomment-6350968243)。
+代理升级不会自动安装客户端中间件。客户端不能动态传入 ID 时，多话题场景请使用其记忆插件。
+
 ## 主要 HTTP 端点
 
 | 方法 | 路径 | 说明 |
@@ -213,7 +213,7 @@ Anthropic Messages 客户端：
 | `ALL`  | `/skill-bridge/**` | 反向代理 MemoryCore skill HTTP 工具 |
 | `ALL`  | `/memory-bridge/**` | 反向代理 MemoryCore memory HTTP 工具 |
 | `POST` | `/v3/instance/proxy-destroy` | 运维口：实例销毁时清 COS 缓存 |
-| `GET/PUT/DELETE` | `/v3/admin/rate-limits` | 查询 / 修改实例 × 模型 TPM/QPM |
+| `GET/PUT/DELETE` | `/v3/admin/rate-limits` | 查询 / 修改全局、实例（所有模型）、实例 × 模型 TPM/QPM |
 | `GET`  | `/health` | 运行时健康检查（含 `storage.effective`） |
 | `GET`  | `/whoami` | API Key → keyId（纯文本，便于 curl） |
 

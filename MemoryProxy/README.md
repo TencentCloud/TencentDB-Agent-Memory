@@ -8,29 +8,6 @@ It is "transparent" to both the client and the upstream model — it changes no 
 
 ## Where it fits
 
-### Dynamic topic sessions (Hermes / custom clients)
-
-For OpenAI chat and Anthropic requests, send the current topic's unique ID on
-**every request**, for example `"metadata": { "session_id": "topic-42" }`.
-The proxy uses it for conversation routing, session initialization, injection,
-and write-back, as well as identity inspection. Top-level and `metadata`
-fields `session_id`/`sessionId`, `conversation_id`/`conversationId`, and
-`thread_id`/`threadId` are accepted; blank and non-string values are ignored.
-
-Existing conversation headers (including parent-conversation routing) take
-precedence. Remove fixed session/conversation headers when using dynamic body
-metadata, or they will override it. Keep the ID stable within a topic and
-different across topics; a per-request random ID breaks continuity.
-
-Static Hermes `extra_headers` / `extra_body` configuration cannot supply the
-current session. Use a client request middleware that receives the current
-session ID, scopes the change to your configured Proxy endpoint, and sets
-`request.metadata.session_id`. The reporter verified Hermes' `llm_request`
-middleware on their deployment; `pre_api_request` did not allow rewriting.
-See the [integration report](https://github.com/TencentCloud/TencentDB-Agent-Memory/issues/1764#issuecomment-6350968243).
-Proxy support alone does not install that client middleware. If the client
-cannot send a dynamic ID, use its memory plugin for multi-topic sessions.
-
 ```text
 Coding agent (Claude Code / CodeBuddy / ...)
         │  OpenAI / Anthropic protocol (unchanged)
@@ -54,7 +31,7 @@ Coding agent (Claude Code / CodeBuddy / ...)
 - **System-user passthrough**: internal service accounts (e.g. memory / wiki internal calls) short-circuit session init and injection on match, doing pure passthrough + billing only.
 - **Skill Bridge / Memory Bridge**: reverse-proxies MemoryCore's skill / memory HTTP tools, injecting `serviceToken` on forward so credentials never appear in an LLM-visible prompt.
 - **Unified storage abstraction (ProxyStorage)**: session init state, injection cache and Skill state (`inj:*` / `sk:*` / `vpin:*`) support five backends — Redis, COS (kernel-sts), SQLite, FS, Memory. COS is preferred for multi-node deployments.
-- **Input TPM / QPM rate limiting**: 60-second sliding-window limiting on Redis, keyed by `spaceId × final model`, adjustable at runtime via `/v3/admin/rate-limits`.
+- **Input TPM / QPM rate limiting**: 60-second sliding-window limiting on Redis, keyed by `spaceId × final model`, adjustable at runtime via `/v3/admin/rate-limits`. With ClickHouse enabled, every limiter decision is written to `rate_limit_logs` (`decision` = allowed / rejected_qpm / rejected_tpm / degraded, plus the 60-second window usage `window_requests` / `window_tokens` and the effective `limit_qpm` / `limit_tpm`) for external monitoring to chart.
 - **Observability & usage reporting**: three independent channels — Opik trace, Langfuse (one trace = one turn), ClickHouse (per-turn token detail). Any one failing does not affect the business path.
 - **Credit billing report**: after each upstream response completes, computes CreditDelta from the pricing table and reports it to the billing service; only requests whose path carries `/proxy/<spaceId>/` are counted.
 - **Multi-node deployment**: scales horizontally with an external gateway plus the COS backend; the `/skill-bridge` and `/memory-bridge` prefixes are passed through verbatim from the gateway to proxy instances.
@@ -206,6 +183,29 @@ Anthropic Messages client:
 }
 ```
 
+### Dynamic topic sessions (Hermes / custom clients)
+
+For OpenAI chat and Anthropic requests, send the current topic's unique ID on
+**every request**, for example `"metadata": { "session_id": "topic-42" }`.
+The proxy uses it for conversation routing, session initialization, injection,
+and write-back, as well as identity inspection. Top-level and `metadata`
+fields `session_id`/`sessionId`, `conversation_id`/`conversationId`, and
+`thread_id`/`threadId` are accepted. Blank and non-string values are ignored.
+
+The proxy checks conversation headers (parent first), then
+`client_metadata.session_id`, then top-level fields and finally `metadata`.
+Remove fixed values from higher-priority fields when using dynamic metadata.
+Keep the ID stable within a topic and different across topics.
+
+Static Hermes `extra_headers` / `extra_body` configuration cannot supply the
+current session. Use a client request middleware that receives the current
+session ID, scopes the change to your configured Proxy endpoint, and sets
+`request.metadata.session_id`. The reporter verified Hermes' `llm_request`
+middleware on their deployment. `pre_api_request` did not allow rewriting.
+See the [integration report](https://github.com/TencentCloud/TencentDB-Agent-Memory/issues/1764#issuecomment-6350968243).
+Proxy support alone does not install that client middleware. If the client
+cannot send a dynamic ID, use its memory plugin for multi-topic sessions.
+
 ## FAQ
 
 ### Is an API key mandatory?
@@ -233,7 +233,7 @@ Codex appears only as an agent-name routing boundary on an already-running proxy
 | `ALL`  | `/skill-bridge/**` | reverse-proxy for MemoryCore skill HTTP tools |
 | `ALL`  | `/memory-bridge/**` | reverse-proxy for MemoryCore memory HTTP tools |
 | `POST` | `/v3/instance/proxy-destroy` | ops endpoint: clear COS cache on instance destroy |
-| `GET/PUT/DELETE` | `/v3/admin/rate-limits` | query / modify per-instance × model TPM/QPM |
+| `GET/PUT/DELETE` | `/v3/admin/rate-limits` | query / modify global, per-instance (all models), and per-instance × model TPM/QPM |
 | `GET`  | `/health` | runtime health check (includes `storage.effective`) |
 | `GET`  | `/whoami` | API Key → keyId (plain text, handy with curl) |
 

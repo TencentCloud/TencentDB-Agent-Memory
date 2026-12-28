@@ -33,13 +33,22 @@ describe("request-body session identity", () => {
     expect(extractClientIdentity({}, body).sessionId).toBe(expected);
   });
 
-  it("keeps request headers ahead of request-body metadata", () => {
-    const identity = extractClientIdentity(
-      { "x-thread-id": "header-thread" },
-      { metadata: { session_id: "body-session" } },
-    );
+  it.each<Record<string, string>>([
+    { "x-parent-conversation-id": "header", "x-conversation-id": "child" },
+    { "Session-Id": "header" },
+    { "x-thread-id": "header" },
+    { "x-request-session": "header" },
+  ])("keeps session headers %j ahead of body metadata", (headers) => {
+    const identity = extractClientIdentity(headers, { metadata: { session_id: "body" } });
+    expect(identity.sessionId).toBe("header");
+  });
 
-    expect(identity.sessionId).toBe("header-thread");
+  it("prefers client_metadata to other body fields", () => {
+    const identity = extractClientIdentity({}, {
+      client_metadata: { session_id: " client " },
+      session_id: "body",
+    });
+    expect(identity.sessionId).toBe("client");
   });
 
   it("ignores empty and non-string request-body session values", () => {
