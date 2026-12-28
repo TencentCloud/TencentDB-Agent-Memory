@@ -1335,6 +1335,86 @@ export class MetadataService {
     return formatListResult(page, pagination);
   }
 
+  private async requireReadableAgentForCaller(
+    agentId: string,
+    ctx: V3AuthContext,
+  ): Promise<AgentEntity> {
+    const agent = await this.getAgentForCaller(agentId, ctx);
+    if (!agent) {
+      throw new MetadataError("agent_not_found", `agent not found: ${agentId}`);
+    }
+    return agent;
+  }
+
+  /**
+   * Caller-scoped fixed-asset binding list. Plain listAgentFixedAssets has no
+   * authz, so any key holder can enumerate bindings for an arbitrary agent_id.
+   * Gate on getAgentForCaller so system admin and team visibility match agent/get.
+   */
+  async listAgentFixedAssetsForCaller(
+    agentId: string,
+    ctx: V3AuthContext,
+    pagination: PaginationParams = DEFAULT_PAGINATION,
+  ): Promise<PaginatedResult<FixedAssetBindingEntity>> {
+    await this.requireReadableAgentForCaller(agentId, ctx);
+    return this.listAgentFixedAssets(agentId, pagination);
+  }
+
+  /**
+   * Caller-scoped list-with-detail. The raw path returns agent.prompt plus bound
+   * asset metadata with no authz. Denial maps to agent_not_found.
+   */
+  async listAgentFixedAssetsWithDetailForCaller(
+    params: ListWithDetailParams,
+    ctx: V3AuthContext,
+  ): Promise<AgentFixedAssetDetailResult> {
+    await this.requireReadableAgentForCaller(params.agent_id, ctx);
+    return this.listAgentFixedAssetsWithDetail(params);
+  }
+
+  /**
+   * Caller-scoped summary-by-agents. Plain summarize accepts arbitrary agent_ids
+   * and returns binding-type counts with no membership check. Filter the request
+   * to agents the caller can read; unauthorized ids get empty counts so the
+   * response shape stays stable without leaking binding inventory.
+   */
+  async summarizeAgentFixedAssetsByAgentsForCaller(
+    params: SummarizeAgentFixedAssetsParams,
+    ctx: V3AuthContext,
+  ): Promise<AgentFixedAssetSummaryResult> {
+    const requested = [...new Set(params.agent_ids.filter((id) => id.length > 0))];
+    if (requested.length === 0) {
+      return { items: [], total: 0 };
+    }
+
+    const allowed: string[] = [];
+    for (const agentId of requested) {
+      if (await this.getAgentForCaller(agentId, ctx)) {
+        allowed.push(agentId);
+      }
+    }
+
+    const summarized = await this.summarizeAgentFixedAssetsByAgents({
+      agent_ids: allowed,
+      asset_id: params.asset_id,
+    });
+    const byAgent = new Map(summarized.items.map((item) => [item.agent_id, item]));
+    const emptyCounts = (): FixedAssetTypeCounts => ({
+      skill: 0,
+      code_graph: 0,
+      llm_wiki: 0,
+      chat_memory: 0,
+    });
+
+    const items: AgentFixedAssetSummary[] = requested.map((agent_id) => {
+      const hit = byAgent.get(agent_id);
+      if (hit) return hit;
+      return { agent_id, counts: emptyCounts(), total: 0 };
+    });
+
+    return { items, total: items.length };
+  }
+
   /**
    * 多 agent 固定资产分配汇总。缺失 agent / type 补 0；items 顺序与请求 agent_ids 一致。
    * 可选 asset_id：只统计绑定了该资产的行（用于 bound_agent_count）。
