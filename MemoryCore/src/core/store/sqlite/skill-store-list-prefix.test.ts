@@ -43,6 +43,7 @@ describe("SqliteSkillStore.listSkills name_prefix", () => {
     await addSkill("s5", "back\\slash");
     await addSkill("s6", "backXslash");
     await addSkill("s7", "%leading");
+    await addSkill("s8", "Foo_bar");
 
     const foo = await store.listSkills({ team_id: "team-1", name_prefix: "foo_" });
     expect(foo.total).toBe(1);
