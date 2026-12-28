@@ -69,6 +69,16 @@ describe.each(["L0", "L1"] as const)("%s scoped SQLite vector search", (layer) =
     expect(retried).toBe(true);
   });
 
+  it("keeps unfiltered hits when the buffer would exceed vec0's k limit", () => {
+    save("nearest", [1, 0]);
+    save("farther", [0, 1]);
+    // 4,086 + 10 still fits. One more candidate used to turn both hits into an empty result.
+    const expected = ["nearest", "farther"];
+    for (const k of [4086, 4087, 4096, 4097]) {
+      expect(search(k).map(row => row.record_id)).toEqual(expected);
+    }
+  });
+
   it("does not exceed the vec0 k limit when over-fetching for a large scope", () => {
     save("billing rollout", [4, 3]);
     // The usual 5x window would request 4,100 candidates, above vec0's 4,096 limit.

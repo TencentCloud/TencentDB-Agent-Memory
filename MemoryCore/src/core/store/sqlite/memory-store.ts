@@ -1343,7 +1343,7 @@ export class VectorStore implements IMemoryStore {
   ): Generator<VectorCandidate> {
     if (!Number.isFinite(topK) || topK <= 0) return;
     const buffered = topK + VectorStore.ZERO_VEC_BUFFER;
-    const k = filter ? Math.min(VectorStore.VEC0_MAX_K, Math.max(topK * 5, buffered)) : buffered;
+    const k = Math.min(VectorStore.VEC0_MAX_K, filter ? Math.max(topK * 5, buffered) : buffered);
     const query = Buffer.from(queryEmbedding.buffer, queryEmbedding.byteOffset, queryEmbedding.byteLength);
     const knn = layer === "L0" ? this.stmtL0SearchVec! : this.stmtSearchVec!;
     const rows = knn.all(query, k) as VectorCandidate[];
