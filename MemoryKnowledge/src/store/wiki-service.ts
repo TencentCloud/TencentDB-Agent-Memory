@@ -12,7 +12,7 @@
  *   lib 层 cascadeDeleteWikiPagesWithRefs 做引用级联。
  */
 
-import { join, resolve, normalize, dirname } from "node:path";
+import { basename, join, resolve, normalize, dirname, relative } from "node:path";
 import {
   rmSync,
   mkdirSync,
@@ -45,6 +45,7 @@ import {
 } from "../engines/wiki/index-db.js";
 import {
   ensureMarkdownExtension,
+  isInsideRoot,
   isMarkdownFileName,
   isStructuralWikiFile,
   stripMarkdownExtension,
@@ -1295,38 +1296,35 @@ export class WikiService {
     const cleanRef = ref.replace(/^wiki\//, "");
     if (cleanRef.includes("..")) return null;
 
-    // resolve 成绝对路径，避免 projectPath 是相对路径时比较失败。
     const wikiDir = resolve(projectPath, "wiki");
-    const wikiDirSep = wikiDir.endsWith("/") ? wikiDir : wikiDir + "/";
+    const target = resolve(wikiDir, ensureMarkdownExtension(cleanRef));
+    if (target === wikiDir || !isInsideRoot(wikiDir, target)) return null;
+    if (isMarkdownFileName(cleanRef)) {
+      return opts.allowMissing || existsSync(target) ? target : null;
+    }
 
-    // 先按原样尝试，再尝试补 .md 扩展。
-    const candidates = isMarkdownFileName(cleanRef)
-      ? [cleanRef]
-      : [ensureMarkdownExtension(cleanRef), cleanRef];
-    for (const c of candidates) {
-      const safe = resolve(wikiDir, c);
-      if (safe !== wikiDir && !safe.startsWith(wikiDirSep)) continue;
-      if (opts.allowMissing) {
-        // write 路径补 .md：允许任何其中一个
-        return isMarkdownFileName(c) ? safe : null;
-      }
-      if (existsSync(safe)) return safe;
+    // page/ls strips the suffix. Match actual directory entries rather than probing
+    // four paths: on a case-insensitive volume those could all name the same file.
+    const parent = dirname(target);
+    if (existsSync(parent)) {
+      const stem = stripMarkdownExtension(basename(target));
+      const matches = readdirSync(parent, { withFileTypes: true }).filter((entry) =>
+        !entry.isDirectory() && isMarkdownFileName(entry.name) && stripMarkdownExtension(entry.name) === stem,
+      );
+      if (matches.length > 1) throw new Error("ambiguous page ID: use the full path with its Markdown extension");
+      if (matches.length === 1) return join(parent, matches[0].name);
     }
-    if (opts.allowMissing) {
-      // 没匹配 .md 候选时，强制补 .md
-      const safe = resolve(wikiDir, ensureMarkdownExtension(cleanRef));
-      if (safe === wikiDir || !safe.startsWith(wikiDirSep)) return null;
-      return safe;
-    }
-    return null;
+
+    if (opts.allowMissing || existsSync(target)) return target;
+    const literal = resolve(wikiDir, cleanRef);
+    return literal !== wikiDir && isInsideRoot(wikiDir, literal) && existsSync(literal) ? literal : null;
   }
 
   /** 把 wiki/.../page.md 绝对路径转换回 ref（如 "concepts/redis"）。 */
   private absToPageRef(projectPath: string, abs: string): string {
     const wikiDir = resolve(projectPath, "wiki");
-    const prefix = wikiDir.endsWith("/") ? wikiDir : wikiDir + "/";
-    if (!abs.startsWith(prefix)) return abs;
-    return stripMarkdownExtension(abs.slice(prefix.length));
+    if (!isInsideRoot(wikiDir, abs)) return abs;
+    return stripMarkdownExtension(relative(wikiDir, abs).replace(/\\/g, "/"));
   }
 
   private isForbiddenPageRef(ref: string): boolean {

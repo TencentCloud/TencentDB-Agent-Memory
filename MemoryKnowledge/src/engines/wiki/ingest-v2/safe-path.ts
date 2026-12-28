@@ -28,6 +28,18 @@ export function isStructuralWikiFile(filePath: string): boolean {
   return STRUCTURAL_WIKI_FILES.has(wikiPath);
 }
 
+/**
+ * candidate 解析后是否仍落在 root 之内（root 自身算在内）。
+ *
+ * 比较前双方都过 resolve，因此 `..`、`.`、重复分隔符都已折叠；
+ * 前缀比较额外带上分隔符，避免 `/data/proj-evil` 被判为在 `/data/proj` 内。
+ */
+export function isInsideRoot(root: string, candidate: string): boolean {
+  const resolvedRoot = resolve(root);
+  const resolvedCandidate = resolve(candidate);
+  return resolvedCandidate === resolvedRoot || resolvedCandidate.startsWith(resolvedRoot + sep);
+}
+
 /** Markdown file extensions are case-insensitive on supported client volumes. */
 export function isMarkdownFileName(fileName: string): boolean {
   return /\.md$/i.test(fileName);
@@ -41,16 +53,4 @@ export function stripMarkdownExtension(fileName: string): string {
 /** Append the canonical extension only when one is not already present. */
 export function ensureMarkdownExtension(fileName: string): string {
   return isMarkdownFileName(fileName) ? fileName : `${fileName}.md`;
-}
-
-/**
- * candidate 解析后是否仍落在 root 之内（root 自身算在内）。
- *
- * 比较前双方都过 resolve，因此 `..`、`.`、重复分隔符都已折叠；
- * 前缀比较额外带上分隔符，避免 `/data/proj-evil` 被判为在 `/data/proj` 内。
- */
-export function isInsideRoot(root: string, candidate: string): boolean {
-  const resolvedRoot = resolve(root);
-  const resolvedCandidate = resolve(candidate);
-  return resolvedCandidate === resolvedRoot || resolvedCandidate.startsWith(resolvedRoot + sep);
 }
