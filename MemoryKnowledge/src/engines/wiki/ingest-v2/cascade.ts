@@ -10,9 +10,9 @@
  */
 
 import { readFileSync, writeFileSync, existsSync, rmSync, readdirSync, statSync } from "node:fs";
-import { join, basename, relative } from "node:path";
+import { join, basename, relative, resolve } from "node:path";
 import { parseFrontmatter, buildPage } from "./frontmatter.js";
-import { slugify } from "./slug.js";
+import { createWikiLinkResolver, HIDDEN_TYPES, readWikiPageMetadata } from "../page-links.js";
 
 export interface DeleteSourceFilesResult {
   /** 被级联删除的 wiki page 绝对路径。 */
@@ -135,26 +135,6 @@ export interface CascadeDeletePagesResult {
   rewrittenFiles: number;
 }
 
-/** 从一个页路径与内容推导出它可能被 [[wikilink]] 引用的标识符（小写归一）。 */
-function linkAliasesFor(pagePath: string, content: string): Set<string> {
-  const aliases = new Set<string>();
-  const base = basename(pagePath, ".md");
-  aliases.add(base.toLowerCase());
-  aliases.add(slugify(base).toLowerCase());
-  const { frontmatter } = parseFrontmatter(content);
-  if (typeof frontmatter.title === "string" && frontmatter.title.trim()) {
-    aliases.add(frontmatter.title.trim().toLowerCase());
-    aliases.add(slugify(frontmatter.title).toLowerCase());
-  }
-  return aliases;
-}
-
-/** 归一化一个 wikilink 目标（去 |label、trim、小写）。 */
-function normalizeLinkTarget(raw: string): string {
-  const target = raw.split("|")[0].trim();
-  return target.toLowerCase();
-}
-
 /**
  * 删除 wiki page 文件，并清理其它 page 正文中指向已删页的 [[wikilink]]。
  *
@@ -167,20 +147,25 @@ export async function cascadeDeleteWikiPagesWithRefs(
 ): Promise<CascadeDeletePagesResult> {
   const wikiDir = join(projectPath, "wiki");
 
-  // 删除前先收集被删页的 wikilink 别名，用于后续悬空链接清理。
-  const deletedAliases = new Set<string>();
-  const toDelete = new Set(pageFullPaths.map((p) => p));
-  for (const p of pageFullPaths) {
-    let content = "";
+  // Resolve references against the pre-delete graph, not against aliases lifted
+  // from deletion requests. Another page may have the same basename or title.
+  const pages = collectWikiPages(wikiDir).flatMap((path) => {
     try {
-      content = readFileSync(p, "utf-8");
+      const content = readFileSync(path, "utf8");
+      const { id, title, type } = readWikiPageMetadata(relative(wikiDir, path), content);
+      // Keep the older deletion path's YAML title support when the graph's
+      // lightweight metadata parser does not recognize that spelling.
+      const declaredTitle = parseFrontmatter(content).frontmatter.title;
+      const legacyTitle = typeof declaredTitle === "string" ? declaredTitle : title;
+      return [{ path, id, title, type, legacyTitle }];
     } catch {
-      /* 可能不存在 */
+      return [];
     }
-    for (const a of linkAliasesFor(p, content)) deletedAliases.add(a);
-  }
+  });
+  const resolveVisible = createWikiLinkResolver(pages.filter((p) => !HIDDEN_TYPES.has(p.type)));
+  const resolveHidden = createWikiLinkResolver(pages.filter((p) => HIDDEN_TYPES.has(p.type)));
+  const resolveLegacyTitle = createWikiLinkResolver(pages.map((p) => ({ id: p.id, title: p.legacyTitle })));
 
-  // 执行删除。
   const deletedPaths: string[] = [];
   for (const p of pageFullPaths) {
     try {
@@ -193,11 +178,25 @@ export async function cascadeDeleteWikiPagesWithRefs(
     }
   }
 
-  // 清理剩余 page 中指向已删页的 [[wikilink]]：把 [[X]] / [[X|label]] 替换为其展示文本。
+  // Only successfully removed pages may trigger cascading rewrites. Prefer
+  // exact paths even on Windows (case-sensitive directories are possible).
+  const pagesByPath = new Map(pages.map((page) => [resolve(page.path), page]));
+  const deletedIds = new Set<string>();
+  for (const path of deletedPaths) {
+    const absolute = resolve(path);
+    let page = pagesByPath.get(absolute);
+    if (!page && process.platform === "win32") {
+      const matches = pages.filter((candidate) => resolve(candidate.path).toLowerCase() === absolute.toLowerCase());
+      if (matches.length === 1) page = matches[0];
+    }
+    if (page) deletedIds.add(page.id);
+  }
+  if (deletedIds.size === 0) return { deletedPaths, rewrittenFiles: 0 };
+
   let rewrittenFiles = 0;
   const linkRe = /\[\[([^\]]+?)\]\]/g;
-  for (const pagePath of collectWikiPages(wikiDir)) {
-    if (toDelete.has(pagePath)) continue;
+  for (const { path: pagePath, id } of pages) {
+    if (deletedIds.has(id)) continue;
     let content: string;
     try {
       content = readFileSync(pagePath, "utf-8");
@@ -206,8 +205,9 @@ export async function cascadeDeleteWikiPagesWithRefs(
     }
     let changed = false;
     const next = content.replace(linkRe, (whole, inner: string) => {
-      const target = normalizeLinkTarget(inner);
-      if (deletedAliases.has(target)) {
+      const target = String(inner).split("|")[0].trim();
+      const targetId = resolveVisible(target) ?? resolveHidden(target) ?? resolveLegacyTitle(target);
+      if (targetId !== null && deletedIds.has(targetId)) {
         changed = true;
         // 保留可读文本：有 |label 用 label，否则用原目标名。
         const parts = String(inner).split("|");

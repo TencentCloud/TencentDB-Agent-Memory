@@ -10,7 +10,7 @@
  */
 
 import { existsSync, lstatSync, readFileSync, readdirSync, statSync, writeFileSync, mkdirSync } from "fs";
-import { join, basename, relative } from "path";
+import { join, relative } from "path";
 import Graph from "graphology";
 import type DatabaseType from "better-sqlite3";
 import pLimit, { type LimitFunction } from "p-limit";
@@ -43,47 +43,12 @@ import { createLogger } from "../../logger.js";
 import { withSpan } from "../../telemetry.js";
 import { getIngestConcurrency } from "../../config.js";
 import { extractableExtensions, extOf } from "../../document-converter/format-registry.js";
-import { slugify } from "./ingest-v2/slug.js";
+import { createWikiLinkResolver, HIDDEN_TYPES, readWikiPageMetadata } from "./page-links.js";
 import { DEFAULT_SCHEMA, DEFAULT_PURPOSE } from "./ingest-v2/template.js";
 
 const log = createLogger("wiki-mgr");
 
 // ── 内联 frontmatter/wikilink 解析（不依赖外部模块，确保可编译） ──
-
-function extractFrontmatter(content: string): { title: string; type: string; sources: string[]; description: string } {
-  const fmMatch = content.match(/^---\n([\s\S]*?)\n---/);
-  const fm = fmMatch ? fmMatch[1] : "";
-  const titleMatch = fm.match(/^title:\s*["']?(.+?)["']?\s*$/m);
-  const typeMatch = fm.match(/^type:\s*["']?(.+?)["']?\s*$/m);
-  const descMatch = fm.match(/^description:\s*["']?(.+?)["']?\s*$/m);
-  const sources: string[] = [];
-  const sourcesBlockMatch = fm.match(/^sources:\s*\n((?:\s+-\s+.+\n?)*)/m);
-  if (sourcesBlockMatch) {
-    for (const line of sourcesBlockMatch[1].split("\n")) {
-      const itemMatch = line.match(/^\s+-\s+["']?(.+?)["']?\s*$/);
-      if (itemMatch) sources.push(itemMatch[1]);
-    }
-  } else {
-    const inlineMatch = fm.match(/^sources:\s*\[([^\]]*)\]/m);
-    if (inlineMatch) {
-      for (const item of inlineMatch[1].split(",")) {
-        const trimmed = item.trim().replace(/^["']|["']$/g, "");
-        if (trimmed) sources.push(trimmed);
-      }
-    }
-  }
-  let title = titleMatch ? titleMatch[1].trim() : "";
-  if (!title) {
-    const headingMatch = content.match(/^#\s+(.+)$/m);
-    title = headingMatch ? headingMatch[1].trim() : "";
-  }
-  return {
-    title,
-    type: typeMatch ? typeMatch[1].trim().toLowerCase() : "other",
-    sources,
-    description: descMatch ? descMatch[1].trim() : "",
-  };
-}
 
 function extractWikilinks(content: string): string[] {
   const links: string[] = [];
@@ -168,7 +133,6 @@ export interface WikiSourceManager {
 }
 
 /** 图谱中不参与建边/展示的页类型（如内部 query 页）。 */
-const HIDDEN_TYPES = new Set(["query"]);
 
 // ── 图谱缓存结构（读时从 index.db 的 graph_edge 临时构建） ──
 
@@ -203,18 +167,12 @@ function resolveEdges(pages: WikiPage[]): Array<{ source: string; target: string
   const out: Array<{ source: string; target: string }> = [];
   if (visible.length === 0) return out;
 
-  const nodeIds = new Set(visible.map((p) => p.id));
-  // title 的 slug → page id 映射：支持 wikilink 以页面标题（而非文件名）引用。
-  const titleSlugToId = new Map<string, string>();
-  for (const p of visible) {
-    const ts = slugify(p.title);
-    if (ts && !titleSlugToId.has(ts)) titleSlugToId.set(ts, p.id);
-  }
+  const resolveTarget = createWikiLinkResolver(visible);
 
   const seen = new Set<string>();
   for (const page of visible) {
     for (const targetRaw of page.links) {
-      const targetId = resolveTarget(targetRaw, nodeIds, titleSlugToId);
+      const targetId = resolveTarget(targetRaw);
       if (!targetId || targetId === page.id) continue;
       const key = `${page.id}\u0000${targetId}`;
       if (seen.has(key)) continue;
@@ -276,32 +234,6 @@ function buildPageGraphFromDb(
   }));
 
   return { view: { nodes, edges, communities: [] }, graph, outAdj, inAdj, degree };
-}
-
-function resolveTarget(
-  raw: string,
-  nodeIds: Set<string>,
-  titleSlugToId: Map<string, string>,
-): string | null {
-  if (nodeIds.has(raw)) return raw;
-
-  // wikilink 目标可能是各种花式写法（带 .md 后缀、带斜杠路径、中英混合、大小写不一）。
-  // 统一用与文件名同源的 slugify 归一后比对 page id 的 basename（单一事实源，
-  // 避免在此重复造一套归一逻辑）。slugify 把 `/`、空格、标点都当段边界，
-  // 故 "/v3/wiki/create 接口" 与 "v3-wiki-create-接口" 归一后一致。
-  const target = slugify(raw.replace(/\.md$/i, ""));
-  if (!target) return null;
-
-  const rawLower = raw.toLowerCase();
-  for (const id of nodeIds) {
-    if (id.toLowerCase() === rawLower) return id;
-    const idBasename = id.split("/").pop() ?? id;
-    if (slugify(idBasename) === target) return id;
-  }
-  // 回退：按页面标题的 slug 命中（wikilink 用页面标题而非文件名引用时）。
-  const byTitle = titleSlugToId.get(target);
-  if (byTitle) return byTitle;
-  return null;
 }
 
 // ── Search Engine (SQLite FTS5) ──
@@ -857,9 +789,8 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
         try {
           const content = readFileSync(full, "utf-8");
           const rel = full.slice(baseDir.length + 1);
-          const id = rel.replace(/\.md$/, "").replace(/\\/g, "/");
-          const fm = extractFrontmatter(content);
-          pages.push({ id, title: fm.title || basename(entry, ".md").replace(/-/g, " "), type: fm.type, path: full, relPath: `wiki/${rel}`, content, sources: fm.sources, links: extractWikilinks(content), description: fm.description });
+          const fm = readWikiPageMetadata(rel, content);
+          pages.push({ id: fm.id, title: fm.title, type: fm.type, path: full, relPath: `wiki/${rel}`, content, sources: fm.sources, links: extractWikilinks(content), description: fm.description });
         } catch { /* skip */ }
       }
     }
