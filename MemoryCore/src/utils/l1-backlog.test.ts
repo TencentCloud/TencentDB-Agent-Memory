@@ -7,6 +7,7 @@ import { VectorStore } from "../core/store/sqlite/memory-store.js";
 import { CheckpointManager } from "./checkpoint.js";
 import { computeL1BacklogFlags, sliceL1Batch } from "./l1-backlog.js";
 import { sliceL2Batch } from "./l2-batch.js";
+import { MemoryPipelineManager } from "./pipeline-manager.js";
 import {
   createL1Runner,
   L1_BATCH_MAX_CHARS,
@@ -18,6 +19,7 @@ import type { LLMRunner } from "../core/types.js";
 function createTestLogger() {
   const infos: string[] = [];
   const warnings: string[] = [];
+  const debugs: string[] = [];
   const logger = {
     info: (msg: string) => {
       infos.push(msg);
@@ -26,9 +28,11 @@ function createTestLogger() {
       warnings.push(msg);
     },
     error: () => {},
-    debug: () => {},
+    debug: (msg: string) => {
+      debugs.push(msg);
+    },
   };
-  return { logger, infos, warnings };
+  return { logger, infos, warnings, debugs };
 }
 
 describe("sliceL1Batch", () => {
@@ -166,8 +170,12 @@ describe("computeL1BacklogFlags", () => {
 describe("createL1Runner backlog batching & cursor progress with real SqliteMemoryStore (#2069)", () => {
   const tempDirs: string[] = [];
   const openStores: VectorStore[] = [];
+  const managers: MemoryPipelineManager[] = [];
 
   afterEach(async () => {
+    while (managers.length > 0) {
+      await managers.pop()!.destroy();
+    }
     while (openStores.length > 0) {
       openStores.pop()!.close();
     }
@@ -180,11 +188,11 @@ describe("createL1Runner backlog batching & cursor progress with real SqliteMemo
   async function setupStore() {
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "tdai-l1-backlog-sqlite-"));
     tempDirs.push(dataDir);
-    const { logger, infos, warnings } = createTestLogger();
+    const { logger, infos, warnings, debugs } = createTestLogger();
     const store = new VectorStore(path.join(dataDir, "vectors.db"), 0, logger);
     openStores.push(store);
     store.init();
-    return { dataDir, store, logger, infos, warnings };
+    return { dataDir, store, logger, infos, warnings, debugs };
   }
 
   function insertL0Rows(
@@ -467,5 +475,111 @@ describe("createL1Runner backlog batching & cursor progress with real SqliteMemo
       expect(result.storedCount).toBe(2);
       expect(warnings.some((w) => w.includes("Truncating extracted memories from 4 to 2 (dropped=2"))).toBe(true);
     }
+  });
+
+  it("drains 50 x 6k-char rows across 10 consecutive rounds end-to-end via MemoryPipelineManager", async () => {
+    const { dataDir, store, logger, debugs, warnings } = await setupStore();
+    const sessionKey = "sess-manager-char-drain";
+    insertL0Rows(store, sessionKey, 50, {
+      contentFn: (i) => `Large decision #${i + 1}: ${"a".repeat(5_980)}`,
+    });
+
+    const roundCounts: number[] = [];
+    const llmRunner: LLMRunner = { async run() { return "[]"; } };
+    const baseRunner = createL1Runner({
+      pluginDataDir: dataDir,
+      cfg: parseConfig({ extraction: { enableDedup: false } }),
+      openclawConfig: undefined,
+      vectorStore: store,
+      embeddingService: undefined,
+      logger,
+      llmRunner,
+    });
+
+    const manager = new MemoryPipelineManager(
+      {
+        everyNConversations: 1,
+        enableWarmup: false,
+        l1: { idleTimeoutSeconds: 600 },
+        l2: {
+          delayAfterL1Seconds: 90,
+          minIntervalSeconds: 900,
+          maxIntervalSeconds: 3600,
+          sessionActiveWindowHours: 24,
+        },
+      },
+      logger,
+    );
+    managers.push(manager);
+    manager.setL1Runner(async (params) => {
+      const res = await baseRunner({ sessionKey: params.sessionKey });
+      roundCounts.push(res.processedCount);
+      return res;
+    });
+    manager.start();
+
+    await manager.notifyConversation(sessionKey, [
+      { role: "user", content: "trigger standalone backlog drain", timestamp: 1_700_000_050_000 },
+    ]);
+    await manager.flushSession(sessionKey);
+
+    expect(roundCounts).toEqual(Array(10).fill(5));
+    expect(debugs.some((d) => d.includes("L1 already queued, skipping"))).toBe(false);
+    expect(warnings.some((w) => w.includes("reason=cursor_not_advanced"))).toBe(false);
+
+    const cp = await new CheckpointManager(dataDir, logger).read();
+    expect(cp.runner_states?.[sessionKey]?.last_l1_cursor).toBe(1_700_000_000_000 + 50 * 1000);
+  });
+
+  it("stops after 1 round in MemoryPipelineManager when cursor_not_advanced suppresses hasFullBacklog", async () => {
+    const { dataDir, store, logger, warnings } = await setupStore();
+    const sessionKey = "sess-manager-stuck-cursor";
+    insertL0Rows(store, sessionKey, L1_BATCH_QUERY, {
+      recordedAtFn: (i) =>
+        i < L1_BATCH_PROCESS
+          ? ""
+          : new Date(1_700_000_000_000 + (i + 1) * 1000).toISOString(),
+    });
+
+    let calls = 0;
+    const llmRunner: LLMRunner = { async run() { return "[]"; } };
+    const baseRunner = createL1Runner({
+      pluginDataDir: dataDir,
+      cfg: parseConfig({ extraction: { enableDedup: false } }),
+      openclawConfig: undefined,
+      vectorStore: store,
+      embeddingService: undefined,
+      logger,
+      llmRunner,
+    });
+
+    const manager = new MemoryPipelineManager(
+      {
+        everyNConversations: 1,
+        enableWarmup: false,
+        l1: { idleTimeoutSeconds: 600 },
+        l2: {
+          delayAfterL1Seconds: 90,
+          minIntervalSeconds: 900,
+          maxIntervalSeconds: 3600,
+          sessionActiveWindowHours: 24,
+        },
+      },
+      logger,
+    );
+    managers.push(manager);
+    manager.setL1Runner(async (params) => {
+      calls += 1;
+      return baseRunner({ sessionKey: params.sessionKey });
+    });
+    manager.start();
+
+    await manager.notifyConversation(sessionKey, [
+      { role: "user", content: "trigger stuck cursor test", timestamp: 1_700_000_060_000 },
+    ]);
+    await manager.flushSession(sessionKey);
+
+    expect(calls).toBe(1);
+    expect(warnings.some((w) => w.includes("reason=cursor_not_advanced"))).toBe(true);
   });
 });
