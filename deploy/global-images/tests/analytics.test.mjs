@@ -108,6 +108,16 @@ test('the one-click launchers wire a shared ClickHouse connection', (t) => {
   }
 });
 
+test('the core launcher only passes an explicit skill worker override alongside ClickHouse', (t) => {
+  const key = 'TDAI_SKILL_WORKER_CONCURRENCY';
+  for (const override of [{}, { [key]: '' }, { [key]: '12' }]) {
+    const { env } = launch(t, 'start-memory-core.sh', { ...settings, ...override });
+    assert.ok(env.includes('ANALYTICS_CLICKHOUSE_ENDPOINT=' + settings.ANALYTICS_CLICKHOUSE_ENDPOINT + '\n'));
+    const values = env.split('\n').filter(line => line.startsWith(key + '='));
+    assert.deepEqual(values, override[key] ? [key + '=12'] : []);
+  }
+});
+
 test('analytics remains optional and Knowledge can be disabled separately', (t) => {
   const proxy = launch(t, 'start-proxy.sh', {});
   assert.doesNotMatch(readFileSync(join(proxy.dir, 'config.yaml'), 'utf8'), /^clickhouse:/m);

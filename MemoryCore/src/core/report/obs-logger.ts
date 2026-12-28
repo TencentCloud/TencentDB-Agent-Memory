@@ -42,10 +42,12 @@ export const obsLogger = {
       const backend = getObservabilityBackend().log;
       if (backend.debug) {
         backend.debug(eventName, attrs);
-        obsFileLogger.write("DEBUG", eventName, attrs as Record<string, unknown>);
       } else {
         backend.info(eventName, attrs);
-        obsFileLogger.write("INFO", eventName, attrs as Record<string, unknown>);
+      }
+      // FileLogger writes synchronously and has no level filter of its own.
+      if (process.env.LOG_LEVEL?.toLowerCase() === "debug") {
+        obsFileLogger.write("DEBUG", eventName, attrs);
       }
     } catch {
       // 静默失败，不影响业务

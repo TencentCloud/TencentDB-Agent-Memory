@@ -34,11 +34,19 @@ describe("skill worker concurrency", () => {
     expect(resolved?.worker.concurrency).toBe(4);
   });
 
-  it("keeps explicit environment overrides for fan-out deployments", () => {
-    vi.stubEnv("TDAI_SKILL_WORKER_CONCURRENCY", "12");
+  it("keeps the configured concurrency when the environment override is absent", () => {
+    vi.stubEnv("TDAI_SKILL_WORKER_CONCURRENCY", undefined);
 
-    const resolved = resolveSkillConfig(input, probe, logger);
+    const resolved = resolveSkillConfig({ ...input, worker: { concurrency: 12 } }, probe, logger);
 
     expect(resolved?.worker.concurrency).toBe(12);
+  });
+
+  it("keeps explicit environment overrides for fan-out deployments", () => {
+    vi.stubEnv("TDAI_SKILL_WORKER_CONCURRENCY", "8");
+
+    const resolved = resolveSkillConfig({ ...input, worker: { concurrency: 12 } }, probe, logger);
+
+    expect(resolved?.worker.concurrency).toBe(8);
   });
 });
