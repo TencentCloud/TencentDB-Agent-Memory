@@ -70,7 +70,7 @@ cat ~/.codebuddy/models.json 2>/dev/null | jq -r '.models[]? | select(.url | con
 
 ### Step 3: 选择 Agent
 
-展示 7 个可选 agent 让用户选择**一个**：
+展示 9 个可选 agent 让用户选择**一个**：
 1. Claude Code
 2. CodeBuddy
 3. Codex
@@ -78,6 +78,8 @@ cat ~/.codebuddy/models.json 2>/dev/null | jq -r '.models[]? | select(.url | con
 5. dsh (DeepSeek Harness)
 6. Hermes
 7. OpenClaw
+8. Antigravity
+9. Cursor
 
 ### Step 4: 填写模型 ID
 
@@ -96,7 +98,7 @@ curl -s -w "\n%{http_code}" -X POST "${PROXY_HOST}/claude-code/${INSTANCE_ID}/v1
   -H "Authorization: Bearer ${USER_KEY}" \
   -d '{"model":"'${MODEL_ID}'","messages":[{"role":"user","content":"ping"}],"max_tokens":1,"stream":false}'
 
-# CodeBuddy / Hermes / OpenClaw → OpenAI Chat
+# CodeBuddy / Hermes / OpenClaw / Antigravity / Cursor → OpenAI Chat
 curl -s -w "\n%{http_code}" -X POST "${PROXY_HOST}/${AGENT}/${INSTANCE_ID}/v1/chat/completions" \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer ${USER_KEY}" \

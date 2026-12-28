@@ -1,5 +1,5 @@
 /**
- * Default agent adapter —— unknown/未识别客户端（cursor / windsurf / 用户自定义
+ * Default agent adapter —— unknown/未识别客户端（windsurf / 用户自定义
  * SDK 等）的**保守兜底**实现，行为等价改造前的老逻辑：
  *   - classifyRequest: 恒返回 "main"（不启用分流）
  *   - extractUserText: 把 content 数组里所有 text block 拼接

@@ -334,7 +334,7 @@ docker run -d --name tdai-memory-hub \
 
 ## 通过 Proxy 接入各类 Agent
 
-Proxy 目前支持 8 类 AI Agent 客户端。每个 agent 的**完整接入配置、适配细节、常见问题**
+Proxy 目前支持 11 类 AI Agent 客户端。每个 agent 的**完整接入配置、适配细节、常见问题**
 已拆分到独立文档，按需查阅：
 
 | Agent | 配置方式 | 详细文档 |

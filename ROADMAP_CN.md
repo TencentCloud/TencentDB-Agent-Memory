@@ -68,6 +68,8 @@ v2.0.1-beta.1 提供了按时间范围过滤记忆列表。时间只能定位「
 
 新增 Cursor 适配，复用与其他客户端相同的记忆注入与回写链路。
 
+> 2026-12-28：基础适配已在本地 feat 分支实现（`antigravity` / `cursor` 两个 agent-source、header-only 契约、单测与接入文档），随 PR 提交后移入 CHANGELOG。
+
 ---
 
 ## `mem:` 会话指令

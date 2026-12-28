@@ -1,6 +1,6 @@
 # Agents
 
-Memory Proxy 目前适配了 7 类 AI Agent 客户端，各自协议、会话初始化方式、注入逻辑差异显著。
+Memory Proxy 目前适配了 9 类 AI Agent 客户端，各自协议、会话初始化方式、注入逻辑差异显著。
 
 > 🛠 **想接入一个新的 AI Agent 客户端（未在下表中）？**
 > 阅读 [**新客户端二开适配指南 →**](./adapter-agent-development.md)
@@ -23,7 +23,7 @@ bash agents/setup-proxy.sh
 5. 写入配置文件（自动备份原文件为 `.bak`）
 6. 可选：导入本地 skill/对话到团队记忆
 
-支持所有 7 个 Agent，每次配一个，多次运行配置不同 Agent。
+支持所有 9 个 Agent，每次配一个，多次运行配置不同 Agent。
 
 ### 方式二：通过 AI Agent 辅助配置（Skill）
 
@@ -87,6 +87,8 @@ cp -r agents ~/agents
 | [dsh (DeepSeek Harness)](./dsh/) | OpenAI Chat Completions | 交互式 Form + Headless Bypass | `ask_user_question` | ❌ (无上限) | ❌ | ✅ (无 tool 时) |
 | [Hermes](./hermes/) | OpenAI Chat Completions | Header 预选（无 Form） | N/A | N/A | N/A | ✅ (header 缺失时) |
 | [OpenClaw](./openclaw/) | OpenAI Chat Completions | Header 预选（无 Form） | N/A | N/A | N/A | ✅ (header 缺失时) |
+| [Antigravity](./antigravity/) | OpenAI Chat Completions | Header 预选（无 Form） | N/A | N/A | N/A | ✅ (header 缺失时) |
+| [Cursor](./cursor/) | OpenAI Chat Completions | Header 预选（无 Form） | N/A | N/A | N/A | ✅ (header 缺失时) |
 
 ---
 
@@ -113,6 +115,8 @@ tsx agents/asset-import.ts --source claude-code --agent-id <id> --team-id <tid> 
 | Hermes | [asset-import.md](./hermes/asset-import.md) |
 | OpenClaw | [asset-import.md](./openclaw/asset-import.md) |
 
+> Antigravity / Cursor 暂无本地扫盘实现（`asset-import.ts --source` 未覆盖），资产导入请用面板或通用流程。
+
 ---
 
 ## Session ID Header 速查
@@ -126,6 +130,8 @@ tsx agents/asset-import.ts --source claude-code --agent-id <id> --team-id <tid> 
 | dsh | `x-deepseek-harness-session-id` | `x-session-id` |
 | Hermes | `x-conversation-id` | — (用户静态配置) |
 | OpenClaw | `x-conversation-id` | — (用户静态配置) |
+| Antigravity | `x-antigravity-conversation-id` | `x-conversation-id`, `x-session-id` |
+| Cursor | `x-cursor-conversation-id` | `x-cursor-session-id`, `x-conversation-id` |
 
 ---
 
@@ -140,6 +146,8 @@ tsx agents/asset-import.ts --source claude-code --agent-id <id> --team-id <tid> 
 | dsh | 配置文件 | `~/.dsh/settings.yaml` + `.credentials.yaml` | YAML 环境变量引用 |
 | Hermes | 配置文件 | `~/.hermes/config.yaml` | YAML `api_key` + headers |
 | OpenClaw | 配置文件 | `~/.openclaw/openclaw.json` | JSON `apiKey` + headers |
+| Antigravity | 环境变量（向导生成 env 文件） | `~/.config/agy-gateway/memory-proxy.env` / `AGY_LLM_GATEWAY_*` | env `AGY_LLM_GATEWAY_API_KEY` |
+| Cursor | 环境变量（向导生成 env 文件） | `~/.cursor/memory-proxy.env` / `CURSOR_LOCAL_AGENT_*` | env `CURSOR_LOCAL_AGENT_API_KEY` |
 
 ---
 
@@ -147,8 +155,8 @@ tsx agents/asset-import.ts --source claude-code --agent-id <id> --team-id <tid> 
 
 ```
 /:agent/:spaceId/v1/messages          → Anthropic 协议 (CC, CB-Anthropic)
-/:agent/:spaceId/v1/chat/completions  → OpenAI Chat (CB, WB-web, dsh, Hermes, OpenClaw)
-/:agent/:spaceId/chat/completions     → OpenAI Chat 无 v1 前缀 (dsh)
+/:agent/:spaceId/v1/chat/completions  → OpenAI Chat (CB, WB-web, dsh, Hermes, OpenClaw, Antigravity, Cursor)
+/:agent/:spaceId/chat/completions     → OpenAI Chat 无 v1 前缀 (dsh, Antigravity, Cursor)
 /:agent/:spaceId/v1/responses         → Responses API (Codex, WB-desktop)
 /:agent/:spaceId/responses            → Responses API 无 v1 前缀 (Codex, WB-desktop)
 ```
@@ -158,7 +166,7 @@ tsx agents/asset-import.ts --source claude-code --agent-id <id> --team-id <tid> 
 ## Header 预选（通用，所有 agent 均可使用）
 
 除了交互式 Form 之外，**所有 agent** 都支持通过 HTTP Header 直接完成 session 注册，跳过表单交互。适用于：
-- 无法响应 form（如 Hermes / OpenClaw）
+- 无法响应 form（如 Hermes / OpenClaw / Antigravity / Cursor）
 - 想跳过表单加速首帧（如 CI/CD 自动化场景）
 - 第三方平台 / 自行开发的 Agent
 
@@ -183,7 +191,7 @@ tsx agents/asset-import.ts --source claude-code --agent-id <id> --team-id <tid> 
 http://<proxy-host>:<port>/<agent-source>/<spaceId>
 ```
 
-- `<agent-source>`：必须从 Proxy 支持的值中选用：`claude-code`、`codebuddy`、`workbuddy`、`codex`、`hermes`、`openclaw`。其他平台可伪装成其中之一接入（如使用 `codebuddy`）
+- `<agent-source>`：必须从 Proxy 支持的值中选用：`claude-code`、`codebuddy`、`workbuddy`、`codex`、`hermes`、`openclaw`、`antigravity`、`cursor`。其他平台可伪装成其中之一接入（如使用 `codebuddy`）
 - `<spaceId>`：memory 实例 ID（本地部署固定为 `default`）
 
 ---

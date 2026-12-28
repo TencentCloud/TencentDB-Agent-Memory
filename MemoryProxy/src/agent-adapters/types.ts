@@ -9,7 +9,7 @@
  *     marker 位置上跟主对话不同 (n-2 vs n-1)。
  *   - CodeBuddy (openai 协议): user content 常是字符串，可能夹杂 CB 内部
  *     标签 —— 结构和 CC 差异大。
- *   - 其他（cursor / windsurf / 自定义 SDK）: 未研究。
+ *   - 其他（windsurf / 自定义 SDK）: 未研究；antigravity / cursor 已各自有独立 adapter。
  *
  * proxy 里三个地方需要按客户端适配：
  *   1. 分类请求类别 (main / fork / sidequery) —— 决定后续 stage 走哪条路径
@@ -30,7 +30,7 @@
 export type AgentKind =
   | "claude-code" | "codebuddy" | "codex" | "workbuddy"
   | "dsh" | "opencode" | "pi"
-  | "hermes" | "openclaw"
+  | "hermes" | "openclaw" | "antigravity" | "cursor"
   | "unknown";
 
 export type RequestKind = "main" | "fork" | "sidequery" | "auxiliary";

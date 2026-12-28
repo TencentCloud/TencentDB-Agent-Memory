@@ -1,0 +1,130 @@
+/**
+ * Antigravity / Cursor 客户端适配回归测试。
+ *
+ * 覆盖 20 项 checklist 里可在单测层验证的部分：
+ *   adapter 工厂与两个适配点、supported-agents 事实源、Core yaml 同步、
+ *   header-only 契约、agent strategy、计费路径白名单、session id header。
+ */
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import { antigravityAdapter } from "../agent-adapters/antigravity.js";
+import { cursorAdapter } from "../agent-adapters/cursor.js";
+import { resolveAgentAdapter } from "../agent-adapters/index.js";
+import { DEFAULT_SUPPORTED_AGENTS, isSupportedAgent } from "../supported-agents.js";
+import { extractSpaceIdFromPath } from "../credit-reporter.js";
+import { isHeaderOnlyAgent } from "../session/preset.js";
+import { extractSessionId } from "../session/session-key.js";
+import { resolveAgentStrategy } from "../pipeline/strategies/agent/index.js";
+import { createApp } from "../server.js";
+
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+
+describe("agent-adapters 分派", () => {
+  it("antigravity / cursor 命中独立 adapter，未知客户端仍落 default", () => {
+    expect(resolveAgentAdapter("antigravity").agentKind).toBe("antigravity");
+    expect(resolveAgentAdapter("cursor").agentKind).toBe("cursor");
+    expect(resolveAgentAdapter("windsurf").agentKind).toBe("unknown");
+  });
+});
+
+describe.each([
+  ["antigravity", antigravityAdapter, { "x-antigravity-request-kind": "title" }],
+  ["cursor", cursorAdapter, { "x-cursor-request-purpose": "summary" }],
+] as const)("%s adapter", (_name, adapter, auxHeaders) => {
+  it("主请求恒 main，不误伤多轮对话", () => {
+    expect(adapter.classifyRequest({ messages: [{ role: "user", content: "hello" }] })).toBe("main");
+    expect(adapter.classifyRequest({
+      messages: [
+        { role: "system", content: "You are a title generator. Output only a thread title." },
+        { role: "user", content: "a" },
+        { role: "assistant", content: "b" },
+      ],
+    })).toBe("main");
+  });
+
+  it("显式辅助 header 与短请求 system marker 判 auxiliary", () => {
+    expect(adapter.classifyRequest({ messages: [] }, undefined, auxHeaders)).toBe("auxiliary");
+    expect(adapter.classifyRequest({
+      messages: [
+        { role: "system", content: "You are a title generator. You output ONLY a thread title." },
+        { role: "user", content: "the conversation so far" },
+      ],
+    })).toBe("auxiliary");
+    expect(adapter.classifyRequest({ messages: [] }, undefined, { "x-unrelated": "title" })).toBe("main");
+  });
+
+  it("extractUserText 兼容裸文本 / user_query wrapper / content blocks", () => {
+    expect(adapter.extractUserText("帮我写个函数")).toBe("帮我写个函数");
+    expect(adapter.extractUserText("<user_query>继续</user_query>")).toBe("继续");
+    expect(adapter.extractUserText([
+      { type: "text", text: "<system-reminder>内部元数据</system-reminder>" },
+      { type: "text", text: "真正的问题" },
+    ])).toContain("真正的问题");
+    expect(adapter.extractUserText([{ type: "image_url", image_url: { url: "x" } }])).toBeNull();
+  });
+});
+
+describe("supported-agents 事实源与 Core yaml 同步", () => {
+  it("两个 agent 都是 openai-chat 且受支持", () => {
+    for (const source of ["antigravity", "cursor"]) {
+      expect(isSupportedAgent(source)).toBe(true);
+      expect(DEFAULT_SUPPORTED_AGENTS.find((a) => a.agent_source === source)?.protocol).toBe("openai-chat");
+    }
+  });
+
+  it("Core standalone yaml 的 upstream.supportedAgents 与常量一致", () => {
+    const yaml = readFileSync(resolve(repoRoot, "MemoryCore/tdai-gateway.standalone.yaml"), "utf8");
+    for (const agent of DEFAULT_SUPPORTED_AGENTS) {
+      expect(yaml).toContain(`- agent_source: ${agent.agent_source}`);
+    }
+  });
+});
+
+describe("header-only 契约", () => {
+  it("两个 agent 都在 HEADER_ONLY_AGENTS 且 strategy 关闭 form", () => {
+    for (const source of ["antigravity", "cursor"]) {
+      expect(isHeaderOnlyAgent(source)).toBe(true);
+      const strategy = resolveAgentStrategy(source);
+      expect(strategy.agentKind).toBe(source);
+      expect(strategy.supportsSessionForm).toBe(false);
+      expect(strategy.bypassOnPresetFail).toBe(true);
+      expect(strategy.stageGates.modelGate).toBe(true);
+    }
+  });
+});
+
+describe("计费路径与会话标识", () => {
+  it("extractSpaceIdFromPath 认两个新 agent 前缀，拒绝相似前缀", () => {
+    expect(extractSpaceIdFromPath("/antigravity/default/v1/chat/completions")).toBe("default");
+    expect(extractSpaceIdFromPath("/cursor/mem-demo/v1/models")).toBe("mem-demo");
+    expect(extractSpaceIdFromPath("/proxyfake/default/v1/models")).toBeNull();
+  });
+
+  it("专属 session header 参与提取（大小写不敏感）", () => {
+    expect(extractSessionId({ "X-Antigravity-Conversation-Id": " agy-1 " })).toBe("agy-1");
+    expect(extractSessionId({ "x-cursor-conversation-id": "cur-1" })).toBe("cur-1");
+    expect(extractSessionId({}, { client_metadata: { session_id: "meta-1" } })).toBe("meta-1");
+  });
+});
+describe("server 路由注册（marker 对称性）", () => {
+  const config = new Proxy({} as never, { get: (_t, k) => {
+    if (k === "costGuard") return { markerOptIn: true };
+    if (k === "injection") return { assetReflection: { markerOptIn: true } };
+    return {};
+  } }) as never;
+
+  it("两个 agent 的 chat / aux / cost-guard / analyse 路由都已注册", () => {
+    const app = createApp(config);
+    const paths = app.routes.map((r) => r.method + " " + r.path);
+    for (const agent of ["antigravity", "cursor"]) {
+      expect(paths).toContain("POST /" + agent + "/:spaceId/v1/chat/completions");
+      expect(paths).toContain("POST /" + agent + "/:spaceId/chat/completions");
+      expect(paths).toContain("POST /" + agent + "/:spaceId/v1/embeddings");
+      expect(paths).toContain("POST /" + agent + "/:spaceId/cost-guard/cheap/v1/chat/completions");
+      expect(paths).toContain("POST /" + agent + "/:spaceId/analyse/v1/chat/completions");
+    }
+  });
+});
+
