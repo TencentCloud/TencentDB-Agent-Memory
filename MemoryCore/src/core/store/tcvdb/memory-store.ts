@@ -17,6 +17,7 @@ import type {
   IMemoryStore,
   StoreCapabilities,
   StoreInitResult,
+  L1SearchFilter,
   L1SearchResult,
   L1FtsResult,
   L1RecordRow,
@@ -965,7 +966,7 @@ export class TcvdbMemoryStore implements IMemoryStore {
     queryText: string,
     topK: number,
     outputFields: string[],
-    filter?: IsolationFilter,
+    filterExpr?: string,
   ): Promise<Array<Array<Record<string, unknown>>>> {
     if (!queryText.trim() || topK === 0) return [[]];
     try {
@@ -977,7 +978,6 @@ export class TcvdbMemoryStore implements IMemoryStore {
       if (!this.bm25Encoder) throw new Error("BM25 encoder is not configured");
       const sparseVec = this.bm25Encoder.encodeQueries([queryText])[0];
       if (!sparseVec?.length) return [[]];
-      const filterExpr = joinFilter(buildIsolationConditions(filter));
       const resp = await this.client.fullTextSearch(collection, {
         match: { fieldName: "sparse_vector", data: [sparseVec] },
         limit: topK,
@@ -1010,7 +1010,7 @@ export class TcvdbMemoryStore implements IMemoryStore {
 
   // ── L1 Search Operations ─────────────────────────────────
 
-  async searchL1Vector(_queryEmbedding: Float32Array, topK?: number, queryText?: string, filter?: IsolationFilter): Promise<L1SearchResult[]> {
+  async searchL1Vector(_queryEmbedding: Float32Array, topK?: number, queryText?: string, filter?: L1SearchFilter): Promise<L1SearchResult[]> {
     // TCVDB uses server-side embedding — delegate to hybrid search with text
     if (queryText) {
       return this.searchL1HybridAsync({ queryText, topK, filter });
@@ -1020,7 +1020,7 @@ export class TcvdbMemoryStore implements IMemoryStore {
     return [];
   }
 
-  async searchL1Fts(ftsQuery: string, limit?: number, filter?: IsolationFilter): Promise<L1FtsResult[]> {
+  async searchL1Fts(ftsQuery: string, limit?: number, filter?: L1SearchFilter): Promise<L1FtsResult[]> {
     // Native BM25 callers pass raw text; embedding-enabled stores retain hybrid search.
     if (!ftsQuery) return [];
     const results = await this.searchL1HybridAsync({ queryText: ftsQuery, topK: limit, filter });
@@ -1033,7 +1033,7 @@ export class TcvdbMemoryStore implements IMemoryStore {
     queryEmbedding?: Float32Array;
     sparseVector?: SparseVector;
     topK?: number;
-    filter?: IsolationFilter;
+    filter?: L1SearchFilter;
   }): Promise<L1SearchResult[]> {
     const queryText = params.query;
     if (!queryText) return [];
@@ -1047,19 +1047,20 @@ export class TcvdbMemoryStore implements IMemoryStore {
   async searchL1HybridAsync(params: {
     queryText: string;
     topK?: number;
-    filter?: IsolationFilter;
+    filter?: L1SearchFilter;
   }): Promise<L1SearchResult[]> {
     const { queryText, topK = 10, filter } = params;
     if (!queryText) return [];
+    const conditions = buildIsolationConditions(filter);
+    if (filter?.type) conditions.push(eqFilter("type", filter.type));
+    const filterExpr = joinFilter(conditions);
     if (!this.embeddingEnabled) {
-      return this._parseL1SearchResults(await this._searchBm25(this.l1Collection, queryText, topK, L1_OUTPUT_FIELDS, filter));
+      return this._parseL1SearchResults(await this._searchBm25(this.l1Collection, queryText, topK, L1_OUTPUT_FIELDS, filterExpr));
     }
 
     try {
       await this._ensureInit();
       if (this.degraded) return [];
-
-      const filterExpr = joinFilter(buildIsolationConditions(filter));
 
       // Build search params
       const searchParams: Record<string, unknown> = {
@@ -1425,15 +1426,14 @@ export class TcvdbMemoryStore implements IMemoryStore {
   }): Promise<L0SearchResult[]> {
     const { queryText, topK = 10, filter } = params;
     if (!queryText) return [];
+    const filterExpr = joinFilter(buildIsolationConditions(filter));
     if (!this.embeddingEnabled) {
-      return this._parseL0SearchResults(await this._searchBm25(this.l0Collection, queryText, topK, L0_OUTPUT_FIELDS, filter));
+      return this._parseL0SearchResults(await this._searchBm25(this.l0Collection, queryText, topK, L0_OUTPUT_FIELDS, filterExpr));
     }
 
     try {
       await this._ensureInit();
       if (this.degraded) return [];
-
-      const filterExpr = joinFilter(buildIsolationConditions(filter));
 
       const searchParams: Record<string, unknown> = {
         limit: topK,
