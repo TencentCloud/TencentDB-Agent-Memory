@@ -261,7 +261,11 @@ export class MongoFSBackend implements IStorageBackend {
     await this.ensureIndexes();
     const meta = await this.objects().findOne({ _id: key });
     if (!meta) return null;
+    return this.readGeneration(meta, true);
+  }
 
+  private async readGeneration(meta: ObjectDoc, canRetry: boolean): Promise<StorageObject | null> {
+    const key = meta._id;
     const chunkFilter = {
       key,
       ...(meta.generation
@@ -275,6 +279,14 @@ export class MongoFSBackend implements IStorageBackend {
     );
     const contiguous = parts.every((part, index) => part.seq === index);
     if (parts.length !== meta.nextSeq || !contiguous || content.length !== meta.size) {
+      // A replacement can retire these chunks between the metadata and chunk reads.
+      // Retry once with the new snapshot, never for a stable but corrupt object.
+      const latest = await this.objects().findOne({ _id: key });
+      if (!latest) return null;
+      if (latest.generation !== meta.generation || latest.version !== meta.version) {
+        if (canRetry) return this.readGeneration(latest, false);
+        throw new Error(`${TAG} getObject concurrent metadata change for ${key}`);
+      }
       throw new Error(
         `${TAG} object ${key} is corrupt ` +
           `(expected ${meta.nextSeq} chunks/${meta.size} bytes, ` +

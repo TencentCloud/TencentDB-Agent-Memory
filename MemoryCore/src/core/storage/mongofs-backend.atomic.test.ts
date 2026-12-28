@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { MongoFSBackend } from "./mongo-fs-backend.js";
 
 function matches(value: Record<string, unknown>, filter: Record<string, any>): boolean {
@@ -22,10 +22,16 @@ function matches(value: Record<string, unknown>, filter: Record<string, any>): b
 class FakeCollection {
   docs: Record<string, any>[] = [];
   failNextInsert = false;
+  beforeQuery?: () => Promise<void>;
 
   async createIndex() {}
 
   async dropIndex() {}
+
+  async deleteOne(filter: Record<string, any>) {
+    const index = this.docs.findIndex((doc) => matches(doc, filter));
+    if (index !== -1) this.docs.splice(index, 1);
+  }
 
   async deleteMany(filter: Record<string, any>) {
     this.docs = this.docs.filter((doc) => !matches(doc, filter));
@@ -78,15 +84,19 @@ class FakeCollection {
   }
 
   async findOne(filter: Record<string, any>) {
-    return this.docs.find((candidate) => matches(candidate, filter)) ?? null;
+    const doc = this.docs.find((candidate) => matches(candidate, filter));
+    // Like MongoDB, return a snapshot unaffected by subsequent updates.
+    return doc ? { ...doc } : null;
   }
 
   find(filter: Record<string, any>) {
-    const selected = this.docs.filter((candidate) => matches(candidate, filter));
     return {
       sort: (order: { seq: number }) => ({
-        toArray: async () =>
-          [...selected].sort((a, b) => (a.seq - b.seq) * order.seq),
+        toArray: async () => {
+          await this.beforeQuery?.();
+          return this.docs.filter((doc) => matches(doc, filter))
+            .sort((a, b) => (a.seq - b.seq) * order.seq);
+        },
       }),
     };
   }
@@ -164,6 +174,47 @@ describe("MongoFSBackend atomic replacement", () => {
     expect(current?.content.toString()).toBe("old-valid");
   });
 
+  it("reads the replacement when a writer retires chunks after the metadata read", async () => {
+    const db = new FakeDb();
+    const backend = new MongoFSBackend({ db: db as any });
+    await backend.putObject("state.json", "old");
+    db.chunks.beforeQuery = async () => {
+      db.chunks.beforeQuery = undefined;
+      await backend.putObject("state.json", "updated", { contentType: "text/plain" });
+    };
+
+    const object = await backend.getObject("state.json");
+    expect(object?.content.toString()).toBe("updated");
+    expect(object).toMatchObject({ size: 7, contentType: "text/plain" });
+  });
+
+  it.each([false, true])("handles a concurrent delete (recreate at version 1: %s)", async (recreate) => {
+    const db = new FakeDb();
+    const backend = new MongoFSBackend({ db: db as any });
+    await backend.putObject("state.json", "old");
+    db.chunks.beforeQuery = async () => {
+      db.chunks.beforeQuery = undefined;
+      await backend.deleteObject("state.json");
+      if (recreate) await backend.putObject("state.json", "new");
+    };
+
+    const object = await backend.getObject("state.json");
+    if (recreate) expect(object?.content.toString()).toBe("new");
+    else expect(object).toBeNull();
+  });
+
+  it("bounds retries when both generations are replaced during a read", async () => {
+    const db = new FakeDb();
+    const backend = new MongoFSBackend({ db: db as any });
+    await backend.putObject("state.json", "old");
+    const replace = () => backend.putObject("state.json", "new");
+    const overlap = vi.fn().mockImplementationOnce(replace).mockImplementationOnce(replace);
+    db.chunks.beforeQuery = overlap;
+
+    await expect(backend.getObject("state.json")).rejects.toThrow(/concurrent/i);
+    expect(overlap).toHaveBeenCalledTimes(2);
+  });
+
   it("rejects metadata whose committed chunks are missing or truncated", async () => {
     const db = new FakeDb();
     db.objects.docs.push({
@@ -175,8 +226,10 @@ describe("MongoFSBackend atomic replacement", () => {
     });
     const backend = new MongoFSBackend({ db: db as any });
 
+    const reads = vi.spyOn(db.chunks, "find");
     await expect(backend.getObject("corrupt.json")).rejects.toThrow(
       "object corrupt.json is corrupt",
     );
+    expect(reads).toHaveBeenCalledOnce();
   });
 });
