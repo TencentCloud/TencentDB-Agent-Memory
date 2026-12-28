@@ -8,7 +8,9 @@ import { __resetSessionRepoForTests } from "../../../db/sessionRepo.js";
 import { __resetInjectionPipelineForTests, getInjectionPipeline } from "../../../injection/index.js";
 import { setCoreKnowledgeClient } from "../../../knowledge/core-client.js";
 import { setCoreSkillClient } from "../../../skill/core-client.js";
-import { __resetSessionStoreForTests, getSessionStore } from "../../../session/store.js";
+// Load the runner's session entry before a timed request installs its fetch stub.
+import { getSessionStore } from "../../../session/index.js";
+import { __resetSessionStoreForTests } from "../../../session/store.js";
 import { __resetProxyStorageForTests } from "../../../storage/factory.js";
 import { runOpenaiChatPipeline } from "../openai-chat.js";
 
