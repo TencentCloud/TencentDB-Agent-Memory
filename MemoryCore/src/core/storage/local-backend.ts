@@ -19,7 +19,7 @@ import {
 } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { join, dirname, basename, sep, resolve } from "node:path";
+import { join, dirname, sep, resolve } from "node:path";
 import type {
   IStorageBackend,
   StorageObject,
@@ -36,19 +36,28 @@ const TAG = "[storage][local]";
 async function writeFileAtomic(filePath: string, content: string | Buffer): Promise<void> {
   const directory = dirname(filePath);
   await mkdir(directory, { recursive: true });
-  const tempPath = join(directory, `.${basename(filePath)}.${randomUUID()}.tmp`);
-
+  let mode: number | undefined;
   try {
-    await writeFile(tempPath, content, { flag: "wx", mode: 0o666 });
-    const handle = await open(tempPath, "r+");
+    mode = (await stat(filePath)).mode & 0o777;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+
+  const tempPath = join(directory, `.tmp-${randomUUID()}`);
+  const handle = await open(tempPath, "wx", mode);
+  try {
     try {
+      // Create with the target's restrictions, then restore any bits masked by umask.
+      if (mode !== undefined) await handle.chmod(mode);
+      await writeFile(handle, content);
       await handle.sync();
     } finally {
       await handle.close();
     }
     await rename(tempPath, filePath);
-  } finally {
+  } catch (err) {
     await unlink(tempPath).catch(() => {});
+    throw err;
   }
 }
 
