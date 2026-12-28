@@ -138,6 +138,24 @@ describe.each(["conversation", "atomic"] as const)("POST /v3/%s/search with a ti
     });
 
     if (mode === "vector") {
+      it("falls back when NaN distances fill the KNN window", async () => {
+        put({ id: "bare", rank: 50, at: inside, embedded: false });
+        put({ id: "target", rank: 60, at: inside });
+        // Some SQLite bindings expose undefined cosine distances as null instead.
+        const key = kind === "conversation" ? "stmtL0SearchVec" : "stmtSearchVec";
+        const original = store[key];
+        try {
+          Object.assign(store, { [key]: {
+            all: (_query: Buffer, k: number) => Array.from({ length: k }, () => ({
+              record_id: "bare", distance: Number.NaN,
+            })),
+          } });
+          expect(await search(range)).toEqual(["target"]);
+        } finally {
+          store[key] = original;
+        }
+      });
+
       it("skips records in the range that have no usable vector", async () => {
         // Older versions stored a zero vector when embedding failed. KNN returns those first.
         const insertVector = store["db"].prepare(`INSERT INTO ${kind === "conversation" ? "l0_vec" : "l1_vec"} VALUES (?, ?, ?)`);

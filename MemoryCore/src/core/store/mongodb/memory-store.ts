@@ -406,6 +406,7 @@ export class MongoMemoryStore implements IMemoryStore {
     const searchText = ftsQueryToSearchText(ftsQuery);
     if (!searchText) return [];
     const coll = await this.coll(COLLECTIONS.L1);
+    // updated_time_ms and the updated_time used by query/count both come from record.updatedAt.
     const docs = await this.runSearch(coll, searchText, limit, "updated_time_ms", filter);
     return docs.map(({ doc, score }) => docToL1FtsResult(doc as unknown as L1Doc, score));
   }

@@ -1386,7 +1386,9 @@ export class VectorStore implements IMemoryStore {
     const { clause, params } = timeRangeWhere(layer, filter);
     const knn = (layer === "L0" ? this.stmtL0SearchVec! : this.stmtSearchVec!).all(query, k) as VectorRow[];
     const inRange = this.db.prepare(`SELECT 1 FROM ${records} r WHERE r.record_id = ? AND ${clause}`);
-    const rows = knn.filter((row) => row.distance != null && inRange.get(row.record_id, ...params));
+    const rows = knn.filter(({ distance, record_id }) =>
+      distance != null && !Number.isNaN(distance) && inRange.get(record_id, ...params)
+    );
     if (rows.length >= topK || knn.length < k) return rows;
     return this.db.prepare(`
       SELECT r.record_id, vec_distance_cosine(v.embedding, ?) AS distance

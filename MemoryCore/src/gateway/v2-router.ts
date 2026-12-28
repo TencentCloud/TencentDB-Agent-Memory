@@ -930,6 +930,7 @@ function withTimeRange(
   { time_start, time_end }: { time_start?: string; time_end?: string },
 ): SearchFilter | undefined {
   if (!time_start && !time_end) return filter;
+  // Match query/count parsing: unparseable bounds become NaN instead of triggering HTTP 400.
   return {
     ...filter,
     timeStartMs: time_start ? new Date(time_start).getTime() : undefined,
