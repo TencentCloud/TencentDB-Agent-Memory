@@ -56,9 +56,9 @@ describe("WikiService import name map", () => {
     }));
 
     fsFailure.failNextWrite = true;
-    service.writeImportNameMap("service", "team", "wiki", "incoming", {
+    expect(service.writeImportNameMap("service", "team", "wiki", "incoming", {
       source: "incoming.md",
-    });
+    })).toEqual({ ok: false, error: "simulated process interruption" });
 
     expect(existsSync(mapPath)).toBe(true);
     expect(JSON.parse(readFileSync(mapPath, "utf8"))).toEqual({
@@ -68,9 +68,9 @@ describe("WikiService import name map", () => {
       },
     });
 
-    service.writeImportNameMap("service", "team", "wiki", "incoming", {
+    expect(service.writeImportNameMap("service", "team", "wiki", "incoming", {
       source: "incoming.md",
-    });
+    })).toEqual({ ok: true });
 
     expect(JSON.parse(readFileSync(mapPath, "utf8"))).toEqual({
       version: 1,
