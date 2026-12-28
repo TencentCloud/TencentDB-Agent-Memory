@@ -141,7 +141,7 @@ function resolveSandboxedPath(workspaceDir: string, relativePath: string): strin
 // Tool definitions (Vercel AI SDK `tool()` format)
 // ============================
 
-function createSandboxedTools(workspaceDir: string, logger?: Logger, options?: ReadToolOptions) {
+export function createSandboxedTools(workspaceDir: string, logger?: Logger, options?: ReadToolOptions) {
   const readLimiter = new ReadLimiter({
     maxBytes: options?.readMaxBytes,
     totalBudgetBytes: options?.readBudgetBytes,
@@ -209,7 +209,12 @@ function createSandboxedTools(workspaceDir: string, logger?: Logger, options?: R
             let original: string | null = null;
             try {
               original = await fsPromises.readFile(resolved, "utf-8");
-            } catch { /* file did not exist */ }
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+                options?.onReadRefused?.("io-error", 0);
+                throw err;
+              }
+            }
             staging.stage(
               resolved,
               args.content,
@@ -270,7 +275,12 @@ function createSandboxedTools(workspaceDir: string, logger?: Logger, options?: R
           let original: string | null = null;
           try {
             original = await fsPromises.readFile(resolved, "utf-8");
-          } catch { /* file did not exist */ }
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+              options?.onReadRefused?.("io-error", 0);
+              throw err;
+            }
+          }
           const stagedExisting = staging?.get(resolved);
           let content = stagedExisting !== undefined ? stagedExisting : original;
           if (content === null) {

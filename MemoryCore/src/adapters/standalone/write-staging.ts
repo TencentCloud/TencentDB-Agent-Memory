@@ -69,8 +69,10 @@ export class WriteStaging {
   ): void {
     const existing = this.staged.get(key);
     if (existing) {
-      existing.content = content;
-      existing.commit = commit;
+      // Replace the entry instead of mutating it: `visible` (the beginStep
+      // snapshot) holds references to the previous entry, and same-step reads
+      // must still see that earlier content.
+      this.staged.set(key, { content, commit, original: existing.original });
     } else {
       this.staged.set(key, { content, commit, original });
     }

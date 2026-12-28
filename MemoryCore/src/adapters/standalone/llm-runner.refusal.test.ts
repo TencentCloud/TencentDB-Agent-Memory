@@ -12,13 +12,14 @@
  * non-streaming) is exercised.
  */
 import { createServer, type Server, type ServerResponse } from "node:http";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { LocalStorageBackend } from "../../core/storage/local-backend.js";
 import { StorageAdapter } from "../../core/storage/adapter.js";
-import { StandaloneLLMRunner } from "./llm-runner.js";
+import { StandaloneLLMRunner, createSandboxedTools } from "./llm-runner.js";
+import { WriteStaging } from "./write-staging.js";
 
 const OVER_LIMIT = "x".repeat(262150) + "-tail"; // 262,155 bytes > 256 KiB
 const logger = { debug() {}, info() {}, warn() {}, error() {} };
@@ -374,6 +375,28 @@ describe("StandaloneLLMRunner same-response read refusal", () => {
       expect(readFileSync(join(dir, "notes.md"), "utf-8")).toBe("staged-hello");
     } finally {
       await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+
+describe("sandboxed tools: non-ENOENT readFile failure is not treated as a missing file", () => {
+  it("fires io-error instead of staging a null-original rollback that would delete the file", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sandbox-read-error-"));
+    try {
+      mkdirSync(join(dir, "adir")); // readFile(directory) throws EISDIR on this platform
+      const events: Array<[string, number]> = [];
+      const tools = createSandboxedTools(dir, undefined, {
+        staging: new WriteStaging(),
+        onReadRefused: (kind, totalBytes) => events.push([kind, totalBytes]),
+      }) as any;
+
+      const res = await tools.write.execute({ path: "adir", content: "x" });
+      expect(JSON.parse(res).error).toBeTruthy();
+      expect(events).toEqual([["io-error", 0]]);
+      expect(existsSync(join(dir, "adir"))).toBe(true);
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });

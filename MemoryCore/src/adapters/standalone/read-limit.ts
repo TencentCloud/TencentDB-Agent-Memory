@@ -24,7 +24,7 @@ export const DEFAULT_READ_MAX_BYTES = 256 * 1024;
 /** Default cumulative cap for all reads within one LLM run. */
 export const DEFAULT_READ_BUDGET_BYTES = 512 * 1024;
 
-export type ReadRefusalKind = "too-large" | "budget-exhausted";
+export type ReadRefusalKind = "too-large" | "budget-exhausted" | "io-error";
 
 export interface ReadToolOptions {
   /** Max bytes returned by a single read call. */

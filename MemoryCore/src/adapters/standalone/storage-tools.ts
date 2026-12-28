@@ -128,7 +128,13 @@ export function createStorageTools(
         }
         try {
           if (staging) {
-            const original = await storage.readFile(key);
+            let original: string | null;
+            try {
+              original = await storage.readFile(key);
+            } catch (err) {
+              options?.onReadRefused?.("io-error", 0);
+              throw err;
+            }
             staging.stage(
               key,
               args.content,
@@ -181,7 +187,13 @@ export function createStorageTools(
         }
         if (!args.edits || args.edits.length === 0) return JSON.stringify({ error: "edits array cannot be empty." });
         try {
-          const original = await storage.readFile(key);
+          let original: string | null;
+          try {
+            original = await storage.readFile(key);
+          } catch (err) {
+            options?.onReadRefused?.("io-error", 0);
+            throw err;
+          }
           const stagedExisting = staging?.get(key);
           const existing = stagedExisting !== undefined ? stagedExisting : original;
           if (existing === null) {

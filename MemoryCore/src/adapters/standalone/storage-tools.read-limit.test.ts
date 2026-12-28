@@ -137,6 +137,25 @@ describe("storage read tool size cap", () => {
     expect(files["scene_blocks/a.md"]).toBe("edited content");
   });
 
+  it("does not leak a same-step rewrite into that step's read view", async () => {
+    const files: Record<string, string> = { "scene_blocks/a.md": "old" };
+    const staging = new WriteStaging();
+    const tools = createStorageTools(storageWithFiles(files), "scene_blocks/", undefined, { staging }) as any;
+
+    staging.beginStep(); // step 1
+    await tools.write.execute({ path: "a.md", content: "v1" });
+    await expect(tools.read.execute({ path: "a.md" })).resolves.toBe("old");
+
+    staging.beginStep(); // step 2: sees v1
+    await expect(tools.read.execute({ path: "a.md" })).resolves.toBe("v1");
+    await tools.write.execute({ path: "a.md", content: "v2" });
+    // Same-step rewrite must not be visible to a sibling read in this step.
+    await expect(tools.read.execute({ path: "a.md" })).resolves.toBe("v1");
+
+    staging.beginStep(); // step 3: now v2
+    await expect(tools.read.execute({ path: "a.md" })).resolves.toBe("v2");
+  });
+
   it("rolls back paths already written when a later commit write fails", async () => {
     const files: Record<string, string> = {
       "scene_blocks/a.md": "old-a",
@@ -214,6 +233,25 @@ describe("storage read tool size cap", () => {
     expect(files["scene_blocks/a.md"]).toBe("a".repeat(12));
     expect(files["scene_blocks/b.md"]).toBe("b".repeat(9));
     expect(files["scene_blocks/c.md"]).toBeUndefined();
+  });
+
+  it("does not treat a non-ENOENT storage read error as a missing file", async () => {
+    const backend = {
+      type: "local",
+      getObject: async () => { throw Object.assign(new Error("EACCES"), { code: "EACCES" }); },
+      putObject: async () => {},
+    } as unknown as IStorageBackend;
+    const staging = new WriteStaging();
+    const events: Array<[string, number]> = [];
+    const tools = createStorageTools(new StorageAdapter(backend), "scene_blocks/", undefined, {
+      staging,
+      onReadRefused: (kind, totalBytes) => events.push([kind, totalBytes]),
+    }) as any;
+
+    const res = await tools.write.execute({ path: "a.md", content: "x" });
+    expect(JSON.parse(res).error).toContain("EACCES");
+    expect(events).toEqual([["io-error", 0]]);
+    expect(staging.size).toBe(0);
   });
 
   it("leaves not-found and sandbox errors unchanged", async () => {
