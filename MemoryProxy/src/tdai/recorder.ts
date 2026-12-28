@@ -62,8 +62,10 @@ export function buildChatUserTurnKey(messages: unknown[]): string | undefined {
  * instead of a single one.
  */
 const USER_DEDUPE_TTL_MS = 10 * 60 * 1000;
-const USER_DEDUPE_MAX_HASHES = 8;
-const USER_DEDUPE_MAX_PARTITIONS = 1000;
+/** Soft threshold: expired entries are swept once the map reaches this size. */
+const USER_DEDUPE_PRUNE_THRESHOLD_PARTITIONS = 1000;
+const USER_DEDUPE_PARTITION_PRUNE_INTERVAL_MS = 60 * 1000;
+let lastPartitionPruneAt = Number.NEGATIVE_INFINITY;
 
 interface UserDedupePartition {
   hashes: { hash: string; seenAt: number }[];
@@ -111,14 +113,43 @@ export function buildUserTurnKey(historyBeforeUser: unknown[], userContent: stri
 }
 
 /**
+ * Whether an item can be part of an incremental Responses request around the
+ * new user message: fixed context (developer / system instructions, reasoning
+ * items) rather than prior dialog turns or tool-loop items.
+ */
+function isFixedResponsesContextItem(item: unknown): boolean {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+  const record = item as Record<string, unknown>;
+  const role = typeof record.role === "string" ? record.role : "";
+  if (role === "developer" || role === "system") return true;
+  const type = typeof record.type === "string" ? record.type : "";
+  return type === "reasoning" || type === "developer" || type === "system";
+}
+
+/**
+ * An incremental Responses request (`previous_response_id`) sends only the new
+ * items for this turn: the anchor user message plus any fixed context items,
+ * with no earlier dialog messages and no tool-loop continuation items.
+ * Full-history clients resend earlier user / assistant / tool items (and keep
+ * them after the anchor during a tool loop).
+ */
+function isIncrementalResponsesInput(input: unknown[], anchorIndex: number): boolean {
+  for (let i = 0; i < input.length; i++) {
+    if (i === anchorIndex) continue;
+    if (!isFixedResponsesContextItem(input[i])) return false;
+  }
+  return true;
+}
+
+/**
  * Fingerprint of the human turn that owns the latest user message in a
  * Responses API `input[]`. An incremental session (`previous_response_id`)
- * sends only the new items, so the history before the anchor is empty on every
- * turn and repeated text ("继续", "ok") would otherwise reuse the previous
- * turn's key. Fold the previous response id into the key when there is no
- * history to separate turns; full-history requests keep using the history
- * alone so a turn's tool-loop requests stay stable even when they carry a new
- * previous_response_id.
+ * sends only the new items, so repeated text ("继续", "ok") would otherwise
+ * reuse the previous turn's key; fold the previous response id into the key
+ * only for those incremental-shaped requests. Full-history requests keep using
+ * the history alone so a turn's tool-loop requests stay stable even when they
+ * carry a new previous_response_id and the history before the anchor does not
+ * grow.
  */
 export function buildResponsesUserTurnKey(
   input: unknown[],
@@ -127,40 +158,62 @@ export function buildResponsesUserTurnKey(
 ): string {
   const historyBeforeUser = input.slice(0, anchor.index);
   const previous = typeof previousResponseId === "string" ? previousResponseId.trim() : "";
-  const turnScope = historyBeforeUser.length === 0 && previous ? `previous_response_id:${previous}` : undefined;
+  const turnScope =
+    previous && isIncrementalResponsesInput(input, anchor.index)
+      ? `previous_response_id:${previous}`
+      : undefined;
   return buildUserTurnKey(historyBeforeUser, anchor.text, turnScope);
 }
 
-function hasRecentUserHash(partition: UserDedupePartition | undefined, hash: string, now: number): boolean {
+function pruneExpiredSlots(partition: UserDedupePartition, now: number): void {
+  partition.hashes = partition.hashes.filter((slot) => now - slot.seenAt < USER_DEDUPE_TTL_MS);
+}
+
+function pruneExpiredPartitions(now: number): void {
+  for (const [key, partition] of userDedupe) {
+    pruneExpiredSlots(partition, now);
+    if (partition.hashes.length === 0) userDedupe.delete(key);
+  }
+}
+
+function pruneExpiredPartitionsIfNeeded(now: number): void {
+  if (userDedupe.size < USER_DEDUPE_PRUNE_THRESHOLD_PARTITIONS) return;
+  if (now - lastPartitionPruneAt < USER_DEDUPE_PARTITION_PRUNE_INTERVAL_MS) return;
+  lastPartitionPruneAt = now;
+  pruneExpiredPartitions(now);
+}
+
+/** Refresh the slot on a hit, including requests that write only assistant text. */
+function touchRecentUserHash(partitionKey: string, hash: string, now: number): boolean {
+  const partition = userDedupe.get(partitionKey);
   if (!partition) return false;
-  return partition.hashes.some((slot) => slot.hash === hash && now - slot.seenAt < USER_DEDUPE_TTL_MS);
+  const index = partition.hashes.findIndex(
+    (slot) => slot.hash === hash && now - slot.seenAt < USER_DEDUPE_TTL_MS,
+  );
+  if (index === -1) return false;
+  const [slot] = partition.hashes.splice(index, 1);
+  slot.seenAt = now;
+  partition.hashes.push(slot);
+  return true;
 }
 
 function rememberUserHash(partitionKey: string, hash: string, now: number): void {
   let partition = userDedupe.get(partitionKey);
   if (!partition) {
-    if (userDedupe.size >= USER_DEDUPE_MAX_PARTITIONS) {
-      for (const [key, candidate] of userDedupe) {
-        if (candidate.hashes.every((slot) => now - slot.seenAt >= USER_DEDUPE_TTL_MS)) {
-          userDedupe.delete(key);
-        }
-      }
-      if (userDedupe.size >= USER_DEDUPE_MAX_PARTITIONS) {
-        const oldestKey = userDedupe.keys().next().value;
-        if (oldestKey !== undefined) userDedupe.delete(oldestKey);
-      }
-    }
+    pruneExpiredPartitionsIfNeeded(now);
     partition = { hashes: [] };
     userDedupe.set(partitionKey, partition);
   }
-  partition.hashes = partition.hashes.filter((slot) => now - slot.seenAt < USER_DEDUPE_TTL_MS);
-  const existing = partition.hashes.find((slot) => slot.hash === hash);
-  if (existing) {
-    existing.seenAt = now;
+  // Only expired entries are removed here. An unexpired slot may belong to a
+  // tool loop that is still in progress, so capacity pressure must never
+  // evict it; the TTL is what retires stale turns.
+  pruneExpiredSlots(partition, now);
+  const existingIndex = partition.hashes.findIndex((slot) => slot.hash === hash);
+  if (existingIndex !== -1) {
+    const [slot] = partition.hashes.splice(existingIndex, 1);
+    slot.seenAt = now;
+    partition.hashes.push(slot);
     return;
-  }
-  if (partition.hashes.length >= USER_DEDUPE_MAX_HASHES) {
-    partition.hashes.shift();
   }
   partition.hashes.push({ hash, seenAt: now });
 }
@@ -169,6 +222,7 @@ function rememberUserHash(partitionKey: string, hash: string, now: number): void
 export function resetUserDedupeForTest(): void {
   userDedupe.clear();
   userDedupeInFlight.clear();
+  lastPartitionPruneAt = Number.NEGATIVE_INFINITY;
 }
 
 export interface RecordTdaiTurnOptions {
@@ -204,7 +258,7 @@ export async function recordTdaiTurn(
   const entryKey = dedupe ? `${options.turnKey ?? contentHash}:${contentHash}` : "";
   const fullKey = dedupe ? `${partitionKey}\u0000${entryKey}` : "";
 
-  let alreadyWritten = dedupe && hasRecentUserHash(userDedupe.get(partitionKey), entryKey, Date.now());
+  let alreadyWritten = dedupe && touchRecentUserHash(partitionKey, entryKey, Date.now());
   let pendingWrite: Promise<boolean> | undefined;
   let resolvePending: ((ok: boolean) => void) | undefined;
 
@@ -215,7 +269,7 @@ export async function recordTdaiTurn(
       const existing = userDedupeInFlight.get(fullKey);
       if (!existing) break;
       const ok = await existing.catch(() => false);
-      if (ok || hasRecentUserHash(userDedupe.get(partitionKey), entryKey, Date.now())) {
+      if (ok || touchRecentUserHash(partitionKey, entryKey, Date.now())) {
         alreadyWritten = true;
         break;
       }

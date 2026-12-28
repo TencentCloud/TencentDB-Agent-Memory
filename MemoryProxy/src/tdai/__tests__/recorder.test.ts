@@ -90,6 +90,56 @@ describe("recordTdaiTurn user dedupe", () => {
     expect(calls[2]).toEqual([{ role: "assistant", content: "answer" }]);
   });
 
+  it("refreshes the dedupe window on a hit even when there is no assistant content to write", async () => {
+    const { client, calls } = fakeClient();
+
+    await recordTdaiTurn(client, identity, user, "first", { turnKey: "turn-1" });
+    vi.advanceTimersByTime(9 * 60 * 1000);
+    await recordTdaiTurn(client, identity, user, null, { turnKey: "turn-1" });
+    vi.advanceTimersByTime(9 * 60 * 1000);
+    await recordTdaiTurn(client, identity, user, "later", { turnKey: "turn-1" });
+
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toEqual([{ role: "assistant", content: "later" }]);
+  });
+
+  it("does not evict an active turn when other turns fill the same partition", async () => {
+    const { client, calls } = fakeClient();
+
+    await recordTdaiTurn(client, identity, user, "first", { turnKey: "turn-1" });
+    for (let i = 0; i < 12; i++) {
+      await recordTdaiTurn(
+        client,
+        identity,
+        { role: "user", content: `other turn ${i}` },
+        `answer ${i}`,
+        { turnKey: `turn-other-${i}` },
+      );
+    }
+    await recordTdaiTurn(client, identity, user, "continued", { turnKey: "turn-1" });
+
+    expect(calls).toHaveLength(14);
+    expect(calls.at(-1)).toEqual([{ role: "assistant", content: "continued" }]);
+  });
+
+  it("does not evict an active partition when many other partitions are created", async () => {
+    const { client, calls } = fakeClient();
+
+    await recordTdaiTurn(client, identity, user, "first", { turnKey: "turn-1" });
+    for (let i = 0; i < 1005; i++) {
+      await recordTdaiTurn(
+        client,
+        { ...identity, sessionId: `session-${i}` },
+        { role: "user", content: `session ${i}` },
+        "answer",
+        { turnKey: "turn-other" },
+      );
+    }
+    await recordTdaiTurn(client, identity, user, "continued", { turnKey: "turn-1" });
+
+    expect(calls.at(-1)).toEqual([{ role: "assistant", content: "continued" }]);
+  });
+
   it("keeps partitions apart by session and by user", async () => {
     const { client, calls } = fakeClient();
 
@@ -208,6 +258,59 @@ describe("recordTdaiTurn user dedupe", () => {
     expect(calls[0]).toEqual([msg, { role: "assistant", content: "first answer" }]);
     expect(calls[1]).toEqual([msg, { role: "assistant", content: "second answer" }]);
     expect(calls[2]).toEqual([{ role: "assistant", content: "first retry" }]);
+  });
+
+  it("writes the user message for incremental turns that repeat text behind fixed context items", async () => {
+    const { client, calls } = fakeClient();
+    const msg: TdaiMessage = { role: "user", content: "ok" };
+    const developer = { type: "message", role: "developer", content: [{ type: "input_text", text: "fixed instructions" }] };
+    const reasoning = { type: "reasoning", id: "rs_1", summary: [] };
+    const incrementalInput = [
+      developer,
+      reasoning,
+      { type: "message", role: "user", content: [{ type: "input_text", text: "ok" }] },
+    ];
+    const anchor = findCodexUserMessage(incrementalInput)!;
+    const key1 = buildResponsesUserTurnKey(incrementalInput, anchor, "resp_1");
+    const key2 = buildResponsesUserTurnKey(incrementalInput, anchor, "resp_2");
+
+    expect(key1).not.toBe(key2);
+    expect(key1).not.toBe(buildUserTurnKey([developer, reasoning], "ok"));
+
+    await recordTdaiTurn(client, identity, msg, "first answer", { turnKey: key1 });
+    await recordTdaiTurn(client, identity, msg, "second answer", { turnKey: key2 });
+
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toEqual([msg, { role: "assistant", content: "first answer" }]);
+    expect(calls[1]).toEqual([msg, { role: "assistant", content: "second answer" }]);
+  });
+
+  it("keeps full-history tool-loop keys stable when previous_response_id changes", async () => {
+    const { client, calls } = fakeClient();
+    const msg: TdaiMessage = { role: "user", content: "ok" };
+    const userItem = { type: "message", role: "user", content: [{ type: "input_text", text: "ok" }] };
+    const toolLoop = [
+      userItem,
+      { type: "function_call", name: "shell", arguments: "{}", call_id: "call_1" },
+      { type: "function_call_output", call_id: "call_1", output: "done" },
+    ];
+    const firstAnchor = findCodexUserMessage([userItem])!;
+    const loopAnchor = findCodexUserMessage(toolLoop)!;
+    const key1 = buildResponsesUserTurnKey([userItem], firstAnchor, undefined);
+    const key2 = buildResponsesUserTurnKey(toolLoop, loopAnchor, "resp_1");
+    const key3 = buildResponsesUserTurnKey(toolLoop, loopAnchor, "resp_2");
+
+    expect(key2).toBe(key1);
+    expect(key3).toBe(key1);
+
+    await recordTdaiTurn(client, identity, msg, "first answer", { turnKey: key1 });
+    await recordTdaiTurn(client, identity, msg, "second answer", { turnKey: key2 });
+    await recordTdaiTurn(client, identity, msg, "third answer", { turnKey: key3 });
+
+    expect(calls).toHaveLength(3);
+    expect(calls[0]).toEqual([msg, { role: "assistant", content: "first answer" }]);
+    expect(calls[1]).toEqual([{ role: "assistant", content: "second answer" }]);
+    expect(calls[2]).toEqual([{ role: "assistant", content: "third answer" }]);
   });
 
   it("dedupes concurrent requests within the same turn", async () => {
