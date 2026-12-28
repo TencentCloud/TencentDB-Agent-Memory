@@ -605,9 +605,9 @@ async function callLlmExtraction(params: {
  */
 export type L1EmptyReason =
   | "llm_error"      // LLM call raised (thrown by callLlmExtraction)
-  | "no_json"        // /\[[\s\S]*\]/ did not match in raw content
+  | "no_json"        // no outer JSON array found in the response
   | "parse_fail"     // JSON.parse threw on the extracted substring
-  | "not_array"      // parse succeeded but result is not an array
+  | "not_array"      // outer JSON container or parsed result is not an array
   | "empty_scenes";  // parse succeeded, array had 0 scenes OR all scenes had 0 memories
 
 type L1FailureReason = Exclude<L1EmptyReason, "empty_scenes">;
@@ -663,15 +663,20 @@ function parseExtractionResult(raw: string, logger?: Logger): ParseExtractionOut
       cleaned = cleaned.replace(/^```(?:json)?\s*\n?/, "").replace(/\n?```\s*$/, "");
     }
 
-    // Never mistake a nested array (e.g. {"scenes":[]}) for the result.
-    // Keep accepting a top-level array wrapped in markdown or model prose.
-    if (cleaned.startsWith("{")) {
+    // Locate the outer JSON container before extracting its contents. A
+    // prose prefix or a Markdown fence must not let a nested array (e.g.
+    // Result: {"scenes":[]}) masquerade as a successful empty response.
+    const containerStart = findExtractionContainerStart(cleaned);
+    if (containerStart >= 0 && cleaned[containerStart] === "{") {
       logger?.warn?.(`【P1】${TAG} Extraction response is not an array`);
       return { scenes: [], emptyReason: "not_array" };
     }
 
-    // Try to extract JSON array
-    const arrayMatch = cleaned.match(/\[[\s\S]*\]/);
+    // Keep the existing greedy extraction for arrays (including rejecting
+    // multiple arrays via JSON.parse) and allow prose/Markdown wrappers.
+    const arrayMatch = containerStart < 0
+      ? null
+      : cleaned.slice(containerStart).match(/^\[[\s\S]*\]/);
     if (!arrayMatch) {
       logger?.warn?.(`【P1】${TAG} No JSON array found in extraction response`);
       // [l1-debug] NO_JSON — dump the full ORIGINAL raw (not the stripped
@@ -737,6 +742,25 @@ function parseExtractionResult(raw: string, logger?: Logger): ParseExtractionOut
     );
     return { scenes: [], emptyReason: "parse_fail" };
   }
+}
+
+// Ignore quoted prose and JSON strings, including escaped quotes, when
+// locating the first object/array opener. Never search inside an object for
+// a later array: the first container determines the response's shape.
+function findExtractionContainerStart(text: string): number {
+  let inString = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (ch === "\\") i++;
+      else if (ch === '"') inString = false;
+    } else if (ch === '"') {
+      inString = true;
+    } else if (ch === "[" || ch === "{") {
+      return i;
+    }
+  }
+  return -1;
 }
 
 function repairExtractionJson(json: string): string {
