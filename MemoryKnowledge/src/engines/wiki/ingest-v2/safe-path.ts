@@ -19,3 +19,18 @@ export function isInsideRoot(root: string, candidate: string): boolean {
   const resolvedCandidate = resolve(candidate);
   return resolvedCandidate === resolvedRoot || resolvedCandidate.startsWith(resolvedRoot + sep);
 }
+
+/** Markdown file extensions are case-insensitive on supported client volumes. */
+export function isMarkdownFileName(fileName: string): boolean {
+  return /\.md$/i.test(fileName);
+}
+
+/** Remove one trailing `.md` extension regardless of ASCII case. */
+export function stripMarkdownExtension(fileName: string): string {
+  return fileName.replace(/\.md$/i, "");
+}
+
+/** Append the canonical extension only when one is not already present. */
+export function ensureMarkdownExtension(fileName: string): string {
+  return isMarkdownFileName(fileName) ? fileName : `${fileName}.md`;
+}

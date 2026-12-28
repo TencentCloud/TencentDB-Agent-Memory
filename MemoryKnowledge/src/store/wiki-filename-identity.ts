@@ -1,4 +1,9 @@
 import { posix } from "node:path";
+import { ensureMarkdownExtension } from "../engines/wiki/ingest-v2/safe-path.js";
+
+export function pageFilename(ref: string): string {
+  return ensureMarkdownExtension(ref.replace(/^wiki\//, ""));
+}
 
 const WINDOWS_RESERVED_SEGMENT =
   /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;

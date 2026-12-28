@@ -1,4 +1,8 @@
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { createWikiRoutes, type WikiRouteDeps } from "../routes/wiki.js";
 
 import {
   filenameCollisionKey,
@@ -8,7 +12,7 @@ import {
 import { WikiService } from "./wiki-service.js";
 import type { IKnowledgeStore, WikiRow } from "./types.js";
 
-function createService(): WikiService {
+function createService(dataRoot = "D:/tmp/wiki-filename-identity-test"): WikiService {
   const row = {
     wiki_id: "wiki-test",
     service_id: "svc-test",
@@ -17,10 +21,11 @@ function createService(): WikiService {
   } as unknown as WikiRow;
   const store = {
     getWiki: () => row,
+    getWikiById: () => row,
   } as unknown as IKnowledgeStore;
   return new WikiService({
     store,
-    dataRoot: "D:/tmp/wiki-filename-identity-test",
+    dataRoot,
     worker: async () => {},
   });
 }
@@ -106,15 +111,49 @@ describe("wiki filename identity", () => {
     ).toBe("duplicate_filename");
   });
 
-  it("rejects page refs that resolve to the same markdown filename", () => {
+  it.each([".md", ".MD", ".Md", ".mD"])("rejects page refs that collide after adding %s", (ext) => {
     const service = createService();
 
     expect(
       service.pageWriteMany("svc-test", "team-test", "wiki-test", [
         { ref: "Guide", content: "first" },
-        { ref: "guide.md", content: "second" },
+        { ref: `guide${ext}`, content: "second" },
       ]),
     ).toBe("duplicate_filename");
+  });
+
+  it("returns HTTP 400 without changing any page when a batch aliases an existing ID", async () => {
+    const root = mkdtempSync(join(tmpdir(), "wiki-batch-"));
+    try {
+      const app = createWikiRoutes({
+        wikiService: createService(root),
+        publicBaseUrl: "http://wiki.test",
+        wikiMgr: { sync: async () => {} } as unknown as WikiRouteDeps["wikiMgr"],
+      });
+      const dir = join(root, "svc-test", "team-test", "wiki-test", "wiki");
+      mkdirSync(dir, { recursive: true });
+      const original = join(dir, "Guide.MD");
+      writeFileSync(original, "Original");
+      const res = await app.request("/page/write", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-tdai-service-id": "svc-test" },
+        body: JSON.stringify({
+          team_id: "team-test",
+          wiki_id: "wiki-test",
+          pages: [
+            { ref: "Other", content: "Unrelated" },
+            { ref: "Guide", content: "Updated" },
+            { ref: "wiki/guide.MD", content: "Overwritten" },
+          ],
+        }),
+      });
+      expect(res.status).toBe(400);
+      expect((await res.json()).message).toContain("duplicate filename");
+      expect(readdirSync(dir)).toEqual(["Guide.MD"]);
+      expect(readFileSync(original, "utf8")).toBe("Original");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("rejects Windows reserved page refs", () => {

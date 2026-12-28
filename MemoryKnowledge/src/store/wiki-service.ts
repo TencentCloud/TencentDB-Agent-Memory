@@ -32,6 +32,7 @@ import type {
   CountOpts,
 } from "./types.js";
 import { BuildQueue } from "./build-queue.js";
+import { findDuplicateWikiFilename, isPortableWikiFilename, pageFilename } from "./wiki-filename-identity.js";
 import {
   initIndexDb,
   withWriteDb,
@@ -43,10 +44,6 @@ import {
   sha256Bytes,
   type SourceStatus,
 } from "../engines/wiki/index-db.js";
-import {
-  findDuplicateWikiFilename,
-  isPortableWikiFilename,
-} from "./wiki-filename-identity.js";
 import { previewModeOf, toPreviewFormat, type PreviewFormat } from "../document-converter/format-registry.js";
 import { getWikiBinaryFileMaxBytes } from "../config.js";
 import { toSourceText } from "../document-converter/index.js";
@@ -1128,10 +1125,7 @@ export class WikiService {
     if (pages.length > PAGE_WRITE_MAX) {
       throw new Error(`pages exceeds max ${PAGE_WRITE_MAX}`);
     }
-    const pageFilenames = pages.map(({ ref }) => {
-      const clean = ref.replace(/^wiki\//, "");
-      return clean.endsWith(".md") ? clean : `${clean}.md`;
-    });
+    const pageFilenames = pages.map(({ ref }) => pageFilename(ref));
     if (pageFilenames.some((filename) => !isPortableWikiFilename(filename))) {
       return "unsafe_filename";
     }
@@ -1163,6 +1157,11 @@ export class WikiService {
         pre = null;
       }
       plans.push({ ref, safePath: safe, finalContent, lockedInjected, preExistingContent: pre });
+    }
+
+    // Resolution can alias otherwise distinct refs. Check the actual targets before the first write.
+    if (findDuplicateWikiFilename(plans.map(({ safePath }) => safePath))) {
+      return "duplicate_filename";
     }
 
     const written: Plan[] = [];
