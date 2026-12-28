@@ -1,4 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+
+vi.mock("../engines/code/index.js", () => ({
+  executeTool: vi.fn(async () => ({ text: "ok", isError: false })),
+}));
+
+import { executeTool } from "../engines/code/index.js";
 
 import { createToolsRoutes, type ToolsRouteDeps } from "./tools.js";
 
@@ -26,7 +32,7 @@ function makeApp() {
         id === cgRow.code_graph_id ? { repo_name: "repo" } : { name: "t" },
       dirFor: () => "/tmp",
     },
-    instancePool: { get: () => null },
+    instancePool: { get: () => ({}) },
   } as unknown as ToolsRouteDeps;
   return createToolsRoutes(deps);
 }
@@ -81,4 +87,22 @@ describe("POST /tools/call parameter validation", () => {
     const res = await call({ knowledge_id: "cg-abcdefgh", tool_name: "get_info", params: {} });
     expect(res.status).toBe(200);
   });
+
+  it("rejects empty required strings, bad array items and drops undeclared params", async () => {
+    const emptyQuery = await call({ knowledge_id: "cg-abcdefgh", tool_name: "search", params: { query: "" } });
+    const badRefs = await call({ knowledge_id: "wiki-abcdefgh", tool_name: "read_page", params: { refs: [123] } });
+    const extraField = await call({
+      knowledge_id: "cg-abcdefgh",
+      tool_name: "search",
+      params: { query: "auth", projectPath: "/tmp/other-index" },
+    });
+    const passed = (vi.mocked(executeTool).mock.calls.at(-1)?.[2] ?? {}) as Record<string, unknown>;
+    expect({
+      emptyQuery: emptyQuery.status,
+      badRefs: badRefs.status,
+      extraField: extraField.status,
+      forwardedExtra: Object.prototype.hasOwnProperty.call(passed, "projectPath"),
+    }).toEqual({ emptyQuery: 400, badRefs: 400, extraField: 200, forwardedExtra: false });
+  });
+
 });

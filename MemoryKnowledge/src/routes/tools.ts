@@ -33,6 +33,7 @@ export interface ToolsRouteDeps {
 
 interface HttpToolParam {
   type: "string" | "integer" | "boolean" | "array";
+  items?: { type: "string" | "integer" | "boolean" };
   required?: boolean;
   description?: string;
   default?: unknown;
@@ -69,7 +70,7 @@ const WIKI_TOOLS: HttpToolDef[] = [
     name: "read_page",
     description: "读取指定页面完整内容。",
     params: {
-      refs: { type: "array", required: true, description: "页面引用数组（id 或路径）" },
+      refs: { type: "array", items: { type: "string" }, required: true, description: "页面引用数组（id 或路径）" },
     },
   },
   {
@@ -86,7 +87,7 @@ const WIKI_TOOLS: HttpToolDef[] = [
     name: "read_raw",
     description: "读取指定原始文件内容。",
     params: {
-      filenames: { type: "array", required: true, description: "文件名数组" },
+      filenames: { type: "array", items: { type: "string" }, required: true, description: "文件名数组" },
     },
   },
 ];
@@ -209,7 +210,7 @@ function describeParamValue(value: unknown): string {
 /**
  * 按 tools/list 已声明的 schema 校验 tools/call 的 params。
  * 返回 null 表示通过，否则返回回给调用方的错误文案。
- * 只校验已声明的字段：未声明的多余字段依旧忽略，保持向后兼容。
+ * 只校验已声明的字段：未声明的多余字段不会转发给执行层。
  */
 export function validateToolParams(def: HttpToolDef, params: Record<string, unknown>): string | null {
   for (const [name, spec] of Object.entries(def.params)) {
@@ -223,11 +224,27 @@ export function validateToolParams(def: HttpToolDef, params: Record<string, unkn
     if (!matchesParamType(spec.type, value)) {
       return `params.${name} must be ${spec.type}, got ${describeParamValue(value)}`;
     }
+    if (spec.type === "string" && spec.required && value === "") {
+      return `params.${name} must not be empty (string)`;
+    }
+    if (spec.type === "array" && spec.items && !(value as unknown[]).every((item) => matchesParamType(spec.items!.type, item))) {
+      return `params.${name} must contain only ${spec.items.type} items`;
+    }
     if (spec.enum && !spec.enum.includes(value as string)) {
       return `params.${name} must be one of: ${spec.enum.join(", ")}`;
     }
   }
   return null;
+}
+
+/** 按 tools/list 声明的字段白名单组装执行参数，未声明字段不会透传给下游。 */
+export function buildToolParams(def: HttpToolDef | undefined, params: Record<string, unknown>): Record<string, unknown> {
+  if (!def) return {};
+  const built: Record<string, unknown> = {};
+  for (const name of Object.keys(def.params)) {
+    if (params[name] !== undefined) built[name] = params[name];
+  }
+  return built;
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -327,13 +344,14 @@ export function createToolsRoutes(deps: ToolsRouteDeps): Hono {
       }
 
       // Validate params against the schema tools/list advertises
-      const invalidWiki = validateOrRespond(WIKI_TOOLS.find((t) => t.name === toolName), toolParams);
+      const wikiDef = WIKI_TOOLS.find((t) => t.name === toolName);
+      const invalidWiki = validateOrRespond(wikiDef, toolParams);
       if (invalidWiki) return invalidWiki;
 
       const row = wikiService.getById(serviceId, knowledgeId);
       if (!row) return c.json(wrapError(404, "wiki not found"), 404);
 
-      return executeWikiTool(serviceId, toolName, row, toolParams, wikiService, wikiMgr);
+      return executeWikiTool(serviceId, toolName, row, buildToolParams(wikiDef, toolParams), wikiService, wikiMgr);
     }
 
     if (isCodeGraphId(knowledgeId)) {
@@ -343,13 +361,14 @@ export function createToolsRoutes(deps: ToolsRouteDeps): Hono {
       }
 
       // Validate params against the schema tools/list advertises
-      const invalidCodeGraph = validateOrRespond(CODE_GRAPH_TOOLS.find((t) => t.name === toolName), toolParams);
+      const codeGraphDef = CODE_GRAPH_TOOLS.find((t) => t.name === toolName);
+      const invalidCodeGraph = validateOrRespond(codeGraphDef, toolParams);
       if (invalidCodeGraph) return invalidCodeGraph;
 
       const row = cgService.getById(serviceId, knowledgeId);
       if (!row) return c.json(wrapError(404, "code graph not found"), 404);
 
-      return executeCodeGraphTool(serviceId, toolName, row, toolParams, cgService, instancePool);
+      return executeCodeGraphTool(serviceId, toolName, row, buildToolParams(codeGraphDef, toolParams), cgService, instancePool);
     }
 
     return c.json(wrapError(400, `invalid knowledge_id format: ${knowledgeId}`), 400);
