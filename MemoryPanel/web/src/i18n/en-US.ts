@@ -569,6 +569,8 @@ export const enUS = {
   'wiki.register.import': 'Confirm import',
   'wiki.register.importing': 'Importing…',
   'wiki.register.imported': 'Imported {{n}} documents',
+  'wiki.importResult.title': 'External Wiki import results',
+  'wiki.importResult.summary': 'Imported: {{imported}} · Failed: {{failed}} · Directories skipped: {{skipped}}',
   'wiki.register.dirHint': 'Directory (not importable alone)',
   'code.register.tokenPlaceholder': 'Paste your Personal Access Token',
   'code.register.tokenDoc': 'How to get a token?',
@@ -698,7 +700,7 @@ export const enUS = {
   // ===== ImportSkillDialog =====
   'importSkill.caption': 'Import Skill',
   'importSkill.hint':
-    'Upload a SKILL.md directory, or paste a conversation to let the system auto-extract a skill.',
+    'Upload a SKILL.md directory, one or more skill .zip archives, or paste a conversation to let the system auto-extract a skill.',
   'importSkill.agent': 'Owning Agent (required)',
   'importSkill.agent.extra':
     'The skill will be a fixed asset of this agent — it is only loaded when a task is linked to this agent.',
@@ -706,6 +708,7 @@ export const enUS = {
   'importSkill.agent.noAgent':
     'No agent in the current team. Please create at least one agent in Team Management first.',
   'importSkill.mode.directory': 'Directory Import',
+  'importSkill.mode.zip': 'Zip Import',
   'importSkill.mode.session': 'Conversation Import',
   'importSkill.directory.label':
     'Select a local directory (should contain SKILL.md and an optional files/ subdirectory)',
@@ -716,6 +719,45 @@ export const enUS = {
   'importSkill.directory.resources': 'Resource files: {{count}}',
   'importSkill.directory.warning':
     'SKILL.md not found in the directory. Ensure at least one SKILL.md exists in the root or <skill-name>/ subdirectory.',
+  'importSkill.zip.label': 'Select zip archives (.zip, multiple allowed; one archive = one Skill)',
+  'importSkill.zip.multiHint':
+    'Multiple .zip files can be selected at once. The layout inside each archive must match directory import: SKILL.md at the archive root or under <skill-name>/, with all other files imported as resources. One archive maps to exactly one Skill; archives containing multiple SKILL.md files are skipped.',
+  'importSkill.zip.dropHint': 'Drag .zip archives here, or click the button below (multiple allowed)',
+  'importSkill.zip.selectFile': 'Select Archives',
+  'importSkill.zip.clear': 'Clear',
+  'importSkill.zip.picked': '{{count}} archives selected',
+  'importSkill.zip.parsing': 'Parsing…',
+  'importSkill.zip.ready': '{{count}} resource files, structure validated',
+  'importSkill.zip.invalid': 'Structure validation failed',
+  'importSkill.zip.submit': 'Import {{count}} Skills',
+  'importSkill.zip.done': 'Done',
+  'importSkill.zip.summary':
+    'Finished: {{ok}} created / {{replaced}} replaced / {{skipped}} skipped / {{failed}} failed',
+  'importSkill.zip.result.ok': '{{count}} resource files',
+  'importSkill.zip.result.replaced': 'Replaced v{{from}} → v{{to}} · {{count}} resource files',
+  'importSkill.zip.result.replacedUnchanged': 'No changes, still v{{version}}',
+  'importSkill.zip.result.skipped': 'Skipped: {{reason}}',
+  'importSkill.zip.result.failed': 'Import failed: {{reason}}',
+  'importSkill.zip.error.notZip': 'Not a valid .zip archive',
+  'importSkill.zip.error.empty': 'The archive contains no files',
+  'importSkill.zip.error.noSkillMd':
+    'SKILL.md not found in the archive (must be at the root or under <skill-name>/)',
+  'importSkill.zip.error.noFrontmatter':
+    'SKILL.md is missing YAML frontmatter (the file must start with a name/description block wrapped in ---)',
+  'importSkill.zip.error.noDescription': 'SKILL.md frontmatter is missing the required "description" field',
+  'importSkill.zip.error.invalidName':
+    'Invalid SKILL.md name "{{name}}" (lowercase letters, digits and hyphens only, must start with a letter or digit, max 64 chars)',
+  'importSkill.zip.error.bodyTooLong': 'SKILL.md body exceeds the {{size}}-character limit',
+  'importSkill.zip.error.multiSkill':
+    'The archive contains multiple SKILL.md files. One archive can only hold one Skill — please split it and retry.',
+  'importSkill.zip.error.unsafePath': 'Illegal path in archive (absolute or containing ".."): {{path}}',
+  'importSkill.zip.error.tooLarge': 'Archive exceeds the {{size}} limit',
+  'importSkill.zip.error.totalTooLarge':
+    'Uncompressed size exceeds the {{size}} limit (bounded by the API request body size). Please trim resources and repack.',
+  'importSkill.zip.error.tooManyEntries': 'Archive contains more than {{count}} files',
+  'importSkill.zip.error.noReady': 'No archive passed structure validation. Please check that SKILL.md exists.',
+  'importSkill.zip.error.duplicateInBatch':
+    'Multiple packages in this batch resolve to the same skill "{{name}}". Only the first one is imported; the rest are skipped.',
   'importSkill.session.hintPrefix':
     'Paste a conversation with this agent. The system will automatically extract reusable skills. The conversation JSON must contain a ',
   'importSkill.session.hintSuffix': ' array.',
@@ -733,6 +775,8 @@ export const enUS = {
   'importSkill.error.tooManyMessages':
     'Too many messages ({{count}}). The API supports up to 500 messages. Please trim and retry.',
   'importSkill.error.noMainFile': 'Please select a directory containing SKILL.md.',
+  'importSkill.error.payloadTooLarge':
+    'Content too large (~{{actual}}), exceeding the {{size}} per-import limit. Please reduce resource sizes and retry.',
   'importSkill.error.noName':
     'Cannot infer skill name from SKILL.md or directory structure. Please check the frontmatter or directory layout.',
   'importSkill.result.session':
@@ -740,6 +784,25 @@ export const enUS = {
   'importSkill.result.session.accepted':
     'Submitted successfully. Extraction task accepted. Results expected in 1-3 minutes. Please refresh the skill list later.',
   'importSkill.result.directory': 'Import succeeded: {{name}} ({{count}} resource files)',
+  // Same-name replacement (shared by directory / zip import)
+  'importSkill.replace.confirm':
+    'A skill named "{{name}}" already exists. Continuing will replace its content and resource files',
+  'importSkill.replace.desc':
+    'Owning Agent: {{agent}}; version v{{from}} → v{{to}}; resource files {{oldCount}} → {{newCount}}. The skill_id and its permissions/bindings stay unchanged, and the previous version is still available in version history. No new version is created when both content and resources are unchanged.',
+  'importSkill.replace.okText': 'Replace',
+  'importSkill.replace.cancelText': 'Cancel',
+  'importSkill.replace.raceConfirm':
+    'The same-name skill was just updated; continuing will overwrite the latest version',
+  'importSkill.replace.raceDesc':
+    '"{{name}}" is now at v{{version}}. Continuing will write v{{to}} (resources {{oldCount}} → {{newCount}}). Cancel and re-import to inspect the differences if you do not want to overwrite the latest version.',
+  'importSkill.replace.cancelled': 'Replace cancelled (the same-name skill had been updated)',
+  'importSkill.replace.zipConfirm':
+    'This import will replace {{count}} same-name skill(s): {{names}}',
+  'importSkill.replace.zipResourceDelta': 'resources {{oldCount}} → {{newCount}}',
+  'importSkill.result.replaced':
+    'Replaced "{{name}}" (v{{from}} → v{{to}}, {{count}} resource files)',
+  'importSkill.result.replacedUnchanged':
+    'Content and resources are unchanged, "{{name}}" stays at v{{version}}',
   'importSkill.sample.user': 'Our PostgreSQL 14 primary database froze again today…',
   'importSkill.sample.assistant': 'Let me SSH to the primary node and check the slow query log…',
   'importSkill.sample.toolCall': 'Call bash to run: tail -100 /var/log/postgresql/slow.log',
@@ -1281,6 +1344,13 @@ export const enUS = {
     'A Wiki ingestion is already in progress. Please wait for it to complete before starting another.',
   'wiki.ingest.stateRecovery': 'State recovered: {{stage}}{{pageHint}}',
   'wiki.ingest.currentPage': ', {{count}} pages so far',
+  // Auto-check paused (#1917: polling must be bounded). Wording deliberately says
+  // "auto-check stopped", not "completed"/"failed" — the backend may still be working.
+  'wiki.ingest.pollPaused.timeout':
+    'Auto-check stopped after {{minutes}} minutes. Ingestion may still be running in the background — click "Check again" to refresh the status.',
+  'wiki.ingest.pollPaused.network':
+    'Auto-check stopped after repeated failures to read the ingest status. Check your network, then click "Check again".',
+  'wiki.detail.recheck': 'Check again',
   'wiki.notify.readRawFailed': 'Failed to read raw document',
   'wiki.notify.rawNotFound': 'Raw document does not exist or has been deleted',
   'wiki.notify.uploadCancelled': 'Failed to fetch existing documents. Upload cancelled.',
@@ -1439,6 +1509,11 @@ export const enUS = {
   // failed while creating the account. Distinct from "invalid key": the key itself is
   // fine here; the server-side account creation failed.
   'error.USER_CREATE_FAILED': 'Failed to create an account with this user_key. Please try again later or contact the administrator.',
+  // Skill data plane: (team, owner_agent, name) hit the unique index (42201).
+  // The import flow probes for a same-name skill and replaces after confirmation,
+  // so reaching this message means an uncovered path.
+  'error.SKILL_NAME_DUPLICATE':
+    'This Agent already has a skill with the same name. Use Import (same-name imports are replaced after confirmation) or delete the old skill first.',
   'error.network': 'Network request failed. Please check if the service is available and try again.',
   'error.timeout': 'Request timed out. Please try again later.',
   'error.emptyResponse': 'The server returned an empty response. Please try again later.',
@@ -1755,6 +1830,10 @@ export const enUS = {
   'guide.manual.note.openclaw.0': 'Header preselect required: team-id / agent-id / task-id / conversation-id',
   'guide.manual.note.openclaw.1': 'x-conversation-id identifies the current session — change it for each new conversation',
   'guide.manual.note.openclaw.2': 'x-task-id is required in the current version; use "no-task" when there is none',
+  'guide.manual.pi.extension': 'Extension directory',
+  'guide.manual.note.pi.extension': 'Install Pi, then run the command from the TencentDB Agent Memory repository root. The -e flag loads the Pi extension.',
+  'guide.manual.note.pi.identity': 'Use your team ID, agent ID, and personal API key from the panel. TDAI_TASK_ID is optional.',
+  'guide.manual.note.pi.endpoint': 'Set TDAI_PROXY_URL to the Proxy root URL. The extension builds the default endpoint ending in /pi/<instance ID>/v1. Use a model ID configured in the Proxy upstream.',
 
   // ===== Analytics (Observability) =====
   'menu.analytics': 'Observability',

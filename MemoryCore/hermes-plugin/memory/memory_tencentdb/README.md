@@ -1,6 +1,6 @@
 # memory-tencentdb Memory Provider (Hermes)
 
-Hermes-side [`MemoryProvider`](../../../../../hermes-agent/agent/memory_provider.py)
+Hermes-side `MemoryProvider`
 adapter for the **memory-tencentdb** four-layer memory system
 (L0 conversation capture → L1 episodic extraction → L2 scene blocks → L3 persona synthesis).
 
