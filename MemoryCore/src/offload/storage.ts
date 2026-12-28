@@ -8,7 +8,7 @@
  *   - L2 aggregation reads all offload-*.jsonl in the agent dir
  *   - All I/O functions require a StorageContext (no global mutable state)
  */
-import { readFile, appendFile, mkdir, open, readdir, rename, rm, unlink } from "node:fs/promises";
+import { readFile, appendFile, mkdir, open, readdir, rename, stat, unlink } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join, dirname, basename } from "node:path";
@@ -19,19 +19,29 @@ import type { OffloadEntry, PluginLogger } from "./types.js";
 export const DEFAULT_DATA_ROOT = join(homedir(), ".openclaw", "context-offload");
 
 async function atomicWriteFile(filePath: string, content: string): Promise<void> {
-  await mkdir(dirname(filePath), { recursive: true });
-  const tempPath = `${filePath}.tmp-${process.pid}-${randomUUID()}`;
-  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  const directory = dirname(filePath);
+  await mkdir(directory, { recursive: true });
+  let mode: number | undefined;
   try {
-    handle = await open(tempPath, "w");
-    await handle.writeFile(content, "utf8");
-    await handle.sync();
-    await handle.close();
-    handle = undefined;
+    mode = (await stat(filePath)).mode & 0o777;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+
+  const tempPath = join(directory, `.tmp-${randomUUID()}`);
+  const handle = await open(tempPath, "wx", mode);
+  try {
+    try {
+      // Create with the target's restrictions, then restore any bits masked by umask.
+      if (mode !== undefined) await handle.chmod(mode);
+      await handle.writeFile(content, "utf8");
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
     await rename(tempPath, filePath);
   } catch (err) {
-    await handle?.close().catch(() => {});
-    await rm(tempPath, { force: true }).catch(() => {});
+    await unlink(tempPath).catch(() => {});
     throw err;
   }
 }
