@@ -60,6 +60,6 @@ curl -s -X POST http://<proxy-host>:8096/cursor/default/v1/chat/completions \
 ## 已知限制
 
 - **无交互 Form**：客户端不识别 Proxy 伪造的 `ask_followup_question` / `ask_user_question` tool_call，因此身份必须走 header 预选；缺失时 session bypass，记忆注入与归档不生效。
-- **辅助请求分类保守**：只按 `x-cursor-request-purpose` / `x-cursor-request-kind` 或短请求 title/summarization system marker 判 `auxiliary`；正式抓包 fixtures 落库后再收紧。
+- **辅助请求分类保守**：只按 `x-cursor-request-purpose` / `x-cursor-request-kind` 或短请求 title/summarization system marker 判 `auxiliary`；其余恒 `main`。这两个辅助 header 是**网关侧可选注入**（非客户端原生字段）：无抓包证据时不猜 body shape/path，compaction / title 请求落 `main` 只会多走 `tryHistoryScan` / L0 / skill trigger，属降级不属错误，等正式抓包 fixtures 落库再收紧。
 - 会话标识需客户端自行生成管理；`x-conversation-id` 每次新对话更换。
 - 无本地资产扫盘实现（`asset-import.ts` 的 `--source` 尚未覆盖）；资产导入请用面板或通用流程。

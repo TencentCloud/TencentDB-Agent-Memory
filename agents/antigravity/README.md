@@ -71,5 +71,5 @@ curl -s -X POST http://<proxy-host>:8096/antigravity/default/v1/chat/completions
 
 - **模型清单上限 32**：`AGY_LLM_GATEWAY_MODELS` 是纯逗号列表；走网关 discovery 超限时整批丢弃。
 - **未知模型家族**：`glm-*` / `deepseek-*` 等 id 会被 LS 当未知家族压缩上下文预算；需别名成 `gemini-` / `claude-` / `gpt-` 前缀，再由别名代理还原成真实 id。
-- **辅助请求分类保守**：正式抓包 fixtures 落库前，只按显式 `x-antigravity-request-kind` / `x-agy-request-purpose` 或短请求的 title/summarization system marker 判 `auxiliary`；其余恒 `main`。
+- **辅助请求分类保守**：正式抓包 fixtures 落库前，只按显式 `x-antigravity-request-kind` / `x-agy-request-purpose` 或短请求的 title/summarization system marker 判 `auxiliary`；其余恒 `main`。这两个辅助 header 是**网关侧可选注入**（非客户端原生字段）：无抓包证据时不猜 body shape/path，compaction / title 请求落 `main` 只会多走 `tryHistoryScan` / L0 / skill trigger，属降级不属错误，等抓包 fixtures 落库再收紧判据。
 - 无本地资产扫盘实现（`asset-import.ts` 的 `--source` 尚未覆盖）；资产导入请用面板或通用流程。

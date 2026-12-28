@@ -15,7 +15,7 @@ import { resolveAgentAdapter } from "../agent-adapters/index.js";
 import { DEFAULT_SUPPORTED_AGENTS, isSupportedAgent } from "../supported-agents.js";
 import { extractSpaceIdFromPath } from "../credit-reporter.js";
 import { isHeaderOnlyAgent } from "../session/preset.js";
-import { extractSessionId } from "../session/session-key.js";
+import { extractSessionId, resolveSessionKeyFallback } from "../session/session-key.js";
 import { resolveAgentStrategy } from "../pipeline/strategies/agent/index.js";
 import { createApp } from "../server.js";
 import { matchWhitelistEndpoint } from "../routes/whitelist.js";
@@ -89,6 +89,27 @@ describe("AUX_SYSTEM_MARKER 行首锚定（review 负向回归）", () => {
         ],
       })).toBe("auxiliary");
     }
+  });
+});
+
+
+describe("会话标识稳定性（完成标准 #2）", () => {
+  it("同一 sid 多次请求结果一致；SESSION_HEADER_PRIORITY 与大小写归一化生效", () => {
+    const headers = { "x-conversation-id": "  sid-agy-1  ", "x-cursor-session-id": "conv-other" };
+    expect(extractSessionId(headers)).toBe("sid-agy-1");
+    expect(extractSessionId({ ...headers })).toBe("sid-agy-1");
+    expect(extractSessionId({ ...headers }, {})).toBe("sid-agy-1");
+    expect(extractSessionId({ "X-CURSOR-CONVERSATION-ID": " sid-cursor-2 " })).toBe("sid-cursor-2");
+    expect(extractSessionId({ "x-antigravity-conversation-id": " sid-agy-only " })).toBe("sid-agy-only");
+    expect(extractSessionId({ "x-parent-conversation-id": "parent-1", "x-conversation-id": "child-1" })).toBe("parent-1");
+  });
+
+  it("trim 后为空时回落 body.metadata；无 sid 时回落稳定 key 而非 traceId", () => {
+    expect(extractSessionId({ "x-session-id": "   " }, { client_metadata: { session_id: " meta-sid " } })).toBe("meta-sid");
+    expect(extractSessionId({ "x-session-id": "   " })).toBeNull();
+    expect(resolveSessionKeyFallback(null, "key-1")).toBe("key-1");
+    expect(resolveSessionKeyFallback("  sid-1  ", "key-1")).toBe("sid-1");
+    expect(resolveSessionKeyFallback(null, "key-1")).toBe(resolveSessionKeyFallback(undefined, "key-1"));
   });
 });
 
