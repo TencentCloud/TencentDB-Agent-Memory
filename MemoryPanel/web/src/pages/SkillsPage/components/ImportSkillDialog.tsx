@@ -60,7 +60,12 @@ import { Alert, Button, Form, Input, Modal, Segment, Select } from 'tea-componen
 import { FolderOpenIcon } from 'tea-icons-react';
 import i18n from '@/i18n';
 import { tea } from '@/lib/tea-bridge';
-import { namePrefixOf, pickSameNameSkill } from '@/lib/skill-import';
+import {
+  extractSkillContent,
+  namePrefixOf,
+  pickSameNameSkill,
+  validateSkillFrontmatter,
+} from '@/lib/skill-import';
 import '../styles/import-skill-dialog.css';
 
 type Mode = 'directory' | 'zip' | 'session';
@@ -210,15 +215,11 @@ async function resolveSkillContent(plan: SkillPlan): Promise<{ name: string; con
     throw new Error(plan.warning ?? i18n.t('importSkill.error.noMainFile'));
   }
   const raw = await readAsUtf8(plan.mainFile.file);
-  const fmMatch = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
-  const nameMatch = fmMatch?.[1].match(/^name:\s*(.+)$/m);
-  const name = nameMatch?.[1].trim().replace(/^["']|["']$/g, '') || plan.skillName || '';
-  if (!name) {
+  const resolved = extractSkillContent(raw, plan.skillName);
+  if (!resolved) {
     throw new Error(i18n.t('importSkill.error.noName'));
   }
-  // 确保 content 以 `---\n` 开头（v3 frontmatter 格式要求）。
-  const content = raw.trimStart().startsWith('---') ? raw : `---\nname: ${name}\n---\n\n${raw}`;
-  return { name, content };
+  return resolved;
 }
 
 /** 一个 skill 的待落库内容（目录 / 压缩包共用）。 */
@@ -590,23 +591,18 @@ async function unzipToEntries(file: File): Promise<SourceEntry[]> {
  * 目录导入不做这层前置校验（保持原有宽松行为），压缩包因为批量导入
  * 更需要「提交前就告诉用户哪个包不合规」。
  */
-const SKILL_NAME_REGEX = /^[a-z0-9][a-z0-9-]*$/;
-
 function validateSkillText(raw: string, name: string): void {
-  const fmMatch = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
-  if (!fmMatch) {
+  const err = validateSkillFrontmatter(raw, name);
+  if (err === 'noFrontmatter') {
     throw new Error(i18n.t('importSkill.zip.error.noFrontmatter'));
   }
-  const fm = fmMatch[1];
-  const descMatch = fm.match(/^description:\s*(.*)$/m);
-  if (!descMatch || !descMatch[1].trim().replace(/^["']|["']$/g, '')) {
+  if (err === 'noDescription') {
     throw new Error(i18n.t('importSkill.zip.error.noDescription'));
   }
-  if (!SKILL_NAME_REGEX.test(name) || name.length > 64) {
+  if (err === 'invalidName') {
     throw new Error(i18n.t('importSkill.zip.error.invalidName', { name }));
   }
-  const body = raw.slice(fmMatch[0].length);
-  if (body.length > 50_000) {
+  if (err === 'bodyTooLong') {
     throw new Error(i18n.t('importSkill.zip.error.bodyTooLong', { size: '50000' }));
   }
 }
@@ -631,8 +627,11 @@ async function buildZipPlan(file: File): Promise<SkillPlan> {
   }
   // 校验 SKILL.md 本身（name/description 必填、name 合规），避免批量导到一半才失败。
   const raw = await readAsUtf8(plan.mainFile!.file);
-  const { name } = await resolveSkillContent(plan);
-  validateSkillText(raw, name);
+  const resolved = extractSkillContent(raw, plan.skillName);
+  if (!resolved) {
+    throw new Error(i18n.t('importSkill.error.noName'));
+  }
+  validateSkillText(raw, resolved.name);
   return plan;
 }
 
