@@ -92,6 +92,24 @@ describe("executeReadCos validation", () => {
       expect(getObject).not.toHaveBeenCalled();
     },
   );
+
+  it.each(["scene_blocks/a\nb.md", "persona.md\0.txt"])(
+    "escapes control characters when logging rejected path %j",
+    async (path) => {
+      const { storage, getObject } = createMockStorage();
+      const logger = createMockLogger();
+
+      const result = await executeReadCos({ path }, storage, logger);
+
+      expect(result.success).toBe(false);
+      expect(getObject).not.toHaveBeenCalled();
+      expect(logger.warn).toHaveBeenCalledOnce();
+      const logged = vi.mocked(logger.warn).mock.calls[0][0];
+      expect(logged).toContain(JSON.stringify(path));
+      expect(logged).not.toContain("\n");
+      expect(logged).not.toContain("\0");
+    },
+  );
 });
 
 describe("openclaw-plugin handleReadCos parity", () => {

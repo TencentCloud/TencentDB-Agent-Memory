@@ -32,8 +32,6 @@ const TAG = "[memory-tencentdb][read_cos]";
 export interface ReadCosParams {
   /** File path to read, e.g. "scenes/work/2026Q1.md" or "persona/persona.md". */
   path: string;
-  /** Optional: encoding hint. Default is "utf-8". */
-  encoding?: string;
 }
 
 export interface ReadCosResult {
@@ -114,7 +112,7 @@ export async function executeReadCos(
   const { normalizedPath, error: pathError } = normalizeAndValidateReadCosPath(path);
   if (pathError) {
     if (typeof path === "string" && path.trim().length > 0) {
-      logger?.warn(`${TAG} Rejected suspicious path: ${path}`);
+      logger?.warn(`${TAG} Rejected suspicious path: ${JSON.stringify(path)}`);
     }
     return {
       success: false,
@@ -140,8 +138,7 @@ export async function executeReadCos(
       };
     }
 
-    const encoding = (params.encoding ?? "utf-8") as BufferEncoding;
-    const content = obj.content.toString(encoding);
+    const content = obj.content.toString("utf-8");
 
     logger?.info(`${TAG} [COS_TOOL_CALL] <<< OK path="${normalizedPath}" size=${obj.size ?? content.length}B`);
 
