@@ -87,9 +87,16 @@ it("retains the cursor without storing a successful earlier group if a later int
   expect(records.map((row) => row.sessionId).sort()).toEqual(["alpha", "beta"]);
 });
 
-it("still advances past a valid empty extraction", async () => {
+it.each([
+  ["plain", "[]"],
+  ["prose-prefixed", "Result: []"],
+  ["quoted prose", 'The "result {schema}" is: []'],
+  ["fenced", '```json\n[]\n```'],
+  ["prose and fence", 'Result:\n```json\n[]\n```'],
+  ["reasoning wrapper", '<think>{"example":[1]}</think>\nResult: []'],
+])("still advances past a valid empty extraction (%s)", async (_label, response) => {
   captureL0("alpha", 1);
-  const run = vi.fn<(params: LLMRunParams) => Promise<string>>().mockResolvedValue("[]");
+  const run = vi.fn<(params: LLMRunParams) => Promise<string>>().mockResolvedValue(response);
   await expect(createRunner(run)({ sessionKey })).resolves.toMatchObject({ storedCount: 0, processedCount: 1 });
   expect(await cursor()).toBe(started + 1);
   expect(store.countL1()).toBe(0);
@@ -99,6 +106,12 @@ it.each([
   ["no JSON", "No extraction result", "no_json"],
   ["truncated JSON", '[{"scene_name":"beta","memories":[]', "parse_fail"],
   ["non-array JSON containing an empty list", '{"scenes":[]}', "not_array"],
+  ["prefixed object", 'Result: {"scenes":[]}', "not_array"],
+  ["prefixed fenced object", 'Result:\n```json\n{"scenes":[]}\n```', "not_array"],
+  ["prefixed truncated object", 'Result: {"scenes":[]', "not_array"],
+  ["prefixed truncated array", 'Result: [{"scene_name":"beta","memories":[]', "parse_fail"],
+  ["quoted array", 'Result: "[]"', "no_json"],
+  ["two arrays", "Result: [] []", "parse_fail"],
 ])("keeps the cursor and all groups unpersisted on %s", async (_label, badResponse, reason) => {
   const alpha = captureL0("alpha", 1);
   captureL0("beta", 2);
