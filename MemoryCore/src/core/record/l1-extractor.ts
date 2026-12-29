@@ -90,7 +90,41 @@ export interface L1ExtractionResult {
  * @param options - Extraction options
  * @param logger - Optional logger
  */
-export async function extractL1Memories(params: {
+export interface ExtractL1MemoriesOptions {
+  /** Max new messages to send in one extraction call */
+  maxMessagesPerExtraction?: number;
+  /** Max background messages for context */
+  maxBackgroundMessages?: number;
+  /** Enable conflict detection */
+  enableDedup?: boolean;
+  /** Fail closed on dedup/extraction failure instead of storing the batch unchecked */
+  dedupFailFast?: boolean;
+  /** Max memories extracted per call */
+  maxMemoriesPerSession?: number;
+  /** LLM model override */
+  model?: string;
+  /** Previous scene name for continuity */
+  previousSceneName?: string;
+  /** Prompt family for L1 extraction (default: chat). */
+  promptMode?: MemoryPromptMode;
+  /** Resolved custom strategy. Undefined preserves the current system prompt exactly. */
+  memoryPrompt?: ResolvedMemoryPrompt;
+  /** Vector store for cosine similarity candidate recall */
+  vectorStore?: IMemoryStore;
+  /** Embedding service for computing query vectors */
+  embeddingService?: EmbeddingService;
+  /** Top-K candidates for conflict recall (default: 5) */
+  conflictRecallTopK?: number;
+  /** Override embedding timeout for capture-path calls (milliseconds) */
+  embeddingTimeoutMs?: number;
+  /**
+   * Host-neutral LLM runner. When provided, used instead of creating
+   * a CleanContextRunner (decouples from OpenClaw runtime).
+   */
+  llmRunner?: LLMRunner;
+}
+
+export interface ExtractL1MemoriesParams {
   messages: ConversationMessage[];
   sessionKey: string;
   sessionId?: string;
@@ -100,37 +134,7 @@ export async function extractL1Memories(params: {
   agentId?: string;
   baseDir: string;
   config: unknown;
-  options?: {
-    /** Max new messages to send in one extraction call */
-    maxMessagesPerExtraction?: number;
-    /** Max background messages for context */
-    maxBackgroundMessages?: number;
-    /** Enable conflict detection */
-    enableDedup?: boolean;
-    /** Max memories extracted per call */
-    maxMemoriesPerSession?: number;
-    /** LLM model override */
-    model?: string;
-    /** Previous scene name for continuity */
-    previousSceneName?: string;
-    /** Prompt family for L1 extraction (default: chat). */
-    promptMode?: MemoryPromptMode;
-    /** Resolved custom strategy. Undefined preserves the current system prompt exactly. */
-    memoryPrompt?: ResolvedMemoryPrompt;
-    /** Vector store for cosine similarity candidate recall */
-    vectorStore?: IMemoryStore;
-    /** Embedding service for computing query vectors */
-    embeddingService?: EmbeddingService;
-    /** Top-K candidates for conflict recall (default: 5) */
-    conflictRecallTopK?: number;
-    /** Override embedding timeout for capture-path calls (milliseconds) */
-    embeddingTimeoutMs?: number;
-    /**
-     * Host-neutral LLM runner. When provided, used instead of creating
-     * a CleanContextRunner (decouples from OpenClaw runtime).
-     */
-    llmRunner?: LLMRunner;
-  };
+  options?: ExtractL1MemoriesOptions;
   logger?: Logger;
   /** Plugin instance ID for metric reporting (optional — metrics skipped if absent) */
   instanceId?: string;
@@ -143,17 +147,43 @@ export async function extractL1Memories(params: {
    *   writeMemory falls back to fs at `{baseDir}/records/{date}.jsonl`.
    */
   storage?: StorageAdapter;
-}): Promise<L1ExtractionResult> {
+}
+
+export type PreparedL1Extraction =
+  | { status: "done"; result: L1ExtractionResult }
+  | {
+      status: "ready";
+      /** Last scene name detected during extraction (available before commit). */
+      lastSceneName?: string;
+      /** Perform L1 writes, provenance, and metrics; resolves to the final result. */
+      commit: () => Promise<L1ExtractionResult>;
+    };
+
+/**
+ * Run the full L1 extraction pipeline on conversation messages.
+ */
+export async function extractL1Memories(params: ExtractL1MemoriesParams): Promise<L1ExtractionResult> {
+  const prepared = await prepareL1Extraction(params);
+  return prepared.status === "done" ? prepared.result : prepared.commit();
+}
+
+/**
+ * Prepare L1 extraction + dedup decisions without writing any records.
+ * Callers that need batch-wide all-or-nothing behavior can prepare every group
+ * first and only call `commit()` once all groups succeeded.
+ */
+export async function prepareL1Extraction(params: ExtractL1MemoriesParams): Promise<PreparedL1Extraction> {
   const { messages, sessionKey, sessionId, taskId, teamId, userId, agentId, baseDir, config, logger, instanceId: metricInstanceId, storage } = params;
   const options = params.options ?? {};
   const maxNewMessages = options.maxMessagesPerExtraction ?? 10;
   const maxBgMessages = options.maxBackgroundMessages ?? 5;
   const enableDedup = options.enableDedup ?? true;
+  const dedupFailFast = options.dedupFailFast === true;
   const maxMemoriesPerSession = options.maxMemoriesPerSession ?? 10;
 
   if (messages.length === 0) {
     logger?.debug?.(`${TAG} No messages to extract from`);
-    return { success: true, extractedCount: 0, storedCount: 0, records: [], sceneNames: [] };
+    return { status: "done", result: { success: true, extractedCount: 0, storedCount: 0, records: [], sceneNames: [] } };
   }
 
   const l1StartMs = Date.now();
@@ -171,7 +201,7 @@ export async function extractL1Memories(params: {
 
   if (qualifiedMessages.length === 0) {
     logger?.debug?.(`${TAG} All messages filtered out by L1 quality gate`);
-    return { success: true, extractedCount: 0, storedCount: 0, records: [], sceneNames: [] };
+    return { status: "done", result: { success: true, extractedCount: 0, storedCount: 0, records: [], sceneNames: [] } };
   }
 
   // Split messages into background (older) + new (recent)
@@ -194,6 +224,7 @@ export async function extractL1Memories(params: {
   // never happen again.
   let scenes: SceneSegment[];
   let earlyEmptyReason: L1EmptyReason | undefined;
+  let earlyStructureError: string | undefined;
   try {
     const outcome = await callLlmExtraction({
       newMessages,
@@ -210,13 +241,34 @@ export async function extractL1Memories(params: {
     });
     scenes = outcome.scenes;
     earlyEmptyReason = outcome.emptyReason;
+    earlyStructureError = outcome.structureError;
     logger?.debug?.(`${TAG} LLM detected ${scenes.length} scene(s)`);
   } catch (err) {
     logger?.error(`【P1】${TAG} LLM extraction failed: ${err instanceof Error ? err.message : String(err)}`);
     logger?.warn?.(
       `【P1】${TAG} l1-empty reason=llm_error sessionKey=${sessionKey} msg=${err instanceof Error ? err.message.slice(0, 200) : String(err).slice(0, 200)}`,
     );
-    return { success: false, extractedCount: 0, storedCount: 0, records: [], sceneNames: [] };
+    if (dedupFailFast) {
+      // Fail closed: do not let the caller advance the L1 cursor past this batch.
+      throw new Error(
+        `L1 extraction failed (dedupFailFast=true): ${err instanceof Error ? err.message : String(err)}`,
+        { cause: err },
+      );
+    }
+    return { status: "done", result: { success: false, extractedCount: 0, storedCount: 0, records: [], sceneNames: [] } };
+  }
+
+  if (dedupFailFast && (earlyEmptyReason === "no_json" || earlyEmptyReason === "parse_fail" || earlyEmptyReason === "not_array")) {
+    // Fail closed on malformed extraction output rather than advancing past it.
+    logger?.error?.(`【P1】${TAG} LLM extraction response could not be parsed (dedupFailFast=true): reason=${earlyEmptyReason}`);
+    throw new Error(`L1 extraction parse failed (dedupFailFast=true): reason=${earlyEmptyReason}`);
+  }
+
+  if (dedupFailFast && earlyStructureError) {
+    // Parseable JSON with an invalid shape (e.g. [null] or a scene without
+    // memories) must not be mistaken for a legitimate empty batch.
+    logger?.error?.(`【P1】${TAG} LLM extraction response is structurally invalid (dedupFailFast=true): ${earlyStructureError}`);
+    throw new Error(`L1 extraction structure invalid (dedupFailFast=true): ${earlyStructureError}`);
   }
 
   // Flatten all memories across scenes
@@ -233,6 +285,9 @@ export async function extractL1Memories(params: {
     for (const mem of scene.memories) {
       const memType = normalizeType(mem.type);
       if (!memType) {
+        if (dedupFailFast) {
+          throw new Error(`L1 extraction returned invalid memory type "${mem.type}" (dedupFailFast=true)`);
+        }
         logger?.warn?.(`${TAG} Skipping memory with invalid type "${mem.type}"`);
         continue;
       }
@@ -281,12 +336,15 @@ export async function extractL1Memories(params: {
       }
     }
     return {
-      success: true,
-      extractedCount: 0,
-      storedCount: 0,
-      records: [],
-      sceneNames,
-      lastSceneName: sceneNames[sceneNames.length - 1],
+      status: "done",
+      result: {
+        success: true,
+        extractedCount: 0,
+        storedCount: 0,
+        records: [],
+        sceneNames,
+        lastSceneName: sceneNames[sceneNames.length - 1],
+      },
     };
   }
 
@@ -303,8 +361,8 @@ export async function extractL1Memories(params: {
     record_id: generateMemoryId(),
   }));
 
-  // Step 2: Batch Conflict Detection + Write
-  let storedRecords: MemoryRecord[];
+  // Step 2: Batch Conflict Detection (no writes yet)
+  let decisions: DedupDecision[] | undefined;
   let dedupLatencyMs: number | null = null;
   const generationFinishedAt = Date.now();
   const generationIdentity = buildGenerationLogIdentity(
@@ -318,7 +376,7 @@ export async function extractL1Memories(params: {
   if (enableDedup) {
     try {
       const dedupStartMs = Date.now();
-      const decisions = await batchDedup({
+      decisions = await batchDedup({
         memories: memoriesWithIds,
         config,
         logger,
@@ -330,6 +388,7 @@ export async function extractL1Memories(params: {
         embeddingTimeoutMs: options.embeddingTimeoutMs,
         llmRunner: options.llmRunner,
         traceContext: { teamId, userId, agentId, sessionId },
+        dedupFailFast,
         ...(teamId || userId || agentId || sessionId || taskId ? { filter: { teamId, userId, agentId, sessionId, taskId } } : {}),
       });
       dedupLatencyMs = Date.now() - dedupStartMs;
@@ -351,132 +410,169 @@ export async function extractL1Memories(params: {
           // 静默忽略，不影响业务逻辑
         }
       }
-
-      storedRecords = await applyDecisions({
-        memoriesWithIds,
-        decisions,
-        baseDir,
-        sessionKey,
-        sessionId,
-        taskId,
-        teamId,
-        userId,
-        agentId,
-        logger,
-        vectorStore: options.vectorStore,
-        embeddingService: options.embeddingService,
-        storage,
-      });
-
     } catch (err) {
-      logger?.warn?.(`【P1】${TAG} Batch dedup failed, storing all as new: ${err instanceof Error ? err.message : String(err)}`);
-      storedRecords = await storeAllDirectly(memoriesWithIds, baseDir, sessionKey, sessionId, taskId, teamId, userId, agentId, logger, options.vectorStore, options.embeddingService, storage);
-    }
-  } else {
-    storedRecords = await storeAllDirectly(memoriesWithIds, baseDir, sessionKey, sessionId, taskId, teamId, userId, agentId, logger, options.vectorStore, options.embeddingService, storage);
-  }
-
-  const logStorage = storage ?? new StorageAdapter(new LocalStorageBackend(baseDir));
-  const generationLogStore = new MemoryGenerationLogStore(logStorage, metricInstanceId ?? "standalone");
-  const generationLog: MemoryGenerationLog = {
-    schema_version: 1,
-    log_id: generationIdentity.logId,
-    generation_id: generationIdentity.generationId,
-    instance_id: metricInstanceId ?? "standalone",
-    layer: "l1",
-    status: "succeeded",
-    team_id: teamId,
-    agent_id: agentId,
-    user_id: userId,
-    session_id: sessionId,
-    task_id: taskId,
-    prompt: generationPrompt,
-    anchor_memory_id: storedRecords[0]?.id ?? memoriesWithIds[0]?.record_id,
-    input_refs: newMessages.map((message) => ({ layer: "l0", record_id: message.id })),
-    output_refs: storedRecords.map((record) => ({ layer: "l1", record_id: record.id })),
-    model: options.model,
-    prompt_mode: options.promptMode ?? "chat",
-    started_at_ms: l1StartMs,
-    finished_at_ms: generationFinishedAt,
-    latency_ms: generationFinishedAt - l1StartMs,
-  };
-  await writeGenerationProvenanceBestEffort({
-    layer: "l1",
-    logger,
-    writeLog: () => generationLogStore.write(generationLog, generationIdentity.key),
-    writeRefs: options.vectorStore?.upsertMemoryGenerationRefs && storedRecords.length > 0
-      ? () => options.vectorStore!.upsertMemoryGenerationRefs!(storedRecords.map((record) => ({
-          generation_ref_id: buildMemoryGenerationRefId("l1", record.id),
-          layer: "l1" as const,
-          memory_id: record.id,
-          ...generation,
-          created_at_ms: generationFinishedAt,
-        })))
-      : undefined,
-  });
-
-  logger?.info(
-    `${TAG} extract complete: sessionKey=${sessionKey} extracted=${extracted.length} stored=${storedRecords.length} dur_ms=${Date.now() - l1StartMs}`,
-  );
-
-  // ── l1_extraction metric ──
-  if (metricInstanceId && logger) {
-    // Build type distribution of stored memories
-    const memoriesByType: Record<string, number> = {};
-    for (const r of storedRecords) {
-      memoriesByType[r.type] = (memoriesByType[r.type] ?? 0) + 1;
-    }
-    report("l1_extraction", {
-      sessionKey,
-      inputMessageCount: messages.length,
-      memoriesExtracted: extracted.length,
-      memoriesStored: storedRecords.length,
-      memoriesStoredContent: storedRecords.map((r) => ({
-        content: r.content,
-        type: r.type,
-        scene: r.scene_name ?? null,
-      })),
-      memoriesByType,
-      totalDurationMs: Date.now() - l1StartMs,
-      success: true,
-      error: null,
-    });
-  }
-
-  // ── 评测指标：L1 提取率 ──
-  if (metricInstanceId) {
-    try {
-      const l0Count = messages.length;
-      const l1Count = extracted.length;
-      metricProducer.send({ metric: "l0_input_count", instanceId: metricInstanceId, value: l0Count, source: "core" });
-      metricProducer.send({ metric: "l1_extracted_count", instanceId: metricInstanceId, value: l1Count, source: "core" });
-      if (l0Count > 0) {
-        metricProducer.send({ metric: "l1_extraction_rate", instanceId: metricInstanceId, value: l1Count / l0Count, source: "core" });
+      if (dedupFailFast) {
+        // Fail closed: propagate before any write so the caller keeps the cursor.
+        logger?.error?.(
+          `【P1】${TAG} Batch dedup failed (dedupFailFast=true), abstaining from writes: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        throw err;
       }
-    } catch {
-      // 静默忽略，不影响业务逻辑
+      logger?.warn?.(`【P1】${TAG} Batch dedup failed, storing all as new: ${err instanceof Error ? err.message : String(err)}`);
+      decisions = undefined;
     }
   }
 
-  // ── 评测指标：L1 延迟 ──
-  try {
-    reportL1LatencyMetrics({
-      instanceId: metricInstanceId ?? "",
-      extractionLatencyMs: Date.now() - l1StartMs,
-      dedupLatencyMs,
-      hasError: false,
-    });
-  } catch {
-    // 静默忽略
-  }
+  const lastSceneName = sceneNames[sceneNames.length - 1];
+  // Capture prepare-phase latency here: commit() runs later (after every group
+  // is prepared in fail-fast mode), so measuring there would charge group 1
+  // with the other groups' extraction/dedup time.
+  const extractionLatencyMs = Date.now() - l1StartMs;
 
   return {
-    success: true,
-    extractedCount: extracted.length,
-    storedCount: storedRecords.length,
-    records: storedRecords,
-    sceneNames,
-    lastSceneName: sceneNames[sceneNames.length - 1],
+    status: "ready",
+    lastSceneName,
+    commit: async () => {
+      // Step 3: Write records according to dedup decisions (or legacy store-all fallback).
+      let storedRecords: MemoryRecord[];
+      if (enableDedup && decisions) {
+        storedRecords = await applyDecisions({
+          memoriesWithIds,
+          decisions,
+          baseDir,
+          sessionKey,
+          sessionId,
+          taskId,
+          teamId,
+          userId,
+          agentId,
+          logger,
+          vectorStore: options.vectorStore,
+          embeddingService: options.embeddingService,
+          storage,
+          failFast: dedupFailFast,
+        });
+      } else {
+        storedRecords = await storeAllDirectly(
+          memoriesWithIds,
+          baseDir,
+          sessionKey,
+          sessionId,
+          taskId,
+          teamId,
+          userId,
+          agentId,
+          logger,
+          options.vectorStore,
+          options.embeddingService,
+          storage,
+          dedupFailFast,
+        );
+      }
+
+      const logStorage = storage ?? new StorageAdapter(new LocalStorageBackend(baseDir));
+      const generationLogStore = new MemoryGenerationLogStore(logStorage, metricInstanceId ?? "standalone");
+      const generationLog: MemoryGenerationLog = {
+        schema_version: 1,
+        log_id: generationIdentity.logId,
+        generation_id: generationIdentity.generationId,
+        instance_id: metricInstanceId ?? "standalone",
+        layer: "l1",
+        status: "succeeded",
+        team_id: teamId,
+        agent_id: agentId,
+        user_id: userId,
+        session_id: sessionId,
+        task_id: taskId,
+        prompt: generationPrompt,
+        anchor_memory_id: storedRecords[0]?.id ?? memoriesWithIds[0]?.record_id,
+        input_refs: newMessages.map((message) => ({ layer: "l0", record_id: message.id })),
+        output_refs: storedRecords.map((record) => ({ layer: "l1", record_id: record.id })),
+        model: options.model,
+        prompt_mode: options.promptMode ?? "chat",
+        started_at_ms: l1StartMs,
+        finished_at_ms: generationFinishedAt,
+        latency_ms: generationFinishedAt - l1StartMs,
+      };
+      await writeGenerationProvenanceBestEffort({
+        layer: "l1",
+        logger,
+        writeLog: () => generationLogStore.write(generationLog, generationIdentity.key),
+        writeRefs: options.vectorStore?.upsertMemoryGenerationRefs && storedRecords.length > 0
+          ? () => options.vectorStore!.upsertMemoryGenerationRefs!(storedRecords.map((record) => ({
+              generation_ref_id: buildMemoryGenerationRefId("l1", record.id),
+              layer: "l1" as const,
+              memory_id: record.id,
+              ...generation,
+              created_at_ms: generationFinishedAt,
+            })))
+          : undefined,
+      });
+
+      logger?.info(
+        `${TAG} extract complete: sessionKey=${sessionKey} extracted=${extracted.length} stored=${storedRecords.length} dur_ms=${Date.now() - l1StartMs}`,
+      );
+
+      // ── l1_extraction metric ──
+      if (metricInstanceId && logger) {
+        // Build type distribution of stored memories
+        const memoriesByType: Record<string, number> = {};
+        for (const r of storedRecords) {
+          memoriesByType[r.type] = (memoriesByType[r.type] ?? 0) + 1;
+        }
+        report("l1_extraction", {
+          sessionKey,
+          inputMessageCount: messages.length,
+          memoriesExtracted: extracted.length,
+          memoriesStored: storedRecords.length,
+          memoriesStoredContent: storedRecords.map((r) => ({
+            content: r.content,
+            type: r.type,
+            scene: r.scene_name ?? null,
+          })),
+          memoriesByType,
+          totalDurationMs: Date.now() - l1StartMs,
+          success: true,
+          error: null,
+        });
+      }
+
+      // ── 评测指标：L1 提取率 ──
+      if (metricInstanceId) {
+        try {
+          const l0Count = messages.length;
+          const l1Count = extracted.length;
+          metricProducer.send({ metric: "l0_input_count", instanceId: metricInstanceId, value: l0Count, source: "core" });
+          metricProducer.send({ metric: "l1_extracted_count", instanceId: metricInstanceId, value: l1Count, source: "core" });
+          if (l0Count > 0) {
+            metricProducer.send({ metric: "l1_extraction_rate", instanceId: metricInstanceId, value: l1Count / l0Count, source: "core" });
+          }
+        } catch {
+          // 静默忽略，不影响业务逻辑
+        }
+      }
+
+      // ── 评测指标：L1 延迟 ──
+      try {
+        reportL1LatencyMetrics({
+          instanceId: metricInstanceId ?? "",
+          extractionLatencyMs,
+          dedupLatencyMs,
+          hasError: false,
+        });
+      } catch {
+        // 静默忽略
+      }
+
+      return {
+        success: true,
+        extractedCount: extracted.length,
+        storedCount: storedRecords.length,
+        records: storedRecords,
+        sceneNames,
+        lastSceneName,
+      };
+    },
   };
 }
 
@@ -575,6 +671,8 @@ interface ParseExtractionOutcome {
   scenes: SceneSegment[];
   /** Populated iff we ended with 0 memories across all scenes. */
   emptyReason?: L1EmptyReason;
+  /** First structural contract violation found (only acted on under dedupFailFast). */
+  structureError?: string;
 }
 
 /**
@@ -656,9 +754,28 @@ function parseExtractionResult(raw: string, logger?: Logger): ParseExtractionOut
     }
 
     const scenes: SceneSegment[] = [];
-    for (const item of parsed) {
-      if (!item || typeof item !== "object") continue;
+    let structureError: string | undefined;
+    for (let i = 0; i < parsed.length; i++) {
+      const item = parsed[i];
+      if (!item || typeof item !== "object") {
+        structureError ??= `scene[${i}] is not an object`;
+        continue;
+      }
       const s = item as Record<string, unknown>;
+      if (Array.isArray(item)) {
+        structureError ??= `scene[${i}] is not an object`;
+      } else if (!Array.isArray(s.memories)) {
+        structureError ??= `scene[${i}] missing memories array`;
+      } else {
+        for (let j = 0; j < s.memories.length; j++) {
+          const m = s.memories[j] as Record<string, unknown> | null;
+          if (!m || typeof m !== "object" || Array.isArray(m)) {
+            structureError ??= `scene[${i}].memories[${j}] is not an object`;
+          } else if (typeof m.content !== "string" || m.content.length === 0) {
+            structureError ??= `scene[${i}].memories[${j}] missing content`;
+          }
+        }
+      }
 
       scenes.push({
         scene_name: typeof s.scene_name === "string" ? s.scene_name : "未知情境",
@@ -681,6 +798,7 @@ function parseExtractionResult(raw: string, logger?: Logger): ParseExtractionOut
     return {
       scenes,
       emptyReason: totalMemories === 0 ? "empty_scenes" : undefined,
+      structureError,
     };
   } catch (err) {
     logger?.warn?.(`【P1】${TAG} Failed to parse extraction result: ${err instanceof Error ? err.message : String(err)}`);
@@ -721,8 +839,10 @@ async function applyDecisions(params: {
   vectorStore?: IMemoryStore;
   embeddingService?: EmbeddingService;
   storage?: StorageAdapter;
+  /** Re-throw write errors instead of swallowing them (fail-fast mode). */
+  failFast?: boolean;
 }): Promise<MemoryRecord[]> {
-  const { memoriesWithIds, decisions, baseDir, sessionKey, sessionId, taskId, teamId, userId, agentId, logger, vectorStore, embeddingService, storage } = params;
+  const { memoriesWithIds, decisions, baseDir, sessionKey, sessionId, taskId, teamId, userId, agentId, logger, vectorStore, embeddingService, storage, failFast } = params;
   const storedRecords: MemoryRecord[] = [];
 
   // Build a map from record_id → decision
@@ -753,6 +873,7 @@ async function applyDecisions(params: {
         vectorStore,
         embeddingService,
         storage,
+        failFast,
       });
 
       if (record) {
@@ -762,6 +883,12 @@ async function applyDecisions(params: {
       logger?.warn?.(
         `【P1】${TAG} Write failed for memory "${memoryWithId.content.slice(0, 50)}...": ${err instanceof Error ? err.message : String(err)}`,
       );
+      if (failFast) {
+        logger?.error?.(
+          `【P1】${TAG} Aborting batch (dedupFailFast=true); records already written before failure: [${storedRecords.map((r) => r.id).join(", ")}]`,
+        );
+        throw err;
+      }
     }
   }
 
@@ -784,6 +911,7 @@ async function storeAllDirectly(
   vectorStore?: IMemoryStore,
   embeddingService?: EmbeddingService,
   storage?: StorageAdapter,
+  failFast = false,
 ): Promise<MemoryRecord[]> {
   const storedRecords: MemoryRecord[] = [];
 
@@ -807,6 +935,7 @@ async function storeAllDirectly(
         vectorStore,
         embeddingService,
         storage,
+        failFast,
       });
       if (record) {
         storedRecords.push(record);
@@ -815,6 +944,12 @@ async function storeAllDirectly(
       logger?.warn?.(
         `【P1】${TAG} Write failed for memory "${memoryWithId.content.slice(0, 50)}...": ${err instanceof Error ? err.message : String(err)}`,
       );
+      if (failFast) {
+        logger?.error?.(
+          `【P1】${TAG} Aborting batch (dedupFailFast=true); records already written before failure: [${storedRecords.map((r) => r.id).join(", ")}]`,
+        );
+        throw err;
+      }
     }
   }
 

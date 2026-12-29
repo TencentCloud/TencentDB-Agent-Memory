@@ -33,6 +33,8 @@ export interface RecallL1CandidatesParams {
   embeddingTimeoutMs?: number;
   /** Log prefix so search/dedup keep their existing tag in logs. */
   logTag?: string;
+  /** Re-throw FTS/vector recall errors instead of degrading to empty results. */
+  throwOnError?: boolean;
 }
 
 export interface RecallL1CandidatesResult {
@@ -54,6 +56,7 @@ export async function recallL1Candidates(
     embeddingTimeoutMs,
   } = params;
   const tag = params.logTag ?? DEFAULT_TAG;
+  const throwOnError = params.throwOnError === true;
 
   if (!query || query.trim().length === 0 || topK <= 0) {
     return { hits: [], strategy: "none" };
@@ -82,7 +85,7 @@ export async function recallL1Candidates(
   }
 
   const [ftsHits, vecHits] = await Promise.all([
-    recallFts(query, topK, vectorStore, hasFts, filter, logger, tag),
+    recallFts(query, topK, vectorStore, hasFts, filter, logger, tag, throwOnError),
     recallVector(
       query,
       topK,
@@ -93,6 +96,7 @@ export async function recallL1Candidates(
       embeddingTimeoutMs,
       logger,
       tag,
+      throwOnError,
     ),
   ]);
 
@@ -180,6 +184,7 @@ async function recallFts(
   filter: IsolationFilter | undefined,
   logger: Logger | undefined,
   tag: string,
+  throwOnError: boolean,
 ): Promise<L1SearchResult[]> {
   if (!hasFts) return [];
   try {
@@ -198,6 +203,7 @@ async function recallFts(
     logger?.warn?.(
       `${tag} [hybrid-fts] FTS5 search failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`,
     );
+    if (throwOnError) throw err;
     return [];
   }
 }
@@ -212,6 +218,7 @@ async function recallVector(
   embeddingTimeoutMs: number | undefined,
   logger: Logger | undefined,
   tag: string,
+  throwOnError: boolean,
 ): Promise<L1SearchResult[]> {
   if (!hasClientEmbedding(embeddingService) && !(queryEmbedding && queryEmbedding.length > 0)) {
     return [];
@@ -240,6 +247,7 @@ async function recallVector(
     logger?.warn?.(
       `${tag} [hybrid-vec] Embedding search failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`,
     );
+    if (throwOnError) throw err;
     return [];
   }
 }

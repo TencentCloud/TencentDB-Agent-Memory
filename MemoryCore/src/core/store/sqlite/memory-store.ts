@@ -1681,11 +1681,13 @@ export class VectorStore implements IMemoryStore {
       }
 
       let rows = raw as unknown as L1RecordRow[];
-      // Prepared statements above optimize the common session/time predicates.
-      // Isolation dimensions are optional and can be combined with any query
-      // shape (notably L2 profile queries use teamId+agentId+updatedAfter
-      // without sessionKey). Apply them in memory to keep the statement matrix
-      // bounded and to match queryL1Paginated semantics.
+      // The prepared statements above cover sessions/time; primary-key and
+      // isolation predicates are applied in memory to keep the statement
+      // matrix bounded (same as queryL1Paginated).
+      if (filter?.recordIds && filter.recordIds.length > 0) {
+        const idSet = new Set(filter.recordIds);
+        rows = rows.filter((r) => idSet.has(r.record_id));
+      }
       if (filter?.teamId !== undefined) rows = rows.filter((r) => r.team_id === filter.teamId);
       if (filter?.userId !== undefined) rows = rows.filter((r) => r.user_id === filter.userId);
       if (filter?.agentId !== undefined) rows = rows.filter((r) => r.agent_id === filter.agentId);

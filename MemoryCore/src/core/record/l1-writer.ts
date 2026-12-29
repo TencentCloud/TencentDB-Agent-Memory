@@ -17,7 +17,7 @@
  */
 
 import crypto from "node:crypto";
-import { DEFAULT_ISOLATION_ID, type IMemoryStore } from "../store/types.js";
+import { DEFAULT_ISOLATION_ID, rowMatchesIsolation, type IMemoryStore, type L1RecordRow } from "../store/types.js";
 import type { EmbeddingService } from "../store/embedding.js";
 import type { StorageAdapter } from "../storage/adapter.js";
 import { StoragePaths } from "../storage/types.js";
@@ -244,8 +244,13 @@ export async function writeMemory(params: {
   embeddingService?: EmbeddingService;
   /** StorageAdapter for file operations (COS/local). Falls back to fs when absent. */
   storage?: StorageAdapter;
+  /**
+   * Re-throw JSONL/vector write failures instead of logging and continuing
+   * (default: false keeps the fault-tolerant dual-write behaviour).
+   */
+  failFast?: boolean;
 }): Promise<MemoryRecord | null> {
-  const { memory, decision, baseDir, sessionKey, sessionId, taskId, teamId, userId, agentId, logger, vectorStore, embeddingService, storage } = params;
+  const { memory, decision, baseDir, sessionKey, sessionId, taskId, teamId, userId, agentId, logger, vectorStore, embeddingService, storage, failFast } = params;
 
   if (decision.action === "skip") {
     logger?.debug?.(`${TAG} Skipping memory: ${memory.content.slice(0, 50)}...`);
@@ -257,20 +262,51 @@ export async function writeMemory(params: {
   const eventTime = memory.event_time || now;
 
   let nextVersion = 0;
+  // Single isolation scope used for both target existence checks and target
+  // deletion, so lookup and delete can never disagree on which rows are in scope.
+  const targetIsolationFilter =
+    teamId || userId || agentId || sessionId || taskId
+      ? { teamId, userId, agentId, sessionId: sessionId || undefined, taskId, sessionKey }
+      : undefined;
+  // Single scoped target query used by both existence checks and post-delete verification.
+  const queryScopedTargets = async (ids: string[]): Promise<L1RecordRow[]> => {
+    if (!vectorStore) return [];
+    const rows = await vectorStore.queryL1Records({
+      recordIds: ids,
+      ...(targetIsolationFilter ?? {}),
+    });
+    return rows.filter((row) => rowMatchesIsolation(row, targetIsolationFilter));
+  };
   // merge/update 时，被合并旧记忆的时间戳（由代码取并集，不信任 LLM 回填的 merged_timestamps）
   let targetTimestamps: string[] = [];
   if ((decision.action === "update" || decision.action === "merge") && decision.target_ids.length > 0 && vectorStore) {
+    let existing: L1RecordRow[] = [];
     try {
-      const existing = await vectorStore.queryL1Records({ recordIds: decision.target_ids });
-      const maxVersion = existing.reduce((max, row) => Math.max(max, row.version ?? 0), 0);
-      nextVersion = maxVersion + 1;
-      for (const row of existing) {
-        for (const ts of [row.timestamp_str, row.timestamp_start, row.timestamp_end]) {
-          if (ts) targetTimestamps.push(ts);
-        }
-      }
+      existing = await queryScopedTargets(decision.target_ids);
     } catch (err) {
+      if (failFast) {
+        throw new Error(
+          `L1 target lookup failed for ${decision.action} (dedupFailFast=true): ${err instanceof Error ? err.message : String(err)}`,
+          { cause: err },
+        );
+      }
       logger?.warn?.(`${TAG} Failed to read existing memory version, defaulting to v0: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (failFast) {
+      const found = new Set(existing.map((row) => row.record_id));
+      const missing = decision.target_ids.filter((id) => !found.has(id));
+      if (missing.length > 0) {
+        throw new Error(
+          `L1 ${decision.action} target_ids not found in isolation scope: [${missing.join(", ")}] (dedupFailFast=true)`,
+        );
+      }
+    }
+    const maxVersion = existing.reduce((max, row) => Math.max(max, row.version ?? 0), 0);
+    nextVersion = maxVersion + 1;
+    for (const row of existing) {
+      for (const ts of [row.timestamp_str, row.timestamp_start, row.timestamp_end]) {
+        if (ts) targetTimestamps.push(ts);
+      }
     }
   }
 
@@ -350,41 +386,47 @@ export async function writeMemory(params: {
     }
   };
 
-  if ((decision.action === "update" || decision.action === "merge") && decision.target_ids.length > 0) {
-    // Remove target records from VectorStore (real-time deletion for retrieval accuracy).
-    // JSONL is append-only — old records remain in files and are cleaned up periodically
-    // by memory-cleaner (which reconciles against VectorStore as source of truth).
-    if (vectorStore) {
-      try {
-        const deleteFilter = teamId || userId || agentId || sessionId
-          ? { teamId, userId, agentId, sessionId: sessionId || undefined, sessionKey }
-          : undefined;
-        if (deleteFilter) {
-          await vectorStore.deleteL1Batch(decision.target_ids, deleteFilter);
-        } else {
-          await vectorStore.deleteL1Batch(decision.target_ids);
-        }
-        logger?.debug?.(`${TAG} VectorStore: deleted ${decision.target_ids.length} target record(s) for ${decision.action}`);
-      } catch (err) {
-        logger?.warn?.(
-          `${TAG} VectorStore delete failed for ${decision.action}: ${err instanceof Error ? err.message : String(err)}`,
+  // Compute the embedding before any write so a fail-fast embedding error
+  // leaves no JSONL line, no SQLite row and the old update/merge targets intact.
+  let embedding: Float32Array | undefined;
+  if (vectorStore && embeddingService) {
+    try {
+      embedding = await embeddingService.embed(record.content);
+      logger?.debug?.(
+        `${TAG} [vec-dual-write] Embedding OK: dims=${embedding.length}, ` +
+        `norm=${Math.sqrt(Array.from(embedding).reduce((s, v) => s + v * v, 0)).toFixed(4)}`,
+      );
+    } catch (embedErr) {
+      if (failFast) {
+        logger?.error?.(
+          `${TAG} [vec-dual-write] Embedding FAILED id=${record.id} (dedupFailFast=true, no writes performed): ${embedErr instanceof Error ? embedErr.message : String(embedErr)}`,
+        );
+        throw new Error(
+          `L1 embedding failed for ${record.id} (dedupFailFast=true): ${embedErr instanceof Error ? embedErr.message : String(embedErr)}`,
+          { cause: embedErr },
         );
       }
+      // Embedding failed — pass undefined to upsert() which writes
+      // metadata + FTS only, skipping the vec0 table.
+      logger?.warn?.(
+        `${TAG} [vec-dual-write] Embedding FAILED for id=${record.id}, ` +
+        `will write metadata only: ${embedErr instanceof Error ? embedErr.message : String(embedErr)}`,
+      );
     }
-    try {
-      await appendRecord(JSON.stringify(record) + "\n");
-    } catch (err) {
-      logger?.warn?.(`${TAG} JSONL append failed (non-fatal, VDB write continues): ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  // Append JSONL before touching the VectorStore so a failed append never
+  // removes existing update/merge targets.
+  try {
+    await appendRecord(JSON.stringify(record) + "\n");
+  } catch (err) {
+    if (failFast) {
+      throw new Error(
+        `L1 JSONL append failed for ${record.id} (dedupFailFast=true): ${err instanceof Error ? err.message : String(err)}`,
+        { cause: err },
+      );
     }
-    logger?.debug?.(`${TAG} ${decision.action} memory: removed [${decision.target_ids.join(",")}] from VectorStore → ${record.id}: ${finalContent.slice(0, 80)}...`);
-  } else {
-    // store: append a new line
-    try {
-      await appendRecord(JSON.stringify(record) + "\n");
-    } catch (err) {
-      logger?.warn?.(`${TAG} JSONL append failed (non-fatal, VDB write continues): ${err instanceof Error ? err.message : String(err)}`);
-    }
-    logger?.debug?.(`${TAG} Stored memory ${record.id}: ${finalContent.slice(0, 80)}...`);
+    logger?.warn?.(`${TAG} JSONL append failed (non-fatal, VDB write continues): ${err instanceof Error ? err.message : String(err)}`);
   }
 
   // === Vector Store dual-write ===
@@ -395,28 +437,23 @@ export async function writeMemory(params: {
         `content="${record.content.slice(0, 80)}..."`,
       );
 
-      let embedding: Float32Array | undefined;
-
-      if (embeddingService) {
-        try {
-          embedding = await embeddingService.embed(record.content);
-          logger?.debug?.(
-            `${TAG} [vec-dual-write] Embedding OK: dims=${embedding.length}, ` +
-            `norm=${Math.sqrt(Array.from(embedding).reduce((s, v) => s + v * v, 0)).toFixed(4)}`,
-          );
-        } catch (embedErr) {
-          // Embedding failed — pass undefined to upsert() which writes
-          // metadata + FTS only, skipping the vec0 table.
-          logger?.warn(
-            `${TAG} [vec-dual-write] Embedding FAILED for id=${record.id}, ` +
-            `will write metadata only: ${embedErr instanceof Error ? embedErr.message : String(embedErr)}`,
-          );
-        }
-      }
-
       const upsertOk = await vectorStore.upsertL1(record, embedding);
       logger?.debug?.(`${TAG} [vec-dual-write] upsert result=${upsertOk} id=${record.id}`);
+      if (!upsertOk && failFast) {
+        throw new Error("vectorStore.upsertL1 returned false");
+      }
     } catch (err) {
+      if (failFast) {
+        // JSONL line for this record is already appended; surface the partial
+        // write with the record id so the caller can log/retry precisely.
+        logger?.error?.(
+          `${TAG} [vec-dual-write] FAILED id=${record.id} (JSONL already appended, dedupFailFast=true): ${err instanceof Error ? err.message : String(err)}`,
+        );
+        throw new Error(
+          `L1 vector upsert failed for ${record.id} (dedupFailFast=true): ${err instanceof Error ? err.message : String(err)}`,
+          { cause: err },
+        );
+      }
       // Vector write failure should NOT block the main JSONL write
       logger?.warn?.(
         `${TAG} [vec-dual-write] FAILED (JSONL already written) id=${record.id}: ${err instanceof Error ? err.message : String(err)}`,
@@ -426,6 +463,51 @@ export async function writeMemory(params: {
     logger?.debug?.(
       `${TAG} [vec-dual-write] SKIPPED id=${record.id}: vectorStore=${!!vectorStore}`,
     );
+  }
+
+  if ((decision.action === "update" || decision.action === "merge") && decision.target_ids.length > 0) {
+    // Remove target records from VectorStore only after the new record is
+    // persisted, so an append/upsert failure keeps the old targets intact.
+    // JSONL is append-only — old records remain in files and are cleaned up
+    // periodically by memory-cleaner (reconciles against VectorStore).
+    if (vectorStore) {
+      try {
+        const deleteOk = targetIsolationFilter
+          ? await vectorStore.deleteL1Batch(decision.target_ids, targetIsolationFilter)
+          : await vectorStore.deleteL1Batch(decision.target_ids);
+        if (!deleteOk && failFast) {
+          throw new Error(`vectorStore.deleteL1Batch returned false for targets [${decision.target_ids.join(", ")}]`);
+        }
+        if (failFast) {
+          // deleteL1Batch may skip ids outside the filter and still return true;
+          // verify every target is actually gone within the same scope.
+          const want = new Set(decision.target_ids);
+          const leftover = (await queryScopedTargets(decision.target_ids))
+            .filter((row) => want.has(row.record_id))
+            .map((row) => row.record_id);
+          if (leftover.length > 0) {
+            throw new Error(`targets still present after delete: [${leftover.join(", ")}]`);
+          }
+        }
+        logger?.debug?.(`${TAG} VectorStore: deleted ${decision.target_ids.length} target record(s) for ${decision.action}`);
+      } catch (err) {
+        if (failFast) {
+          logger?.error?.(
+            `${TAG} [vec-dual-write] target delete FAILED after writing new record id=${record.id} (dedupFailFast=true); pending target_ids=[${decision.target_ids.join(", ")}]: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          throw new Error(
+            `L1 target delete failed after writing ${record.id} (dedupFailFast=true); pending target_ids=[${decision.target_ids.join(", ")}]: ${err instanceof Error ? err.message : String(err)}`,
+            { cause: err },
+          );
+        }
+        logger?.warn?.(
+          `${TAG} VectorStore delete failed for ${decision.action}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    logger?.debug?.(`${TAG} ${decision.action} memory: removed [${decision.target_ids.join(",")}] from VectorStore → ${record.id}: ${finalContent.slice(0, 80)}...`);
+  } else {
+    logger?.debug?.(`${TAG} Stored memory ${record.id}: ${finalContent.slice(0, 80)}...`);
   }
 
   return record;

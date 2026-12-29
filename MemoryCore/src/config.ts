@@ -61,6 +61,28 @@ export interface ExtractionConfig {
   enabled: boolean;
   /** Enable L1 smart dedup (default: true) */
   enableDedup: boolean;
+  /**
+   * Fail closed for the whole L1 batch (default: false = legacy degrade/
+   * store-all fallback and error swallowing). When true, failures throw and
+   * leave the L1 cursor unchanged for retry: extraction LLM errors;
+   * extraction parse or structural errors (`[null]`, missing `memories`,
+   * missing/empty `content`, unknown memory type); candidate recall failures
+   * (`embedBatch`, FTS, vector search, capability checks); conflict-judgment
+   * LLM errors; malformed or structurally invalid judgments (including
+   * `update`/`merge` with empty target_ids); and record write failures
+   * (embedding service error before any write, JSONL append, vector upsert
+   * returning false or throwing, update/merge target lookup finding no match,
+   * target delete failure or `deleteL1Batch` returning false). Multi-group
+   * runs prepare (extract + dedup) every group before any write. Writes are
+   * per-record: a mid-commit failure can leave earlier records of the batch
+   * persisted, and update/merge writes the new record before deleting old
+   * targets, so a delete failure leaves both. Already-written and pending ids
+   * are logged; retry convergence depends on the next dedup result and is not
+   * guaranteed. `MemoryPipelineManager` `runL1` retries a failed batch on a
+   * fixed 30s timer up to `L1_MAX_RETRIES = 5` times per session, then keeps
+   * the messages buffered until the next user conversation.
+   */
+  dedupFailFast: boolean;
   /** Max memories per session (default: 20) */
   maxMemoriesPerSession: number;
   /** LLM model for extraction, format: "provider/model" (falls back to OpenClaw default model when omitted) */
@@ -691,6 +713,7 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
     extraction: {
       enabled: bool(extractionGroup, "enabled") ?? true,
       enableDedup: bool(extractionGroup, "enableDedup") ?? true,
+      dedupFailFast: bool(extractionGroup, "dedupFailFast") ?? false,
       maxMemoriesPerSession: num(extractionGroup, "maxMemoriesPerSession") ?? 20,
       model: optStr(extractionGroup, "model"),
       promptMode: normalizePromptMode(str(extractionGroup, "promptMode"), globalPromptMode),

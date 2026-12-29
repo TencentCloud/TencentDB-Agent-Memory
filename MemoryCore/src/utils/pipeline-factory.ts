@@ -19,7 +19,13 @@ import { sliceL2Batch } from "./l2-batch.js";
 import { MemoryPipelineManager } from "./pipeline-manager.js";
 import type { L2Runner } from "./pipeline-manager.js";
 import { SessionFilter } from "./session-filter.js";
-import { extractL1Memories } from "../core/record/l1-extractor.js";
+import {
+  extractL1Memories,
+  prepareL1Extraction,
+  type ExtractL1MemoriesParams,
+  type L1ExtractionResult,
+  type PreparedL1Extraction,
+} from "../core/record/l1-extractor.js";
 import { latestTimestamp } from "../core/record/l1-writer.js";
 import { readConversationMessagesGroupedBySessionId } from "../core/conversation/l0-recorder.js";
 import type { ConversationMessage } from "../core/conversation/l0-recorder.js";
@@ -610,43 +616,40 @@ export function createL1Runner(opts: {
       }));
       const l1Prompts = await resolveMemoryPrompts(vectorStore, l1PromptTargets);
 
-      for (const group of groups) {
-        logger.debug?.(
-          `${TAG} [l1] Group sessionId=${group.sessionId || "(empty)"}: ${group.messages.length} messages`,
-        );
-
-        const l1Result = await extractL1Memories({
-          messages: group.messages,
-          sessionKey,
-          sessionId: group.sessionId,
-          taskId: group.taskId,
-          teamId: group.teamId,
-          userId: group.userId,
-          agentId: group.agentId,
-          baseDir: pluginDataDir,
-          config,
-          options: {
-            enableDedup: cfg.extraction.enableDedup,
-            maxMemoriesPerSession: cfg.extraction.maxMemoriesPerSession,
-            model: cfg.extraction.model,
-            promptMode: cfg.extraction.promptMode,
-            memoryPrompt: l1Prompts.get(memoryPromptResolveKey({
-              teamId: group.teamId,
-              agentId: group.agentId,
-              layer: "l1",
-            })),
-            previousSceneName: lastSceneName ?? (runnerState.last_scene_name || undefined),
-            vectorStore,
-            embeddingService,
-            conflictRecallTopK: cfg.embedding.conflictRecallTopK,
-            embeddingTimeoutMs: cfg.embedding.captureTimeoutMs ?? cfg.embedding.timeoutMs,
-            llmRunner,
-          },
-          logger,
-          instanceId: getInstanceId?.(),
-          storage,
-        });
-
+      type Group = (typeof groups)[number];
+      const buildExtractParams = (group: Group, previousSceneName: string | undefined): ExtractL1MemoriesParams => ({
+        messages: group.messages,
+        sessionKey,
+        sessionId: group.sessionId,
+        taskId: group.taskId,
+        teamId: group.teamId,
+        userId: group.userId,
+        agentId: group.agentId,
+        baseDir: pluginDataDir,
+        config,
+        options: {
+          enableDedup: cfg.extraction.enableDedup,
+          dedupFailFast: cfg.extraction.dedupFailFast,
+          maxMemoriesPerSession: cfg.extraction.maxMemoriesPerSession,
+          model: cfg.extraction.model,
+          promptMode: cfg.extraction.promptMode,
+          memoryPrompt: l1Prompts.get(memoryPromptResolveKey({
+            teamId: group.teamId,
+            agentId: group.agentId,
+            layer: "l1",
+          })),
+          previousSceneName,
+          vectorStore,
+          embeddingService,
+          conflictRecallTopK: cfg.embedding.conflictRecallTopK,
+          embeddingTimeoutMs: cfg.embedding.captureTimeoutMs ?? cfg.embedding.timeoutMs,
+          llmRunner,
+        },
+        logger,
+        instanceId: getInstanceId?.(),
+        storage,
+      });
+      const consumeResult = (group: Group, l1Result: L1ExtractionResult) => {
         totalExtracted += l1Result.extractedCount;
         totalStored += l1Result.storedCount;
         if (l1Result.storedCount > 0) {
@@ -663,6 +666,47 @@ export function createL1Runner(opts: {
         }
         if (l1Result.lastSceneName) {
           lastSceneName = l1Result.lastSceneName;
+        }
+      };
+
+      if (cfg.extraction.dedupFailFast) {
+        // Fail closed: prepare (extract + dedup) every group before any write,
+        // so a failure in a later group leaves zero new rows and the cursor unchanged.
+        const preparedGroups: Array<{ group: Group; staged: PreparedL1Extraction }> = [];
+        let stagedLastSceneName = lastSceneName;
+        for (const group of groups) {
+          logger.debug?.(
+            `${TAG} [l1] Group sessionId=${group.sessionId || "(empty)"}: ${group.messages.length} messages`,
+          );
+          const staged = await prepareL1Extraction(
+            buildExtractParams(group, stagedLastSceneName ?? (runnerState.last_scene_name || undefined)),
+          );
+          const previewSceneName = staged.status === "done" ? staged.result.lastSceneName : staged.lastSceneName;
+          if (previewSceneName) stagedLastSceneName = previewSceneName;
+          preparedGroups.push({ group, staged });
+        }
+        const committedRecordIds: string[] = [];
+        try {
+          for (const { group, staged } of preparedGroups) {
+            const l1Result = staged.status === "done" ? staged.result : await staged.commit();
+            committedRecordIds.push(...l1Result.records.map((r) => r.id));
+            consumeResult(group, l1Result);
+          }
+        } catch (err) {
+          logger.error(
+            `${TAG} [l1] fail-fast commit aborted; records already written: [${committedRecordIds.join(", ")}]`,
+          );
+          throw err;
+        }
+      } else {
+        for (const group of groups) {
+          logger.debug?.(
+            `${TAG} [l1] Group sessionId=${group.sessionId || "(empty)"}: ${group.messages.length} messages`,
+          );
+          const l1Result = await extractL1Memories(
+            buildExtractParams(group, lastSceneName ?? (runnerState.last_scene_name || undefined)),
+          );
+          consumeResult(group, l1Result);
         }
       }
 

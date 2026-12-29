@@ -28,6 +28,19 @@ import { recallL1Candidates } from "../tools/l1-candidate-recall.js";
 
 const TAG = "[memory-tdai][l1-dedup]";
 
+/**
+ * Explicit dedup failure (judgment call error, malformed response, etc.).
+ * Thrown only when `dedupFailFast` is enabled so callers can defer/retry the
+ * batch instead of writing it unchecked.
+ */
+export class L1DedupJudgmentError extends Error {
+  readonly code = "L1_DEDUP_JUDGMENT_FAILED";
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "L1DedupJudgmentError";
+  }
+}
+
 // ============================
 // Core function (batch mode)
 // ============================
@@ -74,8 +87,11 @@ export async function batchDedup(params: {
   filter?: IsolationFilter;
   /** langfuse 上报身份四元组（team/user/agent/session），透传给 llmRunner。 */
   traceContext?: TraceContext;
+  /** Fail closed: throw on judgment/parse failure instead of store-all (default: false). */
+  dedupFailFast?: boolean;
 }): Promise<DedupDecision[]> {
   const { memories, config, logger, model, promptMode = "chat", vectorStore, embeddingService, llmRunner, filter, traceContext } = params;
+  const failFast = params.dedupFailFast === true;
   const topK = params.conflictRecallTopK ?? 5;
 
   if (memories.length === 0) {
@@ -90,14 +106,25 @@ export async function batchDedup(params: {
     }));
 
   // Determine what recall capabilities are available
-  const hasVectorData = vectorStore && (await vectorStore.countL1()) > 0;
-  const hasFts = vectorStore?.isFtsAvailable() ?? false;
-  const nativeHybrid = !!(
-    vectorStore &&
-    typeof vectorStore.getCapabilities === "function" &&
-    vectorStore.getCapabilities().nativeHybridSearch &&
-    typeof vectorStore.searchL1Hybrid === "function"
-  );
+  let hasVectorData = false;
+  let hasFts = false;
+  let nativeHybrid = false;
+  try {
+    hasVectorData = !!(vectorStore && (await vectorStore.countL1()) > 0);
+    hasFts = vectorStore?.isFtsAvailable() ?? false;
+    nativeHybrid = !!(
+      vectorStore &&
+      typeof vectorStore.getCapabilities === "function" &&
+      vectorStore.getCapabilities().nativeHybridSearch &&
+      typeof vectorStore.searchL1Hybrid === "function"
+    );
+  } catch (err) {
+    if (!failFast) throw err;
+    throw new L1DedupJudgmentError(
+      `L1 candidate recall failed (dedupFailFast): ${err instanceof Error ? err.message : String(err)}`,
+      { cause: err },
+    );
+  }
 
   // Fast path: no recall capability at all → skip dedup
   if (!hasVectorData && !hasFts && !nativeHybrid) {
@@ -120,7 +147,27 @@ export async function batchDedup(params: {
   // (vectorCapable=false) or a Noop embedding service degrades to the FTS leg
   // inside the shared helper; vector failures are non-fatal there.
   logger?.debug?.(`${TAG} Using hybrid candidate recall (topK=${topK})`);
-  const matches = await findCandidates(memories, vectorStore!, vectorCapable ? embeddingService : undefined, topK, logger, params.embeddingTimeoutMs, filter, hasVectorData);
+  let matches: CandidateMatch[];
+  try {
+    matches = await findCandidates(
+      memories,
+      vectorStore!,
+      vectorCapable ? embeddingService : undefined,
+      topK,
+      logger,
+      params.embeddingTimeoutMs,
+      filter,
+      hasVectorData,
+      failFast,
+    );
+  } catch (err) {
+    if (!failFast) throw err;
+    if (err instanceof L1DedupJudgmentError) throw err;
+    throw new L1DedupJudgmentError(
+      `L1 candidate recall failed (dedupFailFast): ${err instanceof Error ? err.message : String(err)}`,
+      { cause: err },
+    );
+  }
 
   // Check if any memory has candidates
   const hasAnyCandidates = matches.some((m) => m.candidates.length > 0);
@@ -131,7 +178,7 @@ export async function batchDedup(params: {
   }
 
   // Phase 2: Batch LLM judgment
-  return runLlmJudgment(matches, memories, config, logger, model, promptMode, llmRunner, traceContext);
+  return runLlmJudgment(matches, memories, config, logger, model, promptMode, llmRunner, traceContext, failFast);
 }
 
 /**
@@ -146,13 +193,14 @@ async function runLlmJudgment(
   promptMode: MemoryPromptMode,
   llmRunner?: LLMRunner,
   traceContext?: TraceContext,
+  failFast = false,
 ): Promise<DedupDecision[]> {
   logger?.debug?.(`${TAG} Running batch conflict detection for ${memories.length} memories (promptMode=${promptMode})`);
 
+  let result: string;
   try {
     const userPrompt = formatBatchConflictPrompt(matches);
     const systemPrompt = getConflictDetectionSystemPrompt(promptMode);
-    let result: string;
 
     // langfuse trace 语义：见 l1-extractor.ts 里的说明。dedup 是 L1 的子步骤，
     // 用独立 name 便于在 UI 上区分 "抽取阶段" vs "去重判定阶段"。
@@ -184,19 +232,21 @@ async function runLlmJudgment(
         ...traceParams,
       });
     }
-
-    const decisions = parseBatchResult(result, memories, logger);
-    return decisions;
   } catch (err) {
+    if (failFast) {
+      throw new L1DedupJudgmentError(
+        `L1 conflict detection failed (dedupFailFast): ${err instanceof Error ? err.message : String(err)}`,
+        { cause: err },
+      );
+    }
     logger?.warn?.(
       `${TAG} Batch conflict detection failed, defaulting all to store: ${err instanceof Error ? err.message : String(err)}`,
     );
-    return memories.map((m) => ({
-      record_id: m.record_id,
-      action: "store" as const,
-      target_ids: [],
-    }));
+    return fallbackStoreAll(memories);
   }
+
+  // Parse failures throw only under failFast; default-mode parsing degrades to store-all.
+  return parseBatchResult(result, memories, logger, failFast);
 }
 
 // ============================
@@ -236,6 +286,7 @@ async function findCandidates(
   embeddingTimeoutMs: number | undefined,
   filter: IsolationFilter | undefined,
   hasVectorData: boolean,
+  failFast: boolean,
 ): Promise<CandidateMatch[]> {
   const newRecordIds = new Set(memories.map((m) => m.record_id));
   const nativeHybrid = !!(
@@ -254,6 +305,7 @@ async function findCandidates(
           embeddingTimeoutMs ? { timeoutMs: embeddingTimeoutMs } : undefined,
         );
       } catch (err) {
+        if (failFast) throw err;
         logger?.warn?.(
           `${TAG} embedBatch failed (non-fatal, FTS may still run): ${err instanceof Error ? err.message : String(err)}`,
         );
@@ -279,6 +331,7 @@ async function findCandidates(
       queryEmbedding: queryEmbeddings?.[i],
       embeddingTimeoutMs,
       logTag: TAG,
+      throwOnError: failFast,
     });
 
     const candidates: MemoryRecord[] = recalled.hits
@@ -311,104 +364,175 @@ function parseBatchResult(
   raw: string,
   memories: Array<ExtractedMemory & { record_id: string }>,
   logger?: Logger,
+  failFast = false,
 ): DedupDecision[] {
+  const fail = (reason: string, cause?: unknown): never => {
+    throw new L1DedupJudgmentError(`Malformed L1 conflict detection response (dedupFailFast): ${reason}`, { cause });
+  };
+  const rejectOrFallback = (reason: string, cause?: unknown): DedupDecision[] => {
+    if (failFast) fail(reason, cause);
+    logger?.warn?.(`${TAG} ${reason}`);
+    return fallbackStoreAll(memories);
+  };
+
+  // ── Strip inline reasoning wrappers (A₂-style thinking models) ───────
+  // Mirror of l1-extractor.ts@ccaa5dc3: A₂ models (minimax-m3 / GLM-4-
+  // thinking / qwq-32b / some vLLM DeepSeek-R1) inline reasoning as
+  // `<think>…</think>` inside `content`. Their think prose here frequently
+  // contains stray `[` (candidate id refs like `[rec_a1]`, JSON preview
+  // sketches, priority tags), which fatally derails the greedy
+  // `/\[[\s\S]*\]/` array-match below by anchoring it inside the think
+  // section. So we peel `<think>` blocks BEFORE the array-match fires.
+  //
+  // Same safeguards as l1-extractor:
+  //   • non-greedy `*?` + explicit `</think>` requirement — truncated
+  //     think tags (max_tokens cap) fall through as-is instead of eating
+  //     the rest of the response, and the fallbackStoreAll safety net in
+  //     the caller then quietly stores everything (dedup no-op).
+  //   • `g` flag — multi-segment thinking is fully stripped.
+  //   • Preserve untouched `raw` for the [l1-dedup-debug] log path so
+  //     ops can still see original wire content when they need to debug
+  //     a novel A₂ variant.
+  //
+  // A₁ models (minimax-m2.7 / deepseek-v4-pro / o1 / o3 / Claude thinking
+  // API) put reasoning in a separate reasoning_content field, so `content`
+  // never has <think> here — the replace is a no-op (backward-compatible,
+  // per [[default-no-config-backward-compat]]).
+  const stripped = raw.replace(/<think>[\s\S]*?<\/think>\s*/g, "");
+
+  // Strip markdown code block wrappers
+  let cleaned = stripped.trim();
+  if (cleaned.startsWith("```")) {
+    cleaned = cleaned.replace(/^```(?:json)?\s*\n?/, "").replace(/\n?```\s*$/, "");
+  }
+
+  // Extract JSON array
+  const arrayMatch = cleaned.match(/\[[\s\S]*\]/);
+  if (!arrayMatch) {
+    return rejectOrFallback("No JSON array found in conflict detection response");
+  }
+
+  // Sanitize control characters inside JSON string literals that LLM may produce
+  const sanitized = sanitizeJsonForParse(arrayMatch[0]);
+  let parsed: unknown;
   try {
-    // ── Strip inline reasoning wrappers (A₂-style thinking models) ───────
-    // Mirror of l1-extractor.ts@ccaa5dc3: A₂ models (minimax-m3 / GLM-4-
-    // thinking / qwq-32b / some vLLM DeepSeek-R1) inline reasoning as
-    // `<think>…</think>` inside `content`. Their think prose here frequently
-    // contains stray `[` (candidate id refs like `[rec_a1]`, JSON preview
-    // sketches, priority tags), which fatally derails the greedy
-    // `/\[[\s\S]*\]/` array-match below by anchoring it inside the think
-    // section. So we peel `<think>` blocks BEFORE the array-match fires.
-    //
-    // Same safeguards as l1-extractor:
-    //   • non-greedy `*?` + explicit `</think>` requirement — truncated
-    //     think tags (max_tokens cap) fall through as-is instead of eating
-    //     the rest of the response, and the fallbackStoreAll safety net in
-    //     the caller then quietly stores everything (dedup no-op).
-    //   • `g` flag — multi-segment thinking is fully stripped.
-    //   • Preserve untouched `raw` for the [l1-dedup-debug] log path so
-    //     ops can still see original wire content when they need to debug
-    //     a novel A₂ variant.
-    //
-    // A₁ models (minimax-m2.7 / deepseek-v4-pro / o1 / o3 / Claude thinking
-    // API) put reasoning in a separate reasoning_content field, so `content`
-    // never has <think> here — the replace is a no-op (backward-compatible,
-    // per [[default-no-config-backward-compat]]).
-    const stripped = raw.replace(/<think>[\s\S]*?<\/think>\s*/g, "");
+    parsed = JSON.parse(sanitized);
+  } catch (err) {
+    return rejectOrFallback(
+      `Failed to parse conflict detection result: ${err instanceof Error ? err.message : String(err)}`,
+      err,
+    );
+  }
 
-    // Strip markdown code block wrappers
-    let cleaned = stripped.trim();
-    if (cleaned.startsWith("```")) {
-      cleaned = cleaned.replace(/^```(?:json)?\s*\n?/, "").replace(/\n?```\s*$/, "");
+  if (!Array.isArray(parsed)) {
+    return rejectOrFallback("Conflict detection response is not an array");
+  }
+
+  // Build decisions from LLM output
+  const decisions: DedupDecision[] = [];
+  const validActions = ["store", "update", "merge", "skip"];
+  const memoryIds = new Set(memories.map((m) => m.record_id));
+  const decidedIds = new Set<string>();
+
+  for (const item of parsed) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      if (failFast) fail("decision entry is not an object");
+      continue;
     }
+    const d = item as Record<string, unknown>;
 
-    // Extract JSON array
-    const arrayMatch = cleaned.match(/\[[\s\S]*\]/);
-    if (!arrayMatch) {
-      logger?.warn?.(`${TAG} No JSON array found in conflict detection response`);
-      return fallbackStoreAll(memories);
-    }
-
-    // Sanitize control characters inside JSON string literals that LLM may produce
-    const sanitized = sanitizeJsonForParse(arrayMatch[0]);
-    const parsed = JSON.parse(sanitized) as unknown[];
-
-    if (!Array.isArray(parsed)) {
-      logger?.warn?.(`${TAG} Conflict detection response is not an array`);
-      return fallbackStoreAll(memories);
-    }
-
-    // Build decisions from LLM output
-    const decisions: DedupDecision[] = [];
-    const validActions = ["store", "update", "merge", "skip"];
-
-    for (const item of parsed) {
-      if (!item || typeof item !== "object") continue;
-      const d = item as Record<string, unknown>;
-
-      const recordId = String(d.record_id ?? "");
+    const recordIdRaw = d.record_id;
+    const recordId = typeof recordIdRaw === "string" ? recordIdRaw : String(recordIdRaw ?? "");
+    if (!recordId) {
       // Skip entries with empty/missing record_id — they are LLM hallucinations
-      if (!recordId) {
-        logger?.debug?.(`${TAG} Skipping decision with empty record_id`);
-        continue;
+      if (failFast) fail("decision missing record_id");
+      logger?.debug?.(`${TAG} Skipping decision with empty record_id`);
+      continue;
+    }
+    if (failFast) {
+      if (typeof recordIdRaw !== "string") {
+        fail(`decision record_id must be a string, got ${typeof recordIdRaw}`);
       }
-      const action = String(d.action ?? "store");
-
-      if (!validActions.includes(action)) {
-        logger?.warn?.(`${TAG} Invalid action "${action}" for record ${recordId}, defaulting to store`);
+      if (!memoryIds.has(recordId)) {
+        fail(`unknown record_id "${recordId}"`);
       }
+      if (decidedIds.has(recordId)) {
+        fail(`duplicate decision for record_id "${recordId}"`);
+      }
+    }
 
+    const actionRaw = d.action;
+    if (failFast && typeof actionRaw !== "string") {
+      fail(`decision action missing or not a string for record ${recordId}`);
+    }
+    const action = typeof actionRaw === "string" ? actionRaw : String(actionRaw ?? "store");
+
+    if (!validActions.includes(action)) {
+      if (failFast) fail(`invalid action "${action}" for record ${recordId}`);
+      logger?.warn?.(`${TAG} Invalid action "${action}" for record ${recordId}, defaulting to store`);
+    }
+
+    if (failFast) {
+      if (d.target_ids !== undefined && d.target_ids !== null) {
+        if (!Array.isArray(d.target_ids) || d.target_ids.some((id) => typeof id !== "string")) {
+          fail(`invalid target_ids for record ${recordId}`);
+        }
+      }
+      if ((action === "update" || action === "merge") && (!Array.isArray(d.target_ids) || d.target_ids.length === 0)) {
+        // l1-writer only takes the update/merge branch when target_ids is
+        // non-empty; an empty list would fall through to store and duplicate.
+        fail(`${action} decision for record ${recordId} requires non-empty target_ids`);
+      }
+      if (d.merged_content !== undefined && d.merged_content !== null && typeof d.merged_content !== "string") {
+        fail(`invalid merged_content for record ${recordId}`);
+      }
+      if (
+        d.merged_type !== undefined &&
+        d.merged_type !== null &&
+        (typeof d.merged_type !== "string" || !VALID_TYPES.includes(d.merged_type as MemoryType))
+      ) {
+        fail(`invalid merged_type for record ${recordId}`);
+      }
+      if (
+        d.merged_priority !== undefined &&
+        d.merged_priority !== null &&
+        (typeof d.merged_priority !== "number" || !Number.isFinite(d.merged_priority))
+      ) {
+        fail(`invalid merged_priority for record ${recordId}`);
+      }
+      if (d.merged_timestamps !== undefined && d.merged_timestamps !== null) {
+        if (!Array.isArray(d.merged_timestamps) || d.merged_timestamps.some((ts) => typeof ts !== "string")) {
+          fail(`invalid merged_timestamps for record ${recordId}`);
+        }
+      }
+    }
+
+    decidedIds.add(recordId);
+    decisions.push({
+      record_id: recordId,
+      action: validActions.includes(action) ? (action as DedupDecision["action"]) : "store",
+      target_ids: Array.isArray(d.target_ids) ? d.target_ids.map(String) : [],
+      merged_content: typeof d.merged_content === "string" ? d.merged_content : undefined,
+      merged_type: VALID_TYPES.includes(d.merged_type as MemoryType) ? (d.merged_type as MemoryType) : undefined,
+      merged_priority: typeof d.merged_priority === "number" ? d.merged_priority : undefined,
+      merged_timestamps: Array.isArray(d.merged_timestamps) ? d.merged_timestamps.map(String) : undefined,
+    });
+  }
+
+  // Ensure all memories have a decision (fill missing with "store" in legacy mode)
+  for (const mem of memories) {
+    if (!decidedIds.has(mem.record_id)) {
+      if (failFast) fail(`missing decision for record ${mem.record_id}`);
+      logger?.debug?.(`${TAG} No decision for record ${mem.record_id}, defaulting to store`);
       decisions.push({
-        record_id: recordId,
-        action: validActions.includes(action) ? (action as DedupDecision["action"]) : "store",
-        target_ids: Array.isArray(d.target_ids) ? d.target_ids.map(String) : [],
-        merged_content: typeof d.merged_content === "string" ? d.merged_content : undefined,
-        merged_type: VALID_TYPES.includes(d.merged_type as MemoryType) ? (d.merged_type as MemoryType) : undefined,
-        merged_priority: typeof d.merged_priority === "number" ? d.merged_priority : undefined,
-        merged_timestamps: Array.isArray(d.merged_timestamps) ? d.merged_timestamps.map(String) : undefined,
+        record_id: mem.record_id,
+        action: "store",
+        target_ids: [],
       });
     }
-
-    // Ensure all memories have a decision (fill missing with "store")
-    const decidedIds = new Set(decisions.map((d) => d.record_id));
-    for (const mem of memories) {
-      if (!decidedIds.has(mem.record_id)) {
-        logger?.debug?.(`${TAG} No decision for record ${mem.record_id}, defaulting to store`);
-        decisions.push({
-          record_id: mem.record_id,
-          action: "store",
-          target_ids: [],
-        });
-      }
-    }
-
-    return decisions;
-  } catch (err) {
-    logger?.warn?.(`${TAG} Failed to parse conflict detection result: ${err instanceof Error ? err.message : String(err)}`);
-    return fallbackStoreAll(memories);
   }
+
+  return decisions;
 }
 
 /**

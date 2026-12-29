@@ -51,6 +51,7 @@
         "properties": {
           "enabled": { "type": "boolean", "default": true, "description": "是否启用后台提取" },
           "enableDedup": { "type": "boolean", "default": true, "description": "L1 智能去重（基于向量相似度或关键词进行冲突检测）" },
+          "dedupFailFast": { "type": "boolean", "default": false, "description": "启用后任一环节失败即中止本批并保留 L1 游标等待重试（默认 false：沿用降级为全部写入与吞错逻辑）：覆盖抽取 LLM 失败、抽取解析或结构非法（如 [null]、缺 memories、缺 content、未知记忆类型）、候选召回失败（embedBatch/向量/FTS/能力检查）、冲突判定 LLM 失败、判定解析或结构非法（如 update/merge 空 target_ids）以及写入失败（embedding 服务错误且零写入、JSONL 追加失败、向量 upsert 返回 false 或抛错、update/merge 目标不存在或删除失败/deleteL1Batch 返回 false）。多 group 批次先全部抽取去重再写入；写入逐条提交，中途失败可能已落库先前记录（update/merge 先写新记录再删旧目标，删除失败时新旧并存），已写与待删 id 会记入日志，重试是否收敛取决于下次去重结果而非保证。pipeline-manager runL1 失败后固定 30s 重试，最多 L1_MAX_RETRIES=5 次，之后保留 buffer 到下次对话" },
           "maxMemoriesPerSession": { "type": "number", "default": 20, "description": "单次 L1 提取每 session 最大记忆条数" },
           "model": { "type": "string", "description": "提取使用模型 (格式: provider/model)，未填写时使用openclaw默认模型" }
         }
