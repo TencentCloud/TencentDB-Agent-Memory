@@ -90,6 +90,28 @@ describe("AUX_SYSTEM_MARKER 行首锚定（review 负向回归）", () => {
       })).toBe("auxiliary");
     }
   });
+
+  it("条件式主提示（only when ... otherwise）不误判 auxiliary", () => {
+    for (const adapter of [antigravityAdapter, cursorAdapter]) {
+      expect(adapter.classifyRequest({
+        messages: [
+          { role: "system", content: "You are a summary assistant only when the user explicitly asks for a summary; otherwise answer normally as a coding assistant." },
+          { role: "user", content: "帮我实现这个函数" },
+        ],
+      })).toBe("main");
+    }
+  });
+
+  it("compact the conversation 压缩句式仍判 auxiliary", () => {
+    for (const adapter of [antigravityAdapter, cursorAdapter]) {
+      expect(adapter.classifyRequest({
+        messages: [
+          { role: "system", content: "Compact the conversation so far into a concise summary." },
+          { role: "user", content: "the conversation so far" },
+        ],
+      })).toBe("auxiliary");
+    }
+  });
 });
 
 
