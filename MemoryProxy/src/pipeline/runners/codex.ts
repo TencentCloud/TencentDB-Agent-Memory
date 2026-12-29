@@ -85,7 +85,7 @@ import {
 } from "../../langfuse.js";
 import { TdaiClient, buildTdaiClientForRequest } from "../../tdai/client.js";
 import { deriveTdaiIdentity } from "../../tdai/identity.js";
-import { buildResponsesUserTurnKey } from "../../tdai/recorder.js";
+import { buildResponsesUserTurnKey, rememberResponsesTurnKey } from "../../tdai/recorder.js";
 import {
   ResponsesAssembler,
   buildSessionCallContext,
@@ -1584,6 +1584,7 @@ export function consumeCodexStream(stream: ReadableStream<Uint8Array>, ctx: Code
     let toolUseCount = 0;
     let toolCalls: UpstreamToolCall[] = [];
     let stopReason: string | undefined;
+    let responseId: string | undefined;
     let streamCompleted = false;
     const replyAssembler = ctx.sessionCallCtx ? new ResponsesAssembler() : null;
     async function completeStream(): Promise<void> {
@@ -1749,6 +1750,9 @@ export function consumeCodexStream(stream: ReadableStream<Uint8Array>, ctx: Code
       // 触发 skill 归档 + L0 write。失败静默 (内部已 warn), 不阻塞客户端 SSE。
       // archiveCtx=null (aux / 未初始化 session / bypass) 直接跳过。
       if (archiveCtx) {
+        // 绑定本次响应的 id → 本 turn 的 key，供同一 turn 的工具循环续请求
+        // (previous_response_id = 本次响应 id) 复用 key，避免重复写 user。
+        rememberResponsesTurnKey(responseId, archiveCtx.turnKey);
         try {
           await triggerCodexArchiveHooks(archiveCtx, outputText, toolUseCount);
         } catch (archiveErr: unknown) {
@@ -1790,6 +1794,7 @@ export function consumeCodexStream(stream: ReadableStream<Uint8Array>, ctx: Code
               if (item?.type === "function_call") toolUseCount++;
             } else if (evtType === "response.completed") {
               const resp = evt.response as Record<string, unknown> | undefined;
+              if (typeof resp?.id === "string") responseId = resp.id;
               if (resp?.usage) {
                 Object.assign(usage, resp.usage as Record<string, unknown>);
               }
@@ -1800,6 +1805,7 @@ export function consumeCodexStream(stream: ReadableStream<Uint8Array>, ctx: Code
             } else if (evtType === "response.incomplete") {
               // max_output_tokens / 其它中断（Responses API 标准）
               const resp = evt.response as Record<string, unknown> | undefined;
+              if (typeof resp?.id === "string") responseId = resp.id;
               const details = resp?.incomplete_details as Record<string, unknown> | undefined;
               stopReason = `incomplete:${details?.reason ?? "unknown"}`;
               if (resp?.usage) Object.assign(usage, resp.usage as Record<string, unknown>);

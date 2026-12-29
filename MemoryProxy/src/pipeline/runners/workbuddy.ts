@@ -88,7 +88,7 @@ import {
 // ── TDAI L0 + Skill extraction imports ────────────────────────────────────────
 import { TdaiClient, buildTdaiClientForRequest } from "../../tdai/client.js";
 import { deriveTdaiIdentity } from "../../tdai/identity.js";
-import { buildResponsesUserTurnKey } from "../../tdai/recorder.js";
+import { buildResponsesUserTurnKey, rememberResponsesTurnKey } from "../../tdai/recorder.js";
 import {
   ResponsesAssembler,
   buildSessionCallContext,
@@ -1174,6 +1174,11 @@ async function consumeWorkbuddyStream(
   // ── TDAI L0 write + Skill extraction ──
   // 对齐 codexHandler triggerCodexArchiveHooks: langfuse 上报后触发归档。
   // archiveCtx=null (aux/未初始化 session/bypass) 直接跳过。
+  if (ctx.archiveCtx) {
+    // 绑定本次响应的 id → 本 turn 的 key，供同一 turn 的工具循环续请求
+    // (previous_response_id = 本次响应 id) 复用 key，避免重复写 user。
+    rememberResponsesTurnKey(responseId, ctx.archiveCtx.turnKey);
+  }
   // Q: toolUseCount 透传给 skill 归档，作为 round 边界判据。
   if (ctx.archiveCtx && assistantText) {
     await triggerWorkbuddyArchiveHooks(ctx.archiveCtx, assistantText, toolUseCount).catch(

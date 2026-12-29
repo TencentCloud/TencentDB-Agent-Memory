@@ -142,14 +142,64 @@ function isIncrementalResponsesInput(input: unknown[], anchorIndex: number): boo
 }
 
 /**
+ * Whether everything before the anchor is fixed context (developer / system /
+ * reasoning) rather than earlier dialog turns. An incremental session keeps
+ * this shape during its tool loop even though function_call /
+ * function_call_output items are appended after the anchor.
+ */
+function isIncrementalResponsesHistory(input: unknown[], anchorIndex: number): boolean {
+  for (let i = 0; i < anchorIndex; i++) {
+    if (!isFixedResponsesContextItem(input[i])) return false;
+  }
+  return true;
+}
+
+/**
+ * Upstream Responses ids mapped to the turn key of the request that produced
+ * them. An incremental session's tool-loop request carries the response id of
+ * the previous request as `previous_response_id` and appends function_call /
+ * function_call_output items after the anchor, so it no longer looks
+ * incremental-shaped. Looking the id up keeps the whole turn on the first
+ * request's key instead of writing the user message a second time.
+ */
+const RESPONSES_TURN_KEY_TTL_MS = 10 * 60 * 1000;
+const responsesTurnKeys = new Map<string, { turnKey: string; seenAt: number }>();
+
+export function rememberResponsesTurnKey(
+  responseId: unknown,
+  turnKey: string | undefined,
+  now = Date.now(),
+): void {
+  if (typeof responseId !== "string" || !turnKey) return;
+  const id = responseId.trim();
+  if (!id) return;
+  for (const [key, entry] of responsesTurnKeys) {
+    if (now - entry.seenAt >= RESPONSES_TURN_KEY_TTL_MS) responsesTurnKeys.delete(key);
+  }
+  responsesTurnKeys.set(id, { turnKey, seenAt: now });
+}
+
+function lookupResponsesTurnKey(responseId: string, now = Date.now()): string | undefined {
+  const entry = responsesTurnKeys.get(responseId);
+  if (!entry) return undefined;
+  if (now - entry.seenAt >= RESPONSES_TURN_KEY_TTL_MS) {
+    responsesTurnKeys.delete(responseId);
+    return undefined;
+  }
+  return entry.turnKey;
+}
+
+/**
  * Fingerprint of the human turn that owns the latest user message in a
  * Responses API `input[]`. An incremental session (`previous_response_id`)
  * sends only the new items, so repeated text ("继续", "ok") would otherwise
  * reuse the previous turn's key; fold the previous response id into the key
- * only for those incremental-shaped requests. Full-history requests keep using
- * the history alone so a turn's tool-loop requests stay stable even when they
- * carry a new previous_response_id and the history before the anchor does not
- * grow.
+ * for the first request of such a turn. A tool-loop continuation of the same
+ * turn (items appended after the anchor) reuses the key registered for its
+ * `previous_response_id` (see rememberResponsesTurnKey). Full-history requests
+ * keep using the history alone so a turn's tool-loop requests stay stable even
+ * when they carry a new previous_response_id and the history before the anchor
+ * does not grow.
  */
 export function buildResponsesUserTurnKey(
   input: unknown[],
@@ -158,11 +208,14 @@ export function buildResponsesUserTurnKey(
 ): string {
   const historyBeforeUser = input.slice(0, anchor.index);
   const previous = typeof previousResponseId === "string" ? previousResponseId.trim() : "";
-  const turnScope =
-    previous && isIncrementalResponsesInput(input, anchor.index)
-      ? `previous_response_id:${previous}`
-      : undefined;
-  return buildUserTurnKey(historyBeforeUser, anchor.text, turnScope);
+  if (previous && isIncrementalResponsesHistory(input, anchor.index)) {
+    if (isIncrementalResponsesInput(input, anchor.index)) {
+      return buildUserTurnKey(historyBeforeUser, anchor.text, `previous_response_id:${previous}`);
+    }
+    const registered = lookupResponsesTurnKey(previous);
+    if (registered) return registered;
+  }
+  return buildUserTurnKey(historyBeforeUser, anchor.text);
 }
 
 function pruneExpiredSlots(partition: UserDedupePartition, now: number): void {
@@ -222,6 +275,7 @@ function rememberUserHash(partitionKey: string, hash: string, now: number): void
 export function resetUserDedupeForTest(): void {
   userDedupe.clear();
   userDedupeInFlight.clear();
+  responsesTurnKeys.clear();
   lastPartitionPruneAt = Number.NEGATIVE_INFINITY;
 }
 
