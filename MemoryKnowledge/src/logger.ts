@@ -30,13 +30,26 @@ function format(level: Level, tag: string, msg: string, data?: unknown) {
   return `${prefix} ${msg}`;
 }
 
-export function createLogger(tag: string) {
+export interface LoggerOptions {
+  /**
+   * Send every level, including debug/info, to stderr instead of stdout.
+   * Required by stdio transports (e.g. the MCP server), where stdout is
+   * reserved for protocol messages and any extra line breaks strict clients.
+   */
+  stderrOnly?: boolean;
+}
+
+export function createLogger(tag: string, { stderrOnly = false }: LoggerOptions = {}) {
+  const writeInfo = (line: string) => {
+    if (stderrOnly) console.error(line);
+    else console.log(line);
+  };
   return {
     debug(msg: string, data?: unknown) {
-      if (shouldLog("debug")) console.log(format("debug", tag, msg, data));
+      if (shouldLog("debug")) writeInfo(format("debug", tag, msg, data));
     },
     info(msg: string, data?: unknown) {
-      if (shouldLog("info")) console.log(format("info", tag, msg, data));
+      if (shouldLog("info")) writeInfo(format("info", tag, msg, data));
     },
     warn(msg: string, data?: unknown) {
       if (shouldLog("warn")) console.warn(format("warn", tag, msg, data));

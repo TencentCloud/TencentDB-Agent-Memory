@@ -22,7 +22,8 @@ import { MCP_TOOLS, type McpToolDef } from "./tools.js";
 import { callApi, type HttpClientOptions } from "./http-client.js";
 import { createLogger } from "../logger.js";
 
-const log = createLogger("mcp-server");
+// stdout carries JSON-RPC frames, so MCP diagnostics must go to stderr only.
+const log = createLogger("mcp-server", { stderrOnly: true });
 
 export function createMcpServer(httpOpts: HttpClientOptions): Server {
   const toolMap = new Map<string, McpToolDef>();

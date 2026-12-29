@@ -26,4 +26,19 @@ describe("createLogger timestamp", () => {
       spy.mockRestore();
     }
   });
+
+  it("keeps stdout clean when stderrOnly is set", () => {
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const log = createLogger("test-tag", { stderrOnly: true });
+      log.debug("debug line");
+      log.info("info line");
+      expect(logSpy).not.toHaveBeenCalled();
+      expect(errorSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      logSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
 });

@@ -90,6 +90,34 @@ describe("Knowledge package entrypoints (#783)", () => {
   });
 });
 
+type JsonRpcReply = {
+  jsonrpc?: string;
+  id?: unknown;
+  result?: { serverInfo?: { name?: string } };
+};
+
+/**
+ * Strict MCP clients read stdout line by line and expect every non-empty line
+ * to be a JSON-RPC message. Any diagnostic text printed to stdout breaks them.
+ */
+function parseJsonRpcStdout(stdout: string): JsonRpcReply[] {
+  const messages: JsonRpcReply[] = [];
+  for (const line of stdout.split("\n")) {
+    if (!line.trim()) continue;
+    let msg: JsonRpcReply;
+    try {
+      msg = JSON.parse(line) as JsonRpcReply;
+    } catch {
+      throw new Error(`stdout line is not valid JSON: ${JSON.stringify(line)}`);
+    }
+    if (msg.jsonrpc !== "2.0") {
+      throw new Error(`stdout line is not a JSON-RPC 2.0 message: ${JSON.stringify(line)}`);
+    }
+    messages.push(msg);
+  }
+  return messages;
+}
+
 describe("knowledge-mcp bin launcher", () => {
   beforeAll(() => {
     // bin/mcp.mjs imports the built dist/ output; rebuild so the test always
@@ -103,19 +131,18 @@ describe("knowledge-mcp bin launcher", () => {
   it("starts the stdio MCP server from bin/mcp.mjs and answers initialize", async () => {
     const child = spawn(process.execPath, [path.join(root, "bin/mcp.mjs")], {
       cwd: root,
-      env: { ...process.env, KNOWLEDGE_API_URL: "http://127.0.0.1:1" },
+      env: { ...process.env, KNOWLEDGE_API_URL: "http://127.0.0.1:1", LOG_LEVEL: "debug" },
       stdio: ["pipe", "pipe", "pipe"],
     });
     let stdout = "";
     let stderr = "";
-    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
-      stdout += chunk;
-    });
+    let exited: number | null | undefined;
+    const messages: JsonRpcReply[] = [];
+    let pending = "";
+
     child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
       stderr += chunk;
     });
-
-    let exited: number | null | undefined;
     child.on("exit", (code) => {
       exited = code;
     });
@@ -132,8 +159,9 @@ describe("knowledge-mcp bin launcher", () => {
     };
     child.stdin.write(`${JSON.stringify(request)}\n`);
 
-    const response = await new Promise<{ result?: { serverInfo?: { name?: string } } }>(
-      (resolve, reject) => {
+    let response: JsonRpcReply;
+    try {
+      response = await new Promise<JsonRpcReply>((resolve, reject) => {
         const timer = setTimeout(() => {
           reject(
             new Error(
@@ -141,26 +169,29 @@ describe("knowledge-mcp bin launcher", () => {
             ),
           );
         }, 15_000);
-        const scan = () => {
-          for (const line of stdout.split("\n")) {
+        const settle = () => {
+          const reply = messages.find((msg) => msg.jsonrpc === "2.0" && msg.id === 1);
+          if (!reply) return;
+          clearTimeout(timer);
+          resolve(reply);
+        };
+        child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+          stdout += chunk;
+          pending += chunk;
+          const lines = pending.split("\n");
+          pending = lines.pop() ?? "";
+          for (const line of lines) {
             if (!line.trim()) continue;
-            let msg: { jsonrpc?: string; id?: unknown; result?: { serverInfo?: { name?: string } } };
             try {
-              msg = JSON.parse(line) as typeof msg;
+              const msg = JSON.parse(line) as JsonRpcReply;
+              if (msg.jsonrpc === "2.0") messages.push(msg);
             } catch {
-              continue; // ignore non-protocol output (e.g. diagnostic log lines)
-            }
-            if (msg.jsonrpc === "2.0" && msg.id === 1) {
-              clearTimeout(timer);
-              child.stdout.off("data", scan);
-              resolve(msg);
-              return;
+              // Non-protocol stdout is rejected by parseJsonRpcStdout below.
             }
           }
-        };
-        child.stdout.on("data", scan);
+          settle();
+        });
         child.once("exit", (code) => {
-          scan();
           clearTimeout(timer);
           reject(
             new Error(
@@ -168,20 +199,31 @@ describe("knowledge-mcp bin launcher", () => {
             ),
           );
         });
-      },
-    );
+      });
 
-    expect(response.result?.serverInfo?.name).toBe("knowledge-mcp");
-    // The server must stay connected on stdio instead of exiting after startup.
-    expect(exited).toBeUndefined();
-
-    child.kill();
-    await new Promise<void>((resolve) => {
-      if (exited !== undefined) {
-        resolve();
-        return;
+      // The server must stay connected on stdio instead of exiting after startup.
+      expect(exited).toBeUndefined();
+    } finally {
+      // Always reap the child, even when the assertion or startup fails.
+      if (exited === undefined) {
+        child.kill();
+        await new Promise<void>((resolve) => {
+          const forceKill = setTimeout(() => {
+            child.kill("SIGKILL");
+          }, 2_000);
+          child.once("exit", () => {
+            clearTimeout(forceKill);
+            resolve();
+          });
+        });
       }
-      child.once("exit", () => resolve());
-    });
+    }
+
+    // Every non-empty stdout line must be a JSON-RPC 2.0 message.
+    const parsed = parseJsonRpcStdout(stdout);
+    expect(parsed.filter((msg) => msg.id === 1)).toEqual([response]);
+    expect(response.result?.serverInfo?.name).toBe("knowledge-mcp");
+    // Diagnostics still exist, but on stderr instead of stdout.
+    expect(stderr).toContain("MCP server starting");
   }, 20_000);
 });
