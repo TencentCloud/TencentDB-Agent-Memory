@@ -14,6 +14,27 @@ export interface ParsedPipelineTimerMember extends PipelineTimerMemberContext {
 
 const SCOPED_TIMER_PREFIX = "scope:";
 
+/** Canonical tenant value used when a caller omits teamId/agentId. */
+export const DEFAULT_PIPELINE_TENANT = "default";
+
+/**
+ * Normalize missing/empty tenant fields to the canonical default scope.
+ *
+ * Profile keys spell the default tenant `team:default|agent:default`, while
+ * older state/timer call sites used `_` or omitted the fields. Every state
+ * and timer path must agree on one spelling or a timer-triggered L2 misses
+ * the cursor written by the worker and falls back to a full extraction.
+ */
+export function normalizePipelineTenant(
+  teamId?: string,
+  agentId?: string,
+): { teamId: string; agentId: string } {
+  return {
+    teamId: teamId || DEFAULT_PIPELINE_TENANT,
+    agentId: agentId || DEFAULT_PIPELINE_TENANT,
+  };
+}
+
 function safeDecodeURIComponent(value: string): string {
   try {
     return decodeURIComponent(value);
@@ -34,9 +55,16 @@ export function buildPipelineTimerMember(
   timerType: string,
   ctx?: PipelineTimerMemberContext,
 ): string {
-  if (ctx?.teamId && ctx?.agentId) {
-    return `${SCOPED_TIMER_PREFIX}team:${encodeURIComponent(ctx.teamId)}|agent:${encodeURIComponent(ctx.agentId)}|session:${encodeURIComponent(sessionId)}:${timerType}`;
-  }
+  const { teamId, agentId } = normalizePipelineTenant(ctx?.teamId, ctx?.agentId);
+  return `${SCOPED_TIMER_PREFIX}team:${encodeURIComponent(teamId)}|agent:${encodeURIComponent(agentId)}|session:${encodeURIComponent(sessionId)}:${timerType}`;
+}
+
+/**
+ * Legacy unscoped timer member (`{sessionId}:{timerType}`). Only used to clean
+ * up timers left in Redis by older versions; new timers always use the scoped
+ * member built above.
+ */
+export function legacyPipelineTimerMember(sessionId: string, timerType: string): string {
   return `${sessionId}:${timerType}`;
 }
 
@@ -60,12 +88,15 @@ export function parsePipelineTimerMember(member: string): ParsedPipelineTimerMem
       const sessionId = values.session ? safeDecodeURIComponent(values.session) : "";
       if (sessionId) {
         const classified = classifyTimerType(timerType);
+        const tenant = normalizePipelineTenant(
+          values.team ? safeDecodeURIComponent(values.team) : undefined,
+          values.agent ? safeDecodeURIComponent(values.agent) : undefined,
+        );
         return {
           sessionId,
           timerType,
           ...classified,
-          ...(values.team ? { teamId: safeDecodeURIComponent(values.team) } : {}),
-          ...(values.agent ? { agentId: safeDecodeURIComponent(values.agent) } : {}),
+          ...tenant,
         };
       }
     }
@@ -73,12 +104,14 @@ export function parsePipelineTimerMember(member: string): ParsedPipelineTimerMem
 
   const lastColon = member.lastIndexOf(":");
   if (lastColon <= 0) {
-    return { sessionId: member, timerType: "L1_idle", taskType: "L1", priority: 0 };
+    const tenant = normalizePipelineTenant();
+    return { sessionId: member, timerType: "L1_idle", taskType: "L1", priority: 0, ...tenant };
   }
 
   const sessionId = member.slice(0, lastColon);
   const timerType = member.slice(lastColon + 1);
   const classified = classifyTimerType(timerType);
-  const tenant = parseProfileSessionTenant(sessionId);
+  const rawTenant = parseProfileSessionTenant(sessionId);
+  const tenant = normalizePipelineTenant(rawTenant?.teamId, rawTenant?.agentId);
   return { sessionId, timerType, ...classified, ...tenant };
 }

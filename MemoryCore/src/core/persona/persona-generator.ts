@@ -33,6 +33,7 @@ export class PersonaGenerator {
   private instanceId: string | undefined;
   private storage: StorageAdapter | undefined;
   private traceContext: TraceContext | undefined;
+  private forceFull: boolean;
 
   constructor(opts: {
     dataDir: string;
@@ -56,6 +57,8 @@ export class PersonaGenerator {
     storage?: StorageAdapter;
     /** langfuse 上报身份四元组（team/user/agent/session），填充 trace 顶级字段。 */
     traceContext?: TraceContext;
+    /** Low-frequency calibration: include every scene, ignoring last_persona_time. */
+    forceFull?: boolean;
   }) {
     this.dataDir = opts.dataDir;
     this.logger = opts.logger;
@@ -65,6 +68,7 @@ export class PersonaGenerator {
     this.instanceId = opts.instanceId;
     this.storage = opts.storage;
     this.traceContext = opts.traceContext;
+    this.forceFull = opts.forceFull === true;
     // Use injected LLMRunner if available, otherwise fall back to CleanContextRunner
     this.runner = opts.llmRunner ?? new CleanContextRunner({
       config: opts.config,
@@ -111,7 +115,7 @@ export class PersonaGenerator {
     // 2. Load scene index + identify changed scenes
     const index = await readSceneIndex(this.dataDir, this.storage);
     const changedScenes = index.filter((e) => {
-      if (!cp.last_persona_time) return true;
+      if (this.forceFull || !cp.last_persona_time) return true;
       const updatedMs = new Date(e.updated).getTime();
       const personaMs = new Date(cp.last_persona_time).getTime();
       // If either date is unparseable (NaN), treat as changed (conservative)

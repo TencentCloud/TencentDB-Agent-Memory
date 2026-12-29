@@ -27,6 +27,7 @@
 import { randomBytes } from "node:crypto";
 import type { StorageAdapter } from "../core/storage/adapter.js";
 import { StoragePaths } from "../core/storage/types.js";
+import { compareL2Cursors } from "./l2-batch.js";
 
 // ============================
 // Types
@@ -63,6 +64,8 @@ export interface PipelineSessionState {
   last_extraction_time: string;
   /** ISO timestamp cursor for incremental extraction reads */
   last_extraction_updated_time: string;
+  /** Tie-breaker record id for the L2 composite cursor `(updated_time, record_id)`. */
+  last_extraction_record_id?: string;
   /** Epoch ms of the last notifyConversation call */
   last_active_time: number;
   /** Mirrors conversation_count at L1 completion time (for L2 tracking) */
@@ -76,6 +79,12 @@ export interface PipelineSessionState {
   warmup_threshold: number;
   /** ISO timestamp of last L2 extraction completion */
   l2_last_extraction_time: string;
+  /** Traversal cursor of an in-progress full L2 recalibration sweep. */
+  l2_full_recalibration_cursor?: string;
+  /** Tie-breaker record id for the full-recalibration cursor. */
+  l2_full_recalibration_record_id?: string;
+  /** ISO timestamp when the last full L2 recalibration completed. */
+  l2_full_recalibration_at?: string;
 }
 
 export interface Checkpoint {
@@ -86,6 +95,8 @@ export interface Checkpoint {
   total_processed: number;
   last_persona_at: number;
   last_persona_time: string;
+  /** ISO timestamp when the last full L3 recalibration completed. */
+  last_l3_full_recalibration_at?: string;
   request_persona_update: boolean;
   persona_update_reason: string;
   memories_since_last_persona: number;
@@ -118,10 +129,14 @@ const DEFAULT_PIPELINE_STATE: PipelineSessionState = {
   conversation_count: 0,
   last_extraction_time: "",
   last_extraction_updated_time: "",
+  last_extraction_record_id: "",
   last_active_time: 0,
   l2_pending_l1_count: 0,
   warmup_threshold: 0, // 0 = graduated (safe default for old sessions missing this field)
   l2_last_extraction_time: "",
+  l2_full_recalibration_cursor: "",
+  l2_full_recalibration_record_id: "",
+  l2_full_recalibration_at: "",
 };
 
 const DEFAULT_CHECKPOINT: Checkpoint = {
@@ -129,6 +144,7 @@ const DEFAULT_CHECKPOINT: Checkpoint = {
   total_processed: 0,
   last_persona_at: 0,
   last_persona_time: "",
+  last_l3_full_recalibration_at: "",
   request_persona_update: false,
   persona_update_reason: "",
   memories_since_last_persona: 0,
@@ -312,9 +328,13 @@ export class CheckpointManager {
             conversation_count: (state.conversation_count as number) ?? 0,
             last_extraction_time: (state.last_extraction_time as string) ?? "",
             last_extraction_updated_time: (state.last_extraction_updated_time as string) ?? "",
+            last_extraction_record_id: (state.last_extraction_record_id as string) ?? "",
             last_active_time: (state.last_active_time as number) ?? 0,
             l2_pending_l1_count: (state.l2_pending_l1_count as number) ?? 0,
             l2_last_extraction_time: (state.l2_last_extraction_time as string) ?? "",
+            l2_full_recalibration_cursor: (state.l2_full_recalibration_cursor as string) ?? "",
+            l2_full_recalibration_record_id: (state.l2_full_recalibration_record_id as string) ?? "",
+            l2_full_recalibration_at: (state.l2_full_recalibration_at as string) ?? "",
           };
         }
       } else {
@@ -619,11 +639,88 @@ export class CheckpointManager {
     await this.mutate((cp) => {
       if (!cp.pipeline_states) cp.pipeline_states = {};
       for (const [key, pState] of Object.entries(states)) {
-        cp.pipeline_states[key] = {
-          ...cp.pipeline_states[key],
+        const prev = cp.pipeline_states[key];
+        const merged = {
+          ...prev,
           ...pState,
         };
+        // Watermark cursors only move forward: an empty or stale snapshot must
+        // never pull a newer checkpoint cursor back (timestamp + record id).
+        if (prev) {
+          const prevTs = prev.last_extraction_updated_time || "";
+          const prevId = prev.last_extraction_record_id || "";
+          const nextTs = merged.last_extraction_updated_time || "";
+          const nextId = merged.last_extraction_record_id || "";
+          const cmp = compareL2Cursors(nextTs, nextId, prevTs, prevId);
+          if (cmp < 0) {
+            merged.last_extraction_updated_time = prevTs;
+            merged.last_extraction_record_id = prevId;
+          }
+        }
+        // Full-recalibration fields are owned by the L2 runner's dedicated
+        // checkpoint helpers; pipeline state snapshots must not clobber them.
+        if (prev) {
+          if (prev.l2_full_recalibration_cursor !== undefined) {
+            merged.l2_full_recalibration_cursor = prev.l2_full_recalibration_cursor;
+          }
+          if (prev.l2_full_recalibration_record_id !== undefined) {
+            merged.l2_full_recalibration_record_id = prev.l2_full_recalibration_record_id;
+          }
+          if (prev.l2_full_recalibration_at !== undefined) {
+            merged.l2_full_recalibration_at = prev.l2_full_recalibration_at;
+          }
+        }
+        cp.pipeline_states[key] = merged;
       }
+    });
+  }
+
+  // ============================
+  // L2 cursor / full-recalibration helpers
+  // ============================
+
+  /**
+   * Advance the persisted L2 watermark for `sessionKey`, never moving it back.
+   * Writes only under the checkpoint lock (in-process + optional distributed).
+   */
+  async advanceL2Cursor(sessionKey: string, cursor: string, recordId?: string): Promise<void> {
+    if (!cursor) return;
+    await this.mutate((cp) => {
+      const state = this.getPipelineState(cp, sessionKey);
+      const nextId = recordId ?? "";
+      if (compareL2Cursors(
+        cursor, nextId,
+        state.last_extraction_updated_time || "", state.last_extraction_record_id || "",
+      ) > 0) {
+        state.last_extraction_updated_time = cursor;
+        state.last_extraction_record_id = nextId;
+      }
+    });
+  }
+
+  /** Persist traversal progress for a chunked full L2 recalibration sweep. */
+  async setL2FullRecalibrationProgress(sessionKey: string, cursor: string, recordId?: string): Promise<void> {
+    await this.mutate((cp) => {
+      const state = this.getPipelineState(cp, sessionKey);
+      state.l2_full_recalibration_cursor = cursor;
+      state.l2_full_recalibration_record_id = recordId ?? "";
+    });
+  }
+
+  /** Mark a full L2 recalibration sweep complete and clear its progress cursor. */
+  async completeL2FullRecalibration(sessionKey: string): Promise<void> {
+    await this.mutate((cp) => {
+      const state = this.getPipelineState(cp, sessionKey);
+      state.l2_full_recalibration_cursor = "";
+      state.l2_full_recalibration_record_id = "";
+      state.l2_full_recalibration_at = new Date().toISOString();
+    });
+  }
+
+  /** Mark a full L3 recalibration sweep complete. */
+  async completeL3FullRecalibration(): Promise<void> {
+    await this.mutate((cp) => {
+      cp.last_l3_full_recalibration_at = new Date().toISOString();
     });
   }
 

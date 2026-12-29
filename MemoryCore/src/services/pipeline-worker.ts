@@ -15,9 +15,10 @@
  */
 
 import type { IStateBackend, TaskPayload } from "../core/state/types.js";
-import { buildPipelineTimerMember } from "../core/state/timer-member.js";
+import { buildPipelineTimerMember, legacyPipelineTimerMember, normalizePipelineTenant } from "../core/state/timer-member.js";
 import { serializeTraceContext } from "../core/report/trace-propagation.js";
 import { obsLogger } from "../core/report/obs-logger.js";
+import { compareL2Cursors } from "../utils/l2-batch.js";
 
 // ============================
 // Types
@@ -1131,8 +1132,11 @@ export class PipelineWorker {
 
   private async cascadeSchedule(task: TaskPayload): Promise<void> {
     const now = Date.now();
-    const tid = task.teamId ?? (task.data as any)?.teamId;
-    const aid = task.agentId ?? (task.data as any)?.agentId;
+    const rawTid = task.teamId ?? (task.data as any)?.teamId;
+    const rawAid = task.agentId ?? (task.data as any)?.agentId;
+    const tenant = normalizePipelineTenant(rawTid, rawAid);
+    const tid = tenant.teamId;
+    const aid = tenant.agentId;
 
     if (task.type === "L1" || task.type === "flush") {
       // L1 完成 → reset session-level L1 state, then advance agent/profile-level L2 timers.
@@ -1184,13 +1188,25 @@ export class PipelineWorker {
       // L1 时间早于完成时刻，下次 `updatedAfter` 查询会把它们永久跳过。
       // 与单机 pipeline-manager 的语义一致。
       const latestCursor = (task as any)._l2LatestCursor as string | undefined;
+      const latestRecordId = (task as any)._l2LatestRecordId as string | undefined;
       // 游标只前进不后退：同一 session 可能有多个 L2 排队，后执行的旧任务
-      // 不能把游标拨回去（拨回只会导致重复处理，但没必要）。
-      let cursorPatch: { last_extraction_updated_time?: string } = {};
+      // 不能把游标拨回去（拨回只会导致重复处理，但没必要）。比较复合游标
+      // (updated_time, record_id) 以便同时间戳组内也能安全推进。
+      let cursorPatch: {
+        last_extraction_updated_time?: string;
+        last_extraction_record_id?: string;
+      } = {};
       if (latestCursor) {
-        const prev = (await this.backend.getSessionState(task.instanceId, task.sessionId, tid, aid))
-          ?.last_extraction_updated_time ?? "";
-        if (!prev || latestCursor > prev) cursorPatch = { last_extraction_updated_time: latestCursor };
+        const prevState = await this.backend.getSessionState(task.instanceId, task.sessionId, tid, aid);
+        const prevTs = prevState?.last_extraction_updated_time ?? "";
+        const prevId = prevState?.last_extraction_record_id ?? "";
+        const nextId = latestRecordId ?? "";
+        if (!prevTs || compareL2Cursors(latestCursor, nextId, prevTs, prevId) > 0) {
+          cursorPatch = {
+            last_extraction_updated_time: latestCursor,
+            last_extraction_record_id: nextId,
+          };
+        }
       }
       await this.backend.updateSessionState(task.instanceId, task.sessionId, {
         l2_pending_l1_count: 0,
@@ -1205,9 +1221,13 @@ export class PipelineWorker {
       // 积压分批：本轮只处理了一批，游标已推进到这批末尾，立即续排一个 L2
       // 继续消化剩余记录。只在游标确实前进时续排，避免游标不动时空转。
       // id 由本任务 id + 新游标派生：同一任务 ACK 前崩溃重放时 id 不变，不会多排。
-      if ((task as any)._l2HasMore && cursorPatch.last_extraction_updated_time) {
+      const nextCursor = cursorPatch.last_extraction_updated_time
+        ?? ((task as any)._l2NextCursor as string | undefined);
+      const nextRecordId = cursorPatch.last_extraction_record_id
+        ?? ((task as any)._l2NextRecordId as string | undefined) ?? "";
+      if ((task as any)._l2HasMore && nextCursor) {
         await this.backend.enqueueTask({
-          id: `L2-more-${task.id}-${cursorPatch.last_extraction_updated_time}`,
+          id: `L2-more-${task.id}-${nextCursor}-${nextRecordId}`,
           type: "L2",
           instanceId: task.instanceId,
           sessionId: task.sessionId,
@@ -1220,7 +1240,7 @@ export class PipelineWorker {
         this.metrics.l2BacklogContinuations++;
         this.logger.info(
           `${TAG} [${task.instanceId}/${task.sessionId}] L2 backlog remains → continuation L2 enqueued ` +
-          `(cursor=${cursorPatch.last_extraction_updated_time})`,
+          `(cursor=${nextCursor})`,
         );
       }
       this.logger?.debug?.(`${TAG} [${task.instanceId}/${task.sessionId}] L2 done → L3 enqueued`);
@@ -1300,8 +1320,9 @@ export class PipelineWorker {
         aid = aid || m[2];
       }
     }
-    tid = tid || "_";
-    aid = aid || "_";
+    const tenant = normalizePipelineTenant(tid, aid);
+    tid = tenant.teamId;
+    aid = tenant.agentId;
     const ns = `{${task.instanceId}:${tid}:${aid}}`;
 
     if (task.type === "L2" || task.type === "L3") {
@@ -1341,10 +1362,13 @@ export class PipelineWorker {
 
     // Clean up timers for this session to prevent ghost triggers
     try {
-      const tid = task.teamId ?? (task.data as any)?.teamId;
-      const aid = task.agentId ?? (task.data as any)?.agentId;
-      await this.backend.removeTimer(task.instanceId, buildPipelineTimerMember(task.sessionId, "L1_idle", { teamId: tid, agentId: aid }));
-      await this.backend.removeTimer(task.instanceId, buildPipelineTimerMember(task.sessionId, "L2_schedule", { teamId: tid, agentId: aid }));
+      const rawTid = task.teamId ?? (task.data as any)?.teamId;
+      const rawAid = task.agentId ?? (task.data as any)?.agentId;
+      const tenant = normalizePipelineTenant(rawTid, rawAid);
+      for (const timerType of ["L1_idle", "L2_schedule"]) {
+        await this.backend.removeTimer(task.instanceId, buildPipelineTimerMember(task.sessionId, timerType, tenant));
+        await this.backend.removeTimer(task.instanceId, legacyPipelineTimerMember(task.sessionId, timerType));
+      }
     } catch { /* best effort */ }
 
     obsLogger.error("core.task.dead_letter", {
@@ -1370,6 +1394,9 @@ export class PipelineWorker {
     delete (replacement as any)._l2Skipped;
     delete (replacement as any)._l2HasMore;
     delete (replacement as any)._l2LatestCursor;
+    delete (replacement as any)._l2LatestRecordId;
+    delete (replacement as any)._l2NextCursor;
+    delete (replacement as any)._l2NextRecordId;
     delete (replacement as any)._l2ProfileScopes;
     delete (replacement as any)._deferredEnqueue;
     return replacement;

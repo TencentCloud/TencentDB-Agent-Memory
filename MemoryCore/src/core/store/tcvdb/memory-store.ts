@@ -186,14 +186,19 @@ function eqFilter(field: string, value: string): string {
   return `${field} = "${escapeFilterString(value)}"`;
 }
 
-function buildIsolationConditions(filter?: IsolationFilter): string[] {
+export function buildIsolationConditions(filter?: IsolationFilter): string[] {
   const conditions: string[] = [];
   if (!filter) return conditions;
   // teamId 与 isolation.ts buildIsolationWhere 对齐：team 级隔离过滤必须最先出现，
   // 否则跨 team 的 L0/L1 记录会在 search/query 时漏过滤（团队记忆隔离失效）。
-  if (filter.teamId !== undefined) conditions.push(eqFilter("team_id", filter.teamId));
-  if (filter.userId !== undefined) conditions.push(eqFilter("user_id", filter.userId));
-  if (filter.agentId !== undefined) conditions.push(eqFilter("agent_id", filter.agentId));
+  const tenantEq = (field: string, value: string): string => (
+    value === DEFAULT_ISOLATION_ID
+      ? `(${field} = "${escapeFilterString(value)}" or ${field} = "")`
+      : eqFilter(field, value)
+  );
+  if (filter.teamId !== undefined) conditions.push(tenantEq("team_id", filter.teamId));
+  if (filter.userId !== undefined) conditions.push(tenantEq("user_id", filter.userId));
+  if (filter.agentId !== undefined) conditions.push(tenantEq("agent_id", filter.agentId));
   if (filter.sessionId !== undefined) conditions.push(eqFilter("session_id", filter.sessionId));
   if (filter.taskId !== undefined) conditions.push(eqFilter("task_id", filter.taskId));
   if (filter.sessionKey !== undefined) conditions.push(eqFilter("session_key", filter.sessionKey));
@@ -609,6 +614,222 @@ export class TcvdbMemoryStore implements IMemoryStore {
   // ── Internal: paginated query helper ────────────────────
 
   /**
+   * Fetch a complete same-timestamp L1 group by equality filter. TCVDB sorts
+   * only by updated_time_ms and does not guarantee stable offset order inside
+   * one millisecond group. We never return a partial group: offsets are walked
+   * with full page size until a short page proves the exact group total (or
+   * `client.count` provides an expected total), then collection is repeated
+   * across rounds with id de-duplication until every row is observed. Any
+   * mismatch/stall throws so L2 fails and retries instead of silently skipping.
+   */
+  private async _fetchL1TimestampGroup(
+    baseConditions: string[],
+    ts: number,
+  ): Promise<Array<Record<string, unknown>>> {
+    const filterExpr = joinFilter([...baseConditions, `updated_time_ms = ${ts}`]);
+    const pageSize = QUERY_PAGE_SIZE;
+    const countFn = (this.client as unknown as {
+      count?: (collection: string, filter?: string) => Promise<number>;
+    }).count;
+    let expected: number | undefined;
+    if (typeof countFn === "function") {
+      try {
+        const count = await countFn.call(this.client, this.l1Collection, filterExpr);
+        if (typeof count === "number" && Number.isFinite(count) && count >= 0) {
+          expected = Math.floor(count);
+        }
+      } catch {
+        expected = undefined;
+      }
+    }
+    if (expected === 0) return [];
+
+    const queryPage = async (offset: number): Promise<Array<Record<string, unknown>>> => {
+      const resp = await this.client.query(this.l1Collection, {
+        retrieveVector: false,
+        limit: pageSize,
+        offset,
+        filter: filterExpr,
+        outputFields: L1_OUTPUT_FIELDS,
+        sort: [{ fieldName: "updated_time_ms", direction: "asc" }],
+      });
+      return resp.documents ?? [];
+    };
+
+    const byId = new Map<string, Record<string, unknown>>();
+    let discoveredTotal: number | undefined;
+    const maxRounds = 24;
+
+    for (let round = 0; round < maxRounds; round++) {
+      let progress = false;
+      let stalledPages = 0;
+      let foundEnd = false;
+      let offset = 0;
+      for (let page = 0; page < 1000; page++) {
+        const docs = await queryPage(offset);
+        if (docs.length === 0) {
+          discoveredTotal = offset;
+          foundEnd = true;
+          break;
+        }
+        let added = false;
+        for (const doc of docs) {
+          const id = String(doc.id ?? "");
+          if (!byId.has(id)) {
+            byId.set(id, doc);
+            progress = true;
+            added = true;
+          }
+        }
+        if (docs.length < pageSize) {
+          discoveredTotal = offset + docs.length;
+          foundEnd = true;
+          break;
+        }
+        if (added) stalledPages = 0;
+        else stalledPages++;
+        if (stalledPages >= 3) {
+          throw new Error(
+            `${TAG} [L1-query] incomplete timestamp group ts=${ts}: pagination stalled ` +
+            `(collected=${byId.size}${expected !== undefined ? `, expected=${expected}` : ""})`,
+          );
+        }
+        offset += docs.length;
+      }
+      if (!foundEnd || discoveredTotal === undefined) {
+        throw new Error(
+          `${TAG} [L1-query] incomplete timestamp group ts=${ts}: pagination did not terminate ` +
+          `(collected=${byId.size}${expected !== undefined ? `, expected=${expected}` : ""})`,
+        );
+      }
+      if (expected !== undefined && discoveredTotal < expected) {
+        throw new Error(
+          `${TAG} [L1-query] incomplete timestamp group ts=${ts}: ` +
+          `discovered=${discoveredTotal} < count=${expected}`,
+        );
+      }
+      const target = Math.max(discoveredTotal, expected ?? 0);
+      if (byId.size >= target) return [...byId.values()];
+      if (!progress) {
+        throw new Error(
+          `${TAG} [L1-query] incomplete timestamp group ts=${ts}: ` +
+          `collected=${byId.size} < target=${target}`,
+        );
+      }
+    }
+    throw new Error(
+      `${TAG} [L1-query] incomplete timestamp group ts=${ts}: did not converge ` +
+      `(collected=${byId.size}${discoveredTotal !== undefined ? `, target>=${discoveredTotal}` : ""})`,
+    );
+  }
+
+  /**
+   * Query L1 rows ordered by (updated_time_ms ASC, id ASC) without relying on
+   * TCVDB offset-page ordering inside a millisecond group.
+   *
+   * Streaming pages are sorted by updated_time_ms; whenever a page ends inside
+   * a timestamp group we fetch that whole group by equality and advance the
+   * offset past its complete counted size. Each group is sorted by record id in
+   * memory, then the composite keyset `(updated_time_ms, id) > (afterMs,
+   * afterRecordId)` and `limit` are applied. This is unaffected by unstable or
+   * reordering same-millisecond engine pages.
+   */
+  private async _queryL1OrderedByKeyset(
+    baseConditions: string[],
+    afterMs: number | undefined,
+    afterRecordId: string | undefined,
+    limit: number | undefined,
+  ): Promise<Array<Record<string, unknown>>> {
+    const pageSize = limit ? Math.min(Math.max(limit, 1), QUERY_PAGE_SIZE) : QUERY_PAGE_SIZE;
+    const streamConditions = [...baseConditions];
+    if (afterMs !== undefined) {
+      streamConditions.push(afterRecordId
+        ? `updated_time_ms >= ${afterMs}`
+        : `updated_time_ms > ${afterMs}`);
+    }
+    const streamFilter = joinFilter(streamConditions);
+    const outDocs: Array<Record<string, unknown>> = [];
+
+    const appendGroup = (ts: number, docs: Array<Record<string, unknown>>): boolean => {
+      if (docs.length === 0) return false;
+      if (afterMs !== undefined) {
+        if (ts < afterMs) return false;
+        if (ts === afterMs && !afterRecordId) return false;
+      }
+      const filtered = afterMs !== undefined && ts === afterMs && afterRecordId
+        ? docs.filter((doc) => String(doc.id ?? "") > afterRecordId)
+        : docs;
+      const sorted = [...filtered].sort((a, b) => {
+        const aid = String(a.id ?? "");
+        const bid = String(b.id ?? "");
+        if (aid === bid) return 0;
+        return aid < bid ? -1 : 1;
+      });
+      for (const doc of sorted) {
+        if (limit !== undefined && outDocs.length >= limit) return true;
+        outDocs.push(doc);
+      }
+      return limit !== undefined && outDocs.length >= limit;
+    };
+
+    const processPageGroups = (docs: Array<Record<string, unknown>>): boolean => {
+      let i = 0;
+      while (i < docs.length) {
+        const ts = Number(docs[i]!.updated_time_ms ?? 0);
+        const start = i;
+        while (i < docs.length && Number(docs[i]!.updated_time_ms ?? 0) === ts) i++;
+        if (appendGroup(ts, docs.slice(start, i))) return true;
+      }
+      return false;
+    };
+
+    let offset = 0;
+    for (let page = 0; page < 10_000; page++) {
+      const queryParams: Record<string, unknown> = {
+        retrieveVector: false,
+        limit: pageSize,
+        offset,
+        outputFields: L1_OUTPUT_FIELDS,
+        sort: [{ fieldName: "updated_time_ms", direction: "asc" }],
+      };
+      if (streamFilter) queryParams.filter = streamFilter;
+      const resp = await this.client.query(this.l1Collection, queryParams);
+      const docs = resp.documents ?? [];
+      if (docs.length === 0) break;
+
+      if (docs.length < pageSize) {
+        if (processPageGroups(docs)) return outDocs;
+        break;
+      }
+
+      // A full page may end in the middle of a timestamp group (with any
+      // within-group order). Process complete earlier groups, then fetch the
+      // trailing group completely by equality.
+      const lastTs = Number(docs[docs.length - 1]!.updated_time_ms ?? 0);
+      let firstLastIdx = docs.length - 1;
+      while (
+        firstLastIdx > 0
+        && Number(docs[firstLastIdx - 1]!.updated_time_ms ?? 0) === lastTs
+      ) {
+        firstLastIdx--;
+      }
+      const earlier = docs.slice(0, firstLastIdx);
+      if (earlier.length > 0 && processPageGroups(earlier)) return outDocs;
+      const fullGroup = await this._fetchL1TimestampGroup(baseConditions, lastTs);
+      if (fullGroup.length === 0) {
+        throw new Error(
+          `${TAG} [L1-query] empty complete timestamp group ts=${lastTs} after page returned rows`,
+        );
+      }
+      const groupDocs = fullGroup;
+      if (appendGroup(lastTs, groupDocs)) return outDocs;
+      const nextOffset = offset + firstLastIdx + groupDocs.length;
+      offset = nextOffset > offset ? nextOffset : offset + docs.length;
+    }
+    return outDocs;
+  }
+
+  /**
    * Paginated /document/query that fetches all matching docs.
    * TCVDB query API returns at most `limit` docs per call.
    * We loop with offset until fewer docs than page size are returned.
@@ -678,9 +899,9 @@ export class TcvdbMemoryStore implements IMemoryStore {
       type: record.type,
       priority: record.priority,
       scene_name: record.scene_name,
-      team_id: record.teamId ?? "",
-      user_id: record.userId ?? "",
-      agent_id: record.agentId ?? "",
+      team_id: record.teamId || DEFAULT_ISOLATION_ID,
+      user_id: record.userId || DEFAULT_ISOLATION_ID,
+      agent_id: record.agentId || DEFAULT_ISOLATION_ID,
       version: record.version ?? 0,
       session_key: record.sessionKey,
       session_id: record.sessionId,
@@ -729,9 +950,9 @@ export class TcvdbMemoryStore implements IMemoryStore {
           type: record.type,
           priority: record.priority,
           scene_name: record.scene_name,
-          team_id: record.teamId ?? "",
-          user_id: record.userId ?? "",
-          agent_id: record.agentId ?? "",
+          team_id: record.teamId || DEFAULT_ISOLATION_ID,
+          user_id: record.userId || DEFAULT_ISOLATION_ID,
+          agent_id: record.agentId || DEFAULT_ISOLATION_ID,
           version: record.version ?? 0,
           session_key: record.sessionKey,
           session_id: record.sessionId,
@@ -858,15 +1079,51 @@ export class TcvdbMemoryStore implements IMemoryStore {
   }
 
   async queryL1Records(filter?: L1QueryFilter): Promise<L1RecordRow[]> {
+    const mapDocs = (docs: Array<Record<string, unknown>>): L1RecordRow[] => docs.map((doc) => ({
+      record_id: String(doc.id ?? ""),
+      content: String(doc.text ?? ""),
+      type: String(doc.type ?? ""),
+      priority: Number(doc.priority ?? 0),
+      scene_name: String(doc.scene_name ?? ""),
+      session_key: String(doc.session_key ?? ""),
+      session_id: String(doc.session_id ?? ""),
+      task_id: String(doc.task_id ?? ""),
+      team_id: String(doc.team_id ?? ""),
+      user_id: String(doc.user_id ?? ""),
+      agent_id: String(doc.agent_id ?? ""),
+      version: Number(doc.version ?? 0),
+      timestamp_str: String(doc.timestamp_str ?? ""),
+      timestamp_start: String(doc.timestamp_start ?? ""),
+      timestamp_end: String(doc.timestamp_end ?? ""),
+      created_time: epochMsToIso(Number(doc.created_time_ms ?? 0)),
+      updated_time: epochMsToIso(Number(doc.updated_time_ms ?? 0)),
+      metadata_json: String(doc.metadata_json ?? "{}"),
+    }));
     try {
       await this._ensureInit();
-      if (this.degraded) return [];
+      if (this.degraded) {
+        if (filter?.throwOnError) throw new Error(`${TAG} store degraded`);
+        return [];
+      }
+
+      const rawLimit = filter?.limit;
+      const limit = typeof rawLimit === "number" && Number.isFinite(rawLimit) && rawLimit > 0
+        ? Math.floor(rawLimit)
+        : undefined;
+      const hasUpdatedAfter = filter?.updatedAfter !== undefined && filter.updatedAfter !== "";
+      const afterMs = hasUpdatedAfter ? isoToEpochMs(filter.updatedAfter!) : undefined;
+      const afterRecordId = filter?.afterRecordId || undefined;
 
       // Build filter expression
-      const conditions = buildIsolationConditions(filter);
-      if (filter?.updatedAfter) {
-        const afterMs = isoToEpochMs(filter.updatedAfter);
-        if (afterMs > 0) conditions.push(`updated_time_ms > ${afterMs}`);
+      const baseConditions = buildIsolationConditions(filter);
+      const conditions = [...baseConditions];
+      if (afterMs !== undefined) {
+        // TCVDB cannot filter on the primary key `id`, so coarse timestamp
+        // filtering is pushed down and the `(updated_time_ms, id)` tie-break
+        // is applied in memory after sorting complete same-ms groups by id.
+        conditions.push(afterRecordId
+          ? `updated_time_ms >= ${afterMs}`
+          : `updated_time_ms > ${afterMs}`);
       }
       const filterExpr = joinFilter(conditions);
 
@@ -878,62 +1135,21 @@ export class TcvdbMemoryStore implements IMemoryStore {
           outputFields: L1_OUTPUT_FIELDS,
         };
         if (filterExpr) queryParams.filter = filterExpr;
+        if (limit) queryParams.limit = limit;
         const resp = await this.client.query(this.l1Collection, queryParams);
-        const docs = resp.documents ?? [];
-        return docs.map((doc: Record<string, unknown>) => ({
-          record_id: String(doc.id ?? ""),
-          content: String(doc.text ?? ""),
-          type: String(doc.type ?? ""),
-          priority: Number(doc.priority ?? 0),
-          scene_name: String(doc.scene_name ?? ""),
-          session_key: String(doc.session_key ?? ""),
-          session_id: String(doc.session_id ?? ""),
-          task_id: String(doc.task_id ?? ""),
-          team_id: String(doc.team_id ?? ""),
-          user_id: String(doc.user_id ?? ""),
-          agent_id: String(doc.agent_id ?? ""),
-          version: Number(doc.version ?? 0),
-          timestamp_str: String(doc.timestamp_str ?? ""),
-          timestamp_start: String(doc.timestamp_start ?? ""),
-          timestamp_end: String(doc.timestamp_end ?? ""),
-          created_time: epochMsToIso(Number(doc.created_time_ms ?? 0)),
-          updated_time: epochMsToIso(Number(doc.updated_time_ms ?? 0)),
-          metadata_json: String(doc.metadata_json ?? "{}"),
-        }));
+        return mapDocs(resp.documents ?? []);
       }
 
-      // Full scan with optional filter
-
-      const docs = await this._queryAllDocs(
-        this.l1Collection,
-        filterExpr,
-        L1_OUTPUT_FIELDS,
-        undefined, // no limit — fetch all matching
-        [{ fieldName: "updated_time_ms", direction: "asc" }],
+      const docs = await this._queryL1OrderedByKeyset(
+        baseConditions,
+        afterMs,
+        afterRecordId,
+        limit,
       );
-
-      return docs.map((doc) => ({
-        record_id: String(doc.id ?? ""),
-        content: String(doc.text ?? ""),
-        type: String(doc.type ?? ""),
-        priority: Number(doc.priority ?? 0),
-        scene_name: String(doc.scene_name ?? ""),
-        session_key: String(doc.session_key ?? ""),
-        session_id: String(doc.session_id ?? ""),
-        task_id: String(doc.task_id ?? ""),
-        team_id: String(doc.team_id ?? ""),
-        user_id: String(doc.user_id ?? ""),
-        agent_id: String(doc.agent_id ?? ""),
-        version: Number(doc.version ?? 0),
-        timestamp_str: String(doc.timestamp_str ?? ""),
-        timestamp_start: String(doc.timestamp_start ?? ""),
-        timestamp_end: String(doc.timestamp_end ?? ""),
-        created_time: epochMsToIso(Number(doc.created_time_ms ?? 0)),
-        updated_time: epochMsToIso(Number(doc.updated_time_ms ?? 0)),
-        metadata_json: String(doc.metadata_json ?? "{}"),
-      }));
+      return mapDocs(docs);
     } catch (err) {
       this.logger?.warn(`${TAG} [L1-query] FAILED: ${err instanceof Error ? err.message : String(err)}`);
+      if (filter?.throwOnError) throw err;
       return [];
     }
   }

@@ -61,6 +61,10 @@
         "properties": {
           "triggerEveryN": { "type": "number", "default": 50, "description": "每 N 条新记忆触发画像生成" },
           "maxScenes": { "type": "number", "default": 15, "description": "最大场景数" },
+          "l2MaxRecordsPerRun": { "type": "number", "minimum": 1, "default": 200, "description": "单次 L2 场景抽取最多处理的 L1 记录数（积压时分片续排）" },
+          "l2MaxCharsPerRun": { "type": "number", "minimum": 1, "default": 60000, "description": "单次 L2 场景抽取最多处理的 L1 内容字符数（至少处理一条）" },
+          "l2FullRecalibrationHours": { "type": "number", "minimum": 0, "default": 0, "description": "L2 全量校准间隔（小时）。0=关闭；大于 0 且到期时忽略水位做一次分片全量重抽取" },
+          "l3FullRecalibrationHours": { "type": "number", "minimum": 0, "default": 0, "description": "L3 全量校准间隔（小时）。0=关闭；大于 0 且到期时忽略变更水位全量重建画像" },
           "backupCount": { "type": "number", "default": 3, "description": "画像备份保留数量" },
           "sceneBackupCount": { "type": "number", "default": 10, "description": "场景块备份保留数量" },
           "model": { "type": "string", "description": "画像生成模型 (格式: provider/model)，未填写时使用openclaw默认模型" },

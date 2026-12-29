@@ -14,6 +14,7 @@ import type {
   CaptureAtomicResult,
 } from "./types.js";
 import { DEFAULT_PIPELINE_STATE } from "./types.js";
+import { normalizePipelineTenant } from "./timer-member.js";
 
 interface InternalTimer {
   member: string;
@@ -56,10 +57,11 @@ export class LocalStateBackend implements IStateBackend {
   /**
    * Map key 拼成 `{instanceId}:{teamId}:{agentId}:{sessionId}` —— 与 RedisStateBackend 的
    * hash tag 形态对齐：同一 (inst, tid, aid, sess) 必然 hash 到同一桶。
-   * tid/aid 缺失（旧调用）时用 "_" 占位，等价于退化到 instance 维度。
+   * tid/aid 缺失时统一归一化为 canonical default，与 profile scope / timer 路径一致。
    */
   private k(instanceId: string, sessionId: string, teamId?: string, agentId?: string): string {
-    return `${instanceId}:${teamId || "_"}:${agentId || "_"}:${sessionId}`;
+    const tenant = normalizePipelineTenant(teamId, agentId);
+    return `${instanceId}:${tenant.teamId}:${tenant.agentId}:${sessionId}`;
   }
 
   // ═══ Buffer ═══

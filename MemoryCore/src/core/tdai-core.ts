@@ -756,7 +756,7 @@ export class TdaiCore {
     this.scheduler.setPersister(createPersister(this.dataDir, this.logger, this.storage));
 
     // L2 runner
-    this.scheduler.setL2Runner(async (sessionKey: string, cursor?: string) => {
+    this.scheduler.setL2Runner(async (sessionKey: string, cursor?: string, afterRecordId?: string) => {
       const l2Runner = createL2Runner({
         pluginDataDir: this.dataDir,
         cfg: this.cfg,
@@ -767,7 +767,7 @@ export class TdaiCore {
         llmRunner: l2l3LlmRunner,
         storage: this.storage,
       });
-      return l2Runner(sessionKey, cursor);
+      return l2Runner(sessionKey, cursor, afterRecordId);
     });
 
     // L3 runner
@@ -1129,6 +1129,7 @@ export class TdaiCore {
     cursor?: string,
     executionContext?: L3JevExecutionContext,
     checkpointLock?: import("../utils/checkpoint.js").CheckpointLockOptions,
+    afterRecordId?: string,
   ): Promise<{
     creditUsed: number;
     skipped: boolean;
@@ -1139,6 +1140,8 @@ export class TdaiCore {
      * otherwise be skipped forever.
      */
     latestCursor?: string;
+    /** Tie-breaker record id for the composite cursor `(latestCursor, latestRecordId)`. */
+    latestRecordId?: string;
     /** Batch budget hit; more L1 records remain past latestCursor. */
     hasMore?: boolean;
     sceneDiff?: L2SceneDiffDiagnostic;
@@ -1179,7 +1182,7 @@ export class TdaiCore {
       executionContext,
       checkpointLock,
     });
-    const runnerResult = await runner(sessionKey, cursor);
+    const runnerResult = await runner(sessionKey, cursor, afterRecordId);
     const creditUsed: number = (llmRunner as any)?.accumulatedCredit ?? 0;
     // L2 runner returns undefined when no new L1 records, or { skipped: true } on empty extraction
     const skipped = (runnerResult === undefined && creditUsed === 0) || (runnerResult?.skipped === true);
@@ -1187,6 +1190,7 @@ export class TdaiCore {
       creditUsed,
       skipped,
       latestCursor: runnerResult?.latestCursor,
+      latestRecordId: runnerResult?.latestRecordId,
       hasMore: runnerResult?.hasMore === true,
       sceneDiff: runnerResult?.sceneDiff,
       jevGateId: runnerResult?.jevGateId,
