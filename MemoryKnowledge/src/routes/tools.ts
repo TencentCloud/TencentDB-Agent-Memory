@@ -174,6 +174,8 @@ const CODE_GRAPH_TOOLS: HttpToolDef[] = [
       path: { type: "string", required: false, description: "按目录前缀过滤（如 \"src/components\"），不传则返回全部" },
       pattern: { type: "string", required: false, description: "按 glob 模式过滤（如 \"*.tsx\"、\"**/*.test.ts\"）" },
       format: { type: "string", required: false, default: "tree", enum: ["tree", "flat", "grouped"], description: "输出格式：tree（层级，默认）、flat（平铺列表）、grouped（按语言分组）" },
+      includeMetadata: { type: "boolean", required: false, default: true, description: "是否包含文件元信息（默认 true）" },
+      maxDepth: { type: "integer", required: false, description: "文件树最大深度（≥1 的整数）" },
     },
   },
 ];
@@ -237,12 +239,15 @@ export function validateToolParams(def: HttpToolDef, params: Record<string, unkn
   return null;
 }
 
-/** 按 tools/list 声明的字段白名单组装执行参数，未声明字段不会透传给下游。 */
+/** 按 tools/list 声明的字段白名单组装执行参数，未声明字段不会透传给下游。
+ * 与 validateToolParams 一致：null 视为缺省，不下发给执行层。 */
 export function buildToolParams(def: HttpToolDef | undefined, params: Record<string, unknown>): Record<string, unknown> {
   if (!def) return {};
   const built: Record<string, unknown> = {};
   for (const name of Object.keys(def.params)) {
-    if (params[name] !== undefined) built[name] = params[name];
+    const value = params[name];
+    if (value === undefined || value === null) continue;
+    built[name] = value;
   }
   return built;
 }

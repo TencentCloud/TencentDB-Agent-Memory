@@ -105,4 +105,41 @@ describe("POST /tools/call parameter validation", () => {
     }).toEqual({ emptyQuery: 400, badRefs: 400, extraField: 200, forwardedExtra: false });
   });
 
+  it("forwards declared files params and treats explicit null consistently", async () => {
+    vi.mocked(executeTool).mockClear();
+    const wellFormed = await call({
+      knowledge_id: "cg-abcdefgh",
+      tool_name: "files",
+      params: { includeMetadata: false, maxDepth: 1 },
+    });
+    expect(wellFormed.status).toBe(200);
+    const forwarded = (vi.mocked(executeTool).mock.calls.at(-1)?.[2] ?? {}) as Record<string, unknown>;
+    expect(forwarded).toMatchObject({ code_graph_id: "cg-abcdefgh", includeMetadata: false, maxDepth: 1 });
+
+    const badBoolean = await call({
+      knowledge_id: "cg-abcdefgh",
+      tool_name: "files",
+      params: { includeMetadata: "false" },
+    });
+    const badInteger = await call({
+      knowledge_id: "cg-abcdefgh",
+      tool_name: "files",
+      params: { maxDepth: 1.5 },
+    });
+    expect({ badBoolean: badBoolean.status, badInteger: badInteger.status }).toEqual({ badBoolean: 400, badInteger: 400 });
+
+    const nulls = await call({
+      knowledge_id: "cg-abcdefgh",
+      tool_name: "files",
+      params: { includeMetadata: null, maxDepth: null, projectPath: "/tmp/other-index" },
+    });
+    expect(nulls.status).toBe(200);
+    const nullForwarded = (vi.mocked(executeTool).mock.calls.at(-1)?.[2] ?? {}) as Record<string, unknown>;
+    expect({
+      includeMetadata: Object.prototype.hasOwnProperty.call(nullForwarded, "includeMetadata"),
+      maxDepth: Object.prototype.hasOwnProperty.call(nullForwarded, "maxDepth"),
+      projectPath: Object.prototype.hasOwnProperty.call(nullForwarded, "projectPath"),
+    }).toEqual({ includeMetadata: false, maxDepth: false, projectPath: false });
+  });
+
 });
