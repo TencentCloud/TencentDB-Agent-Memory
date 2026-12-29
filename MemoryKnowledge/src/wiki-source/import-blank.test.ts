@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { bearerAuthMethod } from "../code-source/auth-methods/bearer.js";
 import { createDb } from "../db/client.js";
+import { evictWikiDb } from "../engines/wiki/index-db.js";
 import { createCredentialStore } from "../source-auth/credential-store.js";
 import { SqliteKnowledgeStore } from "../store/sqlite-store.js";
 import { WikiService } from "../store/wiki-service.js";
@@ -36,6 +37,8 @@ function setup(bodies: Record<string, string | Error>, batch: boolean) {
     team_id: teamId,
     name: "Import tests",
   });
+  // rawLs 会缓存 index.db 的读连接，Windows 上删除临时目录前必须先释放。
+  cleanups.push(() => evictWikiDb(wikiId));
   const credentialStore = createCredentialStore({ db });
   credentialStore.put(
     { type: "wiki", serviceId, resourceId: wikiId },
