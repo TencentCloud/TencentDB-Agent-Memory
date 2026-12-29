@@ -521,4 +521,123 @@ describe("human turn fingerprints", () => {
     expect(buildResponsesUserTurnKey(fullHistory, fullAnchor, "resp_a"))
       .toBe(buildUserTurnKey(fullHistory.slice(0, 2), "ok"));
   });
+
+  it("gives a new incremental turn its own key when non-tool items follow the anchor", () => {
+    const developer = {
+      type: "message",
+      role: "developer",
+      content: [{ type: "input_text", text: "fixed instructions" }],
+    };
+    const userItem = { type: "message", role: "user", content: [{ type: "input_text", text: "ok" }] };
+    const firstInput = [developer, userItem];
+    const firstAnchor = findCodexUserMessage(firstInput)!;
+    const firstKey = buildResponsesUserTurnKey(firstInput, firstAnchor, "resp_prev");
+
+    // The first request produced resp_1 and the turn is registered for it.
+    rememberResponsesTurnKey("resp_1", firstKey);
+
+    // A later turn repeats "ok" and references the earlier message by id while
+    // carrying the last response id. It is not a tool-loop continuation, so it
+    // must not reuse the registered key (the user message would be dropped).
+    const nextTurn = [developer, userItem, { type: "item_reference", id: "msg_previous" }];
+    const nextAnchor = findCodexUserMessage(nextTurn)!;
+    const nextKey = buildResponsesUserTurnKey(nextTurn, nextAnchor, "resp_1");
+    expect(nextKey).not.toBe(firstKey);
+    expect(nextKey).toBe(buildUserTurnKey([developer], "ok", "previous_response_id:resp_1"));
+    expect(buildResponsesUserTurnKey(nextTurn, nextAnchor, "resp_2")).not.toBe(nextKey);
+  });
+
+  it("sweeps expired response ids once the registry reaches its soft threshold", () => {
+    const base = Date.now();
+    const developer = {
+      type: "message",
+      role: "developer",
+      content: [{ type: "input_text", text: "fixed instructions" }],
+    };
+    const userItem = { type: "message", role: "user", content: [{ type: "input_text", text: "ok" }] };
+    const toolLoop = [
+      developer,
+      userItem,
+      { type: "function_call", name: "shell", arguments: "{}", call_id: "call_1" },
+      { type: "function_call_output", call_id: "call_1", output: "done" },
+    ];
+    const anchor = findCodexUserMessage(toolLoop)!;
+
+    // One stale entry and one entry refreshed before it expires.
+    rememberResponsesTurnKey("resp_stale", "turn-stale", base);
+    rememberResponsesTurnKey("resp_refreshed", "turn-refreshed", base);
+    rememberResponsesTurnKey("resp_refreshed", "turn-refreshed", base + 5 * 60 * 1000);
+
+    // Fresh registrations cross the soft threshold and trigger the sweep.
+    const freshAt = base + 11 * 60 * 1000;
+    for (let i = 0; i < 1000; i++) rememberResponsesTurnKey(`resp_${i}`, `turn-${i}`, freshAt);
+
+    expect(buildResponsesUserTurnKey(toolLoop, anchor, "resp_stale"))
+      .toBe(buildUserTurnKey([developer], "ok"));
+    expect(buildResponsesUserTurnKey(toolLoop, anchor, "resp_refreshed")).toBe("turn-refreshed");
+    expect(buildResponsesUserTurnKey(toolLoop, anchor, "resp_999")).toBe("turn-999");
+  });
+
+  it("registers the response id while consuming the stream, before the tap finishes", async () => {
+    vi.useRealTimers();
+    const { consumeCodexStream } = await import("../../pipeline/runners/codex.js");
+    const encoder = new TextEncoder();
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        controller = c;
+      },
+    });
+    const pipe = {
+      error: () => {},
+      info: () => {},
+      streamDone: () => {},
+      ids: () => ({}),
+    };
+    consumeCodexStream(stream, {
+      lf: null,
+      modelId: "gpt-test",
+      startTime: new Date().toISOString(),
+      upstreamUrl: "https://upstream.test/v1/responses",
+      inputBody: {},
+      pipe: pipe as never,
+      archiveCtx: {
+        config: { extraction: { enabled: false } },
+        sessionKey: "session-1",
+        agentSource: "codex",
+        sessionInfo: {},
+        spaceId: "space-1",
+        input: [],
+        tdaiClient: null,
+        tdaiIdentity: null,
+        tdaiUserMessage: null,
+        turnKey: "turn-early",
+      } as never,
+    });
+
+    const completed = {
+      type: "response.completed",
+      response: { id: "resp_early", status: "completed", output: [] },
+    };
+    controller.enqueue(encoder.encode(`data: ${JSON.stringify(completed)}\n\n`));
+
+    const developer = {
+      type: "message",
+      role: "developer",
+      content: [{ type: "input_text", text: "fixed instructions" }],
+    };
+    const userItem = { type: "message", role: "user", content: [{ type: "input_text", text: "ok" }] };
+    const toolLoop = [
+      developer,
+      userItem,
+      { type: "function_call", name: "shell", arguments: "{}", call_id: "call_1" },
+      { type: "function_call_output", call_id: "call_1", output: "done" },
+    ];
+    const anchor = findCodexUserMessage(toolLoop)!;
+    // The client already read response.completed from its tee branch and sent
+    // the tool-loop follow-up while the tap has not reached EOF / billing yet.
+    for (let i = 0; i < 50; i++) await Promise.resolve();
+    expect(buildResponsesUserTurnKey(toolLoop, anchor, "resp_early")).toBe("turn-early");
+    controller.close();
+  });
 });

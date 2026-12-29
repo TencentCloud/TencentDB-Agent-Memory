@@ -1009,14 +1009,23 @@ async function consumeWorkbuddyStream(
             // 有些上游会在这里把 usage/response.id 一起吐出（stream 内多次
             // done），下面 completed 分支才是权威 usage 来源。
             const resp = (evt.response ?? evt) as Record<string, unknown>;
-            if (typeof resp?.id === "string") responseId = resp.id as string;
+            if (typeof resp?.id === "string") {
+              responseId = resp.id as string;
+              if (ctx.archiveCtx) rememberResponsesTurnKey(responseId, ctx.archiveCtx.turnKey);
+            }
             if (resp?.usage && typeof resp.usage === "object") {
               usage = resp.usage as Record<string, unknown>;
             }
           }
           if (evtType === "response.completed") {
             const resp = (evt.response ?? evt) as Record<string, unknown>;
-            if (typeof resp?.id === "string") responseId = resp.id as string;
+            if (typeof resp?.id === "string") {
+              responseId = resp.id as string;
+              // 绑定本次响应的 id → 本 turn 的 key，供同一 turn 的工具循环续请求
+              // (previous_response_id = 本次响应 id) 复用 key，避免重复写 user。
+              // 在解析到终态事件时就登记，客户端读到后立刻发续请求也来得及。
+              if (ctx.archiveCtx) rememberResponsesTurnKey(responseId, ctx.archiveCtx.turnKey);
+            }
             if (resp?.usage && typeof resp.usage === "object") {
               usage = resp.usage as Record<string, unknown>;
             }
@@ -1175,8 +1184,8 @@ async function consumeWorkbuddyStream(
   // 对齐 codexHandler triggerCodexArchiveHooks: langfuse 上报后触发归档。
   // archiveCtx=null (aux/未初始化 session/bypass) 直接跳过。
   if (ctx.archiveCtx) {
-    // 绑定本次响应的 id → 本 turn 的 key，供同一 turn 的工具循环续请求
-    // (previous_response_id = 本次响应 id) 复用 key，避免重复写 user。
+    // 兜底登记：正常已在解析到终态事件时立即登记，避免客户端从 tee 分支读到
+    // response.completed 后抢先发出工具循环续请求。
     rememberResponsesTurnKey(responseId, ctx.archiveCtx.turnKey);
   }
   // Q: toolUseCount 透传给 skill 归档，作为 round 边界判据。

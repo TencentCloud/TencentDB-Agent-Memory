@@ -127,21 +127,6 @@ function isFixedResponsesContextItem(item: unknown): boolean {
 }
 
 /**
- * An incremental Responses request (`previous_response_id`) sends only the new
- * items for this turn: the anchor user message plus any fixed context items,
- * with no earlier dialog messages and no tool-loop continuation items.
- * Full-history clients resend earlier user / assistant / tool items (and keep
- * them after the anchor during a tool loop).
- */
-function isIncrementalResponsesInput(input: unknown[], anchorIndex: number): boolean {
-  for (let i = 0; i < input.length; i++) {
-    if (i === anchorIndex) continue;
-    if (!isFixedResponsesContextItem(input[i])) return false;
-  }
-  return true;
-}
-
-/**
  * Whether everything before the anchor is fixed context (developer / system /
  * reasoning) rather than earlier dialog turns. An incremental session keeps
  * this shape during its tool loop even though function_call /
@@ -163,7 +148,27 @@ function isIncrementalResponsesHistory(input: unknown[], anchorIndex: number): b
  * request's key instead of writing the user message a second time.
  */
 const RESPONSES_TURN_KEY_TTL_MS = 10 * 60 * 1000;
+/** Soft threshold: expired entries are swept once the map reaches this size. */
+const RESPONSES_TURN_KEY_PRUNE_THRESHOLD_ENTRIES = 1000;
+const RESPONSES_TURN_KEY_PRUNE_INTERVAL_MS = 60 * 1000;
+let lastResponsesTurnKeyPruneAt = Number.NEGATIVE_INFINITY;
 const responsesTurnKeys = new Map<string, { turnKey: string; seenAt: number }>();
+
+function pruneExpiredResponsesTurnKeys(now: number): void {
+  // Entries are inserted in seenAt order (re-registering moves an entry to the
+  // end), so sweep from the oldest and stop at the first live entry.
+  for (const [key, entry] of responsesTurnKeys) {
+    if (now - entry.seenAt < RESPONSES_TURN_KEY_TTL_MS) break;
+    responsesTurnKeys.delete(key);
+  }
+}
+
+function pruneExpiredResponsesTurnKeysIfNeeded(now: number): void {
+  if (responsesTurnKeys.size < RESPONSES_TURN_KEY_PRUNE_THRESHOLD_ENTRIES) return;
+  if (now - lastResponsesTurnKeyPruneAt < RESPONSES_TURN_KEY_PRUNE_INTERVAL_MS) return;
+  lastResponsesTurnKeyPruneAt = now;
+  pruneExpiredResponsesTurnKeys(now);
+}
 
 export function rememberResponsesTurnKey(
   responseId: unknown,
@@ -173,9 +178,10 @@ export function rememberResponsesTurnKey(
   if (typeof responseId !== "string" || !turnKey) return;
   const id = responseId.trim();
   if (!id) return;
-  for (const [key, entry] of responsesTurnKeys) {
-    if (now - entry.seenAt >= RESPONSES_TURN_KEY_TTL_MS) responsesTurnKeys.delete(key);
-  }
+  pruneExpiredResponsesTurnKeysIfNeeded(now);
+  // Delete before set so a refreshed entry moves to the end and the map stays
+  // ordered by seenAt for the sweep above.
+  responsesTurnKeys.delete(id);
   responsesTurnKeys.set(id, { turnKey, seenAt: now });
 }
 
@@ -189,17 +195,36 @@ function lookupResponsesTurnKey(responseId: string, now = Date.now()): string | 
   return entry.turnKey;
 }
 
+const RESPONSES_TOOL_LOOP_ITEM_TYPES = new Set(["function_call", "function_call_output"]);
+
+/**
+ * Whether an incremental Responses request carries tool-loop items (the
+ * assistant's function call and its output) after the anchor. Only those
+ * requests continue the turn that produced `previous_response_id`: a new turn
+ * can also append non-tool items (e.g. an `item_reference` to an earlier
+ * message) and must get its own key.
+ */
+function hasResponsesToolLoopItems(input: unknown[], anchorIndex: number): boolean {
+  for (let i = anchorIndex + 1; i < input.length; i++) {
+    const item = input[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const type = (item as Record<string, unknown>).type;
+    if (typeof type === "string" && RESPONSES_TOOL_LOOP_ITEM_TYPES.has(type)) return true;
+  }
+  return false;
+}
+
 /**
  * Fingerprint of the human turn that owns the latest user message in a
  * Responses API `input[]`. An incremental session (`previous_response_id`)
  * sends only the new items, so repeated text ("继续", "ok") would otherwise
  * reuse the previous turn's key; fold the previous response id into the key
  * for the first request of such a turn. A tool-loop continuation of the same
- * turn (items appended after the anchor) reuses the key registered for its
- * `previous_response_id` (see rememberResponsesTurnKey). Full-history requests
- * keep using the history alone so a turn's tool-loop requests stay stable even
- * when they carry a new previous_response_id and the history before the anchor
- * does not grow.
+ * turn (function_call / function_call_output items appended after the anchor)
+ * reuses the key registered for its `previous_response_id` (see
+ * rememberResponsesTurnKey). Full-history requests keep using the history
+ * alone so a turn's tool-loop requests stay stable even when they carry a new
+ * previous_response_id and the history before the anchor does not grow.
  */
 export function buildResponsesUserTurnKey(
   input: unknown[],
@@ -209,11 +234,12 @@ export function buildResponsesUserTurnKey(
   const historyBeforeUser = input.slice(0, anchor.index);
   const previous = typeof previousResponseId === "string" ? previousResponseId.trim() : "";
   if (previous && isIncrementalResponsesHistory(input, anchor.index)) {
-    if (isIncrementalResponsesInput(input, anchor.index)) {
-      return buildUserTurnKey(historyBeforeUser, anchor.text, `previous_response_id:${previous}`);
+    if (hasResponsesToolLoopItems(input, anchor.index)) {
+      const registered = lookupResponsesTurnKey(previous);
+      if (registered) return registered;
+      return buildUserTurnKey(historyBeforeUser, anchor.text);
     }
-    const registered = lookupResponsesTurnKey(previous);
-    if (registered) return registered;
+    return buildUserTurnKey(historyBeforeUser, anchor.text, `previous_response_id:${previous}`);
   }
   return buildUserTurnKey(historyBeforeUser, anchor.text);
 }
@@ -277,6 +303,7 @@ export function resetUserDedupeForTest(): void {
   userDedupeInFlight.clear();
   responsesTurnKeys.clear();
   lastPartitionPruneAt = Number.NEGATIVE_INFINITY;
+  lastResponsesTurnKeyPruneAt = Number.NEGATIVE_INFINITY;
 }
 
 export interface RecordTdaiTurnOptions {

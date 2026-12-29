@@ -1750,8 +1750,8 @@ export function consumeCodexStream(stream: ReadableStream<Uint8Array>, ctx: Code
       // 触发 skill 归档 + L0 write。失败静默 (内部已 warn), 不阻塞客户端 SSE。
       // archiveCtx=null (aux / 未初始化 session / bypass) 直接跳过。
       if (archiveCtx) {
-        // 绑定本次响应的 id → 本 turn 的 key，供同一 turn 的工具循环续请求
-        // (previous_response_id = 本次响应 id) 复用 key，避免重复写 user。
+        // 兜底登记：正常已在解析到 response.completed / response.incomplete 时
+        // 立即登记，避免客户端从 tee 分支读到终态事件后抢先发出工具循环续请求。
         rememberResponsesTurnKey(responseId, archiveCtx.turnKey);
         try {
           await triggerCodexArchiveHooks(archiveCtx, outputText, toolUseCount);
@@ -1794,7 +1794,14 @@ export function consumeCodexStream(stream: ReadableStream<Uint8Array>, ctx: Code
               if (item?.type === "function_call") toolUseCount++;
             } else if (evtType === "response.completed") {
               const resp = evt.response as Record<string, unknown> | undefined;
-              if (typeof resp?.id === "string") responseId = resp.id;
+              if (typeof resp?.id === "string") {
+                responseId = resp.id;
+                // 绑定本次响应的 id → 本 turn 的 key，供同一 turn 的工具循环续请求
+                // (previous_response_id = 本次响应 id) 复用 key，避免重复写 user。
+                // 必须在这里就登记：客户端读到终态事件后可能立刻发续请求，赶在
+                // completeStream 的计费 / 归档 await 之前。
+                if (archiveCtx) rememberResponsesTurnKey(responseId, archiveCtx.turnKey);
+              }
               if (resp?.usage) {
                 Object.assign(usage, resp.usage as Record<string, unknown>);
               }
@@ -1805,7 +1812,10 @@ export function consumeCodexStream(stream: ReadableStream<Uint8Array>, ctx: Code
             } else if (evtType === "response.incomplete") {
               // max_output_tokens / 其它中断（Responses API 标准）
               const resp = evt.response as Record<string, unknown> | undefined;
-              if (typeof resp?.id === "string") responseId = resp.id;
+              if (typeof resp?.id === "string") {
+                responseId = resp.id;
+                if (archiveCtx) rememberResponsesTurnKey(responseId, archiveCtx.turnKey);
+              }
               const details = resp?.incomplete_details as Record<string, unknown> | undefined;
               stopReason = `incomplete:${details?.reason ?? "unknown"}`;
               if (resp?.usage) Object.assign(usage, resp.usage as Record<string, unknown>);
