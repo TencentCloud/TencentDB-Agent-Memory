@@ -1074,8 +1074,13 @@ write_openclaw() {
 # 由网关/客户端按 agents/<agent>/README.md 注入请求头，避免猜测各家 headers 编码格式。
 write_gateway_env() {
   local path="$1"
-  mkdir -p "$(dirname "$path")"
-  chmod 700 "$(dirname "$path")"
+  local dir
+  dir="$(dirname "$path")"
+  # 只收紧脚本自己新建的目录；已有目录（如 ~/shared、/tmp）权限必须原样保留
+  if [[ ! -d "$dir" ]]; then
+    mkdir -p "$dir"
+    chmod 700 "$dir"
+  fi
   backup_file "$path"
   local base="${PROXY_HOST}/${CHOSEN_AGENT}/${INSTANCE_ID}/v1"
   {
