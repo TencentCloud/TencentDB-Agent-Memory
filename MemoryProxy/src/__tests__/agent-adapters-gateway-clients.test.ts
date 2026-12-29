@@ -102,6 +102,23 @@ describe("AUX_SYSTEM_MARKER 行首锚定（review 负向回归）", () => {
     }
   });
 
+  it("逗号分隔的条件式主提示不误判 auxiliary", () => {
+    for (const adapter of [antigravityAdapter, cursorAdapter]) {
+      expect(adapter.classifyRequest({
+        messages: [
+          { role: "system", content: "You are a summary assistant. Only summarize when asked, otherwise code normally." },
+          { role: "user", content: "帮我实现这个函数" },
+        ],
+      })).toBe("main");
+      expect(adapter.classifyRequest({
+        messages: [
+          { role: "system", content: "Compact the conversation only when asked, otherwise code normally." },
+          { role: "user", content: "继续" },
+        ],
+      })).toBe("main");
+    }
+  });
+
   it("compact the conversation 压缩句式仍判 auxiliary", () => {
     for (const adapter of [antigravityAdapter, cursorAdapter]) {
       expect(adapter.classifyRequest({
