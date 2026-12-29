@@ -9,7 +9,7 @@
  * 图谱小，查询时从 graph_edge 临时构建内存 graphology 实例做多跳 BFS（复用现有算法）。
  */
 
-import { existsSync, lstatSync, readFileSync, readdirSync, statSync, writeFileSync, mkdirSync } from "fs";
+import { existsSync, lstatSync, readFileSync, readdirSync, writeFileSync, mkdirSync } from "fs";
 import { join, relative } from "path";
 import Graph from "graphology";
 import type DatabaseType from "better-sqlite3";
@@ -43,7 +43,7 @@ import { createLogger } from "../../logger.js";
 import { withSpan } from "../../telemetry.js";
 import { getIngestConcurrency } from "../../config.js";
 import { extractableExtensions, extOf } from "../../document-converter/format-registry.js";
-import { createWikiLinkResolver, HIDDEN_TYPES, readWikiPageMetadata } from "./page-links.js";
+import { collectWikiPagePaths, createWikiLinkResolver, HIDDEN_TYPES, readWikiPageMetadata, wikiPageId } from "./page-links.js";
 import { DEFAULT_SCHEMA, DEFAULT_PURPOSE } from "./ingest-v2/template.js";
 
 const log = createLogger("wiki-mgr");
@@ -256,7 +256,7 @@ const SNIPPET_CONTEXT = 80;
 function makeSnippet(page: WikiPage): string {
   if (page.description) return page.description;
   const body = page.content
-    .replace(/^---\n[\s\S]*?\n---\n?/, "")
+    .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "")
     .replace(/^#+\s+.*$/gm, "")
     .trim();
   return [...body].slice(0, SNIPPET_CONTEXT).join("").replace(/\n/g, " ").trim();
@@ -409,7 +409,7 @@ function buildRelated(
 }
 
 function idFromPath(relPath: string): string {
-  return relPath.replace(/^wiki\//, "").replace(/\.md$/, "");
+  return wikiPageId(relPath.replace(/^wiki\//, ""));
 }
 
 function clamp(n: number, lo: number, hi: number): number {
@@ -776,24 +776,15 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     const wikiDir = join(projectPath, "wiki");
     if (!existsSync(wikiDir)) throw new Error(`wiki/ not found: ${wikiDir}`);
     const pages: WikiPage[] = [];
-    scanRecursive(wikiDir, wikiDir, pages);
-    return pages;
-  }
-
-  function scanRecursive(baseDir: string, dir: string, pages: WikiPage[]) {
-    for (const entry of readdirSync(dir)) {
-      const full = join(dir, entry);
-      const stat = statSync(full);
-      if (stat.isDirectory()) { if (entry !== "media") scanRecursive(baseDir, full, pages); }
-      else if (entry.endsWith(".md")) {
-        try {
-          const content = readFileSync(full, "utf-8");
-          const rel = full.slice(baseDir.length + 1);
-          const fm = readWikiPageMetadata(rel, content);
-          pages.push({ id: fm.id, title: fm.title, type: fm.type, path: full, relPath: `wiki/${rel}`, content, sources: fm.sources, links: extractWikilinks(content), description: fm.description });
-        } catch { /* skip */ }
-      }
+    for (const full of collectWikiPagePaths(wikiDir)) {
+      try {
+        const content = readFileSync(full, "utf-8");
+        const rel = relative(wikiDir, full);
+        const fm = readWikiPageMetadata(rel, content);
+        pages.push({ ...fm, path: full, relPath: "wiki/" + rel, content, links: extractWikilinks(content) });
+      } catch { /* skip unreadable pages */ }
     }
+    return pages;
   }
 
   /** 重建 wiki 的 index.db 索引（幂等建库 → 事务重建三表 → 驱逐读连接防 stale）。 */

@@ -1,54 +1,73 @@
-import { basename } from "node:path";
+import { readdirSync, statSync } from "node:fs";
+import { basename, join } from "node:path";
+import { parseFrontmatter } from "./ingest-v2/frontmatter.js";
 import { slugify } from "./ingest-v2/slug.js";
 
 export const HIDDEN_TYPES = new Set(["query"]);
+const MD_SUFFIX = /\.md$/i;
 
-function extractFrontmatter(content: string): { title: string; type: string; sources: string[]; description: string } {
-  const fmMatch = content.match(/^---\n([\s\S]*?)\n---/);
-  const fm = fmMatch ? fmMatch[1] : "";
-  const titleMatch = fm.match(/^title:\s*["']?(.+?)["']?\s*$/m);
-  const typeMatch = fm.match(/^type:\s*["']?(.+?)["']?\s*$/m);
-  const descMatch = fm.match(/^description:\s*["']?(.+?)["']?\s*$/m);
-  const sources: string[] = [];
-  const sourcesBlockMatch = fm.match(/^sources:\s*\n((?:\s+-\s+.+\n?)*)/m);
-  if (sourcesBlockMatch) {
-    for (const line of sourcesBlockMatch[1].split("\n")) {
-      const itemMatch = line.match(/^\s+-\s+["']?(.+?)["']?\s*$/);
-      if (itemMatch) sources.push(itemMatch[1]);
-    }
-  } else {
-    const inlineMatch = fm.match(/^sources:\s*\[([^\]]*)\]/m);
-    if (inlineMatch) {
-      for (const item of inlineMatch[1].split(",")) {
-        const trimmed = item.trim().replace(/^["']|["']$/g, "");
-        if (trimmed) sources.push(trimmed);
-      }
-    }
-  }
-  let title = titleMatch ? titleMatch[1].trim() : "";
-  if (!title) {
-    const headingMatch = content.match(/^#\s+(.+)$/m);
-    title = headingMatch ? headingMatch[1].trim() : "";
-  }
-  return {
-    title,
-    type: typeMatch ? typeMatch[1].trim().toLowerCase() : "other",
-    sources,
-    description: descMatch ? descMatch[1].trim() : "",
-  };
+/** Wiki IDs omit the Markdown extension, regardless of its case. */
+export function wikiPageId(ref: string): string {
+  return ref.replace(MD_SUFFIX, "").replace(/\\/g, "/");
 }
 
-/** Read the same page ID and display title for indexing and deletion. */
+/** The graph and page/rm must take the same snapshot of addressable Markdown pages. */
+export function collectWikiPagePaths(root: string, { skipUnreadable = false } = {}): string[] {
+  const paths = new Map<string, string>();
+  const visit = (dir: string) => {
+    let entries: string[];
+    try {
+      entries = readdirSync(dir);
+    } catch (error) {
+      if (!skipUnreadable) throw error;
+      return;
+    }
+    for (const entry of entries) {
+      const path = join(dir, entry);
+      let isDirectory: boolean;
+      try {
+        isDirectory = statSync(path).isDirectory();
+      } catch (error) {
+        if (!skipUnreadable) throw error;
+        continue;
+      }
+      if (isDirectory) {
+        if (entry !== "media") visit(path);
+      } else if (MD_SUFFIX.test(entry)) {
+        // Linux can contain alpha.md and alpha.MD. There is one logical page ID:
+        // preserve the existing lowercase page, otherwise use a stable spelling.
+        const stem = path.slice(0, -3);
+        const prior = paths.get(stem);
+        if (!prior || entry.endsWith(".md") || (!prior.endsWith(".md") && path < prior)) paths.set(stem, path);
+      }
+    }
+  };
+  visit(root);
+  return [...paths.values()];
+}
+
+/** Parse YAML just as the ingestion path does; fall back to a heading, then the filename. */
 export function readWikiPageMetadata(ref: string, content: string) {
-  const fm = extractFrontmatter(content);
-  const id = ref.replace(/\.md$/, "").replace(/\\/g, "/");
-  return { ...fm, id, title: fm.title || basename(ref, ".md").replace(/-/g, " ") };
+  const { frontmatter: fm, body, hasFrontmatter } = parseFrontmatter(content);
+  // A syntax error elsewhere in the block must not make a previously hidden query visible.
+  const malformedType = !hasFrontmatter && body !== content
+    ? content.slice(0, content.length - body.length).match(/^type:[ \t]*["']?([^\r\n"']+?)["']?[ \t]*\r?$/m)?.[1]
+    : undefined;
+  const id = wikiPageId(ref);
+  const title = typeof fm.title === "string" ? fm.title.trim() : "";
+  return {
+    id,
+    title: title || body.match(/^#[ \t]+(.+)$/m)?.[1].trim() || basename(id).replace(/-/g, " "),
+    type: (malformedType ?? fm.type).trim().toLowerCase(),
+    description: typeof fm.description === "string" ? fm.description.trim() : "",
+    sources: Array.isArray(fm.sources) ? fm.sources.filter((v): v is string => typeof v === "string") : [],
+  };
 }
 
 /**
  * Resolve Wiki links against a snapshot of pages. Explicit page IDs (including
  * the optional .md suffix) take precedence over basename and title aliases.
- * Keep the first alias match in scan order, as the graph has always done.
+ * Ambiguous aliases choose the smallest page ID in code-unit order on every filesystem.
  */
 export function createWikiLinkResolver(pages: Iterable<{ id: string; title: string }>): (raw: string) => string | null {
   const ids = new Set<string>();
@@ -56,7 +75,8 @@ export function createWikiLinkResolver(pages: Iterable<{ id: string; title: stri
   const basenames = new Map<string, string>();
   const titles = new Map<string, string>();
   const remember = (index: Map<string, string>, key: string, id: string) => {
-    if (key && !index.has(key)) index.set(key, id);
+    const prior = index.get(key);
+    if (key && (prior === undefined || id < prior)) index.set(key, id);
   };
 
   for (const { id, title } of pages) {
@@ -68,7 +88,7 @@ export function createWikiLinkResolver(pages: Iterable<{ id: string; title: stri
 
   return (raw) => {
     if (ids.has(raw)) return raw;
-    const ref = raw.replace(/\.md$/i, "");
+    const ref = raw.replace(MD_SUFFIX, "");
     if (ids.has(ref)) return ref;
     const exact = casefoldedIds.get(ref.toLowerCase());
     if (exact) return exact;

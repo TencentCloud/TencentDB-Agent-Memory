@@ -9,10 +9,10 @@
  *      指向已删页的 [[wikilink]]（悬空链接）。
  */
 
-import { readFileSync, writeFileSync, existsSync, rmSync, readdirSync, statSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, rmSync } from "node:fs";
 import { join, basename, relative, resolve } from "node:path";
 import { parseFrontmatter, buildPage } from "./frontmatter.js";
-import { createWikiLinkResolver, HIDDEN_TYPES, readWikiPageMetadata } from "../page-links.js";
+import { collectWikiPagePaths, createWikiLinkResolver, HIDDEN_TYPES, readWikiPageMetadata } from "../page-links.js";
 
 export interface DeleteSourceFilesResult {
   /** 被级联删除的 wiki page 绝对路径。 */
@@ -24,35 +24,6 @@ export interface DeleteSourceFilesResult {
 export interface DeleteSourceFilesOptions {
   /** 仅用于日志标记，便于审计。 */
   logReason?: string;
-}
-
-/** 递归收集 wiki/ 下所有 .md 页的绝对路径（跳过 media 目录）。 */
-function collectWikiPages(wikiDir: string): string[] {
-  const out: string[] = [];
-  const walk = (dir: string) => {
-    let entries: string[];
-    try {
-      entries = readdirSync(dir);
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      const full = join(dir, entry);
-      let st;
-      try {
-        st = statSync(full);
-      } catch {
-        continue;
-      }
-      if (st.isDirectory()) {
-        if (entry !== "media") walk(full);
-      } else if (entry.endsWith(".md")) {
-        out.push(full);
-      }
-    }
-  };
-  if (existsSync(wikiDir)) walk(wikiDir);
-  return out;
 }
 
 /** 结构性文件不参与级联删除/重写。 */
@@ -86,7 +57,9 @@ export async function deleteSourceFiles(
   const deletedWikiPaths: string[] = [];
   let rewrittenSourcePages = 0;
 
-  for (const pagePath of collectWikiPages(wikiDir)) {
+  for (const pagePath of collectWikiPagePaths(wikiDir, { skipUnreadable: true })) {
+    // Keep source removal restricted to the lowercase files managed by ingest.
+    if (!pagePath.endsWith(".md")) continue;
     const relFromWiki = relative(wikiDir, pagePath).replace(/\\/g, "/");
     if (isStructural(relFromWiki)) continue;
 
@@ -149,22 +122,17 @@ export async function cascadeDeleteWikiPagesWithRefs(
 
   // Resolve references against the pre-delete graph, not against aliases lifted
   // from deletion requests. Another page may have the same basename or title.
-  const pages = collectWikiPages(wikiDir).flatMap((path) => {
+  const pages = collectWikiPagePaths(wikiDir, { skipUnreadable: true }).flatMap((path) => {
     try {
       const content = readFileSync(path, "utf8");
       const { id, title, type } = readWikiPageMetadata(relative(wikiDir, path), content);
-      // Keep the older deletion path's YAML title support when the graph's
-      // lightweight metadata parser does not recognize that spelling.
-      const declaredTitle = parseFrontmatter(content).frontmatter.title;
-      const legacyTitle = typeof declaredTitle === "string" ? declaredTitle : title;
-      return [{ path, id, title, type, legacyTitle }];
+      return [{ path, id, title, type }];
     } catch {
       return [];
     }
   });
   const resolveVisible = createWikiLinkResolver(pages.filter((p) => !HIDDEN_TYPES.has(p.type)));
   const resolveHidden = createWikiLinkResolver(pages.filter((p) => HIDDEN_TYPES.has(p.type)));
-  const resolveLegacyTitle = createWikiLinkResolver(pages.map((p) => ({ id: p.id, title: p.legacyTitle })));
 
   const deletedPaths: string[] = [];
   for (const p of pageFullPaths) {
@@ -206,7 +174,7 @@ export async function cascadeDeleteWikiPagesWithRefs(
     let changed = false;
     const next = content.replace(linkRe, (whole, inner: string) => {
       const target = String(inner).split("|")[0].trim();
-      const targetId = resolveVisible(target) ?? resolveHidden(target) ?? resolveLegacyTitle(target);
+      const targetId = resolveVisible(target) ?? resolveHidden(target);
       if (targetId !== null && deletedIds.has(targetId)) {
         changed = true;
         // 保留可读文本：有 |label 用 label，否则用原目标名。

@@ -10,7 +10,20 @@ import { SqliteKnowledgeStore } from "../store/sqlite-store.js";
 import { WikiService } from "../store/wiki-service.js";
 import { createWikiRoutes } from "./wiki.js";
 
-it("keeps Wiki Markdown, graph and search consistent after deleting a linked page", async () => {
+it.each([
+  {
+    scenario: "path and extension aliases", file: "concepts/alpha.md", content: "# Alpha", ref: "concepts/alpha",
+    links: "[[concepts/alpha|first]] [[concepts/alpha.md|full]] [[alpha.md|ext]]", plain: "first full ext",
+  },
+  {
+    scenario: "a CRLF YAML title with a different heading", file: "concepts/alpha.md", ref: "concepts/alpha",
+    content: '---\r\ntitle: "Long: title"\r\n---\r\n# Heading', links: "[[Long: title|title]]", plain: "title",
+  },
+  {
+    scenario: "an explicit mixed-case Markdown extension", file: "concepts/alpha.MD", content: "# Alpha",
+    ref: "concepts/alpha.MD", links: "[[concepts/alpha.MD|full]] [[alpha|short]]", plain: "full short",
+  },
+])("keeps graph, search and Markdown consistent for $scenario", async ({ file, content, ref, links, plain }) => {
   const root = mkdtempSync(join(tmpdir(), "tdai-wiki-routes-"));
   const { db, raw } = createDb({ path: ":memory:" });
   const store = new SqliteKnowledgeStore(db);
@@ -26,9 +39,9 @@ it("keeps Wiki Markdown, graph and search consistent after deleting a linked pag
       writeFileSync(path, content);
       return path;
     };
-    const target = write("concepts/alpha.md", "# Alpha");
+    const target = write(file, content);
     const other = write("entities/beta.md", "# Beta");
-    const guide = write("guide.md", "guidekeyword [[concepts/alpha|first]] [[concepts/alpha.md|full]] [[alpha.md|ext]] [[entities/beta|second]]");
+    const guide = write("guide.md", "guidekeyword " + links + " [[entities/beta|second]]");
 
     expect(wikiMgr.register({ name: wikiId, path: project }).status).toBe("ready");
     store.updateWikiStatus("service", wikiId, { status: "ready" });
@@ -56,12 +69,12 @@ it("keeps Wiki Markdown, graph and search consistent after deleting a linked pag
       await cascadeDeleteWikiPagesWithRefs(project, [target]);
       expect(wikiMgr.sync(wikiId).status).toBe("ready");
     } else {
-      expect(await post("page/rm", { refs: ["concepts/alpha"] })).toEqual({
-        deleted_pages: ["concepts/alpha"], rewritten_files: 1,
+      expect(await post("page/rm", { refs: [ref] })).toEqual({
+        deleted_pages: [ref], rewritten_files: 1,
       });
     }
 
-    expect(readFileSync(guide, "utf8")).toBe("guidekeyword first full ext [[entities/beta|second]]");
+    expect(readFileSync(guide, "utf8")).toBe("guidekeyword " + plain + " [[entities/beta|second]]");
     expect(readFileSync(other, "utf8")).toBe("# Beta");
     const graph = await post("graph");
     expect(graph.nodes.map((node: { id: string }) => node.id).sort()).toEqual(["entities/beta", "guide"]);
@@ -72,7 +85,7 @@ it("keeps Wiki Markdown, graph and search consistent after deleting a linked pag
     expect(search.results.map((result: { path: string }) => result.path)).toContain("wiki/guide.md");
     const resultPaths = search.results.map((result: { path: string }) => result.path.replace(/\\/g, "/"));
     expect(resultPaths).toContain("wiki/entities/beta.md");
-    expect(resultPaths).not.toContain("wiki/concepts/alpha.md");
+    expect(resultPaths).not.toContain("wiki/" + file);
   } finally {
     wikiMgr.remove(wikiId);
     raw.close();

@@ -2,6 +2,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createWikiLinkResolver, readWikiPageMetadata } from "../page-links.js";
 import { cascadeDeleteWikiPagesWithRefs } from "./cascade.js";
 
 describe("cascadeDeleteWikiPagesWithRefs", () => {
@@ -43,6 +44,17 @@ describe("cascadeDeleteWikiPagesWithRefs", () => {
       "path", "full path", "extension", "short", "title",
       "[[beta|other]]", "[[missing|unresolved]]",
     ].join("\r\n") + "\r\n");
+  });
+
+  it("resolves ambiguous aliases consistently regardless of filesystem enumeration order", () => {
+    const first = { id: "concepts/alpha", title: "Shared" };
+    const last = { id: "entities/alpha", title: "Shared" };
+    for (const pages of [[last, first], [first, last]]) {
+      const resolve = createWikiLinkResolver(pages);
+      expect(resolve("alpha")).toBe(first.id);
+      expect(resolve("Shared")).toBe(first.id);
+      expect(resolve("entities/alpha.md")).toBe(last.id);
+    }
   });
 
   it("does not unlink the surviving page with the same basename and title", async () => {
@@ -93,6 +105,19 @@ describe("cascadeDeleteWikiPagesWithRefs", () => {
     const guide = write("guide.md", "[[Long title|label]]");
     await cascadeDeleteWikiPagesWithRefs(project, [target]);
     expect(readFileSync(guide, "utf8")).toBe("label");
+  });
+
+  it("does not expose hidden query metadata when another YAML field is malformed", () => {
+    expect(readWikiPageMetadata("q.md", "---\ntype: query\ntags: [\n---\n# Private query").type).toBe("query");
+  });
+
+  it.skipIf(process.platform !== "linux")("preserves the canonical page when deleting a shadow extension", async () => {
+    const shadow = write("alpha.MD", "# Uppercase");
+    const canonical = write("alpha.md", "# Canonical");
+    const guide = write("guide.md", "[[alpha|keep]]");
+    expect(await cascadeDeleteWikiPagesWithRefs(project, [shadow])).toEqual({ deletedPaths: [shadow], rewrittenFiles: 0 });
+    expect(readFileSync(canonical, "utf8")).toBe("# Canonical");
+    expect(readFileSync(guide, "utf8")).toBe("[[alpha|keep]]");
   });
 
   it("handles batch deletion and preserves byte-identical unrelated pages", async () => {
