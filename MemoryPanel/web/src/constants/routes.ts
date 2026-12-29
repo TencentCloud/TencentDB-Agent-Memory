@@ -29,12 +29,22 @@ export const PAGE_TO_PATH: Record<PageId, string> = Object.fromEntries(
 /**
  * 当前 pathname 归属的 PageId。
  *
- * 子路由（如将来出现 `/wiki/xxx`）按前缀归到同一页签；
+ * 子路由（如将来出现 `/wiki/xxx`）按**段边界**前缀归到同一页签：
+ * `/wiki/xxx` 命中 `/wiki`，但 `/wikis` 不会误命中。取最长匹配，避免以后
+ * 出现 `/team` 与 `/team/members` 这种嵌套路由时归错页签。
  * 未命中任何已知 path 时回落到工作台（与既有行为一致）。
  */
 export function resolveActivePage(pathname: string): PageId {
-  const match = Object.entries(PATH_TO_PAGE).find(
-    ([path]) => path !== '/' && pathname.startsWith(path),
-  );
-  return match ? match[1] : 'workbench_board';
+  const normalized = pathname.replace(/\/+$/, '') || '/';
+  let matched: { path: string; id: PageId } | null = null;
+
+  for (const [path, id] of Object.entries(PATH_TO_PAGE)) {
+    const hit =
+      path === '/' ? normalized === '/' : normalized === path || normalized.startsWith(`${path}/`);
+    if (hit && (!matched || path.length > matched.path.length)) {
+      matched = { path, id };
+    }
+  }
+
+  return matched ? matched.id : 'workbench_board';
 }
