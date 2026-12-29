@@ -175,6 +175,8 @@ YAML
 fi
 
 info "启动 proxy (image=$PROXY_IMAGE, port=$PROXY_PORT, volume=$PROXY_VOLUME)"
+# PROXY_DATA_DIR takes precedence over config.storage.fs.fsRoot and only applies
+# when file-backed binding persistence is active (unused under sqlite/mongo/redis storage).
 $DOCKER run -d --name "$CONTAINER" \
   --network "$NETWORK" \
   --network-alias proxy \

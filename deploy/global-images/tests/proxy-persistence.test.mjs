@@ -70,15 +70,19 @@ function runScript(t, script, envOverrides = {}, args = [], expectedStatus = 42)
   } catch {
     captured = '';
   }
-  return { captured, stdout: result.stdout, stderr: result.stderr };
+  return { dir, captured, stdout: result.stdout, stderr: result.stderr };
 }
 
-test('start-proxy.sh mounts a persistent state volume and sets PROXY_DATA_DIR by default', (t) => {
-  const { captured } = runScript(t, 'start-proxy.sh');
+test('start-proxy.sh mounts a persistent state volume, keeps read-only config bind, and sets PROXY_DATA_DIR by default', (t) => {
+  const { dir, captured } = runScript(t, 'start-proxy.sh');
   const lines = captured.split('\n');
   assert.ok(
     lines.includes('tdai-proxy-data:/data/tdai-memory-proxy'),
     `expected default proxy state volume mount, got:\n${captured}`,
+  );
+  assert.ok(
+    lines.includes(`${join(dir, 'proxy-cfg', 'config.yaml')}:/data/config.yaml:ro`),
+    `expected read-only config.yaml bind mount, got:\n${captured}`,
   );
   assert.ok(
     lines.includes('PROXY_DATA_DIR=/data/tdai-memory-proxy/proxy-state'),
