@@ -116,6 +116,20 @@ KNOWLEDGE_CLICKHOUSE_PASSWORD=              # 仅从环境注入，不写入代�
 配置 `LANGFUSE_PUBLIC_KEY` + `LANGFUSE_SECRET_KEY`（及可选 `LANGFUSE_BASE_URL`）即可上报 Wiki LLM 调用。  
 未配置时关闭 Trace，不影响业务。
 
+## 用 CodeGraph 索引 GitHub 子模块
+
+如果主项目 `acme/checkout` 通过子模块引用税率库，在 Knowledge 服务的环境变量中指定**主仓库**，多个仓库用逗号分隔。
+
+```dotenv
+KNOWLEDGE_GITHUB_SUBMODULES=acme/checkout,acme/billing
+```
+
+重启服务，在面板注册 `https://github.com/acme/checkout.git`，已有仓库点同步。用 `callers` 查询税率库里的函数，就能看到主项目中的调用方。使用 `deploy/global-images` 时，在该目录的 `.env` 设置同名变量并重建 memory-hub 容器。
+
+- 默认关闭。仅处理公开 GitHub HTTPS 主仓库的直接子模块。子模块地址可以是 GitHub HTTPS 地址，也可以是解析到 GitHub 的相对地址（如 `../tax-rules.git`）。不向子模块传递主仓库凭据。
+- 同步时重新浅克隆并检出主仓库锁定的提交，再完整建图。请为临时工作区预留空间。子模块地址不支持或拉取失败时，同步报错，旧工作区保留。
+- 从配置中移除主仓库后重新同步，即可恢复只索引主仓库。本地目录构建不发起网络拉取。
+
 ## 可选：Auto-Sync
 
 默认关闭。设置 `KNOWLEDGE_AUTO_SYNC_ENABLED=true` 后，Knowledge Service 会定时扫描 code-graph，以 FIFO 队列 + worker pool 自动拉取 git 更新并重建索引。
