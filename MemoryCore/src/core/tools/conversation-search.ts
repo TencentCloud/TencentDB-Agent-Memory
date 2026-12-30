@@ -10,7 +10,7 @@
  * The tool is registered via `api.registerTool()` in index.ts.
  */
 
-import type { IMemoryStore, IsolationFilter, L0SearchResult } from "../store/types.js";
+import type { IMemoryStore, IsolationFilter, L0FtsResult, L0SearchResult } from "../store/types.js";
 import { buildFtsQuery } from "../store/tokenize.js";
 import { hasClientEmbedding, type EmbeddingService } from "../store/embedding.js";
 import type { Logger } from "../types.js";
@@ -30,6 +30,8 @@ export interface ConversationSearchResultItem {
   /** Text content of this single message */
   content: string;
   score: number;
+  /** Original message timestamp (epoch ms). */
+  timestamp: number;
   recorded_at: string;
 }
 
@@ -82,6 +84,21 @@ function rrfMergeL0(...lists: ConversationSearchResultItem[][]): ConversationSea
 // ============================
 // Search implementation
 // ============================
+
+function toSearchItem(row: L0FtsResult | L0SearchResult): ConversationSearchResultItem {
+  return {
+    id: row.record_id,
+    session_key: row.session_key,
+    session_id: row.session_id,
+    user_id: row.user_id,
+    agent_id: row.agent_id,
+    role: row.role,
+    content: row.message_text,
+    score: row.score,
+    timestamp: row.timestamp,
+    recorded_at: row.recorded_at,
+  };
+}
 
 export async function executeConversationSearch(params: {
   query: string;
@@ -151,17 +168,7 @@ export async function executeConversationSearch(params: {
       : await vectorStore.searchL0Hybrid!(
         isolationFilter ? { query, topK: candidateK, filter: isolationFilter } : { query, topK: candidateK },
       );
-    let items: ConversationSearchResultItem[] = results.map((r) => ({
-      id: r.record_id,
-      session_key: r.session_key,
-      session_id: r.session_id,
-      user_id: r.user_id,
-      agent_id: r.agent_id,
-      role: r.role,
-      content: r.message_text,
-      score: r.score,
-      recorded_at: r.recorded_at,
-    }));
+    let items = results.map(toSearchItem);
 
     // Apply session filter
     if (sessionFilter) {
@@ -191,14 +198,7 @@ export async function executeConversationSearch(params: {
           ? await vectorStore.searchL0Fts(ftsQuery, candidateK, isolationFilter)
           : await vectorStore.searchL0Fts(ftsQuery, candidateK);
         logger?.debug?.(`${TAG} [hybrid-fts] FTS5 returned ${ftsResults.length} candidates`);
-        return ftsResults.map((r) => ({
-          id: r.record_id,
-          session_key: r.session_key,
-          role: r.role,
-          content: r.message_text,
-          score: r.score,
-          recorded_at: r.recorded_at,
-        }));
+        return ftsResults.map(toSearchItem);
       } catch (err) {
         logger?.warn?.(
           `${TAG} [hybrid-fts] FTS5 search failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`,
@@ -220,17 +220,7 @@ export async function executeConversationSearch(params: {
           ? await vectorStore.searchL0Vector(queryEmbedding, candidateK, query, isolationFilter)
           : await vectorStore.searchL0Vector(queryEmbedding, candidateK, query);
         logger?.debug?.(`${TAG} [hybrid-vec] Vector search returned ${vecResults.length} candidates`);
-        return vecResults.map((r) => ({
-          id: r.record_id,
-          session_key: r.session_key,
-          session_id: r.session_id,
-          user_id: r.user_id,
-          agent_id: r.agent_id,
-          role: r.role,
-          content: r.message_text,
-          score: r.score,
-          recorded_at: r.recorded_at,
-        }));
+        return vecResults.map(toSearchItem);
       } catch (err) {
         logger?.warn?.(
           `${TAG} [hybrid-vec] Embedding search failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`,
