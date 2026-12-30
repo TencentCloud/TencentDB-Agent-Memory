@@ -132,7 +132,7 @@ import { KvBindingRepo } from "../db/kv-binding-repo.js";
 import { getProxyStorage, getEffectiveBackend } from "../storage/factory.js";
 import { FsStorage } from "../storage/fs-storage.js";
 import { getSessionStore } from "../session/store.js";
-import type { HookRegistry, PrewarmInput } from "./types.js";
+import type { ContextBlock, HookRegistry, PrewarmInput } from "./types.js";
 import { prewarmAll, type PrewarmOptions, type PrewarmResult } from "./prewarm.js";
 import { LoggingInjectionObserver, NoopInjectionObserver, LangfuseInjectionObserver } from "./observer.js";
 
@@ -575,6 +575,44 @@ export async function prewarmFromConfig(
     );
     return { cachedHookIds: [], skipped: [], durationMs: 0 };
   }
+}
+
+export interface InspectedHook {
+  hookId: string;
+  /**
+   * `null` = cache miss, which does NOT mean "not injected": the pipeline falls
+   * back to `execute()` on a miss and injects whatever that returns.
+   */
+  blocks: ContextBlock[] | null;
+}
+
+/**
+ * Read-only view of what the live pipeline serves from cache for a session.
+ *
+ * Walks the *registered* hooks rather than every cached entry: the pipeline
+ * never injects leftovers from a hook that has since been disabled. Never calls
+ * `execute()` / `prewarm()`, so inspecting cannot change what is injected.
+ * `cacheStrategy: "none"` hooks are rendered per request and are not listed.
+ */
+export async function inspectSessionInjection(
+  config: ProxyConfig,
+  key: { spaceId: string; userId: string; agentSource: string; sessionId: string },
+): Promise<InspectedHook[]> {
+  if (!config.injection?.enabled) return [];
+  const { registry, hookCacheRepo } = getOrBuildBundle(config);
+  const hooks = registry.getAll().filter((h) => (h.cacheStrategy ?? "none") !== "none");
+  return Promise.all(
+    hooks.map(async (h) => ({
+      hookId: h.id,
+      blocks: await (hookCacheRepo?.get(
+        key.spaceId,
+        key.userId || "anonymous", // same fallback as InjectionPipeline
+        key.agentSource,
+        key.sessionId,
+        h.id,
+      ) ?? null),
+    })),
+  );
 }
 
 /**
