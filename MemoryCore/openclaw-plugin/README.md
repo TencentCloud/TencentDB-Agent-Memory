@@ -138,6 +138,10 @@ The installer writes config by default. Edit manually only when using `WRITE_OPE
           },
           "capture": {
             "enabled": true
+          },
+          "agentFilter": {
+            "include": ["coding-agent"],
+            "exclude": []
           }
         }
       }
@@ -145,6 +149,12 @@ The installer writes config by default. Edit manually only when using `WRITE_OPE
   }
 }
 ```
+
+`agentFilter` scopes automatic recall, automatic capture, and the remote memory
+tools to specific OpenClaw runtime agent IDs. `exclude` always takes precedence.
+Omit `include` or set it to `[]` to allow all agents except those excluded.
+A non-empty `include` requires a matching runtime agent ID. Blank entries are
+ignored, so `include: ["", "   "]` denies all agents, including unknown agents.
 
 **Example B — OpenClaw `< 2026.4.24`:** omit the `hooks` block entirely; keep the same `config` (including isolation).
 
