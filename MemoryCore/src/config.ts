@@ -161,6 +161,48 @@ export interface RecallConfig {
   timeoutMs: number;
 }
 
+export const DEFAULT_CONFLICT_RECALL_MIN_SCORE = 0.3;
+
+export interface NormalizeConflictRecallMinScoreOptions {
+  /** Config key or env var name included in warning messages. */
+  source?: string;
+  /** Custom warning sink (defaults to `console.warn`). */
+  warn?: (message: string) => void;
+}
+
+/**
+ * Validate and normalize `embedding.conflictRecallMinScore` into [0, 1].
+ * - `undefined` / `null`: silently returns `fallback` (default 0.3).
+ * - Finite values outside [0, 1]: clamped to [0, 1] with a warning so e.g.
+ *   setting `1.5` tightens to `1` instead of silently relaxing to `0.3`.
+ * - Non-finite or non-numeric values: falls back to `fallback` with a warning.
+ */
+export function normalizeConflictRecallMinScore(
+  value: unknown,
+  fallback: number = DEFAULT_CONFLICT_RECALL_MIN_SCORE,
+  options?: NormalizeConflictRecallMinScoreOptions,
+): number {
+  if (value === undefined || value === null) {
+    return fallback;
+  }
+  const source = options?.source ?? "embedding.conflictRecallMinScore";
+  const warn = options?.warn ?? ((msg: string) => console.warn(msg));
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    const formatted = typeof value === "string" ? JSON.stringify(value) : String(value);
+    warn(`[memory-tdai][config] Invalid ${source}=${formatted}; falling back to ${fallback}`);
+    return fallback;
+  }
+  if (value < 0) {
+    warn(`[memory-tdai][config] ${source}=${value} is below 0; clamping to 0`);
+    return 0;
+  }
+  if (value > 1) {
+    warn(`[memory-tdai][config] ${source}=${value} exceeds 1; clamping to 1`);
+    return 1;
+  }
+  return value === 0 ? 0 : value;
+}
+
 /** Embedding service configuration for vector search. */
 export interface EmbeddingConfig {
   /** User-facing default is true in schema, but provider="none" still disables embedding effectively. */
@@ -184,6 +226,20 @@ export interface EmbeddingConfig {
   sendDimensions: boolean;
   /** Top-K candidates to recall during conflict detection (default: 5) */
   conflictRecallTopK: number;
+  /**
+   * Minimum pre-fusion similarity score in [0, 1] required for L1 conflict-detection
+   * candidates (applied before RRF fusion; out-of-range finite values are clamped to
+   * [0, 1] with a warning).
+   * - Client vector cosine and SQLite/MongoDB BM25 scores are normalized to [0, 1].
+   * - TCVDB BM25-only (`nativeBm25Search`) saturates BM25 scores into [0, 0.33), so the
+   *   default `0.3` is stricter there (exact/high-overlap candidates still survive via
+   *   corpus-independent lexical similarity fallback).
+   * - TCVDB native hybrid (`nativeHybridSearch`) skips [0, 1] filtering because its
+   *   server-side RRF scores are rank-based.
+   * Default 0.3 (aligned with recall.scoreThreshold). Set to 0 to disable filtering.
+   * Standalone Gateway env override: `TDAI_DEDUP_MIN_SCORE`.
+   */
+  conflictRecallMinScore: number;
   /** Proxy URL for qclaw provider — when provider="qclaw", requests are forwarded through this local proxy */
   proxyUrl?: string;
   /** Max input text length in characters before truncation (default: 5000). Texts exceeding this limit are truncated with a warning. */
@@ -744,6 +800,11 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
       dimensions: num(embeddingGroup, "dimensions") ?? defaultDimensions,
       sendDimensions: bool(embeddingGroup, "sendDimensions") ?? true,
       conflictRecallTopK: num(embeddingGroup, "conflictRecallTopK") ?? 5,
+      conflictRecallMinScore: normalizeConflictRecallMinScore(
+        embeddingGroup["conflictRecallMinScore"],
+        DEFAULT_CONFLICT_RECALL_MIN_SCORE,
+        { source: "embedding.conflictRecallMinScore" },
+      ),
       proxyUrl: embeddingProxyUrl,
       maxInputChars: num(embeddingGroup, "maxInputChars") ?? 5000,
       timeoutMs: num(embeddingGroup, "timeoutMs") ?? 10_000,

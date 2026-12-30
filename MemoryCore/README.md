@@ -208,6 +208,7 @@ Environment variables override file configuration. Common settings:
 | `TDAI_LLM_API_KEY` | Empty | LLM API key |
 | `TDAI_LLM_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible API URL |
 | `TDAI_LLM_MODEL` | `gpt-4o` | LLM model |
+| `TDAI_DEDUP_MIN_SCORE` | `0.3` (or file configuration) | L1 dedup pre-RRF candidate similarity floor in `[0, 1]` (overrides `memory.embedding.conflictRecallMinScore`; `0` disables, out-of-range values clamp with a warning; TCVDB BM25-only caps BM25 scores at `[0, 0.33)`) |
 | `TDAI_SKILL_ENABLED` | File configuration | Force-enable the Skill module |
 
 Configuration templates:

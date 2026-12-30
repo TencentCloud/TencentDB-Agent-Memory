@@ -639,6 +639,7 @@ export function createL1Runner(opts: {
             vectorStore,
             embeddingService,
             conflictRecallTopK: cfg.embedding.conflictRecallTopK,
+            conflictRecallMinScore: cfg.embedding.conflictRecallMinScore,
             embeddingTimeoutMs: cfg.embedding.captureTimeoutMs ?? cfg.embedding.timeoutMs,
             llmRunner,
           },

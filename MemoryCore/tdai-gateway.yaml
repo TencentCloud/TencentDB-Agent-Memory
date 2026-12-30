@@ -94,6 +94,9 @@ memory:
 
   embedding:
     provider: "none"               # 默认关闭向量搜索, 仅用 BM25
+    # L1 去重候选召回 RRF 融合前最低相似度阈值 [0, 1]（默认 0.3，0 表示不过滤，越界值截断并告警）；
+    # 也可通过环境变量 TDAI_DEDUP_MIN_SCORE 覆盖。TCVDB 仅 BM25 后端分数压在 [0, 0.33)，默认 0.3 过滤更严。
+    # conflictRecallMinScore: 0.3
     # 开启向量搜索示例:
     # provider: "openai"
     # baseUrl: "https://api.openai.com/v1"

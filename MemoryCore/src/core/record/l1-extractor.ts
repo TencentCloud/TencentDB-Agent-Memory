@@ -123,6 +123,8 @@ export async function extractL1Memories(params: {
     embeddingService?: EmbeddingService;
     /** Top-K candidates for conflict recall (default: 5) */
     conflictRecallTopK?: number;
+    /** Minimum pre-fusion similarity score [0, 1] for conflict recall (default: 0.3; 0 disables) */
+    conflictRecallMinScore?: number;
     /** Override embedding timeout for capture-path calls (milliseconds) */
     embeddingTimeoutMs?: number;
     /**
@@ -327,6 +329,7 @@ export async function extractL1Memories(params: {
         vectorStore: options.vectorStore,
         embeddingService: options.embeddingService,
         conflictRecallTopK: options.conflictRecallTopK,
+        conflictRecallMinScore: options.conflictRecallMinScore,
         embeddingTimeoutMs: options.embeddingTimeoutMs,
         llmRunner: options.llmRunner,
         traceContext: { teamId, userId, agentId, sessionId },
