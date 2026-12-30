@@ -125,6 +125,7 @@ export function resolveWikiLink(
   const hashAt = raw.indexOf('#');
   const fragment = hashAt >= 0 ? raw.slice(hashAt) : undefined;
   const withoutFragment = hashAt >= 0 ? raw.slice(0, hashAt) : raw;
+  // Wiki routes identify pages by path and fragment only, so discard the query.
   const pathPart = withoutFragment.split('?', 1)[0];
 
   if (!pathPart) {

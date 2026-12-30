@@ -14,6 +14,14 @@ const pages: WikiPage[] = [
 ];
 
 describe('WikiMarkdown wikilink 编码与导航', () => {
+  it.each([
+    ['#intro', 'foo/中文页', '#intro'],
+    ['/wiki/index.md?x=1#y', 'index', '#y'],
+    ['./中文页.md?v=2#s', 'foo/中文页', '#s'],
+  ])('preserves page and fragment for %s', (href, ref, fragment) => {
+    expect(resolveWikiLink(href, 'foo/中文页', pages)).toMatchObject({ ref, fragment });
+  });
+
   it('keeps query-only Markdown links on the current Wiki page', () => {
     const onNavigate = vi.fn();
     render(
