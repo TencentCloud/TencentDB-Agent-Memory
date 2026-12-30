@@ -6,6 +6,8 @@ It is "transparent" to both the client and the upstream model — it changes no 
 
 > In one line: MemoryProxy handles "access & forwarding"; MemoryCore handles "storage & processing" of memory. The proxy itself persists no memory data — all Memory / Skill / Knowledge reads and writes go through the MemoryCore Gateway (default `:8420`). For the overall product positioning, see the repo root [README.md](../README.md).
 
+Send `mem:status` alone after session initialization to see the client, Team/Agent/Task IDs and asset capability flags. Flags may include fallback defaults and do not confirm injection. The command skips L0 recording and Skill extraction.
+
 ## Where it fits
 
 ```text

@@ -6,6 +6,8 @@ MemoryProxy 是一个**透明的 LLM 请求代理**：把编码 Agent（Claude C
 
 > 一句话分工：MemoryProxy 管“接入与转发”，MemoryCore 管“记忆的存储与处理”。Proxy 自身不落记忆数据，所有 Memory / Skill / Knowledge 读写都经 MemoryCore Gateway（默认 `:8420`）完成。整体产品定位见仓库根 [README_CN.md](../README_CN.md)。
 
+会话初始化后，单独发送 `mem:status` 可查看客户端、Team/Agent/Task ID 和资产能力开关。开关可能包含回退默认值，无法据此判断实际注入结果。该命令跳过本轮 L0 记录和 Skill 提取。
+
 ## 它在整个体系里的位置
 
 ```text

@@ -144,6 +144,7 @@ export async function stageMemCommandIntercept(
   // 执行命令
   const memResult = await executeMemCommand(memCmd, {
     sessionKey,
+    assetCapabilities,
     agentSource,
     config,
     spaceId,
@@ -159,6 +160,8 @@ export async function stageMemCommandIntercept(
     upstreamUrl,
     upstreamProtocol,
   });
+
+  if (memResult.readOnly) return memResult.response;
 
   // L0 write (同步 await 保证落盘)
   const tdaiClientForMem = createTdaiClientFn(config, spaceId);

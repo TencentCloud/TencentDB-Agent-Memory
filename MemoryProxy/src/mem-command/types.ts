@@ -21,6 +21,7 @@ export interface MemCommandContext {
   userId: string;
   apiKey: string;
   sessionInfo: Record<string, unknown>;
+  assetCapabilities?: import("../injection/types.js").AssetCapabilityFlags;
   protocol: "anthropic" | "openai" | "responses";
   stream: boolean;
   /**
@@ -71,6 +72,7 @@ export interface MemCommandContext {
  * 未列入的字符串会被 executeMemCommand 走"未知命令"兜底。
  */
 export type MemCommandName =
+  | "status"
   | "help"
   | "sync"
   | "create-skill"
@@ -83,6 +85,8 @@ export type MemCommandName =
   | "config-unlock";
 
 export interface MemCommandResult {
+  /** Diagnostic responses must not feed L0 or Skill extraction. */
+  readOnly?: boolean;
   success: boolean;
   /** 用户可读的结果文本（写入 L0 / 展示给用户） */
   messageText: string;
