@@ -602,6 +602,12 @@ export async function runIngestIncremental(
   const existingPages = scanExistingPages(projectPath);
   const concurrency = getIngestConcurrency();
   const wikiLimit = pLimit(concurrency);
+  // Bound source preparation independently; shared chunk slots enforce the
+  // same per-wiki LLM limit even when one source contains many chunks. Acquire
+  // the global slot per chunk, never around a source that queues child work.
+  const chunkLimit = pLimit(concurrency);
+  const scheduleChunk = <T>(run: () => Promise<T>): Promise<T> =>
+    chunkLimit(() => globalLlmLimit ? globalLlmLimit(run) : run());
 
   // ── 阶段1：并行 LLM 抽取 ──
   report?.({
@@ -622,8 +628,7 @@ export async function runIngestIncremental(
       try {
         const candidates = await withSpan("ingest-source", async (span) => {
           span.setAttribute("source.name", d.filename);
-          const run = () => extractSource(projectPath, d.abs, llmConfig, existingPages);
-          return globalLlmLimit ? globalLlmLimit(run) : run();
+          return extractSource(projectPath, d.abs, llmConfig, existingPages, { scheduleChunk });
         });
         completed++;
         report?.({
