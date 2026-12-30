@@ -483,14 +483,8 @@ export function createL1Runner(opts: {
           runnerState.last_l1_cursor || undefined,
           logger,
           L1_BATCH_QUERY,
+          "oldest-recorded",
         );
-        // NOTE: readConversationMessagesGroupedBySessionId's `limit` semantic
-        // historically retains the **newest** N rows when truncating. That is
-        // wrong for our backlog-progress-by-cursor model. Since the JSONL path
-        // is a degraded fallback (only hit when VectorStore is unavailable),
-        // we accept this minor inconsistency for now and rely on the DB path
-        // being the production code path. Resort to oldest-first by sorting +
-        // re-slicing here as a best-effort.
         for (const g of jsonlGroups) {
           for (const m of g.messages) {
             flat.push({
@@ -507,8 +501,6 @@ export function createL1Runner(opts: {
             });
           }
         }
-        // Force chronological (oldest-first) ordering by recordedAtMs ↑ then timestamp ↑.
-        flat.sort((a, b) => (a.recordedAtMs - b.recordedAtMs) || (a.timestamp - b.timestamp));
         queriedCount = flat.length;
       }
 

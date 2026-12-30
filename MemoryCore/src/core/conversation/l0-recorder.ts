@@ -486,9 +486,8 @@ export interface SessionIdMessageGroup {
  * instances (e.g. after /reset). L1 extraction should process each group independently
  * so that each group's sessionId is correctly associated with its extracted memories.
  *
- * When `limit` is provided, only the **newest** `limit` messages (across all groups)
- * are retained — matching the DB path's `ORDER BY recorded_at DESC LIMIT ?` behavior.
- * Groups that become empty after truncation are dropped.
+ * A limit selects the newest messages by event time by default. The L1 runner
+ * requests the oldest recorded messages past its cursor, across all groups.
  *
  * Groups are returned in chronological order (by earliest message timestamp).
  * Messages within each group are also in chronological order.
@@ -501,28 +500,32 @@ export async function readConversationMessagesGroupedBySessionId(
   afterRecordedAtMs?: number,
   logger?: Logger,
   limit?: number,
+  selection: "newest" | "oldest-recorded" = "newest",
 ): Promise<SessionIdMessageGroup[]> {
   const records = await readConversationRecords(sessionKey, baseDir, logger);
 
   // Collect all messages with their sessionId, filtering by recorded_at cursor
   const allMessages: Array<{ sessionId: string; msg: ConversationMessage & { recordedAtMs: number } }> = [];
 
-  for (const record of records) {
+  // readConversationRecords orders by recordedAt. Take the cursor page before
+  // sorting by event time, which can be earlier for a late import.
+  const pageSize = selection === "oldest-recorded" && limit != null && limit > 0 ? limit : undefined;
+  recordsLoop: for (const record of records) {
     const sid = record.sessionId || "";
     const recMs = Date.parse(record.recordedAt) || 0;
     if (afterRecordedAtMs && recMs <= afterRecordedAtMs) continue;
     for (const msg of record.messages) {
       allMessages.push({ sessionId: sid, msg: { ...msg, recordedAtMs: recMs } });
+      if (allMessages.length === pageSize) break recordsLoop;
     }
   }
 
-  // Sort by timestamp ASC (chronological) — records are already roughly ordered
-  // by recordedAt, but messages within may not be perfectly sorted by timestamp.
+  // Preserve event-time order within the selected groups.
   allMessages.sort((a, b) => a.msg.timestamp - b.msg.timestamp);
 
   // Truncate to newest `limit` messages (keep tail)
   let selected = allMessages;
-  if (limit != null && limit > 0 && allMessages.length > limit) {
+  if (selection === "newest" && limit != null && limit > 0 && allMessages.length > limit) {
     logger?.debug?.(
       `${TAG} readConversationMessagesGroupedBySessionId: truncating ${allMessages.length} → ${limit} (newest)`,
     );
