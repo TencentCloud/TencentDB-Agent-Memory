@@ -8,14 +8,43 @@
  *   - L2 aggregation reads all offload-*.jsonl in the agent dir
  *   - All I/O functions require a StorageContext (no global mutable state)
  */
-import { readFile, writeFile, appendFile, mkdir, readdir, unlink } from "node:fs/promises";
+import { readFile, appendFile, mkdir, open, readdir, rename, stat, unlink } from "node:fs/promises";
 import { existsSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { join, dirname, basename } from "node:path";
 import { homedir } from "node:os";
 import type { OffloadEntry, PluginLogger } from "./types.js";
 
 /** Default root data directory (parent of all agent subdirectories) */
 export const DEFAULT_DATA_ROOT = join(homedir(), ".openclaw", "context-offload");
+
+async function atomicWriteFile(filePath: string, content: string): Promise<void> {
+  const directory = dirname(filePath);
+  await mkdir(directory, { recursive: true });
+  let mode: number | undefined;
+  try {
+    mode = (await stat(filePath)).mode & 0o777;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+
+  const tempPath = join(directory, `.tmp-${randomUUID()}`);
+  const handle = await open(tempPath, "wx", mode);
+  try {
+    try {
+      // Create with the target's restrictions, then restore any bits masked by umask.
+      if (mode !== undefined) await handle.chmod(mode);
+      await handle.writeFile(content, "utf8");
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rename(tempPath, filePath);
+  } catch (err) {
+    await unlink(tempPath).catch(() => {});
+    throw err;
+  }
+}
 
 // ─── StorageContext ──────────────────────────────────────────────────────────
 
@@ -122,7 +151,7 @@ export async function registerSession(
     offloadFile: `offload-${realSessionId}.jsonl`,
     updatedAt: new Date().toISOString(),
   };
-  await writeFile(registryPath, JSON.stringify(registry, null, 2), "utf-8");
+  await atomicWriteFile(registryPath, JSON.stringify(registry, null, 2));
 }
 
 /** Look up the real sessionId for a given sessionKey from the registry. */
@@ -355,7 +384,7 @@ export async function rewriteOffloadEntries(
   const content =
     entries.map((e) => safeStringifyEntry(e as unknown as Record<string, unknown>)).join("\n") +
     (entries.length > 0 ? "\n" : "");
-  await writeFile(ctx.offloadJsonl, content, "utf-8");
+  await atomicWriteFile(ctx.offloadJsonl, content);
 }
 
 /** Mark offload entries by tool_call_id with an `offloaded` status. */
@@ -497,7 +526,7 @@ export async function rewriteAllOffloadEntries(
       const content =
         fileEntries.map(safeStringifyEntry).join("\n") +
         (fileEntries.length > 0 ? "\n" : "");
-      await writeFile(filePath, content, "utf-8");
+      await atomicWriteFile(filePath, content);
     }),
   );
 }
@@ -539,7 +568,7 @@ export async function writeRefMd(
   const filePath = join(ctx.refsDir, filename);
   const safeContent = (content ?? "").replace(UNSAFE_CHAR_RE, "");
   const header = `# Tool Result: ${toolName}\n\n**Timestamp:** ${timestamp}\n\n---\n\n`;
-  await writeFile(filePath, header + safeContent, "utf-8");
+  await atomicWriteFile(filePath, header + safeContent);
   return `refs/${filename}`;
 }
 
@@ -572,7 +601,7 @@ export async function writeMmd(
   content: string,
 ): Promise<void> {
   const filePath = join(ctx.mmdsDir, filename);
-  await writeFile(filePath, content, "utf-8");
+  await atomicWriteFile(filePath, content);
 }
 
 /** Apply incremental line-based replace blocks to an existing MMD file. */
@@ -605,7 +634,7 @@ export async function patchMmd(
   }
   const newContent = lines.join("\n");
   if (newContent !== original) {
-    await writeFile(filePath, newContent, "utf-8");
+    await atomicWriteFile(filePath, newContent);
   }
   return allValid;
 }
@@ -659,6 +688,5 @@ export async function writeStateFile<T>(
   ctx: StorageContext,
   state: T,
 ): Promise<void> {
-  await mkdir(dirname(ctx.stateFile), { recursive: true });
-  await writeFile(ctx.stateFile, JSON.stringify(state, null, 2), "utf-8");
+  await atomicWriteFile(ctx.stateFile, JSON.stringify(state, null, 2));
 }
