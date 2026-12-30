@@ -157,6 +157,67 @@ YAML
     ;;
 esac
 
+# ── Embedding 向量检索（默认 none，仅用 BM25；显式配置后写入 gateway config）──
+yaml_string() {
+  local value="$1"
+  value=${value//\\/\\\\}
+  value=${value//\"/\\\"}
+  value=${value//$'\b'/\\b}
+  value=${value//$'\f'/\\f}
+  value=${value//$'\n'/\\n}
+  value=${value//$'\r'/\\r}
+  value=${value//$'\t'/\\t}
+  value=${value//$'\v'/\\u000b}
+  local code oct ch hex
+  for code in 1 2 3 4 5 6 7 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31; do
+    printf -v oct '%03o' "$code"
+    printf -v hex '%02x' "$code"
+    printf -v ch "\\${oct}"
+    value=${value//"$ch"/\\u00${hex}}
+  done
+  printf '"%s"' "$value"
+}
+
+MEMORY_EMBEDDING_PROVIDER="${MEMORY_EMBEDDING_PROVIDER:-none}"
+EMBEDDING_ENV_ARGS=()
+case "$MEMORY_EMBEDDING_PROVIDER" in
+  none)
+    if [[ -n "${MEMORY_EMBEDDING_BASE_URL:-}" || -n "${MEMORY_EMBEDDING_API_KEY:-}" || -n "${MEMORY_EMBEDDING_MODEL:-}" || -n "${MEMORY_EMBEDDING_DIMENSIONS:-}" || -n "${MEMORY_EMBEDDING_PROXY_URL:-}" ]]; then
+      die "检测到已设置 MEMORY_EMBEDDING_* 参数，但 MEMORY_EMBEDDING_PROVIDER 为 none；请显式设置 MEMORY_EMBEDDING_PROVIDER（如 openai / deepseek）或清理多余变量"
+    fi
+    EMBEDDING_YAML="    provider: none"
+    ;;
+  local)
+    die "MEMORY_EMBEDDING_PROVIDER=local 不可在配置中使用，请配置远程 provider（如 openai / deepseek）或保持 none"
+    ;;
+  *)
+    require_vars \
+      MEMORY_EMBEDDING_BASE_URL \
+      MEMORY_EMBEDDING_API_KEY \
+      MEMORY_EMBEDDING_MODEL \
+      MEMORY_EMBEDDING_DIMENSIONS
+    if [[ "$MEMORY_EMBEDDING_PROVIDER" == "qclaw" ]]; then
+      require_vars MEMORY_EMBEDDING_PROXY_URL
+    fi
+    if [[ ! "$MEMORY_EMBEDDING_DIMENSIONS" =~ ^[1-9][0-9]*$ ]]; then
+      die "MEMORY_EMBEDDING_DIMENSIONS 必须为正整数（当前值: ${MEMORY_EMBEDDING_DIMENSIONS}）"
+    fi
+    EMBEDDING_YAML=$(cat <<YAML
+    provider: $(yaml_string "$MEMORY_EMBEDDING_PROVIDER")
+    baseUrl: $(yaml_string "$MEMORY_EMBEDDING_BASE_URL")
+    # Secret 不落盘；Core 启动后从同名环境变量解析。
+    apiKey: "\${TDAI_EMBEDDING_API_KEY}"
+    model: $(yaml_string "$MEMORY_EMBEDDING_MODEL")
+    dimensions: ${MEMORY_EMBEDDING_DIMENSIONS}
+YAML
+)
+    if [[ -n "${MEMORY_EMBEDDING_PROXY_URL:-}" ]]; then
+      EMBEDDING_YAML+=$'\n'"    proxyUrl: $(yaml_string "$MEMORY_EMBEDDING_PROXY_URL")"
+    fi
+    EMBEDDING_ENV_ARGS+=( -e "TDAI_EMBEDDING_API_KEY=$MEMORY_EMBEDDING_API_KEY" )
+    ;;
+esac
+
 pull_image "$MEMORY_CORE_IMAGE"
 rm_container_if_exists "$CONTAINER"
 
@@ -219,7 +280,7 @@ ${PERSONA_TRIGGER_YAML}
   # 此处保持同值仅为可读性；插件/SDK 形态才读这个字段。
   storeBackend: ${MEMORY_CORE_STORE_MODE}
   embedding:
-    provider: none
+${EMBEDDING_YAML}
 
 # ── Skill 模块 ──
 skill:
@@ -259,6 +320,7 @@ $DOCKER run -d --name "$CONTAINER" \
   -e ANALYTICS_CLICKHOUSE_PASSWORD \
   -e ANALYTICS_CLICKHOUSE_DATABASE \
   ${JEV_ENV_ARGS[@]+"${JEV_ENV_ARGS[@]}"} \
+  ${EMBEDDING_ENV_ARGS[@]+"${EMBEDDING_ENV_ARGS[@]}"} \
   ${MONGO_ENV_ARGS[@]+"${MONGO_ENV_ARGS[@]}"} \
   "$MEMORY_CORE_IMAGE" >/dev/null
 
