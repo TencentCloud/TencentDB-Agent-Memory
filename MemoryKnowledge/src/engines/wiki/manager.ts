@@ -45,6 +45,7 @@ import { getIngestConcurrency } from "../../config.js";
 import { extractableExtensions, extOf } from "../../document-converter/format-registry.js";
 import { slugify } from "./ingest-v2/slug.js";
 import { DEFAULT_SCHEMA, DEFAULT_PURPOSE } from "./ingest-v2/template.js";
+import { resolveWikiPageReadPath } from "./page-read-path.js";
 
 const log = createLogger("wiki-mgr");
 
@@ -1097,30 +1098,11 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     readPage: (name, relPath) => {
       const state = sources.get(name);
       if (!state) return null;
-
-      // 支持 raw/ 前缀：直接从项目根读取
-      if (relPath.startsWith("raw/")) {
-        const fullPath = join(state.path, relPath);
-        if (!fullPath.startsWith(join(state.path, "raw"))) return null; // 防路径穿越
-        try { return readFileSync(fullPath, "utf-8"); } catch {}
-        if (!relPath.endsWith(".md")) {
-          try { return readFileSync(fullPath + ".md", "utf-8"); } catch {}
-        }
-        return null;
-      }
-
-      // 支持多种格式：
-      //   "wiki/concepts/l0-录入.md" → 完整 relPath
-      //   "concepts/l0-录入.md"      → 去掉 wiki/ 前缀
-      //   "concepts/l0-录入"         → id 格式（不带 .md）
-      const cleanPath = relPath.replace(/^wiki\//, "");
-      const base = join(state.path, "wiki");
-      let fullPath = join(base, cleanPath);
-      if (!fullPath.startsWith(base)) return null;
-      // 先直接尝试，再补 .md
-      try { return readFileSync(fullPath, "utf-8"); } catch {}
-      if (!cleanPath.endsWith(".md")) {
-        try { return readFileSync(fullPath + ".md", "utf-8"); } catch {}
+      const resolved = resolveWikiPageReadPath(state.path, relPath);
+      if (!resolved) return null;
+      try { return readFileSync(resolved.path, "utf-8"); } catch {}
+      if (resolved.appendMdOnMiss) {
+        try { return readFileSync(resolved.path + ".md", "utf-8"); } catch {}
       }
       return null;
     },
