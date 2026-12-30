@@ -1638,7 +1638,16 @@ export async function runOpenaiChatPipeline(
   if (upstreamResp.ok) {
     if (!usage) pipe.info("USAGE_MISSING", "non-stream response had no usage object");
     if (tdaiClient && isExtractionAllowed(config, "tdai-memory")) {
-      await recordTdaiTurn(tdaiClient, tdaiIdentity, tdaiUserMessage, assistantContentForTdai(assistantMessage));
+      // L0 memory recording is best-effort and must not turn a successful
+      // upstream response into a 500 when memory-core times out or rejects.
+      // Match the streaming path: retry transient kernel failures, track the
+      // in-flight write so SIGTERM flushes it, and log permanent failures.
+      trackWrite(
+        withL0Retry(() => recordTdaiTurn(
+          tdaiClient, tdaiIdentity, tdaiUserMessage,
+          assistantContentForTdai(assistantMessage),
+        )).catch((err: unknown) => pipe.error("TDAI_L0", err)),
+      );
     } else if (tdaiClient) {
       logExtractionSkipped(config, "tdai-memory", sessionKey);
     }
