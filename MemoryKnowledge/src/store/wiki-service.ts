@@ -32,6 +32,7 @@ import type {
   CountOpts,
 } from "./types.js";
 import { BuildQueue } from "./build-queue.js";
+import { findDuplicateWikiFilename, isPortableWikiFilename, pageFilename } from "./wiki-filename-identity.js";
 import {
   initIndexDb,
   withWriteDb,
@@ -232,6 +233,8 @@ export interface PageRmResult {
  * - `"invalid_path"`：路径穿越校验失败
  * - `"forbidden_path"`：写入了结构性文件等禁止路径
  * - `"too_large"`：超过容量限制
+ * - `"duplicate_filename"`：同批文件名在 NFC + case-fold 后重复
+ * - `"unsafe_filename"`：文件名不是 Windows 可移植名称
  * - 否则：实际结果对象
  */
 export type WriteOutcome<T> =
@@ -240,7 +243,9 @@ export type WriteOutcome<T> =
   | "processing"
   | "invalid_path"
   | "forbidden_path"
-  | "too_large";
+  | "too_large"
+  | "duplicate_filename"
+  | "unsafe_filename";
 
 const PAGE_WRITE_MAX_BYTES = 512 * 1024;
 
@@ -753,6 +758,12 @@ export class WikiService {
     if (files.length > RAW_WRITE_MAX) {
       throw new Error(`files exceeds max ${RAW_WRITE_MAX}`);
     }
+    if (files.some((file) => !isPortableWikiFilename(file.filename))) {
+      return "unsafe_filename";
+    }
+    if (findDuplicateWikiFilename(files.map((file) => file.filename))) {
+      return "duplicate_filename";
+    }
 
     const sourcesDir = join(this.dirFor(serviceId, teamId, wikiId), "raw", "sources");
     type Plan = {
@@ -1114,6 +1125,13 @@ export class WikiService {
     if (pages.length > PAGE_WRITE_MAX) {
       throw new Error(`pages exceeds max ${PAGE_WRITE_MAX}`);
     }
+    const pageFilenames = pages.map(({ ref }) => pageFilename(ref));
+    if (pageFilenames.some((filename) => !isPortableWikiFilename(filename))) {
+      return "unsafe_filename";
+    }
+    if (findDuplicateWikiFilename(pageFilenames)) {
+      return "duplicate_filename";
+    }
 
     const projectPath = this.dirFor(serviceId, teamId, wikiId);
     type Plan = {
@@ -1139,6 +1157,11 @@ export class WikiService {
         pre = null;
       }
       plans.push({ ref, safePath: safe, finalContent, lockedInjected, preExistingContent: pre });
+    }
+
+    // Resolution can alias otherwise distinct refs. Check the actual targets before the first write.
+    if (findDuplicateWikiFilename(plans.map(({ safePath }) => safePath))) {
+      return "duplicate_filename";
     }
 
     const written: Plan[] = [];
