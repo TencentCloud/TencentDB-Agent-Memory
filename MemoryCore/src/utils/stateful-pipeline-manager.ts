@@ -238,7 +238,14 @@ export class StatefulPipelineManager {
       });
 
       // 推进 warmup 阈值
-      await this.advanceWarmupInBackend(effectiveInstanceId, sessionKey, state?.warmup_threshold ?? 1, teamId, agentId);
+      await this.advanceWarmupInBackend(
+        effectiveInstanceId,
+        sessionKey,
+        state?.warmup_threshold ?? 1,
+        state !== null,
+        teamId,
+        agentId,
+      );
     } else {
       this.logger?.debug?.(
         `${TAG} [${sessionKey}] count=${result.conversationCount}/${warmupThreshold}, L1 idle timer set`,
@@ -345,7 +352,10 @@ export class StatefulPipelineManager {
       this.logger?.error?.(`${TAG} armL2MaxInterval called without explicit instanceId (session=${sessionKey})`);
       return;
     }
-    await this.stateBackend.setTimer(
+    // Use setTimerIfEarlier so a concurrent L1's sooner delayAfterL1 timer
+    // (which runs under a separate session lock) is never postponed to maxInterval,
+    // while still arming the maxInterval fallback when no timer exists.
+    await this.stateBackend.setTimerIfEarlier(
       effectiveId,
       buildPipelineTimerMember(sessionKey, "L2_schedule", { teamId, agentId }),
       Date.now() + this.l2MaxIntervalMs,
@@ -465,12 +475,23 @@ export class StatefulPipelineManager {
     instanceId: string,
     sessionKey: string,
     currentThreshold: number,
+    hadExistingState: boolean,
     teamId?: string,
     agentId?: string,
   ): Promise<void> {
     if (!this.enableWarmup || currentThreshold <= 0) return;
 
-    const next = currentThreshold * 2;
+    // Re-read the persisted threshold after captureAtomic so a call whose
+    // pre-capture read is stale does not drop an earlier advancement or
+    // un-graduate 0 (full cross-node atomicity would require a backend CAS).
+    // Note: on round 1 (hadExistingState=false), captureAtomic initializes
+    // warmup_threshold=0 via DEFAULT_PIPELINE_STATE, so 0 only means graduated
+    // when state already existed prior to captureAtomic.
+    const latest = await this.stateBackend.getSessionState(instanceId, sessionKey, teamId, agentId);
+    if (hadExistingState && latest?.warmup_threshold === 0) return;
+    const effectiveCurrent = Math.max(currentThreshold, latest?.warmup_threshold ?? 0);
+
+    const next = effectiveCurrent * 2;
     const newThreshold = next >= this.everyNConversations ? 0 : next;
     await this.stateBackend.updateSessionState(instanceId, sessionKey, {
       warmup_threshold: newThreshold,

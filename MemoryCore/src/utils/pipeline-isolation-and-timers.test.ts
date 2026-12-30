@@ -283,10 +283,44 @@ describe("StatefulPipelineManager — multi-instance warmup and scoped L2 maxInt
     expect(await backend.listActiveSessions("__unset__")).toEqual([]);
   });
 
-  it("uses scoped timer member in armL2MaxInterval so L2_schedule deduplicates, preserves tenant, and cleans up cleanly", async () => {
-    const { backend, manager } = makeManager(5);
+  it("re-reads persisted warmup_threshold after captureAtomic so stale pre-capture reads do not overwrite fresher advancements or un-graduate 0", async () => {
+    const { backend, manager } = makeManager(10);
 
+    await backend.updateSessionState("inst-A", "sess-race", {
+      warmup_threshold: 2,
+      conversation_count: 1,
+    }, "team-1", "agt-1");
+
+    // Simulate a concurrent call advancing warmup_threshold (2 -> 4) while this
+    // call is between its pre-capture getSessionState and captureAtomic return.
+    const origCapture = backend.captureAtomic.bind(backend);
+    vi.spyOn(backend, "captureAtomic").mockImplementationOnce(async (params) => {
+      const res = await origCapture(params);
+      await backend.updateSessionState("inst-A", "sess-race", { warmup_threshold: 4 }, "team-1", "agt-1");
+      return res;
+    });
+
+    await manager.notifyConversation("sess-race", [], "inst-A", 2, "team-1", "agt-1");
+    expect((await backend.getSessionState("inst-A", "sess-race", "team-1", "agt-1"))?.warmup_threshold).toBe(8);
+
+    // Also verify graduation (0) persisted mid-flight is never reverted to a non-zero threshold.
+    vi.spyOn(backend, "captureAtomic").mockImplementationOnce(async (params) => {
+      const res = await origCapture(params);
+      await backend.updateSessionState("inst-A", "sess-race", { warmup_threshold: 0 }, "team-1", "agt-1");
+      return res;
+    });
+
+    await manager.notifyConversation("sess-race", [], "inst-A", 8, "team-1", "agt-1");
+    expect((await backend.getSessionState("inst-A", "sess-race", "team-1", "agt-1"))?.warmup_threshold).toBe(0);
+  });
+
+  it("preserves a sooner L1-scheduled L2 timer when armL2MaxInterval runs, arms fallback when empty, and cleans up cleanly", async () => {
+    const { backend, manager } = makeManager(5);
+    const t0 = Date.now();
+
+    // L1 finishes and schedules L2 in delayAfterL1Seconds (30s).
     await manager.advanceL2TimerAfterL1("sess-1", "inst-A", "team-1", "agt-1");
+    // A concurrent L2 finishes and arms the maxInterval fallback (300s).
     await manager.armL2MaxInterval("sess-1", "inst-A", "team-1", "agt-1");
 
     const expectedMember = buildPipelineTimerMember("sess-1", "L2_schedule", {
@@ -294,9 +328,12 @@ describe("StatefulPipelineManager — multi-instance warmup and scoped L2 maxInt
       agentId: "agt-1",
     });
 
-    const timers = await backend.getExpiredTimers("inst-A", Date.now() + 1_000_000);
+    const timers = await backend.getExpiredTimers("inst-A", t0 + 1_000_000);
     expect(timers).toHaveLength(1);
     expect(timers[0]!.member).toBe(expectedMember);
+    // Must keep the sooner ~30s timer rather than postponing it to ~300s.
+    expect(timers[0]!.fireAtMs).toBeGreaterThanOrEqual(t0 + 25_000);
+    expect(timers[0]!.fireAtMs).toBeLessThan(t0 + 100_000);
 
     const parsed = parsePipelineTimerMember(timers[0]!.member);
     expect(parsed).toMatchObject({
@@ -307,9 +344,34 @@ describe("StatefulPipelineManager — multi-instance warmup and scoped L2 maxInt
       agentId: "agt-1",
     });
 
-    // Dead-letter cleanup removes the scoped member; no orphan unscoped timer may survive.
+    // When no L2_schedule timer is currently armed, armL2MaxInterval sets the ~300s fallback.
+    const t1 = Date.now();
+    await manager.armL2MaxInterval("sess-1", "inst-A", "team-1", "agt-1");
+    // Dead-letter cleanup removes the scoped member; verify fallback first via peek/re-arm.
+    const fallbackTimers = await backend.getExpiredTimers("inst-A", t1 + 1_000_000);
+    expect(fallbackTimers).toHaveLength(1);
+    expect(fallbackTimers[0]!.member).toBe(expectedMember);
+    expect(fallbackTimers[0]!.fireAtMs).toBeGreaterThanOrEqual(t1 + 290_000);
+
+    await manager.armL2MaxInterval("sess-1", "inst-A", "team-1", "agt-1");
     await backend.removeTimer("inst-A", expectedMember);
-    expect(await backend.getExpiredTimers("inst-A", Date.now() + 1_000_000)).toEqual([]);
+    expect(await backend.getExpiredTimers("inst-A", t1 + 1_000_000)).toEqual([]);
+  });
+
+  it("scopes partial-tenant timer members (teamId without agentId) and round-trips via parsePipelineTimerMember", async () => {
+    const { backend, manager } = makeManager(5);
+
+    await manager.armL2MaxInterval("sess-team-only", "inst-A", "team-only", undefined);
+    const timers = await backend.getExpiredTimers("inst-A", Date.now() + 1_000_000);
+    expect(timers).toHaveLength(1);
+    expect(timers[0]!.member).toBe("scope:team:team-only|session:sess-team-only:L2_schedule");
+    expect(parsePipelineTimerMember(timers[0]!.member)).toEqual({
+      sessionId: "sess-team-only",
+      timerType: "L2_schedule",
+      taskType: "L2",
+      priority: 1,
+      teamId: "team-only",
+    });
   });
 
   it("keeps legacy unscoped timer member in armL2MaxInterval when teamId/agentId are omitted", async () => {
