@@ -9,6 +9,7 @@ const HELP_TEXT = `## 支持的 mem: 命令
 
 | 命令 | 说明 |
 |------|------|
+| \`mem:status\` | 查看当前会话绑定与资产能力开关（只读） |
 | \`mem:session-reset\` | 重置本次会话的团队/Agent/任务绑定，立即弹出重新选择 |
 | \`mem:sync\` | 刷新本次会话的全部资产注入（Skill / 记忆 / Knowledge / Task & Agent 描述） |
 | \`mem:create-skill [提示词]\` | 把本次对话归档为 Skill，后台异步提取 |

@@ -35,6 +35,7 @@ export interface ParsedMemCommand {
  * `❌ 未知命令 mem:xxx，输入 mem:help 查看`，给用户 typo 兜底。
  */
 const MEM_COMMANDS_ARGS: Record<string, boolean> = {
+  status: false,
   help: false,
   sync: false,
   "create-skill": true,
