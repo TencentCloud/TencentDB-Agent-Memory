@@ -284,6 +284,10 @@ Gateway 按以下优先级加载配置：
 - `tdai-gateway.yaml`：Standalone + Skill 默认配置。
 - `tdai-gateway.proxy.yaml`：通过 OpenAI-compatible Proxy 调用模型。
 
+建议在 `memory.embedding` 下设置远程向量服务的 `provider`、`baseUrl`、`apiKey`、`model` 和正数 `dimensions`。使用 `qclaw` 时还需要 `proxyUrl`。网关兼容旧版顶层 `embedding`，其中类型正确的非空字段优先，合并后统一校验。
+
+如果远程配置缺项，网关会在启动时记录 `[EMBEDDING CONFIG ERROR]` 并关闭向量检索。未配置时默认关闭，也可通过 `enabled: false` 或 `provider: "none"` 显式关闭。
+
 ## 存储与隔离
 
 - Memory 和 Metadata 使用 SQLite 存储。

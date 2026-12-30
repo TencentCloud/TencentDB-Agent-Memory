@@ -534,7 +534,7 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
   // Embedding config: determine provider based on user input and apiKey availability
   const embeddingApiKey = str(embeddingGroup, "apiKey") ?? "";
   const embeddingBaseUrl = str(embeddingGroup, "baseUrl") ?? "";
-  const embeddingProviderRaw = str(embeddingGroup, "provider") ?? "none";
+  const embeddingProviderRaw = str(embeddingGroup, "provider");
   const embeddingModelRaw = str(embeddingGroup, "model") ?? "";
   const embeddingDimensionsRaw = num(embeddingGroup, "dimensions");
   const embeddingProxyUrl = str(embeddingGroup, "proxyUrl");
@@ -544,10 +544,15 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
   // provider="qclaw" → requires proxyUrl for local proxy forwarding
   // Any other value → remote mode (requires apiKey, baseUrl, model, dimensions)
   let embeddingProvider: string;
-  let embeddingEnabled = bool(embeddingGroup, "enabled") ?? true;
+  const embeddingRequested = bool(embeddingGroup, "enabled") ?? true;
+  let embeddingEnabled = embeddingRequested;
 
-  if (embeddingProviderRaw === "none") {
-    // Explicitly disabled (default): no embedding, no vector search
+  if (!embeddingProviderRaw || embeddingProviderRaw === "none") {
+    // An empty configuration and an explicit "none" are both valid opt-outs.
+    if (!embeddingProviderRaw && (embeddingBaseUrl || embeddingApiKey || embeddingModelRaw ||
+        embeddingDimensionsRaw != null || embeddingProxyUrl)) {
+      embeddingConfigError = "Missing: provider. Embedding has been disabled.";
+    }
     embeddingProvider = "none";
     embeddingEnabled = false;
   } else if (embeddingProviderRaw === "local") {
@@ -750,7 +755,7 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
       recallTimeoutMs: num(embeddingGroup, "recallTimeoutMs") ?? undefined,
       captureTimeoutMs: num(embeddingGroup, "captureTimeoutMs") ?? undefined,
       modelCacheDir: optStr(embeddingGroup, "modelCacheDir"),
-      configError: embeddingConfigError,
+      configError: embeddingRequested ? embeddingConfigError : undefined,
     },
     storeBackend,
     tcvdb: {

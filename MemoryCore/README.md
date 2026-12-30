@@ -216,6 +216,10 @@ Configuration templates:
 - `tdai-gateway.yaml`: default Standalone + Skill configuration.
 - `tdai-gateway.proxy.yaml`: LLM access through an OpenAI-compatible proxy.
 
+For remote embeddings, set `provider`, `baseUrl`, `apiKey`, `model`, and a positive `dimensions` value under `memory.embedding`. The `qclaw` provider also requires `proxyUrl`. The Gateway accepts the legacy top-level `embedding` block. Nonempty fields of the expected type in that block take precedence before validation.
+
+If required settings are missing, the Gateway logs `[EMBEDDING CONFIG ERROR]` at startup and disables vector search. Embeddings are off by default. Set `enabled: false` or `provider: "none"` to explicitly disable them.
+
 ## Storage and isolation
 
 - Memory and metadata are stored in SQLite.
