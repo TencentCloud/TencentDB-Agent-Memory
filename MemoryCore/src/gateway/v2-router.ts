@@ -1682,11 +1682,10 @@ async function syncProfileToVdb(
 
     // Probe current VDB version to satisfy the optimistic-lock check in
     // TcvdbMemoryStore.syncProfiles (which compares baselineVersion against
-    // the remote version). Without this, the second and subsequent writes
-    // to the same profile would be silently skipped as a version conflict.
-    // Best-effort: if queryProfilesByIds/pullProfiles is unavailable or fails,
-    // fall back to undefined and let syncProfiles decide (insert if remote missing,
-    // otherwise log + skip — which preserves the previous behaviour).
+    // the remote version). Without this, changed content for an existing
+    // profile at a nonzero version would be rejected as stale.
+    // If the best-effort probe fails, let syncProfiles enforce that check;
+    // the catch below reports sync failures without failing the gateway call.
     let baselineVersion: number | undefined;
     let currentMd5: string | undefined;
     try {
