@@ -162,6 +162,7 @@ export class PipelineWorker {
   private recoveryPromise: Promise<void> | null = null;
   private consumeLoopPromises = new Set<Promise<void>>();
   private parkedRetryPromises = new Set<Promise<void>>();
+  private parkedExecutionPromises = new Set<Promise<void>>();
   private parkedSchedulerTimer: ReturnType<typeof setTimeout> | null = null;
   private parkedHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private parkedHeartbeatRunning = false;
@@ -169,9 +170,11 @@ export class PipelineWorker {
   private claimRefreshes = new Set<Promise<boolean>>();
   private parkedByScope = new Map<string, ParkedTask[]>();
   private retryingScopes = new Set<string>();
+  private executingParkedScopes = new Set<string>();
   private parkedTaskCount = 0;
   private parkedCapacityReservations = 0;
   private parkedCapacityWaiters = new Set<() => void>();
+  private stopSleepWaiters = new Set<() => void>();
   /**
    * 每个 instance 当前占用的 parked 名额。用于防止单个慢实例（例如同一
    * agent 下堆积几百个 L2）把全局 maxParkedTasks 吃满，导致 consumeLoop
@@ -338,12 +341,22 @@ export class PipelineWorker {
     // 先唤醒并等待所有在途路径。它们观察到 destroyed 后不得再执行新 claim；
     // consume/recovery 在停机后返回的新消息会立即把 claim 调到 stale。
     this.wakeParkedCapacityWaiters();
-    await Promise.allSettled([
-      ...Array.from(this.consumeLoopPromises),
-      ...Array.from(this.parkedRetryPromises),
-      ...(this.recoveryPromise ? [this.recoveryPromise] : []),
-      ...(this.parkedHeartbeatPromise ? [this.parkedHeartbeatPromise] : []),
-    ]);
+    this.wakeStopSleepWaiters();
+    while (
+      this.consumeLoopPromises.size > 0
+      || this.parkedRetryPromises.size > 0
+      || this.parkedExecutionPromises.size > 0
+      || this.recoveryPromise
+      || this.parkedHeartbeatPromise
+    ) {
+      await Promise.allSettled([
+        ...Array.from(this.consumeLoopPromises),
+        ...Array.from(this.parkedRetryPromises),
+        ...Array.from(this.parkedExecutionPromises),
+        ...(this.recoveryPromise ? [this.recoveryPromise] : []),
+        ...(this.parkedHeartbeatPromise ? [this.parkedHeartbeatPromise] : []),
+      ]);
+    }
     if (this.claimRefreshes.size > 0) await Promise.allSettled(Array.from(this.claimRefreshes));
 
     // 主动把 parked/retrying claim 调老，避免停机后继续占住 PEL 所有权。
@@ -560,10 +573,17 @@ export class PipelineWorker {
         this.metrics.tasksFailed++;
 
         if (retryCount < this.config.maxRetries) {
+          if (this.destroyed) {
+            await this.refreshTaskClaim(claimedTask, this.config.pendingStaleMs);
+            return;
+          }
           const delay = this.config.retryBaseDelayMs * Math.pow(3, retryCount);
           this.logger.warn(`${TAG} Task failed (lock-free, retry ${retryCount + 1}/${this.config.maxRetries}, delay=${delay}ms): ${errMsg}`);
           await this.sleep(delay);
-          if (this.destroyed) return;
+          if (this.destroyed) {
+            await this.refreshTaskClaim(claimedTask, this.config.pendingStaleMs);
+            return;
+          }
           const replacement = this.buildRetryTask(task, retryCount + 1);
           if (!(await this.replacePendingTaskIfOwned(claimedTask, replacement))) {
             this.noteOwnershipLost(claimedTask, "lock-free retry replace");
@@ -578,6 +598,9 @@ export class PipelineWorker {
         clearInterval(heartbeatTimer);
         this.runningTasks.delete(task.id);
         releasePermitOnce();
+        if (this.parkedTaskCount > 0 && !this.destroyed) {
+          this.scheduleParkedRetries();
+        }
 
         // Deferred enqueue (same as locked path)
         const deferred = (task as any)._deferredEnqueue as TaskPayload[] | undefined;
@@ -605,6 +628,12 @@ export class PipelineWorker {
       releasePermitOnce();
       return;
     }
+    if (!resumed && this.destroyed) {
+      try { await this.backend.releaseLock(lockKey, this.config.workerId); } catch { /* best effort */ }
+      await this.refreshTaskClaim(claimedTask, this.config.pendingStaleMs);
+      releasePermitOnce();
+      return;
+    }
 
     this.activeLocks.add(lockKey);
     // Track in-flight task — used by standalone /v2/pipeline/status. Done after
@@ -617,54 +646,70 @@ export class PipelineWorker {
     const abortController = new AbortController();
 
     // Step 2: 启动锁续约 (局部 timer，per-task 独立)
-    const renewTimer = setInterval(async () => {
-      try {
-        const renewed = await this.backend.renewLock(lockKey, this.config.workerId, this.config.lockTtlMs);
-        if (!renewed) {
+    let renewPromise: Promise<void> | null = null;
+    const renewTimer = setInterval(() => {
+      if (renewPromise || lockLost) return;
+      const tick = (async () => {
+        try {
+          const renewed = await this.backend.renewLock(lockKey, this.config.workerId, this.config.lockTtlMs);
+          if (!renewed) {
+            this.metrics.lockRenewFailed++;
+            this.logger.warn(
+              `${TAG} Lock renew failed for ${lockKey} (worker=${this.config.workerId}); ` +
+              `marking lockLost and aborting executor`,
+            );
+            lockLost = true;
+            clearInterval(renewTimer);
+            // H-11 Step 2: signal the executor to abort. Any in-flight LLM / VDB call
+            // wired to this signal will throw an AbortError and tear down cleanly.
+            if (!abortController.signal.aborted) {
+              this.metrics.executionAborted++;
+              abortController.abort(new Error("pipeline-worker: lock lost during execution"));
+            }
+            return;
+          }
+
+          // 锁仍归本 worker 时同步刷新 Redis Stream PEL claim，避免长任务被 stale recovery 抢走。
+          // Keep heartbeating during graceful stop while this execution is still
+          // awaited (matches lock-free heartbeat semantics).
+          if (!(await this.refreshTaskClaim(claimedTask, undefined, true))) {
+            this.metrics.claimRefreshFailed++;
+            this.noteOwnershipLost(claimedTask, "active claim heartbeat");
+            lockLost = true;
+            clearInterval(renewTimer);
+            if (!abortController.signal.aborted) {
+              this.metrics.executionAborted++;
+              abortController.abort(new Error("pipeline-worker: task claim lost during execution"));
+            }
+          }
+        } catch (e) {
           this.metrics.lockRenewFailed++;
           this.logger.warn(
-            `${TAG} Lock renew failed for ${lockKey} (worker=${this.config.workerId}); ` +
-            `marking lockLost and aborting executor`,
+            `${TAG} Lock renew threw for ${lockKey}: ${e instanceof Error ? e.message : String(e)}`,
           );
           lockLost = true;
           clearInterval(renewTimer);
-          // H-11 Step 2: signal the executor to abort. Any in-flight LLM / VDB call
-          // wired to this signal will throw an AbortError and tear down cleanly.
           if (!abortController.signal.aborted) {
             this.metrics.executionAborted++;
-            abortController.abort(new Error("pipeline-worker: lock lost during execution"));
-          }
-          return;
-        }
-
-        // 锁仍归本 worker 时同步刷新 Redis Stream PEL claim，避免长任务被 stale recovery 抢走。
-        if (!(await this.refreshTaskClaim(claimedTask))) {
-          this.metrics.claimRefreshFailed++;
-          this.noteOwnershipLost(claimedTask, "active claim heartbeat");
-          lockLost = true;
-          clearInterval(renewTimer);
-          if (!abortController.signal.aborted) {
-            this.metrics.executionAborted++;
-            abortController.abort(new Error("pipeline-worker: task claim lost during execution"));
+            abortController.abort(new Error("pipeline-worker: lock renew exception"));
           }
         }
-      } catch (e) {
-        this.metrics.lockRenewFailed++;
-        this.logger.warn(
-          `${TAG} Lock renew threw for ${lockKey}: ${e instanceof Error ? e.message : String(e)}`,
-        );
-        lockLost = true;
-        clearInterval(renewTimer);
-        if (!abortController.signal.aborted) {
-          this.metrics.executionAborted++;
-          abortController.abort(new Error("pipeline-worker: lock renew exception"));
-        }
-      }
+      })();
+      renewPromise = tick;
+      void tick.then(() => {
+        if (renewPromise === tick) renewPromise = null;
+      });
     }, this.config.lockRenewIntervalMs);
+    renewTimer.unref?.();
+    const stopRenew = async (): Promise<void> => {
+      clearInterval(renewTimer);
+      if (renewPromise) await renewPromise;
+    };
 
     // Step 3: 执行任务
     try {
       await this.executeTask(task, abortController.signal);
+      await stopRenew();
 
       // H-11 Step 1: re-check lockLost after successful executeTask.
       // If the lock was lost mid-execution we must NOT ack and NOT cascade
@@ -687,7 +732,9 @@ export class PipelineWorker {
 
       // Step 4: 后继状态/级联必须先完成，失败时原消息仍在 PEL，可通过
       // replacePendingTask 原子替换为 retry；禁止 ACK 后才发现 cascade 失败。
-      if (!(await this.refreshTaskClaim(claimedTask))) {
+      // Allow during graceful stop while stop() awaits this task; genuine
+      // backend ownership theft still returns false.
+      if (!(await this.refreshTaskClaim(claimedTask, undefined, true))) {
         this.noteOwnershipLost(claimedTask, "before cascade");
         (task as any)._deferredEnqueue = undefined;
         return;
@@ -704,6 +751,7 @@ export class PipelineWorker {
       this.metrics.tasksCompleted++;
       this.logger?.debug?.(`${TAG} Task completed: ${task.type} [${task.instanceId}/${task.sessionId}]`);
     } catch (err) {
+      await stopRenew();
       const errMsg = err instanceof Error ? err.message : String(err);
 
       // 检查锁是否丢失 → 如果丢失，不重试（避免重复执行）
@@ -717,11 +765,19 @@ export class PipelineWorker {
 
       // 指数退避重试
       if (retryCount < this.config.maxRetries) {
+        if (this.destroyed) {
+          await this.refreshTaskClaim(claimedTask, this.config.pendingStaleMs);
+          return;
+        }
         const delay = this.config.retryBaseDelayMs * Math.pow(3, retryCount); // 5s, 15s, 45s
         this.logger.warn(
           `${TAG} Task failed (retry ${retryCount + 1}/${this.config.maxRetries}, delay=${delay}ms): ${errMsg}`,
         );
         await this.sleep(delay);
+        if (this.destroyed) {
+          await this.refreshTaskClaim(claimedTask, this.config.pendingStaleMs);
+          return;
+        }
         const replacement = this.buildRetryTask(task, retryCount + 1);
         if (!(await this.replacePendingTaskIfOwned(claimedTask, replacement))) {
           this.noteOwnershipLost(claimedTask, "retry replace");
@@ -734,11 +790,14 @@ export class PipelineWorker {
       }
     } finally {
       // Step 6: 停止续约 + 释放锁
-      clearInterval(renewTimer);
+      await stopRenew();
       this.activeLocks.delete(lockKey);
       this.runningTasks.delete(task.id);
       try { await this.backend.releaseLock(lockKey, this.config.workerId); } catch { /* best effort */ }
       releasePermitOnce();
+      if (this.parkedTaskCount > 0 && !this.destroyed) {
+        this.scheduleParkedRetries();
+      }
 
       // Step 7: 延迟入队 — executor 可通过 task._deferredEnqueue 暂存需要在锁释放后才入队的任务，
       // 避免新任务立即被消费时因同 session 锁仍被持有而产生不必要的锁冲突。
@@ -891,12 +950,24 @@ export class PipelineWorker {
       this.parkedSchedulerTimer = null;
     }
 
-    const capacity = this.config.lockRetryConcurrency - this.retryingScopes.size;
+    const retryCapacity = this.config.lockRetryConcurrency - this.retryingScopes.size;
+    // Keep detached parked executions bounded by worker concurrency even when
+    // no external permitPool is configured.
+    const executionCapacity = this.config.concurrency
+      - this.runningTasks.size
+      - this.retryingScopes.size;
+    const capacity = Math.min(retryCapacity, Math.max(0, executionCapacity));
+    if (capacity <= 0) return;
+
     const now = Date.now();
     // 排序优先级：先到期的优先；同等到期状态下 priority 小的优先（L1=0 快于 L2=1/L3=2），
     // 保证某个实例堆积的大量低优先级 L2 不会把其它实例的 L1 挤在后面。
     const candidates = Array.from(this.parkedByScope.entries())
-      .filter(([scope, queue]) => queue.length > 0 && !this.retryingScopes.has(scope))
+      .filter(([scope, queue]) =>
+        queue.length > 0
+        && !this.retryingScopes.has(scope)
+        && !this.executingParkedScopes.has(scope),
+      )
       .sort((a, b) => {
         const ha = a[1][0]!, hb = b[1][0]!;
         const dueA = ha.nextRetryAt <= now, dueB = hb.nextRetryAt <= now;
@@ -986,10 +1057,27 @@ export class PipelineWorker {
       }
 
       this.removeParkedHead(scope, entry);
-      // Transfer permit ownership before awaiting: processTask releases it in
-      // its own finally even when retry replacement or DLQ persistence throws.
+      // Hand off permit and lock ownership to a tracked execution promise so
+      // `retryingScopes` (bounded by lockRetryConcurrency) only gates lock
+      // acquisition instead of starving unrelated parked scopes during LLM runs.
       permitAcquired = false;
-      await this.processTask(entry.task, { lockKey: scope, lockAcquired: true, permitAcquired: true });
+      this.executingParkedScopes.add(scope);
+      const execution = this.processTask(entry.task, {
+        lockKey: scope,
+        lockAcquired: true,
+        permitAcquired: true,
+      }).catch((err) => {
+        this.logger.warn(
+          `${TAG} Parked task execution failed (task=${entry.task.id}, scope=${scope}): ` +
+          `${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
+      this.parkedExecutionPromises.add(execution);
+      void execution.finally(() => {
+        this.parkedExecutionPromises.delete(execution);
+        this.executingParkedScopes.delete(scope);
+        this.scheduleParkedRetries();
+      });
     } catch (err) {
       this.logger.warn(
         `${TAG} Parked retry failed (task=${entry.task.id}, scope=${scope}): ` +
@@ -1468,7 +1556,22 @@ export class PipelineWorker {
   // Util
   // ============================
 
+  private wakeStopSleepWaiters(): void {
+    for (const wake of this.stopSleepWaiters) wake();
+    this.stopSleepWaiters.clear();
+  }
+
   private sleep(ms: number): Promise<void> {
-    return new Promise((r) => { const t = setTimeout(r, ms); t.unref(); });
+    if (this.destroyed || ms <= 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = (): void => {
+        clearTimeout(timer);
+        this.stopSleepWaiters.delete(done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      timer.unref?.();
+      this.stopSleepWaiters.add(done);
+    });
   }
 }
