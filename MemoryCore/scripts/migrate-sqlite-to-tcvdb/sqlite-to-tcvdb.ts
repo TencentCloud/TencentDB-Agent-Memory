@@ -434,25 +434,37 @@ async function migrateL0Records(sourceStore: VectorStore, targetStore: Migration
   return migrated;
 }
 
+/** Keep only the L2/L3 profile records whose layer was requested. */
+export function selectProfilesForLayers(
+  profiles: ProfileRecord[],
+  layers: MigrationLayer[],
+): ProfileRecord[] {
+  const types = new Set<"l2" | "l3">();
+  if (layers.includes("l2")) types.add("l2");
+  if (layers.includes("l3")) types.add("l3");
+  return profiles.filter((profile) => types.has(profile.type));
+}
+
 async function migrateProfiles(
   pluginDataDir: string,
   targetStore: MigrationTargetStore,
+  layers: MigrationLayer[],
 ): Promise<number> {
-  const profiles = await listLocalProfiles(pluginDataDir);
+  const profiles = selectProfilesForLayers(await listLocalProfiles(pluginDataDir), layers);
   if (profiles.length === 0) {
-    log("Profiles: 无本地 profile，跳过");
+    log("Profiles: 无匹配所选层的本地 profile，跳过");
     return 0;
   }
   if (!targetStore.syncProfiles) {
     throw new Error("Target store does not support profile sync");
   }
-  log(`Profiles: 发现 ${profiles.length} 个本地 profile，开始同步...`);
+  log(`Profiles: 发现 ${profiles.length} 个所选层的本地 profile，开始同步...`);
   await targetStore.syncProfiles(profiles);
   log(`Profiles: 同步完成，共 ${profiles.length} 个`);
   return profiles.length;
 }
 
-async function verifyMigratedCounts(
+export async function verifyMigratedCounts(
   summary: MigrationPreflightSummary,
   targetStore: MigrationTargetStore,
   delayMs: number,
@@ -463,28 +475,43 @@ async function verifyMigratedCounts(
   }
   log("开始校验迁移数量...");
 
-  const [l1Count, l0Count, profileCount] = await Promise.all([
-    Promise.resolve(targetStore.countL1()),
-    Promise.resolve(targetStore.countL0()),
-    targetStore.pullProfiles ? targetStore.pullProfiles().then((records) => records.length) : Promise.resolve(0),
+  const layers = summary.layers;
+  const verifyL1 = layers.includes("l1");
+  const verifyL0 = layers.includes("l0");
+  const verifyProfiles = layers.includes("l2") || layers.includes("l3");
+
+  const [l1Count, l0Count, targetProfileCount, sourceProfiles] = await Promise.all([
+    verifyL1 ? Promise.resolve(targetStore.countL1()) : Promise.resolve(0),
+    verifyL0 ? Promise.resolve(targetStore.countL0()) : Promise.resolve(0),
+    verifyProfiles
+      ? targetStore.pullProfiles
+        ? targetStore.pullProfiles().then((records) => records.length)
+        : Promise.resolve(0)
+      : Promise.resolve(0),
+    verifyProfiles
+      ? listLocalProfiles(summary.paths.pluginDataDir)
+      : Promise.resolve([] as ProfileRecord[]),
   ]);
+  const expectedProfileCount = verifyProfiles
+    ? selectProfilesForLayers(sourceProfiles, layers).length
+    : 0;
 
-  log(`校验结果: L1=${l1Count}/${summary.source.l1Count}, L0=${l0Count}/${summary.source.l0Count}, Profiles=${profileCount}/${summary.source.profileCount}`);
+  log(`校验结果: L1=${l1Count}/${verifyL1 ? summary.source.l1Count : "-"}, L0=${l0Count}/${verifyL0 ? summary.source.l0Count : "-"}, Profiles=${targetProfileCount}/${verifyProfiles ? expectedProfileCount : "-"}`);
 
-  if (l1Count !== summary.source.l1Count) {
+  if (verifyL1 && l1Count !== summary.source.l1Count) {
     throw new Error(`L1 count verification failed: source=${summary.source.l1Count}, target=${l1Count}`);
   }
-  if (l0Count !== summary.source.l0Count) {
+  if (verifyL0 && l0Count !== summary.source.l0Count) {
     throw new Error(`L0 count verification failed: source=${summary.source.l0Count}, target=${l0Count}`);
   }
-  if (profileCount !== summary.source.profileCount) {
+  if (verifyProfiles && targetProfileCount !== expectedProfileCount) {
     throw new Error(
-      `Profile count verification failed: source=${summary.source.profileCount}, target=${profileCount}`,
+      `Profile count verification failed: source=${expectedProfileCount}, target=${targetProfileCount}`,
     );
   }
 
   log("校验通过");
-  return { l1Count, l0Count, profileCount };
+  return { l1Count, l0Count, profileCount: targetProfileCount };
 }
 
 async function writeSummaryJson(
@@ -773,7 +800,7 @@ export async function runMigrationCli(
       migration.l1Migrated = options.layers.includes("l1") ? await migrateL1Records(sourceStore, targetStore, pageSize) : 0;
       migration.l0Migrated = options.layers.includes("l0") ? await migrateL0Records(sourceStore, targetStore, pageSize) : 0;
       migration.profileMigrated = options.layers.includes("l2") || options.layers.includes("l3")
-        ? await migrateProfiles(options.pluginDataDir, targetStore)
+        ? await migrateProfiles(options.pluginDataDir, targetStore, options.layers)
         : 0;
 
       const verifyDelayMs = deps.verifyDelayMs ?? 10_000;
