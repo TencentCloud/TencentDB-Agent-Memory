@@ -9,7 +9,7 @@
 
 import { readFileSync, readdirSync, statSync, existsSync, writeFileSync, mkdirSync } from "node:fs";
 import { join, dirname, basename } from "node:path";
-import type { LimitFunction } from "p-limit";
+import pLimit, { type LimitFunction } from "p-limit";
 import { createLlmClient, type LlmClient, type RawLlmConfig } from "./llm.js";
 import { loadTemplate } from "./template.js";
 import {
@@ -101,6 +101,8 @@ export interface CommitResult {
 export interface CommitOptions extends MergeOptions {
   /** 全局 LLM 信号量（mergePage 内 LLM 合并调用纳入限流） */
   globalLlmLimit?: LimitFunction;
+  /** 跨页并发合并上限（默认 1，保持既有串行调用兼容）。同页内多源仍严格按序串行合并。 */
+  pageConcurrency?: number;
   /** 跳过 batch log 写入（薄封装调用时由外层自行写单源日志） */
   skipLog?: boolean;
 }
@@ -212,10 +214,12 @@ export async function extractSource(
 }
 
 /**
- * 阶段2：串行落盘 + 收尾。
- * - 按 relPath 聚合所有源产出的候选页，逐页 merge。
+ * 阶段2：落盘合并 + 收尾。
+ * - 按 relPath 聚合所有源产出的候选页。
+ * - 跨页可按 pageConcurrency 受限并发 merge；同一 relPath 内多条候选仍严格串行，避免读写竞争。
  * - 每页 try/catch：单页 merge 失败不阻塞其他页。
  * - mergePage 内部可能调 LLM，通过 globalLlmLimit 纳入全局限流。
+ * - 输出 written / mergeErrors 按 byPage 输入顺序确定性汇总。
  * - 全部落盘完成后统一跑一次 rebuildIndexFile + appendIngestLogBatch。
  */
 export async function commitCandidates(
@@ -225,63 +229,94 @@ export async function commitCandidates(
   llm: LlmClient | undefined,
   options?: CommitOptions,
 ): Promise<CommitResult> {
-  const { globalLlmLimit, skipLog, ...mergeOpts } = options ?? {};
+  const { globalLlmLimit, pageConcurrency, skipLog, ...mergeOpts } = options ?? {};
+  const concurrency =
+    typeof pageConcurrency === "number" && Number.isFinite(pageConcurrency)
+      ? Math.max(1, Math.floor(pageConcurrency))
+      : 1;
 
-  const byPage = new Map<string, Array<{ source: string; content: string }>>();
+  // Guard against case-insensitive filesystems (Windows/macOS): group by lowercased
+  // key so paths differing only in case stay serialized under the first-seen relPath.
+  const byPage = new Map<string, { relPath: string; entries: Array<{ source: string; content: string }> }>();
   for (const { sourceFilename, candidates } of allCandidates) {
     for (const [relPath, content] of candidates) {
-      if (!byPage.has(relPath)) byPage.set(relPath, []);
-      byPage.get(relPath)!.push({ source: sourceFilename, content });
+      const key = relPath.toLowerCase();
+      if (!byPage.has(key)) byPage.set(key, { relPath, entries: [] });
+      byPage.get(key)!.entries.push({ source: sourceFilename, content });
     }
   }
 
+  const pageJobs = [...byPage.values()];
+  const pageLimit = pLimit(concurrency);
+  const pageResults = await Promise.all(
+    pageJobs.map(({ relPath, entries }) =>
+      pageLimit(async (): Promise<{ written: boolean; errors: CommitResult["mergeErrors"] }> => {
+        const errors: CommitResult["mergeErrors"] = [];
+        const fullPath = join(projectPath, relPath);
+        // 最后一道边界卡口：relPath 由 LLM 输出间接推导而来，必须确认它没逃出项目目录。
+        // 必须早于下面的 readFileSync——否则越界文件内容会被读进 merge prompt 而外泄。
+        if (!isInsideRoot(projectPath, fullPath)) {
+          for (const entry of entries) {
+            errors.push({
+              relPath,
+              source: entry.source,
+              error: `path escapes project root: ${relPath}`,
+            });
+          }
+          log.error("阻断越界落盘路径", { relPath, projectPath });
+          return { written: false, errors };
+        }
+
+        let existing: string | null;
+        try {
+          existing = existsSync(fullPath) ? readFileSync(fullPath, "utf-8") : null;
+        } catch (err) {
+          for (const entry of entries) {
+            errors.push({ relPath, source: entry.source, error: String(err) });
+          }
+          log.error("页面读取失败", { relPath, error: String(err) });
+          return { written: false, errors };
+        }
+        let wrote = false;
+
+        for (const entry of entries) {
+          if (!llm) {
+            errors.push({
+              relPath,
+              source: entry.source,
+              error: "LLM client unavailable",
+            });
+            continue;
+          }
+          try {
+            const decision = globalLlmLimit
+              ? await globalLlmLimit(() => mergePage(existing, entry.content, llm, mergeOpts))
+              : await mergePage(existing, entry.content, llm, mergeOpts);
+            if (decision.action === "skip") {
+              log.debug("跳过页（locked）", { relPath, source: entry.source });
+              continue;
+            }
+            mkdirSync(dirname(fullPath), { recursive: true });
+            writeFileSync(fullPath, decision.content, "utf-8");
+            existing = decision.content;
+            wrote = true;
+            log.debug("写盘", { relPath, source: entry.source, bytes: decision.content.length });
+          } catch (err) {
+            errors.push({ relPath, source: entry.source, error: String(err) });
+            log.error("页面合并失败", { relPath, source: entry.source, error: String(err) });
+          }
+        }
+        return { written: wrote, errors };
+      }),
+    ),
+  );
+
   const written: string[] = [];
   const mergeErrors: CommitResult["mergeErrors"] = [];
-
-  for (const [relPath, entries] of byPage) {
-    const fullPath = join(projectPath, relPath);
-    // 最后一道边界卡口：relPath 由 LLM 输出间接推导而来，必须确认它没逃出项目目录。
-    // 必须早于下面的 readFileSync——否则越界文件内容会被读进 merge prompt 而外泄。
-    if (!isInsideRoot(projectPath, fullPath)) {
-      for (const entry of entries) {
-        mergeErrors.push({
-          relPath,
-          source: entry.source,
-          error: `path escapes project root: ${relPath}`,
-        });
-      }
-      log.error("阻断越界落盘路径", { relPath, projectPath });
-      continue;
-    }
-    let existing = existsSync(fullPath) ? readFileSync(fullPath, "utf-8") : null;
-
-    for (const entry of entries) {
-      if (!llm) {
-        mergeErrors.push({
-          relPath,
-          source: entry.source,
-          error: "LLM client unavailable",
-        });
-        continue;
-      }
-      try {
-        const decision = globalLlmLimit
-          ? await globalLlmLimit(() => mergePage(existing, entry.content, llm, mergeOpts))
-          : await mergePage(existing, entry.content, llm, mergeOpts);
-        if (decision.action === "skip") {
-          log.debug("跳过页（locked）", { relPath, source: entry.source });
-          continue;
-        }
-        mkdirSync(dirname(fullPath), { recursive: true });
-        writeFileSync(fullPath, decision.content, "utf-8");
-        existing = decision.content;
-        if (!written.includes(relPath)) written.push(relPath);
-        log.debug("写盘", { relPath, source: entry.source, bytes: decision.content.length });
-      } catch (err) {
-        mergeErrors.push({ relPath, source: entry.source, error: String(err) });
-        log.error("页面合并失败", { relPath, source: entry.source, error: String(err) });
-      }
-    }
+  for (let i = 0; i < pageResults.length; i++) {
+    const res = pageResults[i];
+    if (res.written) written.push(pageJobs[i].relPath);
+    if (res.errors.length > 0) mergeErrors.push(...res.errors);
   }
 
   try {
