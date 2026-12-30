@@ -1,55 +1,48 @@
-import { once } from "node:events";
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
-import { expect, it, vi } from "vitest";
+import { expect, it } from "vitest";
+import { L1_EXTRACTION_TASK_ID } from "../core/record/l1-task-ids.js";
 import { L1ModelMetrics } from "../core/report/l1-model-metrics.js";
-import { TdaiGateway } from "./server.js";
-import type { HealthResponse } from "./types.js";
+import { buildHealthResponse } from "./health.js";
 
-vi.mock("../core/report/file-logger.js", () => ({ FileLogger: class { write() {} } }));
+const sources = {
+  version: "test",
+  startTime: Date.now(),
+  vectorStore: { isFtsAvailable: () => true },
+  hasEmbeddingService: false,
+  stateBackendConnected: false,
+  timerScanner: null,
+  pipelineWorker: { getMetrics: () => ({ tasksCompleted: 42 }) },
+  skillWorkerPool: null,
+  l1Model: null,
+};
 
 it("distinguishes model failures, pipeline jobs and Skill progress on public /health", async () => {
-  // Exercise the HTTP router without starting a database, timers or model clients.
-  const l1ModelMetrics = new L1ModelMetrics();
-  const runner = l1ModelMetrics.observe({ run: async () => { throw new Error("private-error"); } });
-  await expect(runner.run({ taskId: "l1-extraction", prompt: "private-prompt" })).rejects.toThrow();
-  const gateway = Object.create(TdaiGateway.prototype) as {
-    handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void>;
-    skillWorkerPool: { getMetrics(): object } | null;
+  const l1Model = new L1ModelMetrics();
+  const runner = l1Model.observe({ run: async () => { throw new Error("private-error"); } });
+  await expect(runner.run({ taskId: L1_EXTRACTION_TASK_ID, prompt: "private-prompt" })).rejects.toThrow();
+
+  const initial = buildHealthResponse({ ...sources, l1Model });
+  expect(initial.services?.skillWorkerPool).toBeNull();
+  const metrics = {
+    running: true, workerErrors: 0, lockContentions: 7, tasksCompleted: 0,
+    transientRetries: 3, permanentFailures: 0, tasksDeadLettered: 0, deadLetterWriteFailures: 0,
+    consecutiveFailures: 3, lastFailureAtMs: 1234, lastSuccessAtMs: null,
   };
-  Object.assign(gateway, {
-    config: { server: { apiKey: "required-for-business-routes" }, offload: {} },
-    core: {
-      l1ModelMetrics,
-      getVectorStore: () => ({ isFtsAvailable: () => true, isDegraded: () => false }),
-      getEmbeddingService: () => undefined,
-    },
-    startTime: Date.now(),
-    pipelineWorker: { getMetrics: () => ({ tasksCompleted: 42 }) },
-    skillWorkerPool: null,
+  const result = buildHealthResponse({
+    ...sources, l1Model, skillWorkerPool: { getMetrics: () => metrics },
   });
+  expect(result.status).toBe("ok");
+  expect(result.stores).toEqual({ vectorStore: true, embeddingService: false, ftsAvailable: true });
+  expect(result.services?.pipelineWorker).toEqual({ tasksCompleted: 42 });
+  expect(result.services?.l1Model?.failedCalls).toBe(1);
+  expect(JSON.stringify(result)).not.toContain("private-");
+  expect(result.services?.skillWorkerPool).toEqual(metrics);
+});
 
-  const server = createServer((req, res) => { void gateway.handleRequest(req, res); });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  try {
-    const { port } = server.address() as AddressInfo;
-    async function health() {
-      const response = await fetch(`http://127.0.0.1:${port}/health`);
-      expect(response.status).toBe(200);
-      return await response.json() as HealthResponse;
-    }
-
-    expect((await health()).services?.skillWorkerPool).toBeNull();
-    const metrics = { running: true, tasksCompleted: 0, lockContentions: 7, transientRetries: 3 };
-    gateway.skillWorkerPool = { getMetrics: () => metrics };
-    const result = await health();
-    expect(result.status).toBe("ok");
-    expect(result.services?.pipelineWorker).toEqual({ tasksCompleted: 42 });
-    expect(result.services?.l1Model?.failedCalls).toBe(1);
-    expect(JSON.stringify(result)).not.toContain("private-");
-    expect(result.services?.skillWorkerPool).toEqual(metrics);
-  } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-  }
+it("keeps the degraded status and null metrics when services are unavailable", () => {
+  const result = buildHealthResponse({ ...sources, vectorStore: undefined, pipelineWorker: null });
+  expect(result.status).toBe("degraded");
+  expect(result.stores).toEqual({ vectorStore: false, embeddingService: false, ftsAvailable: false });
+  expect(result.services).toEqual({
+    timerScanner: null, pipelineWorker: null, l1Model: null, skillWorkerPool: null, stateBackend: "none",
+  });
 });

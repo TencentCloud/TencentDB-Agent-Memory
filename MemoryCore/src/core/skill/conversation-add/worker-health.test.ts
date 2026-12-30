@@ -18,6 +18,33 @@ const agent = {
 };
 const session = { ...agent, session_id: "private-session" };
 
+function signal() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+// Let each loop take one turn, then hold its next peek until the test releases it.
+function pauseAfterFirstRound(queue: LocalSkillAgentTaskQueue, concurrency = 1) {
+  const paused = signal();
+  const resume = signal();
+  const peek = queue.peekAgent.bind(queue);
+  let waiting = 0;
+  const gate = vi.spyOn(queue, "peekAgent").mockImplementation(async () => {
+    if (++waiting === concurrency) paused.resolve();
+    await resume.promise;
+    return null;
+  });
+  for (let i = 0; i < concurrency; i++) gate.mockImplementationOnce(peek);
+  return {
+    paused: paused.promise,
+    resume() {
+      gate.mockRestore();
+      resume.resolve();
+    },
+  };
+}
+
 describe("Skill worker pool health", () => {
   let dir: string;
   let pool: SkillWorkerPool;
@@ -26,6 +53,7 @@ describe("Skill worker pool health", () => {
     dir = mkdtempSync(join(tmpdir(), "tdai-worker-health-"));
     const buffer = new SkillBufferStorage({ storage: new StorageAdapter(new LocalStorageBackend(dir)) });
     const queue = new LocalSkillAgentTaskQueue();
+    const resolveBuffer = vi.fn(async () => buffer);
     const extract = vi.fn<ISkillExtractor["extract"]>().mockResolvedValue({ candidates: [] });
     const tasks = Array.from({ length: count }, (_, i) => ({
       ...session, task_id: `private-task-${i}`, archive_key: buffer.archiveKey(session, i),
@@ -38,14 +66,14 @@ describe("Skill worker pool health", () => {
     await queue.enqueueAgent(agent);
     pool = new SkillWorkerPool({
       queue, concurrency, tasksPerRound: count, permanentMaxRetries: 2,
-      brpopBlockMs: 5, lockContentionSleepMs: 5, lockContentionSleepJitterMs: 0,
-      failureRequeueSleepMs: 5, suppressAgentTtlMs: 5,
+      brpopBlockMs: 5, lockContentionSleepMs: 0, lockContentionSleepJitterMs: 0,
+      failureRequeueSleepMs: 0, suppressAgentTtlMs: 0,
       logger: { info() {}, warn() {}, error() {} },
-      resolveBuffer: async () => buffer,
+      resolveBuffer,
       resolveExtractor: async () => ({ extract }),
       resolveSink: async () => ({ async applyCandidates() {} }),
     });
-    return { buffer, queue, extract, tasks };
+    return { buffer, queue, extract, tasks, resolveBuffer };
   }
 
   afterEach(async () => {
@@ -54,37 +82,64 @@ describe("Skill worker pool health", () => {
   });
 
   it("distinguishes waiting for an extract lock from failed task attempts", async () => {
-    const { queue, extract, buffer } = await setup(1, 2);
+    const concurrency = 2;
+    const { queue, extract, buffer } = await setup(1, concurrency);
     const held = await queue.acquireExtractLock(agent, 60_000);
+    expect(held).not.toBeNull();
+    const gate = pauseAfterFirstRound(queue, concurrency);
     pool.start();
-    await vi.waitFor(() => expect(pool.getMetrics().lockContentions).toBeGreaterThanOrEqual(2));
-    const waiting = pool.getMetrics();
-    expect(waiting).toMatchObject({
-      running: true, tasksCompleted: 0, transientRetries: 0, permanentFailures: 0,
-      consecutiveFailures: 0, tasksDeadLettered: 0, lastSuccessAtMs: null, lastFailureAtMs: null,
-    });
-    expect(extract).not.toHaveBeenCalled();
-    expect((await buffer.readTasks(agent)).tasks[0].retry_count).toBeUndefined();
-
-    await queue.releaseExtractLock(held!);
+    let waiting: ReturnType<SkillWorkerPool["getMetrics"]>;
+    try {
+      await gate.paused;
+      waiting = pool.getMetrics();
+      expect(waiting).toMatchObject({
+        running: true, lockContentions: concurrency, tasksCompleted: 0, transientRetries: 0,
+        permanentFailures: 0, consecutiveFailures: 0, tasksDeadLettered: 0,
+        lastSuccessAtMs: null, lastFailureAtMs: null,
+      });
+      expect(extract).not.toHaveBeenCalled();
+      expect((await buffer.readTasks(agent)).tasks[0].retry_count).toBeUndefined();
+      await queue.releaseExtractLock(held!);
+    } finally {
+      gate.resume();
+    }
     await vi.waitFor(() => expect(pool.getMetrics().tasksCompleted).toBe(1));
     expect(extract).toHaveBeenCalledTimes(1);
     expect(waiting.tasksCompleted).toBe(0);
     expect(JSON.stringify(pool.getMetrics())).not.toContain("private-");
   });
 
+  it("counts an agent resolver error before any task attempt", async () => {
+    const { queue, extract, resolveBuffer } = await setup();
+    resolveBuffer.mockRejectedValueOnce(new Error("buffer unavailable"));
+    const gate = pauseAfterFirstRound(queue);
+    pool.start();
+    try {
+      await gate.paused;
+      expect(pool.getMetrics()).toMatchObject({
+        workerErrors: 1, transientRetries: 0, permanentFailures: 0, tasksCompleted: 0,
+      });
+      expect(extract).not.toHaveBeenCalled();
+    } finally {
+      gate.resume();
+    }
+    await vi.waitFor(() => expect(pool.getMetrics().tasksCompleted).toBe(1));
+  });
+
   it("tracks transient failures across one-shot workers and clears the streak on recovery", async () => {
     const { buffer, extract } = await setup();
-    let resume!: () => void;
-    const blocked = new Promise<void>((resolve) => { resume = resolve; });
+    const retry = signal();
+    const resume = signal();
     for (let i = 0; i < 3; i++) extract.mockRejectedValueOnce(new Error("403 private-error"));
     extract.mockImplementationOnce(async () => {
-      await blocked;
+      retry.resolve();
+      await resume.promise;
       return { candidates: [] };
     });
     pool.start();
     try {
-      await vi.waitFor(() => expect(extract).toHaveBeenCalledTimes(4));
+      await retry.promise;
+      expect(extract).toHaveBeenCalledTimes(4);
       expect(pool.getMetrics()).toMatchObject({
         transientRetries: 3, consecutiveFailures: 3, tasksCompleted: 0, tasksDeadLettered: 0,
         lastSuccessAtMs: null, lastFailureAtMs: expect.any(Number),
@@ -92,11 +147,11 @@ describe("Skill worker pool health", () => {
       expect(JSON.stringify(pool.getMetrics())).not.toContain("private-");
       expect((await buffer.readTasks(agent)).tasks[0].retry_count).toBeUndefined();
     } finally {
-      resume();
+      resume.resolve();
     }
     await vi.waitFor(() => expect(pool.getMetrics().tasksCompleted).toBe(1));
     expect(pool.getMetrics()).toMatchObject({
-      transientRetries: 3, consecutiveFailures: 0, lastSuccessAtMs: expect.any(Number),
+      workerErrors: 0, transientRetries: 3, consecutiveFailures: 0, lastSuccessAtMs: expect.any(Number),
     });
     expect((await buffer.readTasks(agent)).tasks).toHaveLength(0);
   });
@@ -112,15 +167,19 @@ describe("Skill worker pool health", () => {
   });
 
   it("does not report completion until removal of the task has been persisted", async () => {
-    const { buffer } = await setup();
-    const writes = vi.spyOn(buffer, "writeTasks").mockRejectedValue(new Error("disk full"));
+    const { buffer, queue } = await setup();
+    vi.spyOn(buffer, "writeTasks").mockRejectedValueOnce(new Error("disk full"));
+    const gate = pauseAfterFirstRound(queue);
     pool.start();
-    await vi.waitFor(() => expect(pool.getMetrics().workerErrors).toBeGreaterThan(0));
-    expect(pool.getMetrics()).toMatchObject({
-      tasksCompleted: 0, lastSuccessAtMs: null, transientRetries: 0, permanentFailures: 0,
-    });
-    expect((await buffer.readTasks(agent)).tasks).toHaveLength(1);
-    writes.mockRestore();
+    try {
+      await gate.paused;
+      expect(pool.getMetrics()).toMatchObject({
+        workerErrors: 1, tasksCompleted: 0, lastSuccessAtMs: null, transientRetries: 0, permanentFailures: 0,
+      });
+      expect((await buffer.readTasks(agent)).tasks).toHaveLength(1);
+    } finally {
+      gate.resume();
+    }
     await vi.waitFor(() => expect(pool.getMetrics().tasksCompleted).toBe(1));
     await pool.stop();
     expect(pool.getMetrics().running).toBe(false);

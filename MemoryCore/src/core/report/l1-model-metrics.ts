@@ -1,3 +1,4 @@
+import { L1_EXTRACTION_TASK_ID } from "../record/l1-task-ids.js";
 import type { LLMRunner } from "../types.js";
 
 /** Count L1 model calls separately from pipeline jobs and stored memories. */
@@ -21,7 +22,7 @@ export class L1ModelMetrics {
   observe(runner: LLMRunner): LLMRunner {
     return {
       run: async (params) => {
-        if (params.taskId !== "l1-extraction") return runner.run(params);
+        if (params.taskId !== L1_EXTRACTION_TASK_ID) return runner.run(params);
         const start = performance.now();
         let succeeded = false;
         try {

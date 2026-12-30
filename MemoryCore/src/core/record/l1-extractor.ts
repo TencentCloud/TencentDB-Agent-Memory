@@ -15,6 +15,7 @@
 import type { ConversationMessage } from "../conversation/l0-recorder.js";
 import { applyL1Template, formatExtractionPrompt, getExtractMemoriesSystemPrompt, type MemoryPromptMode } from "../prompts/l1-extraction.js";
 import { batchDedup } from "./l1-dedup.js";
+import { L1_EXTRACTION_TASK_ID } from "./l1-task-ids.js";
 import { writeMemory, generateMemoryId, resolveMemoryEventTime } from "./l1-writer.js";
 import type { ExtractedMemory, MemoryRecord, MemoryType, DedupDecision } from "./l1-writer.js";
 import { CleanContextRunner } from "../../utils/clean-context-runner.js";
@@ -519,7 +520,7 @@ async function callLlmExtraction(params: {
 
   // [l1-debug] ENTRY — what are we about to ask the LLM to extract?
   logger?.debug?.(
-    `${TAG} [l1-debug] ENTRY taskId=l1-extraction, promptMode=${promptMode}, newMsgs=${newMessages.length}, bgMsgs=${backgroundMessages.length}, userPromptLen=${userPrompt.length}, sysPromptLen=${systemPrompt.length}, model=${model ?? "(default)"}, previousSceneName=${previousSceneName ? JSON.stringify(previousSceneName) : "(none)"}, runnerKind=${llmRunner ? "llmRunner" : "CleanContextRunner"}`,
+    `${TAG} [l1-debug] ENTRY taskId=${L1_EXTRACTION_TASK_ID}, promptMode=${promptMode}, newMsgs=${newMessages.length}, bgMsgs=${backgroundMessages.length}, userPromptLen=${userPrompt.length}, sysPromptLen=${systemPrompt.length}, model=${model ?? "(default)"}, previousSceneName=${previousSceneName ? JSON.stringify(previousSceneName) : "(none)"}, runnerKind=${llmRunner ? "llmRunner" : "CleanContextRunner"}`,
   );
 
   let result: string;
@@ -533,7 +534,7 @@ async function callLlmExtraction(params: {
     result = await llmRunner.run({
       prompt: userPrompt,
       systemPrompt,
-      taskId: "l1-extraction",
+      taskId: L1_EXTRACTION_TASK_ID,
       instanceId,
       timeoutMs: 180_000,
       ...traceParams,
@@ -550,7 +551,7 @@ async function callLlmExtraction(params: {
     result = await runner.run({
       prompt: userPrompt,
       systemPrompt,
-      taskId: "l1-extraction",
+      taskId: L1_EXTRACTION_TASK_ID,
       timeoutMs: 180_000,
       ...traceParams,
     });
@@ -630,7 +631,7 @@ function parseExtractionResult(raw: string, logger?: Logger): ParseExtractionOut
       // version), otherwise a broken <think> variant would leave no trace.
       const rawPreview = raw.slice(0, 2048);
       logger?.warn?.(
-        `【P1】${TAG} [l1-debug] NO_JSON taskId=l1-extraction, rawLen=${raw.length}, strippedLen=${stripped.length}, cleanedLen=${cleaned.length}, rawFull=${JSON.stringify(rawPreview)}${raw.length > 2048 ? `…(+${raw.length - 2048})` : ""}`,
+        `【P1】${TAG} [l1-debug] NO_JSON taskId=${L1_EXTRACTION_TASK_ID}, rawLen=${raw.length}, strippedLen=${stripped.length}, cleanedLen=${cleaned.length}, rawFull=${JSON.stringify(rawPreview)}${raw.length > 2048 ? `…(+${raw.length - 2048})` : ""}`,
       );
       return { scenes: [], emptyReason: "no_json" };
     }
