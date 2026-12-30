@@ -36,6 +36,7 @@ import type {
   LLMRunnerFactory,
   LLMRunnerCreateOptions,
 } from "../types.js";
+import { L1_CONFLICT_DETECTION_TASK_ID, L1_EXTRACTION_TASK_ID } from "../record/l1-task-ids.js";
 import { metricProducer } from "./kafka-metric-producer.js";
 
 // ============================
@@ -59,8 +60,8 @@ export interface LLMRunnerWithUsage extends LLMRunner {
  * 返回 undefined 表示该 taskId 不需要上报 credit。
  */
 export function taskIdToMetricName(taskId: string): string | undefined {
-  if (taskId === "l1-extraction") return "l1_extraction_credit_rate";
-  if (taskId === "l1-conflict-detection") return "l1_dedup_credit_rate";
+  if (taskId === L1_EXTRACTION_TASK_ID) return "l1_extraction_credit_rate";
+  if (taskId === L1_CONFLICT_DETECTION_TASK_ID) return "l1_dedup_credit_rate";
   if (taskId.startsWith("scene-extract")) return "l2_extraction_credit_rate";
   if (taskId === "persona-generation") return "l3_generation_credit_rate";
   return undefined;
@@ -77,8 +78,8 @@ export function taskIdToMetricName(taskId: string): string | undefined {
  *   l3_generation_input_tokens / l3_generation_output_tokens
  */
 export function taskIdToTokenMetricPrefix(taskId: string): string | undefined {
-  if (taskId === "l1-extraction") return "l1_extraction";
-  if (taskId === "l1-conflict-detection") return "l1_dedup";
+  if (taskId === L1_EXTRACTION_TASK_ID) return "l1_extraction";
+  if (taskId === L1_CONFLICT_DETECTION_TASK_ID) return "l1_dedup";
   if (taskId.startsWith("scene-extract")) return "l2_extraction";
   if (taskId === "persona-generation") return "l3_generation";
   return undefined;
@@ -112,7 +113,7 @@ export function roundCredit(value: number): number {
  * 返回 undefined 表示该 taskId 不需要上报。
  */
 export function taskIdToLevel(taskId: string): "L1" | "L2" | "L3" | undefined {
-  if (taskId === "l1-extraction" || taskId === "l1-conflict-detection") return "L1";
+  if (taskId === L1_EXTRACTION_TASK_ID || taskId === L1_CONFLICT_DETECTION_TASK_ID) return "L1";
   if (taskId.startsWith("scene-extract")) return "L2";
   if (taskId === "persona-generation") return "L3";
   return undefined;

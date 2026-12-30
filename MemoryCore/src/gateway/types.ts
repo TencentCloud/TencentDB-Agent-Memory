@@ -2,6 +2,9 @@
  * TDAI Gateway — Request/Response types for the HTTP API.
  */
 
+import type { L1ModelMetrics } from "../core/report/l1-model-metrics.js";
+import type { SkillWorkerPool } from "../core/skill/conversation-add/worker-pool.js";
+
 // ============================
 // Common
 // ============================
@@ -22,11 +25,14 @@ export interface HealthResponse {
   stores: {
     vectorStore: boolean;
     embeddingService: boolean;
+    ftsAvailable?: boolean;
   };
-  /** Integrated services status (only present when state_backend is configured) */
+  /** Services that have not started yet report null metrics. */
   services?: {
     timerScanner: unknown;
     pipelineWorker: unknown;
+    l1Model?: ReturnType<L1ModelMetrics["getMetrics"]> | null;
+    skillWorkerPool?: ReturnType<SkillWorkerPool["getMetrics"]> | null;
     stateBackend: string;
   };
 }

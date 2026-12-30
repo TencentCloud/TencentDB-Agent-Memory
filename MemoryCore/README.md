@@ -95,6 +95,26 @@ Authorization: Bearer <TDAI_GATEWAY_API_KEY>
 x-tdai-service-id: <memory-instance-id>
 ```
 
+### Checking L1 and Skill extraction progress
+
+`GET /health` reports pipeline jobs in `services.pipelineWorker`. A job can complete even when a model call fails. Two additional groups help diagnose model and queue failures without changing the HTTP status code.
+
+`services.l1Model` tracks L1 extraction calls through runners supplied by `TdaiCore` in the Gateway. It excludes deduplication and calls made by the extractor's own `CleanContextRunner` fallback, such as in OpenClaw host mode. Zero counters do not rule out calls through that fallback.
+
+- A returned response increments `successfulCalls`, even when the model returns an empty array. A thrown error increments `failedCalls`. Check stored record counts separately.
+- `lastDurationMs` measures elapsed time on the monotonic clock (`performance.now()`), rounded down to whole milliseconds. Calls under 1 ms show `0`. `lastFailureAtMs` and `lastSuccessAtMs` record Unix timestamps in milliseconds (`Date.now()`).
+- Failures under 1000 ms increment `fastFailures` and `consecutiveFastFailures`. A success or a failure lasting at least 1000 ms ends the streak.
+
+`services.skillWorkerPool` is `null` until the pool is created. After that, `running` indicates whether the pool is started.
+
+- Compare two samples from the same process. If `lockContentions` keeps rising while `tasksCompleted` stays flat, check the lock holder. Contention occurs before the task is read and consumes no task retries.
+- `transientRetries` counts transient retry decisions and `permanentFailures` counts permanent errors. The pool-wide `consecutiveFailures` resets when any real task completes and its removal is persisted. Empty queues and missing archives do not count as progress.
+- `lastFailureAtMs` and `lastSuccessAtMs` are Unix timestamps in milliseconds, initially `null`.
+- `tasksDeadLettered` counts successful dead-letter appends. `deadLetterWriteFailures` counts failed appends.
+- `workerErrors` counts exceptions from `peekAgent` or `consumeAgent` caught by the pool loop, including failures to resolve an agent's resources. The worker counts extraction and sink errors handled per task under `transientRetries` or `permanentFailures`.
+
+Both groups expose process-local aggregates that reset on restart. Use the logs to investigate individual tasks.
+
 ## Upgrading from Older Versions
 
 If upgrading from v1.x or v0.x (data format v2) to v2.0.0+ (data format v3), run the data migration script **before starting the new Gateway**.

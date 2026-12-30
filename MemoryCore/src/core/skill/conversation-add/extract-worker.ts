@@ -35,6 +35,32 @@ import { runInRootContext } from "../../report/otel-context.js";
 import { obsLogger } from "../../report/obs-logger.js";
 import { trace } from "../../report/trace.js";
 
+/** Shared by a pool's one-shot workers. Only aggregate numbers go to public /health. */
+export class SkillWorkerMetrics {
+  lockContentions = 0;
+  tasksCompleted = 0;
+  transientRetries = 0;
+  permanentFailures = 0;
+  tasksDeadLettered = 0;
+  deadLetterWriteFailures = 0;
+  consecutiveFailures = 0;
+  lastFailureAtMs: number | null = null;
+  lastSuccessAtMs: number | null = null;
+
+  recordFailure(category: "transient" | "permanent", now: number): void {
+    if (category === "transient") this.transientRetries++;
+    else this.permanentFailures++;
+    this.consecutiveFailures++;
+    this.lastFailureAtMs = now;
+  }
+
+  recordCompletion(now: number): void {
+    this.tasksCompleted++;
+    this.consecutiveFailures = 0;
+    this.lastSuccessAtMs = now;
+  }
+}
+
 /**
  * 把 candidates 落到业务侧（例如调 SkillCore.create/patch，或者直接写 SkillStore）。
  * 由 wiring 层注入，Worker 不关心具体实现。必须幂等（Client 重试可能导致 task 被抽多次）。
@@ -55,6 +81,7 @@ export interface SkillConversationExtractWorkerOptions {
   extractor: ISkillExtractor;
   sink: SkillCandidatesSink;
   logger: ExtractorLogger;
+  metrics?: SkillWorkerMetrics;
 
   /** BRPOP 阻塞时长 ms，默认 5000。 */
   brpopBlockMs?: number;
@@ -256,6 +283,8 @@ export class SkillConversationExtractWorker {
       dur_ms: Date.now() - t0Lock, acquired: !!handle,
     });
     if (!handle) {
+      // No task has been read yet. Contention must not consume a task retry.
+      if (this.opts.metrics) this.opts.metrics.lockContentions++;
       // 2026-08-03: 原子路径下 agent 已在 List (peek 保证), 不需要 requeue;
       // 降级路径下走 v1 语义, mutex 外 requeue 保证 agent 不丢。
       if (isDowngrade) {
@@ -430,6 +459,7 @@ export class SkillConversationExtractWorker {
           //   分类兜底 → 按 transient 处理（保守不丢数据）
           const errMsg = (err as Error).message ?? String(err);
           const category = classifyError(err as Error);
+          this.opts.metrics?.recordFailure(category, this.opts.now?.() ?? Date.now());
           if (category === "transient") {
             this.logTransientFailure(head.task_id, errMsg);
             // 注意：outcome 用 `retry_transient` 简写，不含 "transient" 关键字 ——
@@ -474,6 +504,8 @@ export class SkillConversationExtractWorker {
           if (doc.tasks.length !== before) {
             doc.updated_at_ms = this.opts.now?.() ?? Date.now();
             await this.opts.buffer.writeTasks(agent, doc);
+            // Only the worker that persisted removal of a real task made progress.
+            if (!isGhost) this.opts.metrics?.recordCompletion(this.opts.now?.() ?? Date.now());
           }
           remainingTasks = doc.tasks.length;
           if (isDowngrade) {
@@ -638,7 +670,9 @@ export class SkillConversationExtractWorker {
       };
       try {
         await this.opts.buffer.appendDlq(agent, dead);
+        if (this.opts.metrics) this.opts.metrics.tasksDeadLettered++;
       } catch (err) {
+        if (this.opts.metrics) this.opts.metrics.deadLetterWriteFailures++;
         this.logger.error(
           `【P2】[skill-conv-worker] appendDlq failed task=${head.task_id}: ${(err as Error).message}`,
         );

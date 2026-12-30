@@ -33,8 +33,8 @@ import { SessionFilter } from "../utils/session-filter.js";
 import { WorkerPermitPool } from "../services/worker-permit-pool.js";
 import { createExtractorAdapter, SkillExtractor as SkillExtractorClass } from "../core/skill/skill-extractor.js";
 import type { SkillCore as SkillCoreType } from "../core/skill/skill-core.js";
+import { buildHealthResponse } from "./health.js";
 import type {
-  HealthResponse,
   RecallRequest,
   RecallResponse,
   CaptureRequest,
@@ -1543,25 +1543,17 @@ export class TdaiGateway {
   }
 
   private handleHealth(res: http.ServerResponse): void {
-    const response: HealthResponse = {
-      status: this.core.getVectorStore() ? "ok" : "degraded",
+    const response = buildHealthResponse({
       version: VERSION,
-      uptime: Math.floor((Date.now() - this.startTime) / 1000),
-      stores: {
-        vectorStore: !!this.core.getVectorStore(),
-        embeddingService: !!this.core.getEmbeddingService(),
-        // BM25 keyword search depends on the FTS5 module, which is not
-        // compiled into every official Node build (e.g. v22.13.1). When
-        // false, recall degrades to embedding-only (issue #679).
-        ftsAvailable: this.core.getVectorStore()?.isFtsAvailable() ?? false,
-      },
-      // Integrated services status
-      services: {
-        timerScanner: this.timerScanner?.getMetrics() ?? null,
-        pipelineWorker: this.pipelineWorker?.getMetrics() ?? null,
-        stateBackend: this.stateBackend ? "connected" : "none",
-      },
-    };
+      startTime: this.startTime,
+      vectorStore: this.core.getVectorStore(),
+      hasEmbeddingService: !!this.core.getEmbeddingService(),
+      timerScanner: this.timerScanner,
+      pipelineWorker: this.pipelineWorker,
+      l1Model: this.core.l1ModelMetrics,
+      skillWorkerPool: this.skillWorkerPool,
+      stateBackendConnected: !!this.stateBackend,
+    });
     sendJson(res, 200, response);
   }
 

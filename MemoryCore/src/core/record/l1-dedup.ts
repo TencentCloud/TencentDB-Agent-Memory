@@ -15,6 +15,7 @@
  */
 
 import type { MemoryPromptMode } from "../../config.js";
+import { L1_CONFLICT_DETECTION_TASK_ID } from "./l1-task-ids.js";
 import type { ExtractedMemory, MemoryRecord, DedupDecision, MemoryType } from "./l1-writer.js";
 import { formatBatchConflictPrompt, getConflictDetectionSystemPrompt } from "../prompts/l1-dedup.js";
 import type { CandidateMatch } from "../prompts/l1-dedup.js";
@@ -163,7 +164,7 @@ async function runLlmJudgment(
       result = await llmRunner.run({
         prompt: userPrompt,
         systemPrompt,
-        taskId: "l1-conflict-detection",
+        taskId: L1_CONFLICT_DETECTION_TASK_ID,
         timeoutMs: 180_000,
         ...traceParams,
       });
@@ -179,7 +180,7 @@ async function runLlmJudgment(
       result = await runner.run({
         prompt: userPrompt,
         systemPrompt,
-        taskId: "l1-conflict-detection",
+        taskId: L1_CONFLICT_DETECTION_TASK_ID,
         timeoutMs: 180_000,
         ...traceParams,
       });

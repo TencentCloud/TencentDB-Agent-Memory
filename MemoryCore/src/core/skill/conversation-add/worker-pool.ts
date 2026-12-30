@@ -30,6 +30,7 @@ import { runInRootContext } from "../../report/otel-context.js";
 import { obsLogger } from "../../report/obs-logger.js";
 import {
   SkillConversationExtractWorker,
+  SkillWorkerMetrics,
   type SkillCandidatesSink,
   type SkillConversationExtractWorkerOptions,
 } from "./extract-worker.js";
@@ -93,6 +94,8 @@ export class SkillWorkerPool {
   private started = false;
   private loopPromises: Promise<void>[] = [];
   private selfHealTimer: ReturnType<typeof setInterval> | undefined;
+  private readonly metrics = new SkillWorkerMetrics();
+  private workerErrors = 0;
 
   constructor(opts: SkillWorkerPoolOptions) {
     if (!Number.isInteger(opts.concurrency) || opts.concurrency < 1) {
@@ -101,6 +104,10 @@ export class SkillWorkerPool {
     this.opts = opts;
     this.logger = opts.logger;
     this.poolId = opts.poolId ?? `skill-pool-${process.pid}`;
+  }
+
+  getMetrics() {
+    return { running: this.started && !this.closed, workerErrors: this.workerErrors, ...this.metrics };
   }
 
   start(): void {
@@ -283,6 +290,7 @@ export class SkillWorkerPool {
         agent = await this.opts.queue.peekAgent(blockMs);
       } catch (err) {
         if (this.closed) break;
+        this.workerErrors++;
         this.logger.warn(`【P2】[skill-worker-pool] ${workerId} peek error: ${(err as Error).message}`);
         await sleep(200);
         continue;
@@ -337,6 +345,7 @@ export class SkillWorkerPool {
         // 抢锁失败也进抑制, 让别的 loop 拿别的 agent。
         if (result?.lockContended) suppressAgent(agent);
       } catch (err) {
+        this.workerErrors++;
         this.logger.error(
           `【P2】[skill-worker-pool] ${workerId} consumeAgent error: ${(err as Error).message}`,
         );
@@ -372,6 +381,7 @@ export class SkillWorkerPool {
       extractor,
       sink,
       logger: this.logger,
+      metrics: this.metrics,
       brpopBlockMs: this.opts.brpopBlockMs,
       extractLockTtlMs: this.opts.extractLockTtlMs,
       extractLockRenewIntervalMs: this.opts.extractLockRenewIntervalMs,

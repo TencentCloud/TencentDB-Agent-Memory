@@ -54,6 +54,7 @@ import { SessionFilter } from "../utils/session-filter.js";
 import { StandaloneLLMRunner, StandaloneLLMRunnerFactory } from "../adapters/standalone/llm-runner.js";
 import { resolveStandaloneLlmForRuntime } from "../adapters/standalone/llm-provider-resolver.js";
 import { MetricTrackingRunnerFactory } from "./report/metric-tracking-runner.js";
+import { L1ModelMetrics } from "./report/l1-model-metrics.js";
 import type { L3JevExecutionContext, L2SceneDiffDiagnostic } from "./persona/jev-gate.js";
 import { warnIfFullDiagnostics } from "./persona/jev-diagnostics.js";
 import { hasDecisionProvider, listDecisionProviders } from "./decision/registry.js";
@@ -148,6 +149,7 @@ export interface TdaiCoreOptions {
 // ============================
 
 export class TdaiCore {
+  readonly l1ModelMetrics = new L1ModelMetrics();
   private hostAdapter: HostAdapter;
   private cfg: MemoryTdaiConfig;
   private logger: Logger;
@@ -748,7 +750,7 @@ export class TdaiCore {
       embeddingService: this.embeddingService,
       logger: this.logger,
       getInstanceId: () => this.instanceId,
-      llmRunner: l1LlmRunner,
+      llmRunner: l1LlmRunner && this.l1ModelMetrics.observe(l1LlmRunner),
       storage: this.storage,
     }));
 
@@ -1104,7 +1106,7 @@ export class TdaiCore {
       embeddingService: embedding,
       logger: this.logger,
       getInstanceId: () => this.instanceId,
-      llmRunner,
+      llmRunner: llmRunner && this.l1ModelMetrics.observe(llmRunner),
       storage: storage ?? this.getStorage(),
       checkpointLock,
     });
