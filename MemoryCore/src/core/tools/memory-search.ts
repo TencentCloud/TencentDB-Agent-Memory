@@ -110,7 +110,12 @@ export async function executeMemorySearch(params: {
 
   if (!vectorStore) {
     logger?.warn?.(`${TAG} VectorStore not available`);
-    return { results: [], total: 0, strategy: "none" };
+    return {
+      results: [],
+      total: 0,
+      strategy: "none",
+      message: "Memory search could not run because storage is unavailable.",
+    };
   }
 
   // Native hybrid (TCVDB) is a valid search path even with NoopEmbeddingService.

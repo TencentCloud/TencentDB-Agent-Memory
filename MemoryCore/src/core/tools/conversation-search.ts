@@ -116,7 +116,12 @@ export async function executeConversationSearch(params: {
 
   if (!vectorStore) {
     logger?.warn?.(`${TAG} VectorStore not available`);
-    return { results: [], total: 0, strategy: "none" };
+    return {
+      results: [],
+      total: 0,
+      strategy: "none",
+      message: "Conversation search could not run because storage is unavailable.",
+    };
   }
 
   // ── Determine available capabilities ──
