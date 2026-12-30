@@ -24,6 +24,7 @@ import {
   buildCtx,
   readJson,
   str,
+  wikiCrawlSchema,
   requireTeamMember,
   runKs,
 } from './common.js';
@@ -67,7 +68,7 @@ export function registerKnowledgeSourceRoutes(api: Hono, deps: PanelDeps): void 
   });
 
   // 列远端文档树（注册 wiki 时勾选）
-  // body: { team_id, wiki_id, source_url, provider_id }
+  // body: { team_id, wiki_id, source_url, provider_id, crawl? }
   api.post('/knowledge/source/wiki/list', mw, async (c) => {
     const ctx = buildCtx(c);
     const body = await readJson(c);
@@ -79,6 +80,8 @@ export function registerKnowledgeSourceRoutes(api: Hono, deps: PanelDeps): void 
     if (!wikiId) return respondControlError(c, 400, 'MISSING_WIKI_ID');
     if (!sourceUrl) return respondControlError(c, 400, 'MISSING_SOURCE_URL');
     if (!providerId) return respondControlError(c, 400, 'MISSING_PROVIDER_ID');
+    const crawl = wikiCrawlSchema.safeParse(body.crawl);
+    if (!crawl.success) return respondControlError(c, 400, 'INVALID_WIKI_CRAWL');
     const gate = await requireTeamMember(deps, c, ctx, teamId);
     if ('error' in gate) return gate.error;
     const kc = deps.knowledgeClientFactory(ctx.instanceId);
@@ -87,13 +90,14 @@ export function registerKnowledgeSourceRoutes(api: Hono, deps: PanelDeps): void 
         wikiId,
         sourceUrl,
         providerId,
+        crawl: crawl.data,
         actor: { teamId, userId: gate.userId },
       }),
     );
   });
 
   // 导入远端文档（拉取 + 写盘，不触发 ingest）
-  // body: { team_id, wiki_id, source_url, provider_id, page_ids? }
+  // body: { team_id, wiki_id, source_url, provider_id, page_ids?, crawl? }
   api.post('/knowledge/source/wiki/import', mw, async (c) => {
     const ctx = buildCtx(c);
     const body = await readJson(c);
@@ -108,6 +112,8 @@ export function registerKnowledgeSourceRoutes(api: Hono, deps: PanelDeps): void 
     if (!wikiId) return respondControlError(c, 400, 'MISSING_WIKI_ID');
     if (!sourceUrl) return respondControlError(c, 400, 'MISSING_SOURCE_URL');
     if (!providerId) return respondControlError(c, 400, 'MISSING_PROVIDER_ID');
+    const crawl = wikiCrawlSchema.safeParse(body.crawl);
+    if (!crawl.success) return respondControlError(c, 400, 'INVALID_WIKI_CRAWL');
     const gate = await requireTeamMember(deps, c, ctx, teamId);
     if ('error' in gate) return gate.error;
     const kc = deps.knowledgeClientFactory(ctx.instanceId);
@@ -117,6 +123,7 @@ export function registerKnowledgeSourceRoutes(api: Hono, deps: PanelDeps): void 
         sourceUrl,
         providerId,
         pageIds,
+        crawl: crawl.data,
         actor: { teamId, userId: gate.userId },
       }),
     );

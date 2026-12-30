@@ -6,6 +6,7 @@
  * 映射为 Control envelope。
  */
 import type { Context } from 'hono';
+import { z } from 'zod';
 import type { PanelDeps } from '../../../panel-deps.js';
 import { toKernelCredentials, type MetaCallContext } from '../../../kernel/types.js';
 import type { MetaEnvelope } from '../../../kernel/envelope.js';
@@ -41,6 +42,12 @@ export function strArray(body: Record<string, unknown>, key: string): string[] {
   if (!Array.isArray(v)) return [];
   return v.filter((x): x is string => typeof x === 'string' && x.trim().length > 0);
 }
+
+// Panel 的超链接模式只遍历入口页的直接链接。
+export const wikiCrawlSchema = z.object({
+  mode: z.enum(['tree', 'links']).optional(),
+  maxDepth: z.literal(1).optional(),
+}).optional();
 
 export function okEnvelope<T>(c: Context, data: T): MetaEnvelope<T> {
   return { code: 0, message: 'ok', request_id: c.get('reqId') ?? '', data };

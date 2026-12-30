@@ -522,6 +522,7 @@ export const knowledgeApi = {
       source_url?: string;
       provider_id?: string;
       page_ids?: string[];
+      crawl?: WikiCrawlOptions;
     }): Promise<ImportAndIngestResult> =>
       panelPost('/wiki/import-and-ingest', params),
 
@@ -731,6 +732,7 @@ export const knowledgeApi = {
       sourceUrl: string;
       providerId: string;
       pageIds?: string[];
+      crawl?: WikiCrawlOptions;
     }): Promise<WikiSourceImportResult> =>
       panelPost<WikiSourceImportResult>('/source/wiki/import', {
         team_id: opts.teamId,
@@ -738,6 +740,7 @@ export const knowledgeApi = {
         source_url: opts.sourceUrl,
         provider_id: opts.providerId,
         ...(opts.pageIds ? { page_ids: opts.pageIds } : {}),
+        ...(opts.crawl ? { crawl: opts.crawl } : {}),
       }),
 
     /** 某资源的凭据状态（仅元数据，无明文）。未配置返回 null。 */

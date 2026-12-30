@@ -67,12 +67,14 @@ export async function crawlLinks(
       // 标题优先从 metadata 取（getDocument 只回正文、不带 title）
       let title = item.id;
       let markdown = "";
+      let isDir: boolean;
       try {
         const [meta, doc] = await Promise.all([
           getMetadata(ctx, item.id).catch(() => undefined),
           getDocument(ctx, item.id),
         ]);
         if (meta?.title) title = meta.title;
+        isDir = meta?.contentType === "FOLDER";
         markdown = doc.markdown ?? "";
       } catch {
         // 单页取不到不应中断整体遍历
@@ -84,7 +86,7 @@ export async function crawlLinks(
         title,
         path: title,
         parentId: item.parentId,
-        isDir: false,
+        isDir,
       });
 
       // 深度到顶就不再展开

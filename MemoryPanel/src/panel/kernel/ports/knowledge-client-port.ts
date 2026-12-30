@@ -254,6 +254,15 @@ export interface WikiResolvedRoot {
   estimatedCount?: number;
 }
 
+export interface WikiSourceParams {
+  wikiId: string;
+  sourceUrl: string;
+  providerId: string;
+  /** 遍历策略；省略 → 用 provider 默认（iWiki 为 tree）。 */
+  crawl?: { mode?: "tree" | "links"; maxDepth?: number };
+  actor: { teamId: string; userId: string };
+}
+
 export interface WikiSourceListResult {
   root: WikiResolvedRoot;
   pages: WikiRemotePageRef[];
@@ -357,21 +366,8 @@ export interface KnowledgeClientPort {
   sourceProviderListWiki(): Promise<SourceProviderList>;
 
   // wiki 外部来源：列文档树 / 导入（不触发 ingest；凭据由 KS 按 wiki_id 注入）
-  wikiSourceList(params: {
-    wikiId: string;
-    sourceUrl: string;
-    providerId: string;
-    /** 遍历策略；省略 → 用 provider 默认（iWiki 为 tree）。 */
-    crawl?: { mode?: "tree" | "links"; maxDepth?: number };
-    actor: { teamId: string; userId: string };
-  }): Promise<WikiSourceListResult>;
-  wikiSourceImport(params: {
-    wikiId: string;
-    sourceUrl: string;
-    providerId: string;
-    pageIds?: string[];
-    actor: { teamId: string; userId: string };
-  }): Promise<WikiSourceImportResult>;
+  wikiSourceList(params: WikiSourceParams): Promise<WikiSourceListResult>;
+  wikiSourceImport(params: WikiSourceParams & { pageIds?: string[] }): Promise<WikiSourceImportResult>;
 
   sourceCredentialStatus(
     resourceType: ResourceType,

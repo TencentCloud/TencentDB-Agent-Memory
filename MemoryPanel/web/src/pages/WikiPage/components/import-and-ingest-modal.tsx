@@ -172,8 +172,11 @@ export function ImportAndIngestModal({
   const ext = external;
   const hasExternalInput = isExternal ? (ext?.selectedPageIds.length ?? 0) > 0 : false;
 
+  // 修改来源后需先重新预览，不能把失效的勾选当成主动重新抽取。
+  const needsPreview =
+    isExternal && !ext?.treeResult && Boolean(ext?.formSourceType || ext?.formSourceUrl.trim());
   const mode: ImportMode = isExternal
-    ? hasExternalInput
+    ? hasExternalInput || needsPreview
       ? 'external'
       : 'reingest'
     : tab === 'file'
@@ -192,7 +195,7 @@ export function ImportAndIngestModal({
    *   - 填了一半    → 用户想「上传并抽取」但必填项缺失，应禁用而非偷偷 reingest
    */
   const hasAnyInput = isExternal
-    ? hasExternalInput || Boolean(ext?.formSourceUrl?.trim()) || Boolean(ext?.formSourceType)
+    ? hasExternalInput || needsPreview
     : tab === 'file'
       ? hasFileInput
       : mdFilename.trim().length > 0 || mdContent.trim().length > 0;
@@ -209,10 +212,10 @@ export function ImportAndIngestModal({
     return null;
   })();
 
-  const canSubmit = !submitting && !missingHint && (hasInput || (!isExternal && !hasAnyInput) || !hasInput);
+  const canSubmit = !submitting && !missingHint && !needsPreview;
 
   const handleSubmit = async () => {
-    if (submitting) return;
+    if (!canSubmit) return;
 
     const payload: ImportSubmitPayload = { mode };
     if (mode === 'files') {

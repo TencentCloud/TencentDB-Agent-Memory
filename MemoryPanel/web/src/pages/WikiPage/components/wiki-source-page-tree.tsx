@@ -28,7 +28,8 @@ function buildTree(pages: WikiRemotePageRef[]): TreeNode[] {
   const roots: TreeNode[] = [];
   for (const n of nodes.values()) {
     const parent = n.parentId ? nodes.get(n.parentId) : undefined;
-    if (parent) parent.children.push(n);
+    // 超链接的 parentId 指向来源文档。只有目录会展开子节点，链接页要单独展示。
+    if (parent?.isDir) parent.children.push(n);
     else roots.push(n);
   }
   return roots;
