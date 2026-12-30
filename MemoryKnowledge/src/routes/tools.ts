@@ -44,6 +44,9 @@ interface HttpToolDef {
   name: string;
   description: string;
   params: Record<string, HttpToolParam>;
+  /** 多模式工具的"二选一"必填约束（如 node 的 symbol 模式 / file 读取模式）。
+   * 与 params 同属 tools/list 的这份声明，不在执行层另起规则表。 */
+  requireOneOf?: string[];
 }
 
 /** Wiki tools (7) — read-only query tools for LLM agents. */
@@ -132,6 +135,7 @@ const CODE_GRAPH_TOOLS: HttpToolDef[] = [
     description: "列出调用 <symbol> 的函数。想看完整调用流程请用 explore。",
     params: {
       symbol: { type: "string", required: true, description: "要查调用者的函数/方法/类名" },
+      file: { type: "string", required: false, description: "可选：同名符号有多个定义时，按该文件的定义收窄（路径或文件名）" },
       limit: { type: "integer", required: false, default: 20, description: "返回结果数上限（默认 20）" },
     },
   },
@@ -140,6 +144,7 @@ const CODE_GRAPH_TOOLS: HttpToolDef[] = [
     description: "列出 <symbol> 调用的函数。想看完整调用流程请用 explore。",
     params: {
       symbol: { type: "string", required: true, description: "要查被调用者的函数/方法/类名" },
+      file: { type: "string", required: false, description: "可选：同名符号有多个定义时，按该文件的定义收窄（路径或文件名）" },
       limit: { type: "integer", required: false, default: 20, description: "返回结果数上限（默认 20）" },
     },
   },
@@ -148,19 +153,24 @@ const CODE_GRAPH_TOOLS: HttpToolDef[] = [
     description: "列出修改 <symbol> 会影响到的符号。重构前先用它评估影响面。",
     params: {
       symbol: { type: "string", required: true, description: "要做影响分析的符号名" },
+      file: { type: "string", required: false, description: "可选：同名符号有多个定义时，按该文件的定义收窄（路径或文件名）" },
       depth: { type: "integer", required: false, default: 2, description: "依赖遍历层数（默认 2）" },
     },
   },
   {
     name: "node",
     description:
-      "【explore 之后的次选】获取单个符号的完整信息：位置、签名、调用链、以及逐字源码（includeCode=true）。名称有重载/多定义时会一次返回全部匹配定义的完整 body；可用 file/line 精确定位某个重载。需要多个相关符号或完整流程时请用 explore。",
+      "两种模式（symbol 与 file 至少给一个）：(1) 只传 file 时像 Read 一样读取该文件带行号的源码，可用 offset/limit 缩小范围、symbolsOnly=true 只看符号结构；(2) 传 symbol 时获取单个符号的位置、签名、调用链与逐字源码（includeCode=true），名称有重载/多定义时会一次返回全部匹配定义，可用 file/line 精确定位某个重载。需要多个相关符号或完整流程时请用 explore。",
     params: {
-      symbol: { type: "string", required: true, description: "要查详情的符号名" },
-      includeCode: { type: "boolean", required: false, default: false, description: "是否包含完整源码（默认 false 以节省上下文）" },
-      file: { type: "string", required: false, description: "可选：用文件路径/文件名消歧重载（如 \"harness.rs\"）" },
-      line: { type: "integer", required: false, description: "可选：用行号消歧到该位置附近的定义" },
+      symbol: { type: "string", required: false, description: "符号模式下要查详情的符号名；只传 file 时可省略" },
+      includeCode: { type: "boolean", required: false, default: false, description: "符号模式：是否包含完整源码（默认 false 以节省上下文）；file 模式忽略" },
+      file: { type: "string", required: false, description: "文件路径/文件名。单独传（不带 symbol）时读取整个文件；与 symbol 同传时用于消歧重载（如 \"harness.rs\"）" },
+      offset: { type: "integer", required: false, description: "file 模式：从该行（1-based）开始读，默认文件开头" },
+      limit: { type: "integer", required: false, description: "file 模式：最多返回的行数，默认整份文件（上限 2000 行）" },
+      symbolsOnly: { type: "boolean", required: false, default: false, description: "file 模式：只返回该文件的符号结构与依赖方，不返回源码（默认 false）" },
+      line: { type: "integer", required: false, description: "符号模式：用行号消歧到该位置附近的定义" },
     },
+    requireOneOf: ["symbol", "file"],
   },
   {
     name: "status",
@@ -213,6 +223,7 @@ function describeParamValue(value: unknown): string {
  * 按 tools/list 已声明的 schema 校验 tools/call 的 params。
  * 返回 null 表示通过，否则返回回给调用方的错误文案。
  * 只校验已声明的字段：未声明的多余字段不会转发给执行层。
+ * requireOneOf 处理多模式工具的二选一必填（如 node 的 symbol / file）。
  */
 export function validateToolParams(def: HttpToolDef, params: Record<string, unknown>): string | null {
   for (const [name, spec] of Object.entries(def.params)) {
@@ -234,6 +245,15 @@ export function validateToolParams(def: HttpToolDef, params: Record<string, unkn
     }
     if (spec.enum && !spec.enum.includes(value as string)) {
       return `params.${name} must be one of: ${spec.enum.join(", ")}`;
+    }
+  }
+  if (def.requireOneOf?.length) {
+    const provided = def.requireOneOf.some((name) => {
+      const value = params[name];
+      return value !== undefined && value !== null && value !== "";
+    });
+    if (!provided) {
+      return `params.${def.requireOneOf.join(" or params.")} is required (provide at least one)`;
     }
   }
   return null;

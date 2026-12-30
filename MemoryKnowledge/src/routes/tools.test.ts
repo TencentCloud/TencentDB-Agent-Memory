@@ -142,4 +142,100 @@ describe("POST /tools/call parameter validation", () => {
     }).toEqual({ includeMetadata: false, maxDepth: false, projectPath: false });
   });
 
+  it("accepts node file-only mode and forwards declared read options", async () => {
+    vi.mocked(executeTool).mockClear();
+    const fileOnly = await call({
+      knowledge_id: "cg-abcdefgh",
+      tool_name: "node",
+      params: { file: "src/auth.ts" },
+    });
+    expect(fileOnly.status).toBe(200);
+    const fileOnlyForwarded = (vi.mocked(executeTool).mock.calls.at(-1)?.[2] ?? {}) as Record<string, unknown>;
+    expect(fileOnlyForwarded).toMatchObject({ code_graph_id: "cg-abcdefgh", file: "src/auth.ts" });
+    expect(Object.prototype.hasOwnProperty.call(fileOnlyForwarded, "symbol")).toBe(false);
+
+    const withReadOptions = await call({
+      knowledge_id: "cg-abcdefgh",
+      tool_name: "node",
+      params: { file: "src/auth.ts", offset: 12, limit: 40, symbolsOnly: true, projectPath: "/tmp/other-index" },
+    });
+    expect(withReadOptions.status).toBe(200);
+    const forwarded = (vi.mocked(executeTool).mock.calls.at(-1)?.[2] ?? {}) as Record<string, unknown>;
+    expect(forwarded).toMatchObject({
+      code_graph_id: "cg-abcdefgh",
+      file: "src/auth.ts",
+      offset: 12,
+      limit: 40,
+      symbolsOnly: true,
+    });
+    expect(Object.prototype.hasOwnProperty.call(forwarded, "projectPath")).toBe(false);
+
+    const missingBoth = await call({
+      knowledge_id: "cg-abcdefgh",
+      tool_name: "node",
+      params: { offset: 1 },
+    });
+    expect(missingBoth.status).toBe(400);
+    expect(JSON.stringify(await missingBoth.json())).toContain("provide at least one");
+  });
+
+  it("forwards the declared file disambiguation param on callers/callees/impact", async () => {
+    vi.mocked(executeTool).mockClear();
+    for (const toolName of ["callers", "callees", "impact"]) {
+      const res = await call({
+        knowledge_id: "cg-abcdefgh",
+        tool_name: toolName,
+        params: { symbol: "AuthService", file: "src/auth.ts" },
+      });
+      expect(res.status).toBe(200);
+      const forwarded = (vi.mocked(executeTool).mock.calls.at(-1)?.[2] ?? {}) as Record<string, unknown>;
+      expect(forwarded).toMatchObject({ code_graph_id: "cg-abcdefgh", symbol: "AuthService", file: "src/auth.ts" });
+    }
+
+    const badFile = await call({
+      knowledge_id: "cg-abcdefgh",
+      tool_name: "callers",
+      params: { symbol: "AuthService", file: 123 },
+    });
+    expect(badFile.status).toBe(400);
+    expect(JSON.stringify(await badFile.json())).toContain("params.file must be string");
+  });
+
+  it("rejects wrongly typed node read options and still drops undeclared fields", async () => {
+    vi.mocked(executeTool).mockClear();
+    const badOffset = await call({
+      knowledge_id: "cg-abcdefgh",
+      tool_name: "node",
+      params: { file: "src/auth.ts", offset: "12" },
+    });
+    const badLimit = await call({
+      knowledge_id: "cg-abcdefgh",
+      tool_name: "node",
+      params: { file: "src/auth.ts", limit: 1.5 },
+    });
+    const badSymbolsOnly = await call({
+      knowledge_id: "cg-abcdefgh",
+      tool_name: "node",
+      params: { file: "src/auth.ts", symbolsOnly: "true" },
+    });
+    expect({
+      badOffset: badOffset.status,
+      badLimit: badLimit.status,
+      badSymbolsOnly: badSymbolsOnly.status,
+    }).toEqual({ badOffset: 400, badLimit: 400, badSymbolsOnly: 400 });
+    expect(JSON.stringify(await badOffset.json())).toContain("params.offset must be integer");
+    expect(JSON.stringify(await badLimit.json())).toContain("params.limit must be integer");
+    expect(JSON.stringify(await badSymbolsOnly.json())).toContain("params.symbolsOnly must be boolean");
+
+    const symbolMode = await call({
+      knowledge_id: "cg-abcdefgh",
+      tool_name: "node",
+      params: { symbol: "AuthService", includeCode: true, projectPath: "/tmp/other-index" },
+    });
+    expect(symbolMode.status).toBe(200);
+    const forwarded = (vi.mocked(executeTool).mock.calls.at(-1)?.[2] ?? {}) as Record<string, unknown>;
+    expect(forwarded).toMatchObject({ code_graph_id: "cg-abcdefgh", symbol: "AuthService", includeCode: true });
+    expect(Object.prototype.hasOwnProperty.call(forwarded, "projectPath")).toBe(false);
+  });
+
 });
