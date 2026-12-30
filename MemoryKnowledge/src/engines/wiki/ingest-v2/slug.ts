@@ -10,8 +10,9 @@
  *   - 混合：分别按上面规则处理后拼接（`Redis 主从` → `redis-主从`）。
  */
 
-// CJK 统一表意文字（含扩展 A）+ 常见中文标点不在此列（标点按分隔符处理）。
-const CJK_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
+// CJK 统一表意文字（含 BMP 扩展 A 与 astral 扩展 B 及之后）+ 常见中文标点不在此列（标点按分隔符处理）。
+const CJK_RE =
+  /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u{20000}-\u{2a6df}\u{2a700}-\u{2b73f}\u{2b740}-\u{2b81f}\u{2b820}-\u{2ceaf}\u{2ceb0}-\u{2ebef}\u{2ebf0}-\u{2ee5f}\u{30000}-\u{3134f}\u{31350}-\u{323af}\u{2f800}-\u{2fa1f}]/u;
 
 function isCjkChar(ch: string): boolean {
   return CJK_RE.test(ch);
