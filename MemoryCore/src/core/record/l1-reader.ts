@@ -52,6 +52,17 @@ export async function queryMemoryRecords(
   return rows.map(rowToMemoryRecord);
 }
 
+/** Stores take the primary timestamp from the first entry, even if it falls between the bounds. */
+export function readL1Timestamps(row: L1RecordRow): string[] {
+  const timestamps: string[] = [];
+  if (row.timestamp_str) timestamps.push(row.timestamp_str);
+  if (row.timestamp_start && row.timestamp_start !== row.timestamp_str) timestamps.push(row.timestamp_start);
+  if (row.timestamp_end && row.timestamp_end !== row.timestamp_str && row.timestamp_end !== row.timestamp_start) {
+    timestamps.push(row.timestamp_end);
+  }
+  return timestamps;
+}
+
 /**
  * Convert a raw SQLite L1RecordRow to a MemoryRecord (same shape as JSONL records).
  */
@@ -63,14 +74,6 @@ function rowToMemoryRecord(row: L1RecordRow): MemoryRecord {
     // malformed JSON — use empty object
   }
 
-  // Reconstruct timestamps array from timestamp_start / timestamp_end
-  const timestamps: string[] = [];
-  if (row.timestamp_str) timestamps.push(row.timestamp_str);
-  if (row.timestamp_start && row.timestamp_start !== row.timestamp_str) timestamps.push(row.timestamp_start);
-  if (row.timestamp_end && row.timestamp_end !== row.timestamp_str && row.timestamp_end !== row.timestamp_start) {
-    timestamps.push(row.timestamp_end);
-  }
-
   return {
     id: row.record_id,
     content: row.content,
@@ -79,7 +82,7 @@ function rowToMemoryRecord(row: L1RecordRow): MemoryRecord {
     scene_name: row.scene_name,
     source_message_ids: [], // not stored in SQLite (vector search doesn't need them)
     metadata,
-    timestamps,
+    timestamps: readL1Timestamps(row),
     createdAt: row.created_time,
     updatedAt: row.updated_time,
     version: row.version ?? 0,

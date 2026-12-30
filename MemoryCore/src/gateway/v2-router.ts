@@ -27,6 +27,7 @@ import type { PipelineWorker } from "../services/pipeline-worker.js";
 import { executeMemorySearch } from "../core/tools/memory-search.js";
 import { executeConversationSearch } from "../core/tools/conversation-search.js";
 import type { MemoryRecord } from "../core/record/l1-writer.js";
+import { readL1Timestamps } from "../core/record/l1-reader.js";
 import { reportRecallMetrics } from "../core/report/metric-tracking-recall.js";
 
 // ── Zod schemas (validated types + defaults) ──
@@ -1061,14 +1062,14 @@ async function handleAtomicUpdate(body: unknown, _auth: V2AuthContext, requestId
   const store = deps.getStore();
   if (!store) return errorEnvelope(503, "Store not available", requestId);
 
-  // Read existing record by primary key
+  // A store may return extra rows for recordIds. Never inherit another note's timeline.
   const existing = await store.queryL1Records({ recordIds: [id] });
-  if (!existing || existing.length === 0) {
+  const record = existing?.find(row => row.record_id === id);
+  if (!record) {
     return errorEnvelope(404, `Atomic note not found: ${id}`, requestId);
   }
 
   const now = new Date().toISOString();
-  const record = existing[0];
 
   // Build update: content is always overwritten; background (scene_name) only if provided.
   // user_id / agent_id are preserved from the existing row — updates don't
@@ -1090,7 +1091,7 @@ async function handleAtomicUpdate(body: unknown, _auth: V2AuthContext, requestId
     scene_name: background !== undefined ? background : (record.scene_name ?? ""),
     source_message_ids: [],
     metadata: parseMetadataJson(record.metadata_json),
-    timestamps: record.timestamp_str ? [record.timestamp_str] : [],
+    timestamps: readL1Timestamps(record),
     createdAt: record.created_time,
     updatedAt: now,
     version: updatedVersion,
