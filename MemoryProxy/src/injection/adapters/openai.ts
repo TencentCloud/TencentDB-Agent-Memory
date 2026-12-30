@@ -18,6 +18,31 @@ import type {
   MessageRole,
 } from "../types.js";
 
+const FUNCTION_TOOL_CORE_KEYS = new Set(["type", "name", "description", "parameters", "function"]);
+const FORBIDDEN_WIRE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function defineSafeOwnProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+  if (FORBIDDEN_WIRE_KEYS.has(key)) return;
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
+}
+
+function copySafeOwnProperties(
+  target: Record<string, unknown>,
+  source: Record<string, unknown>,
+  skipKeys?: ReadonlySet<string>,
+): void {
+  for (const key of Object.keys(source)) {
+    if (!Object.hasOwn(source, key)) continue;
+    if (skipKeys?.has(key)) continue;
+    defineSafeOwnProperty(target, key, source[key]);
+  }
+}
+
 export class OpenAIAdapter implements ProtocolAdapter {
   readonly protocol = "openai" as const;
 
@@ -44,15 +69,25 @@ export class OpenAIAdapter implements ProtocolAdapter {
 
   serialize(ctx: AgentContext): Record<string, unknown> {
     const messages = ctx.messages.map((m) => this.serializeMessage(m));
+    const responses = ctx.metadata.openaiWireFormat === "responses";
 
-    const body: Record<string, unknown> = {
-      ...ctx.requestParams,
-      messages,
-    };
+    const body: Record<string, unknown> = { ...ctx.requestParams };
+    if (responses) {
+      // Responses API has no top-level `messages`; callers may still hand in a
+      // Chat-shaped or hook-mutated context, so never emit the field on this path.
+      delete body.messages;
+    } else {
+      body.messages = messages;
+    }
 
-    // Add tools if present
+    // Add tools if present; skip invalid/blank names so strict upstreams do not 400.
     if (ctx.tools && ctx.tools.length > 0) {
-      body.tools = ctx.tools.map((t) => this.serializeTool(t));
+      const tools: Record<string, unknown>[] = [];
+      for (const tool of ctx.tools) {
+        const serialized = this.serializeTool(tool, responses);
+        if (serialized) tools.push(serialized);
+      }
+      if (tools.length > 0) body.tools = tools;
     }
 
     return body;
@@ -149,11 +184,40 @@ export class OpenAIAdapter implements ProtocolAdapter {
 
   private parseTool(raw: Record<string, unknown>): AgentTool {
     const fn = raw.function as Record<string, unknown> | undefined;
-    return {
-      name: (fn?.name as string) ?? (raw.name as string) ?? "unknown",
-      description: (fn?.description as string) ?? (raw.description as string) ?? "",
-      parameters: (fn?.parameters as Record<string, unknown>) ?? (raw.parameters as Record<string, unknown>) ?? {},
+    const rawName = fn?.name ?? raw.name;
+    const rawDescription = fn?.description ?? raw.description;
+    const rawParameters = fn?.parameters ?? raw.parameters;
+    const tool: AgentTool = {
+      name: typeof rawName === "string" ? rawName : "",
+      description: typeof rawDescription === "string" ? rawDescription : "",
+      parameters:
+        rawParameters && typeof rawParameters === "object" && !Array.isArray(rawParameters)
+          ? (rawParameters as Record<string, unknown>)
+          : {},
     };
+
+    const rawType = typeof raw.type === "string" ? raw.type : "function";
+    if (rawType !== "function") {
+      // Built-in/custom tools have protocol-specific fields; keep safe own fields verbatim.
+      const preserved: Record<string, unknown> = {};
+      copySafeOwnProperties(preserved, raw);
+      tool.extra = preserved;
+      return tool;
+    }
+
+    // Tool-level and function-level extras share one bag; intended for standard
+    // function metadata such as `strict`, not level-specific provider extensions.
+    const extra: Record<string, unknown> = {};
+    copySafeOwnProperties(extra, raw, FUNCTION_TOOL_CORE_KEYS);
+    if (fn) {
+      for (const key of Object.keys(fn)) {
+        if (!Object.hasOwn(fn, key) || key === "name" || key === "description" || key === "parameters") continue;
+        if (Object.hasOwn(extra, key)) continue;
+        defineSafeOwnProperty(extra, key, fn[key]);
+      }
+    }
+    if (Object.keys(extra).length > 0) tool.extra = extra;
+    return tool;
   }
 
   // ── Private: serialize helpers ──────────────────────────────────────────────
@@ -243,14 +307,35 @@ export class OpenAIAdapter implements ProtocolAdapter {
     return { role: msg.role, content: parts };
   }
 
-  private serializeTool(tool: AgentTool): Record<string, unknown> {
-    return {
-      type: "function",
-      function: {
-        name: tool.name,
+  private serializeTool(tool: AgentTool, responses: boolean): Record<string, unknown> | null {
+    const extra = tool.extra ?? {};
+    if (typeof extra.type === "string" && extra.type !== "function") {
+      // Preserve non-function tool types (e.g. Responses built-in tools) untouched.
+      const preserved: Record<string, unknown> = {};
+      copySafeOwnProperties(preserved, extra);
+      return preserved;
+    }
+
+    const name = typeof tool.name === "string" ? tool.name.trim() : "";
+    if (!name) return null;
+
+    if (responses) {
+      const serialized: Record<string, unknown> = {
+        type: "function",
+        name,
         description: tool.description,
         parameters: tool.parameters,
-      },
+      };
+      copySafeOwnProperties(serialized, extra, FUNCTION_TOOL_CORE_KEYS);
+      return serialized;
+    }
+
+    const fn: Record<string, unknown> = {
+      name,
+      description: tool.description,
+      parameters: tool.parameters,
     };
+    copySafeOwnProperties(fn, extra, FUNCTION_TOOL_CORE_KEYS);
+    return { type: "function", function: fn };
   }
 }
