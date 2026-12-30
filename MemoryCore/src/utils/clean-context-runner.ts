@@ -16,6 +16,7 @@ import os from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/core";
 import { getEnv } from "./env.js";
+import { compareVersionXYZ, parseVersionXYZ } from "./ensure-hook-policy.js";
 import { report } from "../core/report/reporter.js";
 import type { Logger } from "../core/types.js";
 
@@ -61,35 +62,53 @@ export interface EmbeddedAgentRuntimeLike {
 }
 
 let _preferredAgentRuntime: EmbeddedAgentRuntimeLike | undefined;
+let _preferredHostVersion: string | undefined;
 
 export function setPreferredEmbeddedAgentRuntime(
   agentRuntime: EmbeddedAgentRuntimeLike | undefined,
+  hostVersion?: string,
 ): void {
   _preferredAgentRuntime = agentRuntime;
+  _preferredHostVersion = agentRuntime ? hostVersion : undefined;
 }
+
+interface EmbeddedRunner {
+  runtime: EmbeddedAgentRuntimeLike;
+  name: keyof EmbeddedAgentRuntimeLike;
+  run: RunEmbeddedPiAgentFn;
+  hostVersion?: string;
+}
+
+type ReadRunner = (runtime: EmbeddedAgentRuntimeLike) => EmbeddedRunner | undefined;
 
 function resolveInjectedRunEmbeddedPiAgent(
   agentRuntime?: EmbeddedAgentRuntimeLike,
-): RunEmbeddedPiAgentFn | undefined {
-  const candidate =
-    agentRuntime?.runEmbeddedPiAgent ?? _preferredAgentRuntime?.runEmbeddedPiAgent;
-  return typeof candidate === "function" ? candidate : undefined;
+  read: ReadRunner = readLegacyRunner,
+): EmbeddedRunner | undefined {
+  const registered = _preferredAgentRuntime;
+  const registeredVersion = _preferredHostVersion;
+  const explicit = agentRuntime && read(agentRuntime);
+  if (explicit) {
+    if (typeof explicit.run !== "function") return undefined;
+    return { ...explicit, hostVersion: agentRuntime === registered ? registeredVersion : undefined };
+  }
+  const preferred = registered && registered !== agentRuntime && read(registered);
+  return preferred && typeof preferred.run === "function" ? { ...preferred, hostVersion: registeredVersion } : undefined;
 }
 
-async function resolveRunEmbeddedPiAgent(
+async function resolveRunner(
   agentRuntime: EmbeddedAgentRuntimeLike | undefined,
   logger?: RunnerLogger,
-): Promise<RunEmbeddedPiAgentFn> {
-  const injected = resolveInjectedRunEmbeddedPiAgent(agentRuntime);
+  read: ReadRunner = readLegacyRunner,
+): Promise<EmbeddedRunner> {
+  const injected = resolveInjectedRunEmbeddedPiAgent(agentRuntime, read);
   if (injected) {
-    logger?.debug?.(
-      `${TAG} resolveRunEmbeddedPiAgent: using injected runtime.agent.runEmbeddedPiAgent`,
-    );
-    logger?.debug?.(`${TAG} [l1-debug] RESOLVE source=injected`);
+    const source = injected.runtime === agentRuntime ? "injected" : "preferred";
+    logger?.debug?.(`${TAG} [l1-debug] RESOLVE source=${source}:${injected.name}`);
     return injected;
   }
   logger?.debug?.(`${TAG} [l1-debug] RESOLVE source=dist-fallback`);
-  return loadRunEmbeddedPiAgent(logger);
+  return loadRunEmbeddedPiAgent(logger, read);
 }
 
 // ── Core import (mirrors voice-call/core-bridge.ts — dist/ only, no jiti) ──
@@ -130,9 +149,9 @@ function resolveOpenClawRoot(): string {
   throw new Error("Unable to resolve OpenClaw root. Set OPENCLAW_ROOT or run `pnpm build`.");
 }
 
-let _loadPromise: Promise<RunEmbeddedPiAgentFn> | null = null;
+let _loadPromise: Promise<EmbeddedRunner> | null = null;
 
-function loadRunEmbeddedPiAgent(logger?: RunnerLogger): Promise<RunEmbeddedPiAgentFn> {
+function loadRunEmbeddedPiAgent(logger?: RunnerLogger, read: ReadRunner = readLegacyRunner): Promise<EmbeddedRunner> {
   if (_loadPromise) return _loadPromise;
 
   _loadPromise = (async () => {
@@ -142,11 +161,12 @@ function loadRunEmbeddedPiAgent(logger?: RunnerLogger): Promise<RunEmbeddedPiAge
       throw new Error(`Missing core module at ${distPath}. Run \`pnpm build\` or install the official package.`);
     }
     const mod = await import(pathToFileURL(distPath).href);
-    if (typeof mod.runEmbeddedPiAgent !== "function") {
-      throw new Error("runEmbeddedPiAgent not exported from dist/extensionAPI.js");
+    const runner = read(mod);
+    if (!runner || typeof runner.run !== "function") {
+      throw new Error("Embedded agent runner not exported from dist/extensionAPI.js");
     }
-    logger?.info(`${TAG} loadRunEmbeddedPiAgent: dist/ import OK (${Date.now() - t0}ms)`);
-    return mod.runEmbeddedPiAgent as RunEmbeddedPiAgentFn;
+    logger?.info(`${TAG} loadRunEmbeddedPiAgent: dist/ import OK (${runner.name}, ${Date.now() - t0}ms)`);
+    return runner;
   })();
 
   _loadPromise.catch(() => { _loadPromise = null; });
@@ -179,6 +199,27 @@ function collectText(payloads: Array<{ text?: string; isError?: boolean }> | und
     .filter((p) => !p.isError && typeof p.text === "string")
     .map((p) => p.text ?? "");
   return texts.join("\n").trim();
+}
+
+function resolveHostVersion(hostVersion: string | undefined, logger?: RunnerLogger) {
+  let raw: unknown = hostVersion;
+  let version = parseVersionXYZ(raw);
+  if (!version) {
+    try {
+      const manifest = path.join(resolveOpenClawRoot(), "package.json");
+      const pkg = JSON.parse(fsSync.readFileSync(manifest, "utf8")) as { version?: unknown };
+      raw = pkg.version;
+      version = parseVersionXYZ(raw);
+    } catch (err) {
+      logger?.debug?.(`${TAG} version lookup failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return { raw, version };
+}
+
+function readLegacyRunner(runtime: EmbeddedAgentRuntimeLike): EmbeddedRunner | undefined {
+  const run = runtime.runEmbeddedPiAgent;
+  return run == null ? undefined : { run, runtime, name: "runEmbeddedPiAgent" };
 }
 
 // ── Model resolution utilities ──
@@ -279,6 +320,8 @@ export interface CleanContextRunnerOptions {
   modelRef?: string;
   /** Preferred runtime seam. When absent, falls back to the legacy dist bridge. */
   agentRuntime?: EmbeddedAgentRuntimeLike;
+  /** Host version when supplied directly by the embedding runtime. */
+  hostVersion?: string;
   /** Allow the LLM to use tools (read_file, write_to_file, etc). Default: false */
   enableTools?: boolean;
   /** Logger instance for detailed tracing */
@@ -360,6 +403,7 @@ export class CleanContextRunner {
       path.join(resolveOpenClawTmpDir(), `memory-tdai-${params.taskId}-`),
     );
     const cleanWorkspace = params.workspaceDir ?? await getCleanWorkspaceDir();
+    const internalL1 = params.taskId === "l1-extraction" || params.taskId === "l1-conflict-detection";
     this.logger?.debug?.(`${TAG} run() tmpDir=${tmpDir}, cleanWorkspace=${cleanWorkspace}`);
 
     try {
@@ -367,12 +411,16 @@ export class CleanContextRunner {
 
       // Phase 1: Resolve runEmbeddedPiAgent (prefer runtime, fallback to legacy dist bridge)
       const importStartMs = Date.now();
-      const runEmbeddedPiAgent = await resolveRunEmbeddedPiAgent(
+      const runner = await resolveRunner(
         this.options.agentRuntime,
         this.logger,
       );
       const importElapsedMs = Date.now() - importStartMs;
       this.logger?.debug?.(`${TAG} run() runner resolution phase: ${importElapsedMs}ms`);
+
+      const runEmbeddedPiAgent = runner.run;
+      const version = runner.hostVersion ?? (runner.runtime === this.options.agentRuntime ? this.options.hostVersion : undefined);
+      const host = resolveHostVersion(version, this.logger);
 
       // Derive a config with plugins disabled to prevent loadOpenClawPlugins
       // from re-registering plugins when the workspaceDir differs from the
@@ -434,6 +482,11 @@ export class CleanContextRunner {
         `${TAG} [l1-debug] INVOKE taskId=${params.taskId}, provider=${this.resolvedProvider ?? "(default)"}, model=${this.resolvedModel ?? "(default)"}, promptLen=${effectivePrompt.length}, sysPromptOverrideLen=${sysPromptOverrideLen}, toolsAllow=${JSON.stringify(toolsAllow)}, timeoutMs=${params.timeoutMs ?? 120_000}`,
       );
 
+      // 8.x and 2026.9.1-beta.1 require an explicit in-memory manager.
+      // Stable 2026.9.1 creates one automatically for detached runs.
+      const detach = internalL1 && host.version !== null &&
+        (host.raw === "2026.9.1" || compareVersionXYZ(host.version, [2026, 9, 1]) > 0);
+
       // Phase 2: Embedded agent run (LLM call + tool calls)
       const agentStartMs = Date.now();
       // extraSystemPrompt: fallback for openclaw < 2026.4.7 which does not support
@@ -459,6 +512,7 @@ export class CleanContextRunner {
         // If a provider (e.g. qwencode) rejects empty tools[], users should
         // switch to StandaloneLLMRunner via LLM configuration instead.
         disableTools: !this.options.enableTools,
+        ...(detach ? { sessionPersistence: "detached" as const } : {}),
         extraSystemPrompt: effectiveSystemPrompt,
         streamParams: {
           maxTokens: params.maxTokens,
