@@ -512,8 +512,8 @@ export class SqliteSkillStore implements ISkillStore {
     args.push(...status);
 
     if (opts.name_prefix) {
-      where.push("name LIKE ?");
-      args.push(`${opts.name_prefix}%`);
+      where.push("substr(name, 1, length(?)) = ?");
+      args.push(opts.name_prefix, opts.name_prefix);
     }
 
     const whereSql = where.join(" AND ");
