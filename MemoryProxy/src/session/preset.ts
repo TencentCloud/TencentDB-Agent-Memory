@@ -21,6 +21,7 @@ import type { TeamOption } from "./types.js";
  * form UI** to fall back on:
  *
  *   - `pi`       — openai-chat, no `ask_followup_question` tool in body.tools
+ *   - `zcode`    — openai-chat, body.tools 仅 bash 等，无 ask_followup_question
  *   - `hermes`   — anthropic, no ask-user tool available
  *   - `openclaw` — anthropic, same as hermes
  *
@@ -33,6 +34,7 @@ export const HEADER_ONLY_AGENTS: ReadonlySet<string> = new Set([
   "hermes",
   "openclaw",
   "pi",
+  "zcode",
 ]);
 
 /** True when the agent has no interactive form UI to fall back on. */
