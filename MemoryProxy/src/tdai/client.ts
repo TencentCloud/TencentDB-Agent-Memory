@@ -13,6 +13,7 @@ import { log } from "../report/log.js";
 interface TdaiEnvelope<T = unknown> {
   code?: number;
   message?: string;
+  retryable?: boolean;
   data?: T;
 }
 
@@ -341,8 +342,14 @@ export class TdaiClient {
         body: JSON.stringify(stripUndefined(body)),
       });
       if (!res.ok) {
-        if (options.throwOnError) throw new Error(`TDAI ${path} failed: HTTP ${res.status}`);
-        return {} as T;
+        if (!options.throwOnError) return {} as T;
+        const error = new Error(`TDAI ${path} failed: HTTP ${res.status}`);
+        if (res.status === 409) {
+          // Keep the error message free of response data. Only Core can opt a 409 into retries.
+          const conflict = await res.json().catch(() => null) as TdaiEnvelope | null;
+          throw Object.assign(error, { retryable: conflict?.retryable === true });
+        }
+        throw error;
       }
       const envelope = await res.json() as TdaiEnvelope<T>;
       if (typeof envelope.code === "number" && envelope.code !== 0) {
