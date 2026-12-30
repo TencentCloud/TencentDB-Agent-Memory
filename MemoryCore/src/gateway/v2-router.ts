@@ -92,7 +92,8 @@ import {
   type AgentData,
   type TaskData,
 } from "./v2-schemas.js";
-import { stripSceneNavigation } from "../core/scene/scene-navigation.js";
+import { clampSceneNavigationSummaries, stripSceneNavigation } from "../core/scene/scene-navigation.js";
+import { clampSceneSummary } from "../core/scene/scene-summary.js";
 import { buildProfileIsolationScope, buildProfileStableId, DEFAULT_PROFILE_SCOPE } from "../core/profile/profile-scope.js";
 
 const TAG = "[tdai-gateway][v2]";
@@ -1816,7 +1817,9 @@ async function handleScenarioLs(body: unknown, _auth: V2AuthContext, requestId: 
     const fallbackTime = e.lastModified.toISOString();
     return {
       path: displayPath,
-      summary: indexEntry?.summary || undefined,
+      // indexEntry.summary can predate the write-side cap (legacy index or
+      // direct writes); never leak an unclamped summary from the list API.
+      summary: indexEntry?.summary ? clampSceneSummary(indexEntry.summary) : undefined,
       version: e.isDirectory ? 0 : (versionMap.get(externalPath) ?? 0),
       team_id: deps.requestIsolation?.teamId,
       agent_id: deps.requestIsolation?.agentId,
@@ -1925,6 +1928,10 @@ async function handleScenarioWrite(body: unknown, _auth: V2AuthContext, requestI
   const parsed = scenarioWriteRequestSchema.safeParse(body);
   if (!parsed.success) return errorEnvelope(400, formatZodError(parsed.error), requestId);
   const { path, content, summary } = parsed.data;
+  // This route writes META directly, bypassing L2 entirely. Apply the same
+  // summary cap as the extraction path so the injected system prompt cannot
+  // be inflated through the API.
+  const boundedSummary = summary === undefined ? undefined : clampSceneSummary(summary);
 
   const baseStorage = deps.getStorage();
   if (!baseStorage) return errorEnvelope(503, "Storage not available", requestId);
@@ -1952,7 +1959,12 @@ async function handleScenarioWrite(body: unknown, _auth: V2AuthContext, requestI
 
     // Update fields
     metaFields["updated"] = now;
-    if (summary !== undefined) metaFields["summary"] = summary;
+    if (boundedSummary !== undefined) metaFields["summary"] = boundedSummary;
+    // A caller may update only `content` and keep the existing META summary;
+    // clamp whatever will actually be persisted, not just the request field.
+    if (metaFields["summary"] !== undefined) {
+      metaFields["summary"] = clampSceneSummary(metaFields["summary"]);
+    }
 
     const newMeta = Object.entries(metaFields).map(([k, v]) => `${k}: ${v}`).join("\n");
     finalContent = `-----META-START-----\n${newMeta}\n-----META-END-----\n\n${content}`;
@@ -1962,7 +1974,7 @@ async function handleScenarioWrite(body: unknown, _auth: V2AuthContext, requestI
       `created: ${now}`,
       `updated: ${now}`,
     ];
-    if (summary !== undefined) metaLines.push(`summary: ${summary}`);
+    if (boundedSummary !== undefined) metaLines.push(`summary: ${boundedSummary}`);
     finalContent = `-----META-START-----\n${metaLines.join("\n")}\n-----META-END-----\n\n${content}`;
   }
 
@@ -2062,8 +2074,21 @@ async function handleCoreRead(_body: unknown, _auth: V2AuthContext, requestId: s
   const stat = await storage.stat(StoragePaths.persona);
   const now = new Date().toISOString();
 
+  // Clients that read L3 through this endpoint (openclaw-plugin, hermes v2, the
+  // SDKs) inject the stored body verbatim, including the scene navigation block
+  // written by an older L2 round. Clamp its summaries here so a legacy persona
+  // cannot bypass the cap. Read-only: nothing is written and `updated_at` still
+  // reflects the file on disk. `handleCoreWrite` strips the block on the way
+  // back in, so this cannot lose data on a read-modify-write round trip.
+  const bounded = clampSceneNavigationSummaries(content);
+  if (bounded !== content) {
+    deps.logger.debug?.(
+      `${TAG} [core/read] clamped legacy scene navigation summaries (${content.length}→${bounded.length} chars)`,
+    );
+  }
+
   return successEnvelope<CoreFile>({
-    content,
+    content: bounded,
     version: await getProfileVersion(deps.getStore(), "l3", StoragePaths.persona, deps.requestIsolation),
     team_id: deps.requestIsolation?.teamId,
     agent_id: deps.requestIsolation?.agentId,
