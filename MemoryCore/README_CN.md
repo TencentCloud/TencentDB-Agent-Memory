@@ -97,6 +97,21 @@ Authorization: Bearer <TDAI_GATEWAY_API_KEY>
 x-tdai-service-id: <memory-instance-id>
 ```
 
+### 检查 L1 与 Skill 抽取进度
+
+`GET /health` 的 `services.pipelineWorker` 统计流水线任务。任务完成时，模型调用仍可能失败。以下两组指标可分别排查模型和队列问题，不影响健康检查的 HTTP 状态码。
+
+`services.l1Model` 只统计 L1 抽取调用，排除去重。模型返回文本时 `successfulCalls` 增加，抛出异常时 `failedCalls` 增加。模型正常返回空数组也算调用成功，实际写入量需另查。`lastDurationMs` 是最近一次调用的耗时。耗时低于 1000 毫秒的异常会增加 `fastFailures` 和 `consecutiveFastFailures`，正常返回或较慢的异常会中断连续计数。排障时可对连续快速失败次数设置告警。
+
+`services.skillWorkerPool` 在池创建前为 `null`，创建后由 `running` 表示是否已启动。
+
+- 比较同一进程的两次采样。如果 `lockContentions` 持续增加而 `tasksCompleted` 不变，先检查持锁任务。争锁发生在读取任务前，不消耗任务重试次数。
+- `transientRetries` 和 `permanentFailures` 分别统计临时错误重试和永久错误次数。`consecutiveFailures` 统计全池连续失败次数，任一真实任务成功出队后清零。空队列和归档缺失均不算成功。
+- `lastFailureAtMs` 和 `lastSuccessAtMs` 分别记录最近一次任务失败和成功的 Unix 毫秒时间，首次发生前为 `null`。
+- `tasksDeadLettered` 只统计成功追加到死信文件的次数，`deadLetterWriteFailures` 统计追加失败次数。`workerErrors` 统计读取队列、解析资源或处理任务时冒泡到工作循环的异常。
+
+两组指标都按当前进程汇总，重启清零。排查单条任务仍需查看日志。
+
 ## 从旧版升级
 
 如果从 v1.x或v0.x（数据格式 v2）升级到 v2.0.0+（数据格式 v3），**启动新版 Gateway 前**需要先运行数据迁移脚本。

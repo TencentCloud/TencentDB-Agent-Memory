@@ -1559,6 +1559,8 @@ export class TdaiGateway {
       services: {
         timerScanner: this.timerScanner?.getMetrics() ?? null,
         pipelineWorker: this.pipelineWorker?.getMetrics() ?? null,
+        l1Model: this.core.l1ModelMetrics?.getMetrics() ?? null,
+        skillWorkerPool: this.skillWorkerPool?.getMetrics() ?? null,
         stateBackend: this.stateBackend ? "connected" : "none",
       },
     };

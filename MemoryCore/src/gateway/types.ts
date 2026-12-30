@@ -15,6 +15,9 @@ export interface GatewayErrorResponse {
 // /health
 // ============================
 
+import type { SkillWorkerPool } from "../core/skill/conversation-add/worker-pool.js";
+import type { L1ModelMetrics } from "../core/report/l1-model-metrics.js";
+
 export interface HealthResponse {
   status: "ok" | "degraded";
   version: string;
@@ -27,6 +30,8 @@ export interface HealthResponse {
   services?: {
     timerScanner: unknown;
     pipelineWorker: unknown;
+    l1Model?: ReturnType<L1ModelMetrics["getMetrics"]> | null;
+    skillWorkerPool?: ReturnType<SkillWorkerPool["getMetrics"]> | null;
     stateBackend: string;
   };
 }

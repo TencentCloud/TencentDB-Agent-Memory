@@ -95,6 +95,21 @@ Authorization: Bearer <TDAI_GATEWAY_API_KEY>
 x-tdai-service-id: <memory-instance-id>
 ```
 
+### Checking L1 and Skill extraction progress
+
+`GET /health` reports pipeline jobs in `services.pipelineWorker`. A job can complete even when a model call fails. Two additional groups help diagnose model and queue failures without changing the HTTP status code.
+
+`services.l1Model` tracks L1 extraction calls and excludes deduplication. A returned response increments `successfulCalls`, even when the model returns an empty array. A thrown error increments `failedCalls`. Check stored record counts separately. `lastDurationMs` measures the most recent call. Exceptions in under 1000 ms increment `fastFailures` and `consecutiveFastFailures`. A successful call or slower failure ends the streak. Use the streak to alert on repeated fast failures.
+
+`services.skillWorkerPool` is `null` until the pool is created. After that, `running` indicates whether the pool is started.
+
+- Compare two samples from the same process. If `lockContentions` keeps rising while `tasksCompleted` stays flat, check the lock holder. Contention occurs before the task is read and consumes no task retries.
+- `transientRetries` counts transient retry decisions and `permanentFailures` counts permanent errors. The pool-wide `consecutiveFailures` resets when any real task completes and its removal is persisted. Empty queues and missing archives do not count as progress.
+- `lastFailureAtMs` and `lastSuccessAtMs` are Unix timestamps in milliseconds, initially `null`.
+- `tasksDeadLettered` counts successful dead-letter appends. `deadLetterWriteFailures` counts failed appends. `workerErrors` counts queue, resolver or processing errors that reach the worker loop.
+
+Both groups expose process-local aggregates that reset on restart. Use the logs to investigate individual tasks.
+
 ## Upgrading from Older Versions
 
 If upgrading from v1.x or v0.x (data format v2) to v2.0.0+ (data format v3), run the data migration script **before starting the new Gateway**.
