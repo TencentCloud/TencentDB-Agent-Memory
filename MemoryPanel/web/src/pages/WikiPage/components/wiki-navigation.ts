@@ -120,22 +120,23 @@ export function resolveWikiLink(
   const raw = isWikiLink ? trimmed.slice(WIKILINK_PROTOCOL.length).trim() : trimmed;
   if (!raw) return null;
 
-  if (raw.startsWith('#')) {
-    const current = canonicalWikiRef(currentRef);
-    if (!current) return null;
-    return {
-      ref: current,
-      fragment: raw,
-      page: pages.find((item) => pageRef(item) === current),
-    };
-  }
-
   if (!isWikiLink && isExternalHref(raw)) return null;
 
   const hashAt = raw.indexOf('#');
   const fragment = hashAt >= 0 ? raw.slice(hashAt) : undefined;
   const withoutFragment = hashAt >= 0 ? raw.slice(0, hashAt) : raw;
+  // Wiki routes identify pages by path and fragment only, so discard the query.
   const pathPart = withoutFragment.split('?', 1)[0];
+
+  if (!pathPart) {
+    const current = canonicalWikiRef(currentRef);
+    if (!current) return null;
+    return {
+      ref: current,
+      fragment,
+      page: pages.find((item) => pageRef(item) === current),
+    };
+  }
 
   let candidate: string;
   if (pathPart.startsWith('./') || pathPart.startsWith('../')) {
