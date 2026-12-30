@@ -77,6 +77,7 @@
  */
 
 import type { PipelineSessionState } from "./checkpoint.js";
+import { compareL2Cursors } from "./l2-batch.js";
 import { SessionFilter } from "./session-filter.js";
 import { ManagedTimer } from "./managed-timer.js";
 import { SerialQueue } from "./serial-queue.js";
@@ -173,6 +174,8 @@ export type L1Runner = (params: {
 export interface L2RunnerResult {
   /** The latest `updated_at` cursor from the processed batch. */
   latestCursor?: string;
+  /** Tie-breaker record id for the composite cursor `(latestCursor, latestRecordId)`. */
+  latestRecordId?: string;
   /** True if no new records were found and extraction was skipped. */
   skipped?: boolean;
   /** True if the run hit the per-run batch budget and L1 records remain past latestCursor. */
@@ -184,7 +187,7 @@ export interface L2RunnerResult {
 }
 
 /** L2 extraction runner — processes a single session's records. */
-export type L2Runner = (sessionKey: string, cursor?: string) => Promise<L2RunnerResult | void>;
+export type L2Runner = (sessionKey: string, cursor?: string, afterRecordId?: string) => Promise<L2RunnerResult | void>;
 
 /** L3 runner — generates persona from all sessions' scene data. */
 export type L3Runner = () => Promise<void>;
@@ -207,6 +210,8 @@ interface SessionTimerState {
   l1Queued: boolean;
   /** Whether an L2 task is already queued or running for this session. */
   l2Queued: boolean;
+  /** Whether the just-finished L2 run reported hasMore and needs an immediate follow-up. */
+  l2ContinuePending: boolean;
   /** Consecutive L1 failure count for retry limiting. Reset on success or new conversation. */
   l1RetryCount: number;
 }
@@ -916,6 +921,10 @@ export class MemoryPipelineManager {
       );
     }).finally(() => {
       timers.l2Queued = false;
+      if (timers.l2ContinuePending) {
+        timers.l2ContinuePending = false;
+        this.enqueueL2(sessionKey, "backlog");
+      }
     });
   }
 
@@ -932,11 +941,13 @@ export class MemoryPipelineManager {
       `${TAG} [${sessionKey}] L2 running: l2_pending_l1_count=${state.l2_pending_l1_count}`,
     );
 
+    const timers = this.getOrCreateTimers(sessionKey);
     const cursor = state.last_extraction_updated_time || undefined;
+    const afterRecordId = state.last_extraction_record_id || undefined;
 
     let result: L2RunnerResult | void;
     try {
-      result = await this.l2Runner(sessionKey, cursor);
+      result = await this.l2Runner(sessionKey, cursor, afterRecordId);
     } catch (err) {
       this.logger?.error(
         `${TAG} [${sessionKey}] L2 runner failed: ${err instanceof Error ? err.stack ?? err.message : String(err)}`,
@@ -971,9 +982,22 @@ export class MemoryPipelineManager {
     state.l2_last_extraction_time = new Date().toISOString();
     this.l2LastRunTime.set(sessionKey, now);
 
-    // Advance cursor using the record timestamp returned by the runner
+    // Advance cursor monotonically using the composite (updated_time, record_id)
+    // position returned by the runner. A full-recalibration sweep may report an
+    // older position than the incremental watermark; never move the watermark
+    // backwards.
     if (result?.latestCursor) {
-      state.last_extraction_updated_time = result.latestCursor;
+      const nextId = result.latestRecordId ?? "";
+      if (compareL2Cursors(
+        result.latestCursor, nextId,
+        state.last_extraction_updated_time || "", state.last_extraction_record_id || "",
+      ) > 0) {
+        state.last_extraction_updated_time = result.latestCursor;
+        state.last_extraction_record_id = nextId;
+      }
+    }
+    if (result?.hasMore) {
+      timers.l2ContinuePending = true;
     }
 
     await this.persistStates();
@@ -1056,6 +1080,7 @@ export class MemoryPipelineManager {
         conversation_count: 0,
         last_extraction_time: "",
         last_extraction_updated_time: "",
+        last_extraction_record_id: "",
         last_active_time: Date.now(),
         l2_pending_l1_count: 0,
         warmup_threshold: this.enableWarmup ? 1 : 0,
@@ -1076,6 +1101,7 @@ export class MemoryPipelineManager {
         l2Schedule: new ManagedTimer(`L2-schedule:${sessionKey}`, isDestroyed),
         l1Queued: false,
         l2Queued: false,
+        l2ContinuePending: false,
         l1RetryCount: 0,
       };
       this.sessionTimers.set(sessionKey, timers);

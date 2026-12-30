@@ -109,6 +109,25 @@ export interface L1QueryFilter {
   agentId?: string;
   /** Only return records with updated_time strictly after this ISO 8601 UTC timestamp. */
   updatedAfter?: string;
+  /**
+   * Tie-breaker record id used with `updatedAfter` for keyset pagination:
+   * `(updated_time, record_id) > (updatedAfter, afterRecordId)`.
+   * When omitted, `updatedAfter` keeps the legacy strict timestamp semantics.
+   */
+  afterRecordId?: string;
+  /**
+   * Hard cap on the number of rows returned by a single query. When omitted,
+   * callers keep the legacy unbounded behaviour. Backends must push this down
+   * to the storage engine (SQL LIMIT / Mongo limit / VDB limit) rather than
+   * truncating an unbounded read in memory.
+   */
+  limit?: number;
+  /**
+   * When true, storage/query failures propagate instead of returning an empty
+   * result. Used by extraction watermarks/calibration so a failed read is
+   * never mistaken for "no new records".
+   */
+  throwOnError?: boolean;
 }
 
 /** Row shape returned by L1 query methods. */

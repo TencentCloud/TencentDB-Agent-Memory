@@ -1648,28 +1648,69 @@ export class VectorStore implements IMemoryStore {
    */
   queryL1Records(filter?: L1QueryFilter): L1RecordRow[] {
     if (this.degraded) {
-      this.logger?.warn(`${TAG} [L1-query] SKIPPED (degraded mode)`);
+      const msg = `${TAG} [L1-query] SKIPPED (degraded mode)`;
+      this.logger?.warn(msg);
+      if (filter?.throwOnError) throw new Error(msg);
       return [];
     }
     try {
-      const { sessionKey, sessionId, taskId, updatedAfter } = filter ?? {};
+      const { sessionKey, sessionId, taskId, updatedAfter, afterRecordId } = filter ?? {};
+      const l1QueryCols = `record_id, content, type, priority, scene_name, session_key, session_id,
+        team_id, task_id, user_id, agent_id, version,
+        timestamp_str, timestamp_start, timestamp_end,
+        created_time, updated_time, metadata_json`;
 
-      let raw: Record<string, unknown>[];
-
-      // Priority: sessionId > sessionKey (sessionId is more specific)
-      if (sessionId && updatedAfter) {
-        raw = this.stmtQueryBySessionIdSince.all(sessionId, updatedAfter) as Record<string, unknown>[];
-      } else if (sessionId) {
-        raw = this.stmtQueryBySessionId.all(sessionId) as Record<string, unknown>[];
-      } else if (sessionKey && updatedAfter) {
-        raw = this.stmtQueryBySessionKeySince.all(sessionKey, updatedAfter) as Record<string, unknown>[];
-      } else if (sessionKey) {
-        raw = this.stmtQueryBySessionKey.all(sessionKey) as Record<string, unknown>[];
-      } else if (updatedAfter) {
-        raw = this.stmtQueryAllSince.all(updatedAfter) as Record<string, unknown>[];
-      } else {
-        raw = this.stmtQueryAll.all() as Record<string, unknown>[];
+      const conditions: string[] = [];
+      const params: SQLInputValue[] = [];
+      if (filter?.recordIds && filter.recordIds.length > 0) {
+        conditions.push(`record_id IN (${filter.recordIds.map(() => "?").join(", ")})`);
+        params.push(...filter.recordIds);
       }
+      if (sessionId !== undefined) {
+        conditions.push("session_id = ?");
+        params.push(sessionId);
+      }
+      if (sessionKey !== undefined) {
+        conditions.push("session_key = ?");
+        params.push(sessionKey);
+      }
+      // Treat legacy rows written with empty tenant columns as the default
+      // scope so they remain visible to default-scope extraction.
+      const addTenantFilter = (col: string, value: string | undefined) => {
+        if (value === undefined) return;
+        if (value === DEFAULT_ISOLATION_ID) {
+          conditions.push(`(${col} = ? OR ${col} = '')`);
+        } else {
+          conditions.push(`${col} = ?`);
+        }
+        params.push(value);
+      };
+      addTenantFilter("team_id", filter?.teamId);
+      addTenantFilter("user_id", filter?.userId);
+      addTenantFilter("agent_id", filter?.agentId);
+      if (taskId !== undefined) {
+        conditions.push("task_id = ?");
+        params.push(taskId);
+      }
+      if (updatedAfter !== undefined) {
+        if (afterRecordId !== undefined && afterRecordId !== "") {
+          conditions.push("(updated_time > ? OR (updated_time = ? AND record_id > ?))");
+          params.push(updatedAfter, updatedAfter, afterRecordId);
+        } else {
+          conditions.push("updated_time > ?");
+          params.push(updatedAfter);
+        }
+      }
+
+      const limit = filter?.limit;
+      const hasLimit = typeof limit === "number" && Number.isFinite(limit) && limit > 0;
+      if (hasLimit) {
+        // SQLite requires an integer LIMIT; clamp to a safe non-negative int.
+        params.push(Math.floor(limit));
+      }
+      const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+      const sql = `SELECT ${l1QueryCols} FROM l1_records ${where} ORDER BY updated_time ASC, record_id ASC${hasLimit ? " LIMIT ?" : ""}`;
+      const raw = this.db.prepare(sql).all(...params) as Record<string, unknown>[];
 
       // Runtime sanity check: verify first row has expected columns (guards against schema drift)
       if (raw.length > 0 && !("record_id" in raw[0] && "content" in raw[0])) {
@@ -1680,19 +1721,9 @@ export class VectorStore implements IMemoryStore {
         return [];
       }
 
-      let rows = raw as unknown as L1RecordRow[];
-      // Prepared statements above optimize the common session/time predicates.
-      // Isolation dimensions are optional and can be combined with any query
-      // shape (notably L2 profile queries use teamId+agentId+updatedAfter
-      // without sessionKey). Apply them in memory to keep the statement matrix
-      // bounded and to match queryL1Paginated semantics.
-      if (filter?.teamId !== undefined) rows = rows.filter((r) => r.team_id === filter.teamId);
-      if (filter?.userId !== undefined) rows = rows.filter((r) => r.user_id === filter.userId);
-      if (filter?.agentId !== undefined) rows = rows.filter((r) => r.agent_id === filter.agentId);
-      if (taskId !== undefined) rows = rows.filter((r) => r.task_id === taskId);
-
+      const rows = raw as unknown as L1RecordRow[];
       this.logger?.info(
-        `${TAG} [L1-query] filter={sessionKey=${sessionKey ?? "(all)"}, sessionId=${sessionId ?? "(all)"}, teamId=${filter?.teamId ?? "(all)"}, userId=${filter?.userId ?? "(all)"}, agentId=${filter?.agentId ?? "(all)"}, taskId=${taskId ?? "(all)"}, updatedAfter=${updatedAfter ?? "(none)"}}, ` +
+        `${TAG} [L1-query] filter={sessionKey=${sessionKey ?? "(all)"}, sessionId=${sessionId ?? "(all)"}, teamId=${filter?.teamId ?? "(all)"}, userId=${filter?.userId ?? "(all)"}, agentId=${filter?.agentId ?? "(all)"}, taskId=${taskId ?? "(all)"}, updatedAfter=${updatedAfter ?? "(none)"}, afterRecordId=${afterRecordId ?? "(none)"}, limit=${limit ?? "(none)"}}, ` +
         `returned ${rows.length} record(s)`,
       );
       return rows;
@@ -1700,6 +1731,7 @@ export class VectorStore implements IMemoryStore {
       this.logger?.warn(
         `${TAG} [L1-query] FAILED (non-fatal, returning empty): ${err instanceof Error ? err.message : String(err)}`
       );
+      if (filter?.throwOnError) throw err;
       return [];
     }
   }

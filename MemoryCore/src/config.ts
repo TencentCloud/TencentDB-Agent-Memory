@@ -111,6 +111,17 @@ export interface PersonaConfig {
   l2MaxRecordsPerRun: number;
   /** Max total L1 content characters per L2 run (default: 60000). At least one record is always taken. */
   l2MaxCharsPerRun: number;
+  /**
+   * Optional low-frequency full L2 recalibration interval in hours (default: 0 = disabled).
+   *
+   * When > 0 and the interval has elapsed, L2 ignores the incremental watermark
+   * and re-reads the full L1 stock (still chunked by l2MaxRecordsPerRun /
+   * l2MaxCharsPerRun / hasMore). The calibration timestamp is recorded only after
+   * a complete successful sweep.
+   */
+  l2FullRecalibrationHours: number;
+  /** Optional low-frequency full L3 recalibration interval in hours (default: 0 = disabled). */
+  l3FullRecalibrationHours: number;
   /** Persona backup count (default: 3) */
   backupCount: number;
   /** Scene blocks backup count (default: 10) */
@@ -702,6 +713,8 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
       sceneTimeoutMs: num(personaGroup, "sceneTimeoutMs") ?? 480_000,
       l2MaxRecordsPerRun: Math.max(1, num(personaGroup, "l2MaxRecordsPerRun") ?? 200),
       l2MaxCharsPerRun: Math.max(1, num(personaGroup, "l2MaxCharsPerRun") ?? 60_000),
+      l2FullRecalibrationHours: Math.max(0, num(personaGroup, "l2FullRecalibrationHours") ?? 0),
+      l3FullRecalibrationHours: Math.max(0, num(personaGroup, "l3FullRecalibrationHours") ?? 0),
       backupCount: num(personaGroup, "backupCount") ?? 3,
       sceneBackupCount: num(personaGroup, "sceneBackupCount") ?? 10,
       model: optStr(personaGroup, "model"),

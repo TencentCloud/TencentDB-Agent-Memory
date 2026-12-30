@@ -15,7 +15,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { MemoryTdaiConfig } from "../config.js";
-import { sliceL2Batch } from "./l2-batch.js";
+import { compareL2Cursors, sliceL2Batch } from "./l2-batch.js";
 import { MemoryPipelineManager } from "./pipeline-manager.js";
 import type { L2Runner } from "./pipeline-manager.js";
 import { SessionFilter } from "./session-filter.js";
@@ -738,57 +738,130 @@ export function createL2Runner(opts: {
   const { pluginDataDir, cfg, openclawConfig, vectorStore, logger, instanceId, llmRunner, storage, checkpointLock } = opts;
   let profileBaseline = new Map<string, { version: number; contentMd5: string; createdAtMs: number }>();
 
-  return async (sessionKey: string, cursor?: string) => {
+  return async (sessionKey: string, cursor?: string, afterRecordId?: string) => {
     const jevGateId = opts.executionContext?.jevGateId ?? randomUUID();
     let latestSceneDiff: L2SceneDiffDiagnostic | undefined;
     const profileFilter = parseProfileL2Key(sessionKey);
     const l2RunStartMs = Date.now();
-    logger.debug?.(
-      `${TAG} [L2] session=${sessionKey}, profile=${profileFilter ? buildIsolationScope(profileFilter) : "(legacy-session)"}, updatedAfter=${cursor ?? "(full)"}`,
-    );
 
     if (!openclawConfig && !llmRunner) {
       logger.warn(`${TAG} [L2] No OpenClaw config and no LLM runner, skipping scene extraction`);
       return;
     }
 
+    // Root checkpoint owns the durable L2 watermark + optional recalibration
+    // progress. The process-local/Redis session state can be lost on restart;
+    // this checkpoint is the recovery source.
+    const rootCheckpoint = new CheckpointManager(pluginDataDir, logger, storage, checkpointLock);
+    const rootCp = await rootCheckpoint.read();
+    const rootState = rootCp.pipeline_states?.[sessionKey];
+    const rawCheckpointCursor = rootState?.last_extraction_updated_time || "";
+    const rawCheckpointRecordId = rootState?.last_extraction_record_id || "";
+    const recalibrationHours = cfg.persona.l2FullRecalibrationHours ?? 0;
+    const recalibrationAt = rootState?.l2_full_recalibration_at || "";
+    const progressCursor = rootState?.l2_full_recalibration_cursor || "";
+    const progressRecordId = rootState?.l2_full_recalibration_record_id || "";
+    const recalibrationTimeMs = Date.parse(recalibrationAt);
+    const recalibrationDue = recalibrationHours > 0 && (
+      !recalibrationAt
+      || !Number.isFinite(recalibrationTimeMs)
+      || Date.now() - recalibrationTimeMs >= recalibrationHours * 3_600_000
+    );
+    const fullRecalibrationActive = recalibrationHours > 0 && (recalibrationDue || Boolean(progressCursor));
+    const passedCursor = cursor || "";
+    const passedRecordId = afterRecordId || "";
+    const incrementalFromPassed = compareL2Cursors(passedCursor, passedRecordId, "", "") > 0;
+    const incrementalFromCheckpoint = compareL2Cursors(rawCheckpointCursor, rawCheckpointRecordId, "", "") > 0;
+    let incrementalCursor: string | undefined;
+    let incrementalRecordId: string | undefined;
+    if (incrementalFromPassed || incrementalFromCheckpoint) {
+      const useCheckpoint = compareL2Cursors(
+        rawCheckpointCursor, rawCheckpointRecordId, passedCursor, passedRecordId,
+      ) > 0;
+      incrementalCursor = useCheckpoint ? rawCheckpointCursor : passedCursor;
+      incrementalRecordId = useCheckpoint ? rawCheckpointRecordId : passedRecordId;
+    }
+    if (!fullRecalibrationActive && !cursor && rawCheckpointCursor) {
+      logger.info(
+        `${TAG} [L2] Recovered L2 cursor from checkpoint: session=${sessionKey} ` +
+        `cursor=${rawCheckpointCursor} recordId=${rawCheckpointRecordId || "(none)"}`,
+      );
+    }
+    const effectiveCursor = fullRecalibrationActive
+      ? (progressCursor || undefined)
+      : incrementalCursor;
+    const effectiveRecordId = fullRecalibrationActive
+      ? (progressRecordId || undefined)
+      : incrementalRecordId;
+    logger.debug?.(
+      `${TAG} [L2] session=${sessionKey}, profile=${profileFilter ? buildIsolationScope(profileFilter) : "(legacy-session)"}, updatedAfter=${effectiveCursor ?? "(full)"}, afterRecordId=${effectiveRecordId ?? "(none)"}, fullRecalibration=${fullRecalibrationActive}`,
+    );
+
     let records: Array<{ content: string; created_at: string; event_time: string; id: string; updatedAt: string; teamId?: string; userId?: string; agentId?: string; sessionId?: string; taskId?: string }>;
+    let batchCursorRecords: Array<{ updatedAt: string; id: string }> = [];
     let hasMore = false;
 
     if (vectorStore && !vectorStore.isDegraded()) {
       const { queryMemoryRecords } = await import("../core/record/l1-reader.js");
-      const memRecords = await queryMemoryRecords(vectorStore, profileFilter ? {
-        teamId: profileFilter.teamId,
-        userId: profileFilter.userId,
-        agentId: profileFilter.agentId,
-        sessionId: profileFilter.sessionId,
-        updatedAfter: cursor,
-      } : {
-        sessionKey,
-        updatedAfter: cursor,
-      }, logger);
+      const maxRecordsPerRun = Math.max(1, cfg.persona.l2MaxRecordsPerRun);
+      // Hard cap on storage read output. Over-fetch 2x the per-run record
+      // budget so char-budget splits never need an unbounded scan. Query one
+      // extra row to distinguish "backlog >= fetchLimit" from exactly
+      // fetchLimit without an extra empty follow-up run.
+      const fetchLimit = Math.max(2, maxRecordsPerRun * 2);
+      let fetched;
+      try {
+        fetched = await queryMemoryRecords(vectorStore, {
+          ...(profileFilter ? {
+            teamId: profileFilter.teamId,
+            userId: profileFilter.userId,
+            agentId: profileFilter.agentId,
+            sessionId: profileFilter.sessionId,
+          } : { sessionKey }),
+          updatedAfter: effectiveCursor,
+          afterRecordId: effectiveRecordId,
+          limit: fetchLimit + 1,
+          throwOnError: true,
+        }, logger);
+      } catch (err) {
+        logger.error(
+          `${TAG} [L2] L1 query failed (session=${sessionKey}, updatedAfter=${effectiveCursor ?? "(full)"}, ` +
+          `afterRecordId=${effectiveRecordId ?? "(none)"}): ${err instanceof Error ? err.message : String(err)}`,
+        );
+        throw err;
+      }
+
+      const storeHasMore = fetched.length > fetchLimit;
+      const memRecords = storeHasMore ? fetched.slice(0, fetchLimit) : fetched;
 
       if (memRecords.length === 0) {
+        if (fullRecalibrationActive) {
+          await rootCheckpoint.completeL2FullRecalibration(sessionKey);
+          logger.info(`${TAG} [L2] Full recalibration completed (no records): session=${sessionKey}`);
+        }
         logger.debug?.(
-          `${TAG} [L2] No new L1 records since cursor (session=${sessionKey}, updatedAfter=${cursor ?? "(full)"}), skipping scene extraction`,
+          `${TAG} [L2] No new L1 records since cursor (session=${sessionKey}, updatedAfter=${effectiveCursor ?? "(full)"}), skipping scene extraction`,
         );
         return { skipped: true };
       }
 
       logger.debug?.(
-        `${TAG} [L2] Incremental query returned ${memRecords.length} record(s) (session=${sessionKey})`,
+        `${TAG} [L2] Incremental query returned ${memRecords.length} record(s) (session=${sessionKey}, limit=${fetchLimit}, storeHasMore=${storeHasMore})`,
       );
 
-      // 分批：积压很大时一次全部交给 LLM 会每次都超时。按 updatedAt 升序取前一批，
-      // 剩下的留在游标之后，由 worker 立即续排的 L2 继续处理。
-      // 游标是严格大于（updatedAfter >），所以切点不能把同一 updatedAt 的记录拆开，
-      // 否则下一批会永久跳过同时间戳的剩余记录。
-      memRecords.sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
-      const batch = sliceL2Batch(memRecords, cfg.persona.l2MaxRecordsPerRun, cfg.persona.l2MaxCharsPerRun);
-      if (batch.length < memRecords.length) {
+      // 分批：积压很大时一次全部交给 LLM 会每次都超时。按复合游标
+      // (updatedAt, id) 升序取前一批，剩下的留在游标之后，由 worker 立即续排的
+      // L2 继续处理。同 updatedAt 记录可被复合游标安全切分，因此批次严格遵守
+      // maxRecords / maxChars 上限。
+      memRecords.sort((a, b) => (
+        compareL2Cursors(a.updatedAt, a.id, b.updatedAt, b.id)
+      ));
+      const batch = sliceL2Batch(memRecords, maxRecordsPerRun, cfg.persona.l2MaxCharsPerRun);
+      batchCursorRecords = batch.map((r) => ({ updatedAt: r.updatedAt, id: r.id }));
+      if (storeHasMore || batch.length < memRecords.length) {
         hasMore = true;
         logger.info(
-          `${TAG} [L2] Backlog split (session=${sessionKey}): processing ${batch.length}/${memRecords.length} record(s) this run`,
+          `${TAG} [L2] Backlog split (session=${sessionKey}): processing ${batch.length}/${memRecords.length} record(s) this run (storeHasMore=${storeHasMore})`,
         );
       }
 
@@ -827,6 +900,10 @@ export function createL2Runner(opts: {
 
     let processedTotal = 0;
     let anyEmptyExtraction = false;
+    // Records whose group did not reach a successful extraction (LLM failure
+    // or an empty extraction). Cursor must stop strictly before their earliest
+    // updated_time so a later run retries them.
+    const unconsumedRecords: typeof records = [];
     const l2PromptTargets = [...grouped.values()].map((groupRecords) => ({
       teamId: groupRecords[0]?.teamId,
       agentId: groupRecords[0]?.agentId,
@@ -888,6 +965,7 @@ export function createL2Runner(opts: {
         // A failed batch used to be swallowed here with a bare `continue`, so
         // the orchestration layer logged nothing at all. Surface the stage and
         // the propagated reason (the extractor already logged the stack).
+        unconsumedRecords.push(...groupRecords);
         logger.warn(
           `【P1】${TAG} [L2] Extraction failed, skipping group: session=${sessionKey} ` +
           `success=${extractResult.success} processed=${extractResult.memoriesProcessed} ` +
@@ -897,6 +975,7 @@ export function createL2Runner(opts: {
       }
       if (extractResult.emptyExtraction) {
         anyEmptyExtraction = true;
+        unconsumedRecords.push(...groupRecords);
         logger.warn(`${TAG} [L2] Extraction produced no file changes (empty run), skipping checkpoint increment`);
         continue;
       }
@@ -1055,17 +1134,59 @@ export function createL2Runner(opts: {
       processedTotal += extractResult.memoriesProcessed;
     }
 
+    const hadUnconsumed = unconsumedRecords.length > 0;
+    let safeCursor: string | undefined;
+    let safeRecordId: string | undefined;
+    if (batchCursorRecords.length > 0) {
+      let consumed: Array<{ updatedAt: string; id: string }>;
+      if (!hadUnconsumed) {
+        consumed = batchCursorRecords;
+      } else {
+        const minUnconsumed = unconsumedRecords
+          .map((r) => ({ updatedAt: r.updatedAt, id: r.id }))
+          .sort((a, b) => compareL2Cursors(a.updatedAt, a.id, b.updatedAt, b.id))[0]!;
+        consumed = batchCursorRecords.filter((r) => (
+          compareL2Cursors(r.updatedAt, r.id, minUnconsumed.updatedAt, minUnconsumed.id) < 0
+        ));
+      }
+      const lastConsumed = consumed[consumed.length - 1];
+      if (lastConsumed) {
+        safeCursor = lastConsumed.updatedAt;
+        safeRecordId = lastConsumed.id;
+      }
+    }
+    // Failure means retry on the next scheduled run; never advertise hasMore
+    // for a partially-failed batch (would spin on the same failure).
+    const resultHasMore = hadUnconsumed ? false : hasMore;
+
     if (processedTotal > 0) {
-      const latestCursor = records.reduce((latest, r) => r.updatedAt > latest ? r.updatedAt : latest, "");
+      if (safeCursor) {
+        await rootCheckpoint.advanceL2Cursor(sessionKey, safeCursor, safeRecordId);
+        if (fullRecalibrationActive) {
+          if (!hadUnconsumed && !resultHasMore) {
+            await rootCheckpoint.completeL2FullRecalibration(sessionKey);
+            logger.info(
+              `${TAG} [L2] Full recalibration completed: session=${sessionKey} ` +
+              `cursor=${safeCursor} recordId=${safeRecordId ?? "(none)"}`,
+            );
+          } else {
+            await rootCheckpoint.setL2FullRecalibrationProgress(
+              sessionKey, safeCursor, safeRecordId,
+            );
+          }
+        }
+      }
       // Completion was debug-only: a successful L2 run left no info-level trace
       // and carried no duration, so a slow scene extraction was invisible.
       logger.info(
         `${TAG} [L2] Extraction complete: session=${sessionKey} processed=${processedTotal} ` +
-        `latestCursor=${latestCursor} dur_ms=${Date.now() - l2RunStartMs}`,
+        `latestCursor=${safeCursor ?? "(unchanged)"} latestRecordId=${safeRecordId ?? "(none)"} ` +
+        `hasMore=${resultHasMore} dur_ms=${Date.now() - l2RunStartMs}`,
       );
       return {
-        latestCursor: latestCursor || undefined,
-        hasMore,
+        latestCursor: safeCursor,
+        latestRecordId: safeRecordId,
+        hasMore: resultHasMore,
         sceneDiff: latestSceneDiff,
         jevGateId,
       };
@@ -1144,13 +1265,23 @@ export function createL3Runner(opts: {
         storage: scopedStore,
       });
 
+      const l3RecalibrationHours = cfg.persona.l3FullRecalibrationHours ?? 0;
+      let forceFull = false;
+      if (l3RecalibrationHours > 0) {
+        const recalCp = await new CheckpointManager(scopedDir, logger, scopedStore, opts.checkpointLock).read();
+        const recalAt = recalCp.last_l3_full_recalibration_at || "";
+        const recalMs = Date.parse(recalAt);
+        forceFull = !recalAt || !Number.isFinite(recalMs)
+          || Date.now() - recalMs >= l3RecalibrationHours * 3_600_000;
+      }
+
       const triggerResult = await trigger.shouldGenerate();
-      let shouldGenerate = triggerResult.should;
-      let generationReason = triggerResult.reason;
+      let shouldGenerate = forceFull || triggerResult.should;
+      let generationReason = forceFull ? "full_recalibration" : triggerResult.reason;
       let jevAddedLockMs = 0;
       let gateId = context?.jevGateId;
       const scopeIsolation = parseProfileIsolationScope(scope) ?? {};
-      if (!shouldGenerate && cfg.persona.triggerMode === "jev") {
+      if (!forceFull && !shouldGenerate && cfg.persona.triggerMode === "jev") {
         const gateStartedAt = Date.now();
         const gate = await evaluateL3JevGate({
           dataDir: scopedDir,
@@ -1174,7 +1305,7 @@ export function createL3Runner(opts: {
         generationReason = gate.label
           ? `JEV(${JEV_PROMPT_VERSION}): ${gate.label}`
           : `JEV(${JEV_PROMPT_VERSION}) deferred: ${gate.reason}`;
-      } else if (cfg.persona.triggerMode === "jev") {
+      } else if (!forceFull && cfg.persona.triggerMode === "jev") {
         // Existing trigger policy has priority and bypasses JEV.
         emitJevDiagnostic(logger, cfg.persona.jev.diagnostics.mode, "memory.l3_jev.eligibility", {
           instance_id: instanceId,
@@ -1262,6 +1393,7 @@ export function createL3Runner(opts: {
         llmRunner,
         storage: scopedStore,
         traceContext: scopeIsolation,
+        forceFull,
       });
       const genResult = await generator.generateLocalPersona(generationReason);
 
@@ -1289,6 +1421,7 @@ export function createL3Runner(opts: {
       if (genResult === "unchanged") {
         logger.info(`${TAG} [L3] Persona generation skipped (no changes, scope=${scope})`);
         await checkpoint.markPersonaGenerated(personaMarker);
+        if (forceFull) await checkpoint.completeL3FullRecalibration();
         const after = await checkpoint.read();
         emitCheckpointDiagnostic({
           logger, cfg, instanceId, context, gateId, scopeIsolation,
@@ -1313,6 +1446,7 @@ export function createL3Runner(opts: {
       if (changedProfiles.length === 0) {
         logger.debug?.(`${TAG} [L3] No changed Persona profiles, skipping generation provenance`);
         await checkpoint.markPersonaGenerated(personaMarker);
+        if (forceFull) await checkpoint.completeL3FullRecalibration();
         const checkpointAfterSync = await checkpoint.read();
         emitCheckpointDiagnostic({
           logger, cfg, instanceId, context, gateId, scopeIsolation,
@@ -1369,6 +1503,7 @@ export function createL3Runner(opts: {
       });
 
       await checkpoint.markPersonaGenerated(personaMarker);
+      if (forceFull) await checkpoint.completeL3FullRecalibration();
       const checkpointAfterGeneration = await checkpoint.read();
       emitCheckpointDiagnostic({
         logger, cfg, instanceId, context, gateId, scopeIsolation,

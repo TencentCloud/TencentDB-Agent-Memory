@@ -135,7 +135,7 @@ import type { TimerScanner } from "../services/timer-scanner.js";
 import type { PipelineWorker } from "../services/pipeline-worker.js";
 import type { StatefulPipelineManager } from "../utils/stateful-pipeline-manager.js";
 import type { PipelineLogger } from "../utils/pipeline-factory.js";
-import { parsePipelineTimerMember } from "../core/state/timer-member.js";
+import { normalizePipelineTenant, parsePipelineTimerMember } from "../core/state/timer-member.js";
 
 const TAG = "[tdai-gateway]";
 const VERSION = "0.1.0";
@@ -3028,7 +3028,8 @@ export class TdaiGateway {
 
         // Dedup: if triggered by timer but session already processed (count=0), skip
         if (task.data?.triggeredBy === "timer_scanner" && gateway.stateBackend) {
-          const state = await gateway.stateBackend.getSessionState(instanceId, task.sessionId, teamId, agentId);
+          const l1Tenant = normalizePipelineTenant(teamId, agentId);
+          const state = await gateway.stateBackend.getSessionState(instanceId, task.sessionId, l1Tenant.teamId, l1Tenant.agentId);
           if (state && state.conversation_count === 0) {
             gateway.logger.debug?.(`[executor] L1 skipped: session ${task.sessionId} already processed (count=0)`);
             return;
@@ -3106,16 +3107,19 @@ export class TdaiGateway {
           }
         }
 
-        // Read L2 cursor from session state.
-        // Prefer last_extraction_updated_time (updatedAt of the newest L1
-        // record already consumed). Fall back to l2_last_extraction_time only
-        // for sessions written by older versions that never stored the record
-        // cursor — that legacy value is the L2 completion time and can skip L1
-        // records written while the previous L2 was running.
+        // Read L2 cursor from session state. last_extraction_updated_time is
+        // the updatedAt of the newest L1 record already consumed; the runner
+        // falls back to the durable checkpoint copy when state was lost on
+        // restart. Do NOT fall back to l2_last_extraction_time: that is the
+        // L2 completion wall clock and permanently skips L1 records written
+        // while the previous L2 was running.
         let cursor: string | undefined;
+        let cursorRecordId: string | undefined;
         if (gateway.stateBackend) {
-          const state = await gateway.stateBackend.getSessionState(instanceId, task.sessionId, teamId, agentId);
-          cursor = state?.last_extraction_updated_time || state?.l2_last_extraction_time || undefined;
+          const l2Tenant = normalizePipelineTenant(teamId, agentId);
+          const state = await gateway.stateBackend.getSessionState(instanceId, task.sessionId, l2Tenant.teamId, l2Tenant.agentId);
+          cursor = state?.last_extraction_updated_time || undefined;
+          cursorRecordId = state?.last_extraction_record_id || undefined;
         }
 
         if (signal?.aborted) throw signal.reason ?? new Error("executeL2: aborted before LLM");
@@ -3150,6 +3154,7 @@ export class TdaiGateway {
             sessionId: task.sessionId,
           },
           resolveCheckpointLock(instanceId),
+          cursorRecordId,
         );
         task.data = {
           ...task.data,
@@ -3166,6 +3171,9 @@ export class TdaiGateway {
         // L2 cursor to the newest processed L1 record, not to the wall clock.
         if (result.latestCursor) {
           (task as any)._l2LatestCursor = result.latestCursor;
+          (task as any)._l2NextCursor = result.latestCursor;
+          (task as any)._l2LatestRecordId = result.latestRecordId;
+          (task as any)._l2NextRecordId = result.latestRecordId;
         }
         // Batch budget hit: the worker re-enqueues an L2 after releasing the lock.
         if (result.hasMore) {

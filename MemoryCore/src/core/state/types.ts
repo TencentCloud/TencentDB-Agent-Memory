@@ -25,6 +25,8 @@ export interface PipelineSessionState {
   conversation_count: number;
   last_extraction_time: string;
   last_extraction_updated_time: string;
+  /** Tie-breaker record id for the L2 composite cursor `(updated_time, record_id)`. */
+  last_extraction_record_id?: string;
   last_active_time: number;
   l2_pending_l1_count: number;
   warmup_threshold: number;
@@ -35,6 +37,7 @@ export const DEFAULT_PIPELINE_STATE: PipelineSessionState = {
   conversation_count: 0,
   last_extraction_time: "",
   last_extraction_updated_time: "",
+  last_extraction_record_id: "",
   last_active_time: 0,
   l2_pending_l1_count: 0,
   warmup_threshold: 0,

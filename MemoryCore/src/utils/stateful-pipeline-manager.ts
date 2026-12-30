@@ -19,7 +19,8 @@
 
 import type { IStateBackend, TaskPayload } from "../core/state/types.js";
 import type { PipelineSessionState as StatePipelineSessionState } from "../core/state/types.js";
-import { buildPipelineTimerMember } from "../core/state/timer-member.js";
+import { buildPipelineTimerMember, legacyPipelineTimerMember, normalizePipelineTenant, parseProfileSessionTenant } from "../core/state/timer-member.js";
+import { compareL2Cursors } from "./l2-batch.js";
 import type { PipelineSessionState as CheckpointPipelineSessionState } from "./checkpoint.js";
 import { SessionFilter } from "./session-filter.js";
 import { report } from "../core/report/reporter.js";
@@ -70,13 +71,14 @@ export interface L1RunnerResult {
 export type L1Runner = (params: { sessionKey: string; msg: CapturedMessage[]; bg_msg: CapturedMessage[] }) => Promise<L1RunnerResult | void>;
 export interface L2RunnerResult {
   latestCursor?: string;
+  latestRecordId?: string;
   /** True if the per-run batch budget was hit and L1 records remain past latestCursor. */
   hasMore?: boolean;
   /** Content-free persisted scene delta for L2→L3 diagnostic correlation. */
   sceneDiff?: import("../core/persona/jev-gate.js").L2SceneDiffDiagnostic;
   jevGateId?: string;
 }
-export type L2Runner = (sessionKey: string, cursor?: string) => Promise<L2RunnerResult | void>;
+export type L2Runner = (sessionKey: string, cursor?: string, afterRecordId?: string) => Promise<L2RunnerResult | void>;
 export type L3Runner = () => Promise<void>;
 export type PipelineStatePersister = (states: Record<string, CheckpointPipelineSessionState>) => Promise<void>;
 
@@ -158,15 +160,25 @@ export class StatefulPipelineManager {
       for (const [sessionKey, state] of Object.entries(restoredStates)) {
         if (this.sessionFilter.shouldSkip(sessionKey)) continue;
 
+        const tenant = this.resolveTenant(sessionKey);
+        const existing = await this.stateBackend.getSessionState(
+          this.defaultInstanceId, sessionKey, tenant.teamId, tenant.agentId,
+        );
+        const restoredTs = existing?.last_extraction_updated_time || "";
+        const restoredId = existing?.last_extraction_record_id || "";
+        const checkpointTs = state.last_extraction_updated_time || "";
+        const checkpointId = state.last_extraction_record_id || "";
+        const useCheckpoint = compareL2Cursors(checkpointTs, checkpointId, restoredTs, restoredId) > 0;
         await this.stateBackend.updateSessionState(this.defaultInstanceId, sessionKey, {
           conversation_count: state.conversation_count,
           last_active_time: state.last_active_time,
           l2_pending_l1_count: state.l2_pending_l1_count,
           warmup_threshold: state.warmup_threshold ?? 0,
           last_extraction_time: state.last_extraction_time,
-          last_extraction_updated_time: state.last_extraction_updated_time,
+          last_extraction_updated_time: useCheckpoint ? checkpointTs : restoredTs,
+          last_extraction_record_id: useCheckpoint ? checkpointId : restoredId,
           l2_last_extraction_time: state.l2_last_extraction_time,
-        });
+        }, tenant.teamId, tenant.agentId);
         restored++;
       }
       this.logger?.info(`${TAG} Restored ${restored} session state(s) to StateBackend`);
@@ -197,7 +209,8 @@ export class StatefulPipelineManager {
     const effectiveRounds = rounds ?? 1;
     this._activeInstances.add(effectiveInstanceId);
     const now = Date.now();
-    const state = await this.stateBackend.getSessionState(effectiveInstanceId, sessionKey, teamId, agentId);
+    const tenant = this.resolveTenant(sessionKey, teamId, agentId);
+    const state = await this.stateBackend.getSessionState(effectiveInstanceId, sessionKey, tenant.teamId, tenant.agentId);
     const warmupThreshold = this.getEffectiveThreshold(state?.warmup_threshold ?? (this.enableWarmup ? 1 : 0));
 
     const taskPayload: TaskPayload = {
@@ -205,22 +218,22 @@ export class StatefulPipelineManager {
       type: "L1",
       instanceId: effectiveInstanceId,
       sessionId: sessionKey,
-      teamId,
-      agentId,
+      teamId: tenant.teamId,
+      agentId: tenant.agentId,
       priority: 0,
-      data: { instanceId: effectiveInstanceId, teamId, agentId, ...serializeTraceContext() },
+      data: { instanceId: effectiveInstanceId, teamId: tenant.teamId, agentId: tenant.agentId, ...serializeTraceContext() },
       createdAt: now,
     };
 
     const result = await this.stateBackend.captureAtomic({
       instanceId: effectiveInstanceId,
       sessionId: sessionKey,
-      teamId,
-      agentId,
+      teamId: tenant.teamId,
+      agentId: tenant.agentId,
       // 实际消息已持久化到 Store；这里只原子计数，不再写无用 Buffer 占位符。
       threshold: warmupThreshold,
       fireAtMs: now + this.l1IdleTimeoutMs,
-      timerMember: buildPipelineTimerMember(sessionKey, "L1_idle", { teamId, agentId }),
+      timerMember: buildPipelineTimerMember(sessionKey, "L1_idle", { teamId: tenant.teamId, agentId: tenant.agentId }),
       taskPayload,
       nowMs: now,
       rounds: effectiveRounds,
@@ -238,7 +251,7 @@ export class StatefulPipelineManager {
       });
 
       // 推进 warmup 阈值
-      await this.advanceWarmupInBackend(sessionKey, state?.warmup_threshold ?? 1, teamId, agentId);
+      await this.advanceWarmupInBackend(sessionKey, state?.warmup_threshold ?? 1, tenant.teamId, tenant.agentId);
     } else {
       this.logger?.debug?.(
         `${TAG} [${sessionKey}] count=${result.conversationCount}/${warmupThreshold}, L1 idle timer set`,
@@ -259,14 +272,16 @@ export class StatefulPipelineManager {
       this.logger?.error?.(`${TAG} flushSession called without explicit instanceId (session=${sessionKey})`);
       return;
     }
-    const state = await this.stateBackend.getSessionState(effectiveInstanceId, sessionKey, teamId, agentId);
+    const tenant = this.resolveTenant(sessionKey, teamId, agentId);
+    const state = await this.stateBackend.getSessionState(effectiveInstanceId, sessionKey, tenant.teamId, tenant.agentId);
     if (!state || state.conversation_count === 0) {
       this.logger?.debug?.(`${TAG} [${sessionKey}] flushSession: nothing to flush`);
       return;
     }
 
-    // 取消 idle timer
-    await this.stateBackend.removeTimer(effectiveInstanceId, buildPipelineTimerMember(sessionKey, "L1_idle", { teamId, agentId }));
+    // 取消 idle timer（含旧版 unscoped member 的兼容清理）
+    await this.stateBackend.removeTimer(effectiveInstanceId, buildPipelineTimerMember(sessionKey, "L1_idle", tenant));
+    await this.stateBackend.removeTimer(effectiveInstanceId, legacyPipelineTimerMember(sessionKey, "L1_idle"));
 
     // 入队 flush task
     await this.stateBackend.enqueueTask({
@@ -274,10 +289,10 @@ export class StatefulPipelineManager {
       type: "flush",
       instanceId: effectiveInstanceId,
       sessionId: sessionKey,
-      teamId,
-      agentId,
+      teamId: tenant.teamId,
+      agentId: tenant.agentId,
       priority: 0,
-      data: { instanceId: effectiveInstanceId, teamId, agentId },
+      data: { instanceId: effectiveInstanceId, teamId: tenant.teamId, agentId: tenant.agentId },
       createdAt: Date.now(),
     });
 
@@ -314,16 +329,20 @@ export class StatefulPipelineManager {
       return;
     }
     const now = Date.now();
-    const state = await this.stateBackend.getSessionState(effectiveId, sessionKey, teamId, agentId);
+    const tenant = this.resolveTenant(sessionKey, teamId, agentId);
+    const state = await this.stateBackend.getSessionState(effectiveId, sessionKey, tenant.teamId, tenant.agentId);
     const lastL2 = state?.l2_last_extraction_time
       ? new Date(state.l2_last_extraction_time).getTime()
       : 0;
     const minIntervalFloor = lastL2 > 0 ? lastL2 + this.l2MinIntervalMs : 0;
     const desiredTime = Math.max(now + this.l2DelayAfterL1Ms, minIntervalFloor);
 
+    // Remove any legacy unscoped timer so an upgraded deployment does not keep
+    // a duplicate/orphan timer alive next to the scoped one.
+    await this.stateBackend.removeTimer(effectiveId, legacyPipelineTimerMember(sessionKey, "L2_schedule"));
     const advanced = await this.stateBackend.setTimerIfEarlier(
       effectiveId,
-      buildPipelineTimerMember(sessionKey, "L2_schedule", { teamId, agentId }),
+      buildPipelineTimerMember(sessionKey, "L2_schedule", tenant),
       desiredTime,
     );
 
@@ -345,9 +364,11 @@ export class StatefulPipelineManager {
       this.logger?.error?.(`${TAG} armL2MaxInterval called without explicit instanceId (session=${sessionKey})`);
       return;
     }
+    const tenant = this.resolveTenant(sessionKey, teamId, agentId);
+    await this.stateBackend.removeTimer(effectiveId, legacyPipelineTimerMember(sessionKey, "L2_schedule"));
     await this.stateBackend.setTimer(
       effectiveId,
-      `${sessionKey}:L2_schedule`,
+      buildPipelineTimerMember(sessionKey, "L2_schedule", tenant),
       Date.now() + this.l2MaxIntervalMs,
     );
   }
@@ -375,15 +396,16 @@ export class StatefulPipelineManager {
       return;
     }
     const now = Date.now();
+    const tenant = this.resolveTenant(sessionKey, teamId, agentId);
     await this.stateBackend.enqueueTask({
       id: `L1-drain-${sessionKey}-${now}`,
       type: "L1",
       instanceId: effectiveId,
       sessionId: sessionKey,
-      teamId,
-      agentId,
+      teamId: tenant.teamId,
+      agentId: tenant.agentId,
       priority: 0,
-      data: { instanceId: effectiveId, teamId, agentId, ...serializeTraceContext() },
+      data: { instanceId: effectiveId, teamId: tenant.teamId, agentId: tenant.agentId, ...serializeTraceContext() },
       createdAt: now,
     });
     this.logger?.debug?.(
@@ -410,11 +432,13 @@ export class StatefulPipelineManager {
       return;
     }
     const fireAtMs = Date.now() + this.l1IdleTimeoutMs;
+    const tenant = this.resolveTenant(sessionKey, teamId, agentId);
     // Use `setTimerIfEarlier` so a notifyConversation-armed earlier timer wins.
     // If no timer is pending, this sets it unconditionally.
+    await this.stateBackend.removeTimer(effectiveId, legacyPipelineTimerMember(sessionKey, "L1_idle"));
     await this.stateBackend.setTimerIfEarlier(
       effectiveId,
-      buildPipelineTimerMember(sessionKey, "L1_idle", { teamId, agentId }),
+      buildPipelineTimerMember(sessionKey, "L1_idle", tenant),
       fireAtMs,
     );
     this.logger?.debug?.(
@@ -432,12 +456,16 @@ export class StatefulPipelineManager {
   }
 
   async getSessionState(sessionKey: string): Promise<CheckpointPipelineSessionState | undefined> {
-    const state = await this.stateBackend.getSessionState(this.defaultInstanceId, sessionKey);
+    const tenant = this.resolveTenant(sessionKey);
+    const state = await this.stateBackend.getSessionState(
+      this.defaultInstanceId, sessionKey, tenant.teamId, tenant.agentId,
+    );
     if (!state) return undefined;
     return {
       conversation_count: state.conversation_count,
       last_extraction_time: state.last_extraction_time,
       last_extraction_updated_time: state.last_extraction_updated_time,
+      last_extraction_record_id: state.last_extraction_record_id ?? "",
       last_active_time: state.last_active_time,
       l2_pending_l1_count: state.l2_pending_l1_count,
       warmup_threshold: state.warmup_threshold,
@@ -466,14 +494,32 @@ export class StatefulPipelineManager {
 
     const next = currentThreshold * 2;
     const newThreshold = next >= this.everyNConversations ? 0 : next;
+    const tenant = this.resolveTenant(sessionKey, teamId, agentId);
     await this.stateBackend.updateSessionState(this.defaultInstanceId, sessionKey, {
       warmup_threshold: newThreshold,
       conversation_count: 0, // reset after L1 trigger
-    }, teamId, agentId);
+    }, tenant.teamId, tenant.agentId);
 
     this.logger?.debug?.(
       `${TAG} [${sessionKey}] Warmup ${newThreshold === 0 ? "graduated" : `advanced → ${newThreshold}`}`,
     );
+  }
+
+  /**
+   * Resolve the tenant scope for a session key. Prefer explicit tenant
+   * arguments; otherwise recover team/agent embedded in a profile L2 key
+   * (e.g. `profile:team:teamA|agent:agentA|session:s1`). This keeps non-default
+   * scopes restored from checkpoint under their own state key instead of
+   * collapsing them onto default/default.
+   */
+  private resolveTenant(
+    sessionKey: string,
+    teamId?: string,
+    agentId?: string,
+  ): { teamId: string; agentId: string } {
+    if (teamId || agentId) return normalizePipelineTenant(teamId, agentId);
+    const scoped = parseProfileSessionTenant(sessionKey);
+    return normalizePipelineTenant(scoped?.teamId, scoped?.agentId);
   }
 
   private async persistCurrentStates(): Promise<void> {
@@ -484,12 +530,16 @@ export class StatefulPipelineManager {
       const states: Record<string, CheckpointPipelineSessionState> = {};
 
       for (const sessionId of sessions) {
-        const state = await this.stateBackend.getSessionState(this.defaultInstanceId, sessionId);
+        const tenant = this.resolveTenant(sessionId);
+        const state = await this.stateBackend.getSessionState(
+          this.defaultInstanceId, sessionId, tenant.teamId, tenant.agentId,
+        );
         if (state) {
           states[sessionId] = {
             conversation_count: state.conversation_count,
             last_extraction_time: state.last_extraction_time,
             last_extraction_updated_time: state.last_extraction_updated_time,
+            last_extraction_record_id: state.last_extraction_record_id ?? "",
             last_active_time: state.last_active_time,
             l2_pending_l1_count: state.l2_pending_l1_count,
             warmup_threshold: state.warmup_threshold,

@@ -95,6 +95,68 @@ import {
   isoToEpochMs,
 } from "./doc-mappers.js";
 
+/**
+ * Build the Mongo query for L1 extraction reads.
+ *
+ * - Missing tenant fields written by older versions as "" are matched by the
+ *   default-scope filter (`$in: ["default", ""]`) so old rows stay visible.
+ * - `afterRecordId` adds the composite keyset tie-breaker
+ *   `(updated_time, _id) > (updatedAfter, afterRecordId)`.
+ */
+export function buildMongoL1Query(filter?: L1QueryFilter): Record<string, unknown> {
+  const q: Record<string, unknown> = {};
+  if (filter?.recordIds && filter.recordIds.length > 0) q._id = { $in: filter.recordIds };
+  if (filter?.sessionKey !== undefined) q.session_key = filter.sessionKey;
+  if (filter?.sessionId !== undefined) q.session_id = filter.sessionId;
+  if (filter?.taskId !== undefined) q.task_id = filter.taskId;
+  const tenantValue = (value: string) => (
+    value === DEFAULT_ISOLATION_ID ? { $in: [DEFAULT_ISOLATION_ID, ""] } : value
+  );
+  if (filter?.teamId !== undefined) q.team_id = tenantValue(filter.teamId);
+  if (filter?.userId !== undefined) q.user_id = tenantValue(filter.userId);
+  if (filter?.agentId !== undefined) q.agent_id = tenantValue(filter.agentId);
+  if (filter?.updatedAfter !== undefined) {
+    if (filter.afterRecordId !== undefined && filter.afterRecordId !== "") {
+      q.$or = [
+        { updated_time: { $gt: filter.updatedAfter } },
+        { updated_time: filter.updatedAfter, _id: { $gt: filter.afterRecordId } },
+      ];
+    } else {
+      q.updated_time = { $gt: filter.updatedAfter };
+    }
+  }
+  return q;
+}
+
+/**
+ * Supporting indexes for the L1 collection. The composite `{updated_time, _id}`
+ * index backs the incremental extraction query sort
+ * `{ updated_time: 1, _id: 1 }` (keyset pagination).
+ */
+export const MONGO_L1_SUPPORTING_INDEXES: Array<{ key: Document }> = [
+  { key: { updated_time_ms: 1 } },
+  { key: { updated_time: 1, _id: 1 } },
+  { key: { session_id: 1 } },
+  { key: { type: 1 } },
+  { key: { team_id: 1, agent_id: 1, user_id: 1 } },
+];
+
+export function buildMongoL1FindOptions(filter?: L1QueryFilter): {
+  query: Record<string, unknown>;
+  sort: { updated_time: 1; _id: 1 };
+  limit?: number;
+} {
+  const query = buildMongoL1Query(filter);
+  const limit = filter?.limit;
+  return {
+    query,
+    sort: { updated_time: 1, _id: 1 },
+    ...(typeof limit === "number" && Number.isFinite(limit) && limit > 0
+      ? { limit: Math.floor(limit) }
+      : {}),
+  };
+}
+
 const TAG = "[memory-tdai][mongo]";
 
 export interface MongoMemoryStoreOptions {
@@ -173,12 +235,7 @@ export class MongoMemoryStore implements IMemoryStore {
         { key: { session_id: 1 } },
         { key: { team_id: 1, agent_id: 1, user_id: 1 } },
       ]),
-      db.collection(COLLECTIONS.L1).createIndexes([
-        { key: { updated_time_ms: 1 } },
-        { key: { session_id: 1 } },
-        { key: { type: 1 } },
-        { key: { team_id: 1, agent_id: 1, user_id: 1 } },
-      ]),
+      db.collection(COLLECTIONS.L1).createIndexes(MONGO_L1_SUPPORTING_INDEXES),
       db.collection(COLLECTIONS.PROFILES).createIndexes([
         { key: { type: 1, team_id: 1, agent_id: 1, user_id: 1 } },
       ]),
@@ -355,16 +412,10 @@ export class MongoMemoryStore implements IMemoryStore {
 
   async queryL1Records(filter?: L1QueryFilter): Promise<L1RecordRow[]> {
     const coll = await this.coll(COLLECTIONS.L1);
-    const q: Record<string, unknown> = {};
-    if (filter?.recordIds && filter.recordIds.length > 0) q._id = { $in: filter.recordIds };
-    if (filter?.sessionKey !== undefined) q.session_key = filter.sessionKey;
-    if (filter?.sessionId !== undefined) q.session_id = filter.sessionId;
-    if (filter?.taskId !== undefined) q.task_id = filter.taskId;
-    if (filter?.teamId !== undefined) q.team_id = filter.teamId;
-    if (filter?.userId !== undefined) q.user_id = filter.userId;
-    if (filter?.agentId !== undefined) q.agent_id = filter.agentId;
-    if (filter?.updatedAfter !== undefined) q.updated_time = { $gt: filter.updatedAfter };
-    const docs = await coll.find(q as never).toArray();
+    const { query, sort, limit } = buildMongoL1FindOptions(filter);
+    let cursor = coll.find(query as never).sort(sort);
+    if (limit) cursor = cursor.limit(limit);
+    const docs = await cursor.toArray();
     return docs.map((d) => docToL1RecordRow(d as unknown as L1Doc));
   }
 
