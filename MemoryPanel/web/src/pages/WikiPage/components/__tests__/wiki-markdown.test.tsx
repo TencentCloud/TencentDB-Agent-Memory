@@ -14,6 +14,27 @@ const pages: WikiPage[] = [
 ];
 
 describe('WikiMarkdown wikilink 编码与导航', () => {
+  it('keeps query-only Markdown links on the current Wiki page', () => {
+    const onNavigate = vi.fn();
+    render(
+      <WikiMarkdown
+        content="[Section](?view=full#intro) and [Page](?view=full)"
+        wikiId="wiki-1"
+        currentPageRef="index"
+        pages={pages}
+        onNavigate={onNavigate}
+        onMissing={vi.fn()}
+      />,
+    );
+
+    const section = screen.getByRole('link', { name: 'Section' });
+    expect(section).toHaveAttribute('href', '#/wiki?wiki=wiki-1&page=index#intro');
+    fireEvent.click(section);
+    expect(onNavigate).toHaveBeenLastCalledWith(pages[0], '#intro');
+    fireEvent.click(screen.getByRole('link', { name: 'Page' }));
+    expect(onNavigate).toHaveBeenLastCalledWith(pages[0], undefined);
+  });
+
   it('真实 ReactMarkdown + remarkWikiLinks 渲染中文、带空格及路径+fragment wikilink 并点击导航', () => {
     const onNavigate = vi.fn();
     const onMissing = vi.fn();
