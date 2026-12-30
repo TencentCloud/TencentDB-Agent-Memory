@@ -123,8 +123,8 @@ export class PersonaGenerator {
     // 3. Read changed scene contents (full raw content including META, matching Python reference)
     const changedSceneContents: string[] = [];
     for (const entry of changedScenes) {
+      let raw: string | null;
       try {
-        let raw: string | null;
         if (this.storage) {
           raw = await this.storage.readFile(`${StoragePaths.sceneBlocksDir}${entry.filename}`);
         } else {
@@ -132,13 +132,17 @@ export class PersonaGenerator {
           const path = await import("node:path");
           raw = await fs.default.readFile(path.default.join(this.dataDir, "scene_blocks", entry.filename), "utf-8");
         }
-        if (!raw) continue;
-        changedSceneContents.push(
-          `### [${changedSceneContents.length + 1}] ${entry.filename}\n\n\`\`\`markdown\n${raw}\n\`\`\``,
-        );
       } catch {
-        this.logger?.warn(`【P1】${TAG} Could not read scene block: ${entry.filename}`);
+        raw = null;
       }
+      // Both "generated" and "unchanged" advance the checkpoint for all changed scenes.
+      if (!raw?.trim()) {
+        this.logger?.warn(`【P1】${TAG} Changed scene missing, empty or unreadable: ${entry.filename}. Keeping checkpoint for retry.`);
+        return "failed";
+      }
+      changedSceneContents.push(
+        `### [${changedSceneContents.length + 1}] ${entry.filename}\n\n\`\`\`markdown\n${raw}\n\`\`\``,
+      );
     }
 
     if (changedSceneContents.length === 0 && existingPersona) {
