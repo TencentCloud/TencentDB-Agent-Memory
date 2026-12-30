@@ -12,7 +12,7 @@
  *   lib 层 cascadeDeleteWikiPagesWithRefs 做引用级联。
  */
 
-import { join, resolve, normalize, dirname } from "node:path";
+import { basename, join, resolve, normalize, dirname, relative } from "node:path";
 import {
   rmSync,
   mkdirSync,
@@ -43,6 +43,13 @@ import {
   sha256Bytes,
   type SourceStatus,
 } from "../engines/wiki/index-db.js";
+import {
+  ensureMarkdownExtension,
+  isInsideRoot,
+  isMarkdownFileName,
+  isStructuralWikiFile,
+  stripMarkdownExtension,
+} from "../engines/wiki/ingest-v2/safe-path.js";
 import { previewModeOf, toPreviewFormat, type PreviewFormat } from "../document-converter/format-registry.js";
 import { getWikiBinaryFileMaxBytes } from "../config.js";
 import { toSourceText } from "../document-converter/index.js";
@@ -268,16 +275,6 @@ const RAW_READ_MAX = 50;
 const RAW_WRITE_MAX = 50;
 const PAGE_READ_MAX = 20;
 const PAGE_WRITE_MAX = 20;
-
-/** wiki/ 下不允许 page/write 与 page/rm 触碰的结构性文件（去掉 .md 也算）。 */
-const PAGE_FORBIDDEN_REFS = new Set([
-  "index",
-  "schema",
-  "purpose",
-  "wiki/index",
-  "wiki/schema",
-  "wiki/purpose",
-]);
 
 export class WikiService {
   private readonly store: IKnowledgeStore;
@@ -1299,41 +1296,40 @@ export class WikiService {
     const cleanRef = ref.replace(/^wiki\//, "");
     if (cleanRef.includes("..")) return null;
 
-    // resolve 成绝对路径，避免 projectPath 是相对路径时比较失败。
     const wikiDir = resolve(projectPath, "wiki");
-    const wikiDirSep = wikiDir.endsWith("/") ? wikiDir : wikiDir + "/";
+    const target = resolve(wikiDir, ensureMarkdownExtension(cleanRef));
+    if (target === wikiDir || !isInsideRoot(wikiDir, target)) return null;
+    if (isMarkdownFileName(cleanRef)) {
+      return opts.allowMissing || existsSync(target) ? target : null;
+    }
 
-    // 先按原样尝试，再尝试补 .md 扩展。
-    const candidates = cleanRef.endsWith(".md") ? [cleanRef] : [cleanRef + ".md", cleanRef];
-    for (const c of candidates) {
-      const safe = resolve(wikiDir, c);
-      if (safe !== wikiDir && !safe.startsWith(wikiDirSep)) continue;
-      if (opts.allowMissing) {
-        // write 路径补 .md：允许任何其中一个
-        return c.endsWith(".md") ? safe : null;
-      }
-      if (existsSync(safe)) return safe;
+    // page/ls strips the suffix. Match actual directory entries rather than probing
+    // four paths: on a case-insensitive volume those could all name the same file.
+    const parent = dirname(target);
+    if (existsSync(parent)) {
+      const stem = stripMarkdownExtension(basename(target));
+      const matches = readdirSync(parent, { withFileTypes: true }).filter((entry) =>
+        !entry.isDirectory() && isMarkdownFileName(entry.name) && stripMarkdownExtension(entry.name) === stem,
+      );
+      if (matches.length > 1) throw new Error("ambiguous page ID: use the full path with its Markdown extension");
+      if (matches.length === 1) return join(parent, matches[0].name);
     }
-    if (opts.allowMissing) {
-      // 没匹配 .md 候选时，强制补 .md
-      const safe = resolve(wikiDir, cleanRef.endsWith(".md") ? cleanRef : cleanRef + ".md");
-      if (safe === wikiDir || !safe.startsWith(wikiDirSep)) return null;
-      return safe;
-    }
-    return null;
+
+    if (opts.allowMissing || existsSync(target)) return target;
+    const literal = resolve(wikiDir, cleanRef);
+    return literal !== wikiDir && isInsideRoot(wikiDir, literal) && existsSync(literal) ? literal : null;
   }
 
   /** 把 wiki/.../page.md 绝对路径转换回 ref（如 "concepts/redis"）。 */
   private absToPageRef(projectPath: string, abs: string): string {
     const wikiDir = resolve(projectPath, "wiki");
-    const prefix = wikiDir.endsWith("/") ? wikiDir : wikiDir + "/";
-    if (!abs.startsWith(prefix)) return abs;
-    return abs.slice(prefix.length).replace(/\.md$/, "");
+    if (!isInsideRoot(wikiDir, abs)) return abs;
+    return stripMarkdownExtension(relative(wikiDir, abs).replace(/\\/g, "/"));
   }
 
   private isForbiddenPageRef(ref: string): boolean {
-    const cleanRef = ref.replace(/^wiki\//, "").replace(/\.md$/, "");
-    return PAGE_FORBIDDEN_REFS.has(cleanRef) || PAGE_FORBIDDEN_REFS.has(`wiki/${cleanRef}`);
+    const cleanRef = stripMarkdownExtension(ref.replace(/^wiki\//i, ""));
+    return isStructuralWikiFile(`${cleanRef}.md`);
   }
 
   private scanPagesRecursive(
@@ -1355,7 +1351,7 @@ export class WikiService {
         this.scanPagesRecursive(baseDir, full, out);
         continue;
       }
-      if (!entry.endsWith(".md")) continue;
+      if (!isMarkdownFileName(entry)) continue;
       let content = "";
       try {
         content = readFileSync(full, "utf-8");
@@ -1363,11 +1359,11 @@ export class WikiService {
         continue;
       }
       const rel = full.slice(baseDir.length + 1).replace(/\\/g, "/");
-      const id = rel.replace(/\.md$/, "");
+      const id = stripMarkdownExtension(rel);
       const fm = parseFrontmatterMin(content);
       out.push({
         id,
-        title: fm.title || entry.replace(/\.md$/, "").replace(/-/g, " "),
+        title: fm.title || stripMarkdownExtension(entry).replace(/-/g, " "),
         type: fm.type || "other",
         path: `wiki/${rel}`,
         ...(fm.description ? { description: fm.description } : {}),
