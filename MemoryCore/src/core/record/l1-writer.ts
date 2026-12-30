@@ -359,12 +359,12 @@ export async function writeMemory(params: {
         const deleteFilter = teamId || userId || agentId || sessionId
           ? { teamId, userId, agentId, sessionId: sessionId || undefined, sessionKey }
           : undefined;
-        if (deleteFilter) {
-          await vectorStore.deleteL1Batch(decision.target_ids, deleteFilter);
-        } else {
-          await vectorStore.deleteL1Batch(decision.target_ids);
+        const deleteOk = deleteFilter
+          ? await vectorStore.deleteL1Batch(decision.target_ids, deleteFilter)
+          : await vectorStore.deleteL1Batch(decision.target_ids);
+        if (!deleteOk) {
+          logger?.warn?.(`${TAG} VectorStore delete did not commit for ${decision.action}; continuing without replaying the merge`);
         }
-        logger?.debug?.(`${TAG} VectorStore: deleted ${decision.target_ids.length} target record(s) for ${decision.action}`);
       } catch (err) {
         logger?.warn?.(
           `${TAG} VectorStore delete failed for ${decision.action}: ${err instanceof Error ? err.message : String(err)}`,
@@ -376,7 +376,6 @@ export async function writeMemory(params: {
     } catch (err) {
       logger?.warn?.(`${TAG} JSONL append failed (non-fatal, VDB write continues): ${err instanceof Error ? err.message : String(err)}`);
     }
-    logger?.debug?.(`${TAG} ${decision.action} memory: removed [${decision.target_ids.join(",")}] from VectorStore → ${record.id}: ${finalContent.slice(0, 80)}...`);
   } else {
     // store: append a new line
     try {
@@ -415,7 +414,11 @@ export async function writeMemory(params: {
       }
 
       const upsertOk = await vectorStore.upsertL1(record, embedding);
-      logger?.debug?.(`${TAG} [vec-dual-write] upsert result=${upsertOk} id=${record.id}`);
+      if (!upsertOk) {
+        logger?.warn?.(`${TAG} VectorStore upsert did not commit for id=${record.id}; check JSONL and the retrieval store separately`);
+      } else {
+        logger?.debug?.(`${TAG} [vec-dual-write] upsert committed id=${record.id}`);
+      }
     } catch (err) {
       // Vector write failure should NOT block the main JSONL write
       logger?.warn?.(
