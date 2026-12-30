@@ -32,7 +32,7 @@ import {
 import type { ISkillStore, SkillSearchResult } from "./skill-store.interface.js";
 import { SkillVersioning } from "./skill-versioning.js";
 import { randomBase62 } from "../../utils/short-id.js";
-import { strToU8, zipSync } from "fflate";
+import { strToU8, zipSync, type Zippable } from "fflate";
 import {
   SkillPermissionError,
   assertOwner,
@@ -908,24 +908,21 @@ function buildZip(
   skillMdContent: string,
   resources: Array<{ path: string; content: string; encoding: "base64"; is_executable: boolean }>,
 ): Buffer {
-  const files: Record<string, [Uint8Array, { level?: number; mtime?: Date; mode?: number }?]> = {};
+  // ZIP 用 os=3 标识 Unix，外部属性的高 16 位保存文件类型和权限。
+  const regular = { os: 3, attrs: 0o100644 << 16 };
+  const executable = { os: 3, attrs: 0o100755 << 16 };
+  const files: Zippable = {
+    [`${name}/SKILL.md`]: [strToU8(skillMdContent), regular],
+  };
 
-  // 1. SKILL.md
-  files[`${name}/SKILL.md`] = [strToU8(skillMdContent)];
-
-  // 2. 资源文件（直接放在 name/ 下，与导入源目录结构一致）
+  // 资源文件直接放在 name/ 下，与导入源目录结构一致。
   for (const r of resources) {
     const key = `${name}/${r.path}`;
     const buf = r.encoding === "base64"
       ? Uint8Array.from(Buffer.from(r.content, "base64"))
       : strToU8(r.content);
-    files[key] = [buf, {
-      mode: r.is_executable ? 0o755 : 0o644,
-    }];
+    files[key] = [buf, r.is_executable ? executable : regular];
   }
 
-  // fflate 的 Zippable 类型对 value 的约束与我们的 Record 不完全一致，
-  // 但运行时完全兼容（Uint8Array + opts tuple 就是合法的 ZippableFile）。
-  const zipped = zipSync(files as unknown as Parameters<typeof zipSync>[0]);
-  return Buffer.from(zipped);
+  return Buffer.from(zipSync(files));
 }
