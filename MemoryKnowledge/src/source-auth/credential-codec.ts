@@ -19,5 +19,10 @@ export function encodeSecret(plain: string): string {
 /** base64 → UTF-8。非法输入返回 null（不抛异常）。 */
 export function decodeSecret(b64: string | null | undefined): string | null {
   if (!b64 || b64.length % 4 !== 0 || !B64_RE.test(b64)) return null;
-  return Buffer.from(b64, "base64").toString("utf8");
+  const bytes = Buffer.from(b64, "base64");
+  // Node's base64 decoder ignores non-zero padding bits: "YR==" decodes to "a"
+  // exactly like the canonical "YQ==". Re-encode and compare so a corrupted
+  // padding character is rejected instead of yielding a different valid token.
+  if (bytes.toString("base64") !== b64) return null;
+  return bytes.toString("utf8");
 }
