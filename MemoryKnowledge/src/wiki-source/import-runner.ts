@@ -269,7 +269,7 @@ async function fetchOneByOne(
  * 相比"用外部 id 命名"的可读性优势，代价是标题变更会产生新文件名。
  * 这里做三层防护，避免改名/重名导致丢文件或互相覆盖：
  *   1. 净化：去掉路径分隔符与控制字符，防目录穿越与非法文件名
- *   2. 截断：过长的标题截到 120 字符（文件系统常见 255 字节上限，留足中文余量）
+ *   2. 截断：保留标题的 120 码元上限，完整文件名不超过 255 个 UTF-8 字节
  *   3. 去重：同名追加 -2 / -3…；标题为空则回退该页的外部 id
  *
  * `usedNames` 由调用方跨批次持有，保证整轮导入内唯一。
@@ -287,15 +287,27 @@ function buildFilename(
     .replace(/[\u0000-\u001f\u007f]/g, "")
     .trim()
     .replace(/^\.+/, "") // 避免 . / .. 这类特殊名
-    .slice(0, 120) // 文件系统常见 255 字节上限，留足中文余量
     .trim();
 
   const base = cleaned || externalId;
-  let name = `${base}.md`;
-  let n = 2;
-  while (usedNames.has(name)) {
-    name = `${base}-${n}.md`;
-    n += 1;
+  function fitStem(suffix: string): string {
+    let bytes = Buffer.byteLength(suffix);
+    let stem = "";
+    // 按码点截断，避免把 emoji 的代理对切开。
+    for (const char of base) {
+      bytes += Buffer.byteLength(char);
+      if (bytes > 255 || (cleaned && stem.length + char.length > 120)) break;
+      stem += char;
+    }
+    return stem.trimEnd();
+  }
+
+  let stem = fitStem(".md");
+  let name = `${stem}.md`;
+  for (let n = 2; usedNames.has(name); n++) {
+    const suffix = `-${n}.md`;
+    if (Buffer.byteLength(stem) + suffix.length > 255) stem = fitStem(suffix);
+    name = stem + suffix;
   }
   usedNames.add(name);
   return name;
