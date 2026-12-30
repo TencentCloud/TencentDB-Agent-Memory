@@ -21,6 +21,11 @@ import {
   readdirSync,
   statSync,
   existsSync,
+  closeSync,
+  fsyncSync,
+  openSync,
+  renameSync,
+  unlinkSync,
 } from "node:fs";
 import { randomUUID } from "node:crypto";
 
@@ -919,8 +924,7 @@ export class WikiService {
       }
       const file: ImportNameMapFile = loaded.file ?? { version: 1, providers: {} };
       file.providers[providerId] = map;
-      mkdirSync(dirname(p), { recursive: true });
-      writeFileSync(p, JSON.stringify(file, null, 2), "utf-8");
+      writeJsonAtomic(p, file);
       return { ok: true };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1574,3 +1578,25 @@ function injectLockedTrue(content: string): { content: string; lockedInjected: b
 }
 
 export const __testing = { parseFrontmatterMin, injectLockedTrue };
+
+function writeJsonAtomic(filePath: string, value: unknown): void {
+  const directory = dirname(filePath);
+  const tempPath = join(directory, `.import-map.${randomUUID()}.tmp`);
+  mkdirSync(directory, { recursive: true });
+
+  let fd: number | undefined;
+  try {
+    fd = openSync(tempPath, "wx", 0o600);
+    writeFileSync(fd, JSON.stringify(value, null, 2), "utf8");
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = undefined;
+    renameSync(tempPath, filePath);
+  } finally {
+    try {
+      if (fd !== undefined) closeSync(fd);
+    } finally {
+      if (existsSync(tempPath)) unlinkSync(tempPath);
+    }
+  }
+}
