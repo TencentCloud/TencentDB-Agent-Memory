@@ -73,6 +73,8 @@ export interface LLMRunParams {
   timeoutMs?: number;
   /** Max output tokens (optional — defaults to model catalog value). */
   maxTokens?: number;
+  /** Called when the final step explicitly hit the output limit. The runner still returns the text. */
+  onTextTruncated?: () => void;
   /**
    * Caller-provided tool dict (Vercel AI SDK shape). When set, REPLACES
    * the runner's default sandbox tools for this single call. Used by
