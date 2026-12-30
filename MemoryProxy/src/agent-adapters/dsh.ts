@@ -23,7 +23,7 @@
  * | 类别 | header 信号 | body 特征 |
  * |---|---|---|
  * | compaction | `x-deepseek-harness-compact: 1` | — |
- * | title-gen | 无 | tools 缺 + thinking.disabled + max_tokens<=128 + system 以 "Create a concise title..." 开头 |
+ * | title-gen | 无 | tools 缺 + thinking.disabled + system 以 "Create a concise title..." 开头 |
  * | main | 无 | 其它 |
  *
  * classifyRequest 优先级:**compact header > title body-shape > main**;
@@ -60,15 +60,32 @@ const DSH_TITLE_SYSTEM_PROMPT_PREFIX =
   "Create a concise title for an AI coding-assistant session";
 
 /**
- * dsh title-gen 请求的 max_tokens 上限。抓包实证 `max_tokens=64`;
- * 留 128 一点富余,避免上游微调后跟着漂。
+ * `max_tokens` 不再是 title-gen 判据(2026-11-30 移除)。
+ *
+ * 旧实现要求 `max_tokens <= 128`,依据是 2026-08-14 抓包看到的 64。但那是
+ * dsh 发布配置里的值,不是协议常量;上游在 23 小时内连调两次:
+ *
+ *   - 2026-10-05 `fabd805` 64 → 256:推理无法关闭的模型会把输出花在思考上
+ *     (HFAI 网关上 GPT-6 Sol / Astra 生成五个词的标题用掉 87 / 121 tokens),
+ *     Sol 多数首轮直接撞 max-tokens。
+ *   - 2026-10-06 `3562e14` 256 → 4096:256 会截断标题,实测最差 153 个输出
+ *     token,取 4096 作为约 25 倍的失控天花板。
+ *
+ * `packages/bundle/base/cordis.patch.yml` 自己也注明这是 "runaway ceiling,
+ * not a length target";实验版 session-titles bundle 设 64,用户的 profile
+ * 还能覆盖成任意值。用它当身份判据等于绑定一个会漂的配置项:4096 的请求
+ * 落回 main 之后,标题请求被当成一次真实对话写进 L0(一问一答两条记录)。
+ *
+ * 现在只用三条结构性信号(见 isDshTitleGen);测试把 64 / 256 / 4096 / 8192
+ * 四个上游取值都钉成 auxiliary,防止有人再把数值判据加回来。
  */
-const DSH_TITLE_MAX_TOKENS_CEIL = 128;
 
 /**
- * 判定 dsh 请求是否为 title-gen(body 特征三合一)。
+ * 判定 dsh 请求是否为 title-gen(三条结构性 body 特征)。
  *
  * 全部条件必须满足才当 aux。任一条不满足即返 false(避免误判 main)。
+ * 不看 `max_tokens`:那是发布配置,会随上游调参(64 → 256 → 4096),
+ * 详见上方注释。
  */
 function isDshTitleGen(body: Record<string, unknown>): boolean {
   // 条件 1: tools 缺失或空数组(主对话恒 25+ 个)
@@ -80,11 +97,7 @@ function isDshTitleGen(body: Record<string, unknown>): boolean {
   const thinking = body.thinking as { type?: string } | undefined;
   if (thinking?.type !== "disabled") return false;
 
-  // 条件 3: max_tokens <= 128
-  const maxTokens = body.max_tokens;
-  if (typeof maxTokens !== "number" || maxTokens > DSH_TITLE_MAX_TOKENS_CEIL) return false;
-
-  // 条件 4: 首条 system 消息 content 以 title prompt 前缀开头
+  // 条件 3: 首条 system 消息 content 以 title prompt 前缀开头
   const messages = body.messages;
   if (!Array.isArray(messages) || messages.length === 0) return false;
   const first = messages[0] as { role?: string; content?: unknown } | undefined;
