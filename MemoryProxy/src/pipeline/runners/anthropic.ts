@@ -698,6 +698,9 @@ export async function runAnthropicPipeline(
     getInjectionPipeline(config);
   }
 
+  const { detectClientCapabilities } = await import("../../session/client-capabilities.js");
+  const _capabilities = detectClientCapabilities(agentSource, body);
+
   // Instance-level team_memory master switch. Flipping to "0" at Core bypasses
   // session_init + mem commands + injection; cost-guard / credit / forward
   // untouched. See MemoryProxy/docs/design/2026-10-13-team-memory-master-switch.md §6.
@@ -768,7 +771,7 @@ export async function runAnthropicPipeline(
           return { messages: inMsgs as Record<string, unknown>[], systemAppend };
         },
         buildReqCtx: () => ({
-          stream: isStream, modelId: modelId as string, protocol: "anthropic",
+          stream: isStream, modelId: modelId as string, protocol: "anthropic", capabilities: _capabilities,
         }),
         buildInterceptResponse: (initResult) => initResult.response ?? null,
         forkPassthroughHook: (recovered) => {

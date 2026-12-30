@@ -129,7 +129,7 @@ interface CCAskQuestion {
   multiSelect: boolean;
 }
 
-function buildAskUserQuestionArgs(data: FormData): { questions: CCAskQuestion[] } {
+export function buildAskUserQuestionArgs(data: FormData): { questions: CCAskQuestion[] } {
   const { teams, stage, selectedTeamId, retry, notice } = data;
   // v3.3: 回退原因横幅 —— CC 没有独立标题位，挂在每个 question 前缀上。
   const titlePrefix = (retry ? "⚠️ " : "") + (notice ? `ℹ️ ${notice} ` : "");
@@ -164,7 +164,7 @@ function buildAskUserQuestionArgs(data: FormData): { questions: CCAskQuestion[] 
     const page = computePagination(teams.length, pageIndex);
     const slice = teams.slice(page.start, page.end);
     const teamOpts: Array<{ label: string; description: string }> = slice.map((t) => ({
-      label: `${t.team_name} (${t.team_id.slice(-8)})`,
+      label: `${t.team_name.trim()} (${t.team_id.slice(-8)})`.trim(),
       description: "",
     }));
 
@@ -205,8 +205,8 @@ function buildAskUserQuestionArgs(data: FormData): { questions: CCAskQuestion[] 
     // 也占屏。agent 若无自定义描述则 description 留空，不再回退到 "Agent: 名"
     // （label 已经有名字）。
     const combinedOptions: Array<{ label: string; description: string }> = slice.map((a) => ({
-      label: `${a.agent_name} (${a.agent_id.slice(-8)})`,
-      description: a.description ?? "",
+      label: `${a.agent_name.trim()} (${a.agent_id.slice(-8)})`.trim(),
+      description: (a.description ?? "").trim(),
     }));
 
     if (!page.isLastPage) {
@@ -247,8 +247,8 @@ function buildAskUserQuestionArgs(data: FormData): { questions: CCAskQuestion[] 
     // 虚拟兜底条目（isDefault）不拼 id 后缀，反正只有一个不会重名歧义。
     const taskOpts: Array<{ label: string; description: string }> = taskSlice.map((t) => ({
       label: t.isDefault
-        ? t.task_name
-        : `${t.task_name} (${t.task_id.slice(-8)})`,
+        ? t.task_name.trim()
+        : `${t.task_name.trim()} (${t.task_id.slice(-8)})`.trim(),
       description: "",
     }));
 

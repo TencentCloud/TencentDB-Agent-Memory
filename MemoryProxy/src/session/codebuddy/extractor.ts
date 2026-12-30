@@ -29,6 +29,112 @@ import { SKIP_LABEL, PATH_SEP, ASSET_CONFIRM_YES, ASSET_CONFIRM_NO } from "./for
 // 精确文本；匹配失败一律 return null → 上层 attemptCount ≥ maxRetries 兜底。
 export const BYPASS_MARKER = "__bypass__" as const;
 
+const CB_SKIP_HINT =
+  "（请选择最匹配的选项，当前暂不支持自定义输入。若选择跳过，本次 Session 将不注入团队资产）";
+
+const DECLINED_RECEIPT_RE =
+  /The user chose not to answer these questions|No one is available to answer questions|The user says they have already given enough answers|The user declined this tool use|User declined to answer questions/i;
+
+/**
+ * 解析 CodeBuddy 5.1.0 `AskUserQuestion` 文本回执：` · <question> → <answer>`（或 ` -> `）。
+ * 优先按 `CB_SKIP_HINT` 切分，避免 Team 名或答案（如 `"更多 →"`）含 `→` 时误切。
+ */
+export function extractBulletQaAnswer(content: string): string | null {
+  const answers: string[] = [];
+  for (const line of content.split(/\r?\n/)) {
+    const m = line.match(/^\s*[·•]\s+(.+)$/);
+    if (!m) continue;
+    const body = m[1].trim();
+    const hintIdx = body.indexOf(CB_SKIP_HINT);
+    const tail = hintIdx !== -1 ? body.slice(hintIdx + CB_SKIP_HINT.length) : null;
+    const sep = tail?.match(/^\s*(?:→|->)\s+(.+)$/) ?? body.match(/^.+?\s+(?:→|->)\s+(.+)$/);
+    if (sep?.[1]?.trim()) answers.push(sep[1].trim());
+  }
+  return answers.length > 0 ? answers.join(" | ") : null;
+}
+
+/**
+ * 解析旧版 CodeBuddy `multi_question_result` 及 `{ answers }` JSON 回执，
+ * 仅提取用户实际答案，避免对含全量 `questions[].options` 的整段 JSON 做子串匹配。
+ *
+ * 返回值：
+ *   - 非空 string：提取到的真实答案
+ *   - `""`：确认为已知 JSON 提问回执，但未含有效答案（调用方应视为未识别 return null）
+ *   - `null`：非已知 JSON 封包，继续走其他格式解析
+ */
+function parseJsonQuestionEnvelope(content: string): Record<string, unknown> | null {
+  const trimmed = content.trim();
+  if (!trimmed.startsWith("{")) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const root = parsed as Record<string, unknown>;
+  const envelope = (
+    root.result && typeof root.result === "object" && !Array.isArray(root.result)
+      ? root.result
+      : root
+  ) as Record<string, unknown>;
+  const isKnownEnvelope =
+    envelope.type === "multi_question_result" ||
+    (envelope.answers !== undefined && typeof envelope.answers === "object" && envelope.answers !== null);
+  return isKnownEnvelope ? envelope : null;
+}
+
+export function isJsonQuestionEnvelope(content: string): boolean {
+  return parseJsonQuestionEnvelope(content) !== null;
+}
+
+function extractJsonAnswer(content: string, preferredIds?: string[], strictKey = false): string | null {
+  const envelope = parseJsonQuestionEnvelope(content);
+  if (!envelope) return null;
+
+  const readVal = (v: unknown): string | null => {
+    if (typeof v === "string" && v.trim()) return v.trim();
+    if (Array.isArray(v)) {
+      const hit = v.find((x) => typeof x === "string" && x.trim());
+      if (typeof hit === "string") return hit.trim();
+    }
+    return null;
+  };
+
+  if (envelope.answers && typeof envelope.answers === "object" && !Array.isArray(envelope.answers)) {
+    const map = envelope.answers as Record<string, unknown>;
+    if (preferredIds) {
+      for (const id of preferredIds) {
+        const hit = readVal(map[id]);
+        if (hit) return hit;
+      }
+    }
+    const enforceStrictKey = strictKey && envelope.type === "multi_question_result";
+    if (!enforceStrictKey) {
+      for (const [k, v] of Object.entries(map)) {
+        if (k.startsWith("_")) continue;
+        const hit = readVal(v);
+        if (hit) return hit;
+      }
+    }
+  }
+
+  if (Array.isArray(envelope.questions)) {
+    for (const q of envelope.questions) {
+      if (!q || typeof q !== "object") continue;
+      const qo = q as Record<string, unknown>;
+      const qid = typeof qo.id === "string" ? qo.id.trim().toLowerCase() : "";
+      if (preferredIds && (qid ? !preferredIds.includes(qid) : strictKey)) {
+        continue;
+      }
+      const hit = readVal(qo.answer ?? qo.answers ?? qo.selected ?? qo.selectedOption ?? qo.value);
+      if (hit) return hit;
+    }
+  }
+
+  return "";
+}
+
 // ── opencode tool-result 剥壳 ───────────────────────────────────────────────
 //
 // opencode CLI 的原生 `question` tool 收到用户选择后，把答案以纯文本形式回给
@@ -75,9 +181,24 @@ function extractOpencodeAnswers(content: string): string | null {
  *   4. 宽松正则用 `^(?:是|确认)[，,\s]` 锚点必须开头, 避免命中 "是否/不是" 等。
  */
 export function extractAssetConfirm(content: string): boolean | null {
+  if (DECLINED_RECEIPT_RE.test(content)) return false;
+
   // 1. XML parsing (CB 老客户端 <question_answer>)
   const xml = parseQuestionAnswerXml(content);
   let answer = xml?.teamAnswer ?? xml?.agentAnswer ?? xml?.taskAnswer ?? null;
+
+  // 1.5 CodeBuddy 5.1.0 AskUserQuestion 文本问答回执 (` · Q → A`)
+  if (!answer) {
+    answer = extractBulletQaAnswer(content);
+  }
+
+  // 1.6 旧版 CodeBuddy `multi_question_result` / `{ answers }` JSON 回执：
+  // 优先取 result.answers，避免含全量 options 的整段 JSON 落入下方 includes(ASSET_CONFIRM_YES) 误判。
+  if (!answer) {
+    const jsonAns = extractJsonAnswer(content, ["asset_confirm"], true);
+    if (jsonAns === "") return null;
+    if (jsonAns !== null) answer = jsonAns;
+  }
 
   // 2. opencode tool-result 剥壳 (User has answered your questions: "Q"="A")
   if (!answer) {
@@ -181,6 +302,19 @@ export function extractTeamFromOptionText(
   cachedTeams: TeamOption[],
 ): string | null {
   if (cachedTeams.length === 0) return null;
+  if (DECLINED_RECEIPT_RE.test(content)) return BYPASS_MARKER;
+
+  let strictJson = false;
+  const bulletAnswer = extractBulletQaAnswer(content);
+  if (bulletAnswer !== null) content = bulletAnswer;
+  else {
+    const jsonAns = extractJsonAnswer(content, ["team"]);
+    if (jsonAns === "") return null;
+    if (jsonAns !== null) {
+      content = jsonAns;
+      strictJson = true;
+    }
+  }
 
   // opencode: 剥壳 tool-result 包裹，避免问题描述里的"跳过"字样触发误 SKIP。
   // 见 extractOpencodeAnswers 头部注释。
@@ -218,7 +352,9 @@ export function extractTeamFromOptionText(
   if (suffixMatch) {
     const exactSuffix = cachedTeams.find((t) => t.team_id.slice(-8) === suffixMatch[1]);
     if (exactSuffix) return exactSuffix.team_id;
+    if (strictJson) return null;
   }
+  if (strictJson) return null;
 
   const sorted = [...cachedTeams].sort((a, b) => b.team_name.length - a.team_name.length);
   for (const t of sorted) {
@@ -232,7 +368,7 @@ export function extractTeamFromOptionText(
 
 // ── Agent / Task 匹配 ─────────────────────────────────────────────────────────
 
-function matchAgentInTeam(text: string, team: TeamOption): string | null {
+function matchAgentInTeam(text: string, team: TeamOption, strict = false): string | null {
   const trimmed = text.trim();
 
   const exactFull = team.agents.find(
@@ -247,7 +383,9 @@ function matchAgentInTeam(text: string, team: TeamOption): string | null {
   if (suffixMatch) {
     const exactSuffix = team.agents.find((a) => a.agent_id.slice(-8) === suffixMatch[1]);
     if (exactSuffix) return exactSuffix.agent_id;
+    if (strict) return null;
   }
+  if (strict) return null;
 
   const sorted = [...team.agents].sort((a, b) => b.agent_name.length - a.agent_name.length);
   for (const a of sorted) {
@@ -259,7 +397,7 @@ function matchAgentInTeam(text: string, team: TeamOption): string | null {
   return null;
 }
 
-function matchTaskInTeam(text: string, team: TeamOption): string | undefined {
+function matchTaskInTeam(text: string, team: TeamOption, strict = false): string | undefined {
   if (!text) return undefined;
   const trimmed = text.trim();
 
@@ -273,7 +411,9 @@ function matchTaskInTeam(text: string, team: TeamOption): string | undefined {
   if (suffixMatch) {
     const exactSuffix = team.tasks.find((t) => t.task_id.slice(-8) === suffixMatch[1]);
     if (exactSuffix) return exactSuffix.task_id;
+    if (strict) return undefined;
   }
+  if (strict) return undefined;
 
   const sorted = [...team.tasks].sort((a, b) => b.task_name.length - a.task_name.length);
   for (const t of sorted) {
@@ -307,12 +447,20 @@ export function extractFromOptionText(
 
   let agentText: string | null = null;
   let taskText: string | null = null;
+  let strictJsonEnvelope = false;
 
   // XML parsing: CodeBuddy <question_answer> in user message.
   const xml = parseQuestionAnswerXml(content);
   if (xml) {
     agentText = xml.agentAnswer ?? null;
     taskText = xml.taskAnswer ?? null;
+  } else if (isJsonQuestionEnvelope(content)) {
+    // 已识别为 JSON 提问回执时严格按字段提取，禁止回退到完整 JSON 的模糊匹配
+    strictJsonEnvelope = true;
+    const jsonAgent = extractJsonAnswer(content, ["agent", "q1"], true);
+    const jsonTask = extractJsonAnswer(content, ["task", "q2"], true);
+    agentText = jsonAgent || null;
+    taskText = jsonTask || null;
   }
 
   // 检测 Agent 选了"本次不关联"→ bypass（只识别 SKIP_LABEL 精确文本，
@@ -323,8 +471,8 @@ export function extractFromOptionText(
 
   // Resolve agent
   let agentId: string | null = null;
-  if (agentText) agentId = matchAgentInTeam(agentText, team);
-  if (!agentId) agentId = matchAgentInTeam(content, team);
+  if (agentText) agentId = matchAgentInTeam(agentText, team, strictJsonEnvelope);
+  if (!agentId && !strictJsonEnvelope) agentId = matchAgentInTeam(content, team);
   if (!agentId) return null;
 
   // Resolve task。defaultTaskId 兜底通过 fetchTeamsAndAgents 头部注入实现：
@@ -332,8 +480,8 @@ export function extractFromOptionText(
   // defaultTaskId，无需在此单独处理。SKIP_RE 自由文本兜底已删（见文件顶部
   // 说明）；match 失败即保持 taskId=undefined，走 completeRegistration 默认逻辑。
   let taskId: string | undefined;
-  const taskHay = taskText ?? content;
-  taskId = matchTaskInTeam(taskHay, team);
+  const taskHay = strictJsonEnvelope ? (taskText ?? "") : (taskText ?? content);
+  taskId = taskHay ? matchTaskInTeam(taskHay, team, strictJsonEnvelope) : undefined;
 
   return { agent_id: agentId, task_id: taskId };
 }
@@ -368,6 +516,18 @@ export function extractAgentOnly(
       ? cachedTeams[0]
       : null;
   if (!team) return null;
+  if (DECLINED_RECEIPT_RE.test(content)) return BYPASS_MARKER;
+  let strictJson = false;
+  const bulletAnswer = extractBulletQaAnswer(content);
+  if (bulletAnswer !== null) content = bulletAnswer;
+  else {
+    const jsonAns = extractJsonAnswer(content, ["agent", "q1"]);
+    if (jsonAns === "") return null;
+    if (jsonAns !== null) {
+      content = jsonAns;
+      strictJson = true;
+    }
+  }
   // opencode: 剥壳 tool-result 包裹（见 extractOpencodeAnswers 头部）。
   const opencodeAnswer = extractOpencodeAnswers(content);
   if (opencodeAnswer !== null) content = opencodeAnswer;
@@ -376,7 +536,7 @@ export function extractAgentOnly(
   // 先尝试匹配真实 agent 候选，未命中再看是否是 SKIP_LABEL 精确文本 → BYPASS。
   // SKIP_RE 自由文本兜底已删（见文件顶部说明）；codex 客户端裸文本"跳过"如今
   // 会返回 null → 交由上层 attemptCount ≥ maxRetries 兜底 bypass。
-  const matched = matchAgentInTeam(trimmed, team);
+  const matched = matchAgentInTeam(trimmed, team, strictJson);
   if (matched) return matched;
   if (trimmed.includes(SKIP_LABEL)) return BYPASS_MARKER;
   return null;
@@ -402,6 +562,18 @@ export function extractTaskOnly(
       ? cachedTeams[0]
       : null;
   if (!team) return null;
+  if (DECLINED_RECEIPT_RE.test(content)) return BYPASS_MARKER;
+  let strictJson = false;
+  const bulletAnswer = extractBulletQaAnswer(content);
+  if (bulletAnswer !== null) content = bulletAnswer;
+  else {
+    const jsonAns = extractJsonAnswer(content, ["task", "q2"]);
+    if (jsonAns === "") return null;
+    if (jsonAns !== null) {
+      content = jsonAns;
+      strictJson = true;
+    }
+  }
   // opencode: 剥壳 tool-result 包裹（见 extractOpencodeAnswers 头部）。
   const opencodeAnswer = extractOpencodeAnswers(content);
   if (opencodeAnswer !== null) content = opencodeAnswer;
@@ -411,7 +583,7 @@ export function extractTaskOnly(
   // label="暂时跳过"命中后返回的是 defaultTaskId，符合"跳过 task 但保
   // 留 agent"契约，不当作 BYPASS）。未命中再看是否 SKIP_LABEL 精确文本 → BYPASS。
   // SKIP_RE 自由文本兜底已删（见文件顶部说明）。
-  const matched = matchTaskInTeam(trimmed, team);
+  const matched = matchTaskInTeam(trimmed, team, strictJson);
   if (matched) return matched;
   if (trimmed.includes(SKIP_LABEL)) return BYPASS_MARKER;
   return null;
@@ -420,6 +592,7 @@ export function extractTaskOnly(
 // ── Structured / LLM fallback ──────────────────────────────────────────────────
 
 export function extractStructured(content: string): SessionInitData | null {
+  if (isJsonQuestionEnvelope(content)) return null;
   const agentMatch = content.match(/agent\s*[:：=]\s*(\S+)/i);
   if (!agentMatch) return null;
   const agent_id = agentMatch[1].trim();

@@ -11,10 +11,13 @@
  */
 
 import type { TeamOption } from "../types.js";
+import { CB_ASK_USER_QUESTION_TOOL_NAME, type CodeBuddyAskToolMode } from "../client-capabilities.js";
+import { buildAskUserQuestionArgs } from "../claude-code/form.js";
 
 // ── Constants ──────────────────────────────────────────────────────────────────
 
 export const TOOL_NAME = "ask_followup_question";
+export const ASK_USER_QUESTION_TOOL_NAME = CB_ASK_USER_QUESTION_TOOL_NAME;
 export const TOOLCALL_PREFIXES = ["call_session_init_", "toolu_session_init_"] as const;
 
 export const TEAM_FORM_TITLE = "会话初始化 — 选择 Team";
@@ -101,6 +104,8 @@ export interface FormData {
    * 未设置时默认 true。
    */
   questionsAsArray?: boolean;
+  /** CodeBuddy 5.1.0+ 走 `ask_user_question`（复用 CC 分页与 schema），老版走 `ask_followup_question`。 */
+  askToolMode?: CodeBuddyAskToolMode;
   /**
    * v3.3: 表单顶部追加的一行说明（账户默认回退原因等），会拼进 title 展示。
    *
@@ -215,23 +220,39 @@ function buildFollowupQuestionArgs(data: FormData): { title: string; questions: 
 export function buildFormResponse(data: FormData): Response {
   const model = data.modelId ?? "unknown";
   const created = Math.floor(Date.now() / 1000);
-  const args = buildFollowupQuestionArgs(data);
+  const useAskUser = data.askToolMode === "ask_user_question";
+  const toolName = useAskUser ? ASK_USER_QUESTION_TOOL_NAME : TOOL_NAME;
+  const pageIndex =
+    data.stage === "team" ? data.teamPage
+    : data.stage === "agent_select" || data.stage === "agent_task" ? data.agentPage
+    : data.stage === "task_select" ? data.taskPage
+    : 0;
+  const args: Record<string, unknown> = useAskUser
+    ? buildAskUserQuestionArgs({
+        teams: data.teams,
+        stage: data.stage,
+        selectedTeamId: data.selectedTeamId,
+        pageIndex,
+        retry: data.retry,
+        notice: data.notice,
+      })
+    : buildFollowupQuestionArgs(data);
 
   if (data.protocol === "anthropic") {
     const msgId = "msg_session_init_" + Date.now();
     const toolUseId = "toolu_session_init_" + Date.now();
     if (data.stream) {
-      return buildAnthropicStreamingResponse(msgId, model, toolUseId, args);
+      return buildAnthropicStreamingResponse(msgId, model, toolUseId, args, toolName);
     }
-    return buildAnthropicNonStreamingResponse(msgId, model, toolUseId, args);
+    return buildAnthropicNonStreamingResponse(msgId, model, toolUseId, args, toolName);
   }
 
   const id = "session-init-" + Date.now();
   const toolCallId = "call_session_init_" + Date.now();
   if (data.stream) {
-    return buildOpenAIStreamingResponse(id, created, model, toolCallId, args);
+    return buildOpenAIStreamingResponse(id, created, model, toolCallId, args, toolName);
   }
-  return buildOpenAINonStreamingResponse(id, created, model, toolCallId, args);
+  return buildOpenAINonStreamingResponse(id, created, model, toolCallId, args, toolName);
 }
 
 // ── OpenAI Non-streaming ───────────────────────────────────────────────────────
@@ -241,7 +262,8 @@ function buildOpenAINonStreamingResponse(
   created: number,
   model: string,
   toolCallId: string,
-  args: { title: string; questions: string | Array<Record<string, unknown>> },
+  args: Record<string, unknown>,
+  toolName = TOOL_NAME,
 ): Response {
   return new Response(JSON.stringify({
     id,
@@ -257,7 +279,7 @@ function buildOpenAINonStreamingResponse(
           id: toolCallId,
           type: "function",
           function: {
-            name: TOOL_NAME,
+            name: toolName,
             arguments: JSON.stringify(args),
           },
         }],
@@ -275,7 +297,8 @@ function buildOpenAIStreamingResponse(
   created: number,
   model: string,
   toolCallId: string,
-  args: { title: string; questions: string | Array<Record<string, unknown>> },
+  args: Record<string, unknown>,
+  toolName = TOOL_NAME,
 ): Response {
   const encoder = new TextEncoder();
   const argsStr = JSON.stringify(args);
@@ -293,7 +316,7 @@ function buildOpenAIStreamingResponse(
               index: 0,
               id: toolCallId,
               type: "function",
-              function: { name: TOOL_NAME, arguments: "" },
+              function: { name: toolName, arguments: "" },
             }],
           },
           finish_reason: null,
@@ -341,7 +364,8 @@ function buildAnthropicNonStreamingResponse(
   msgId: string,
   model: string,
   toolUseId: string,
-  args: { title: string; questions: string | Array<Record<string, unknown>> },
+  args: Record<string, unknown>,
+  toolName = TOOL_NAME,
 ): Response {
   return new Response(JSON.stringify({
     id: msgId,
@@ -351,7 +375,7 @@ function buildAnthropicNonStreamingResponse(
     content: [{
       type: "tool_use",
       id: toolUseId,
-      name: TOOL_NAME,
+      name: toolName,
       input: args,
     }],
     stop_reason: "tool_use",
@@ -366,7 +390,8 @@ function buildAnthropicStreamingResponse(
   msgId: string,
   model: string,
   toolUseId: string,
-  args: { title: string; questions: string | Array<Record<string, unknown>> },
+  args: Record<string, unknown>,
+  toolName = TOOL_NAME,
 ): Response {
   const encoder = new TextEncoder();
   const inputJson = JSON.stringify(args);
@@ -387,7 +412,7 @@ function buildAnthropicStreamingResponse(
       controller.enqueue(sse("content_block_start", {
         type: "content_block_start",
         index: 0,
-        content_block: { type: "tool_use", id: toolUseId, name: TOOL_NAME, input: {} },
+        content_block: { type: "tool_use", id: toolUseId, name: toolName, input: {} },
       }));
 
       controller.enqueue(sse("content_block_delta", {

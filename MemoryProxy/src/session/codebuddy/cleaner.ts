@@ -89,14 +89,25 @@ export function getLastUserMessageText(messages: RawMessage[]): string {
       return text;
     }
 
-    // anthropic 分支(dsh v0.2+):role=user 消息里含 tool_result block,
-    // block.tool_use_id 匹配 session-init 前缀就直接命中(与 openai 分支等价)。
+    // anthropic 分支(CodeBuddy / dsh v0.2+): role=user 消息里含 tool_result block,
+    // 匹配 session-init 前缀时优先只取该 block 内容，避免附带 <system-reminder> 污染答案。
     if (role === "user" && Array.isArray(messages[i].content)) {
-      for (const raw of messages[i].content as AnthropicBlock[]) {
+      const blocks = messages[i].content as AnthropicBlock[];
+      for (let b = blocks.length - 1; b >= 0; b--) {
+        const raw = blocks[b];
         if (raw.type !== "tool_result") continue;
         const tuid = typeof raw.tool_use_id === "string" ? raw.tool_use_id : "";
-        if (/call_(wb_|dsh_|oc_)?session_init_|toolu_cc_session_init_/.test(tuid)) {
-          return text;
+        if (/call_(wb_|dsh_|oc_)?session_init_|toolu_(cc_)?session_init_/.test(tuid)) {
+          const inner = raw.content;
+          const blockText = typeof inner === "string"
+            ? inner
+            : Array.isArray(inner)
+              ? (inner as AnthropicBlock[])
+                  .filter((c) => c.type === "text" && typeof c.text === "string")
+                  .map((c) => c.text as string)
+                  .join("\n")
+              : "";
+          return blockText || text;
         }
       }
     }
