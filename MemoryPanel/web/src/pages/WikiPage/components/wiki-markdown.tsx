@@ -36,17 +36,6 @@ export function remarkWikiLinks(): (tree: unknown) => void {
       ) {
         return;
       }
-      if (node.type === 'heading') {
-        const slug = slugifyHeading(textOf(node));
-        if (slug) {
-          let id = slug;
-          let suffix = used.get(slug) ?? 0;
-          while (used.has(id)) id = `${slug}-${++suffix}`;
-          used.set(slug, suffix);
-          used.set(id, 0);
-          node.data = { ...node.data, hProperties: { ...node.data?.hProperties, id } };
-        }
-      }
       if (!node.children) return;
       node.children = node.children.flatMap((child): MdNode[] => {
         if (child.type !== 'text') {
@@ -73,6 +62,17 @@ export function remarkWikiLinks(): (tree: unknown) => void {
         if (last < value.length) out.push({ type: 'text', value: value.slice(last) });
         return out;
       });
+      if (node.type === 'heading') {
+        const slug = slugifyHeading(textOf(node));
+        if (slug) {
+          let id = slug;
+          let suffix = used.get(slug) ?? 0;
+          while (used.has(id)) id = `${slug}-${++suffix}`;
+          used.set(slug, suffix);
+          used.set(id, 0);
+          node.data = { ...node.data, hProperties: { ...node.data?.hProperties, id } };
+        }
+      }
     };
 
     visit(tree);
