@@ -1119,6 +1119,7 @@ export function createL3Runner(opts: {
         ? scopes
         : [DEFAULT_PROFILE_SCOPE];
     let generatedAny = false;
+    let firstGenerationFailure: Error | undefined;
     const l3PromptTargets = executionScopes.map((scope) => {
       // The default scope ("global") carries no team/agent, so parsing yields
       // undefined — a prompt target with both dimensions unset, which is the
@@ -1284,7 +1285,9 @@ export function createL3Runner(opts: {
           `【P1】${TAG} [L3] Persona generation failed: scope=${scope} reason=${generationReason} ` +
           `dur_ms=${Date.now() - l3StartMs}`,
         );
-        throw new Error(`${TAG} [L3] Persona generation failed (scope=${scope})`);
+        // A missing scene in one profile must not block later profiles on every retry.
+        firstGenerationFailure ??= new Error(`${TAG} [L3] Persona generation failed (scope=${scope})`);
+        continue;
       }
       if (genResult === "unchanged") {
         logger.info(`${TAG} [L3] Persona generation skipped (no changes, scope=${scope})`);
@@ -1384,6 +1387,7 @@ export function createL3Runner(opts: {
       logger.info(`${TAG} [L3] Persona generation succeeded (scope=${scope})`);
     }
 
+    if (firstGenerationFailure) throw firstGenerationFailure;
     if (!generatedAny) {
       logger.debug?.(`${TAG} [L3] No scoped persona generated`);
     }
