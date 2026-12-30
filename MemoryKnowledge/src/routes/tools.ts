@@ -33,6 +33,7 @@ export interface ToolsRouteDeps {
 
 interface HttpToolParam {
   type: "string" | "integer" | "boolean" | "array";
+  items?: { type: "string" | "integer" | "boolean" };
   required?: boolean;
   description?: string;
   default?: unknown;
@@ -43,6 +44,9 @@ interface HttpToolDef {
   name: string;
   description: string;
   params: Record<string, HttpToolParam>;
+  /** 多模式工具的"二选一"必填约束（如 node 的 symbol 模式 / file 读取模式）。
+   * 与 params 同属 tools/list 的这份声明，不在执行层另起规则表。 */
+  requireOneOf?: string[];
 }
 
 /** Wiki tools (7) — read-only query tools for LLM agents. */
@@ -69,7 +73,7 @@ const WIKI_TOOLS: HttpToolDef[] = [
     name: "read_page",
     description: "读取指定页面完整内容。",
     params: {
-      refs: { type: "array", required: true, description: "页面引用数组（id 或路径）" },
+      refs: { type: "array", items: { type: "string" }, required: true, description: "页面引用数组（id 或路径）" },
     },
   },
   {
@@ -86,7 +90,7 @@ const WIKI_TOOLS: HttpToolDef[] = [
     name: "read_raw",
     description: "读取指定原始文件内容。",
     params: {
-      filenames: { type: "array", required: true, description: "文件名数组" },
+      filenames: { type: "array", items: { type: "string" }, required: true, description: "文件名数组" },
     },
   },
 ];
@@ -131,6 +135,7 @@ const CODE_GRAPH_TOOLS: HttpToolDef[] = [
     description: "列出调用 <symbol> 的函数。想看完整调用流程请用 explore。",
     params: {
       symbol: { type: "string", required: true, description: "要查调用者的函数/方法/类名" },
+      file: { type: "string", required: false, description: "可选：同名符号有多个定义时，按该文件的定义收窄（路径或文件名）" },
       limit: { type: "integer", required: false, default: 20, description: "返回结果数上限（默认 20）" },
     },
   },
@@ -139,6 +144,7 @@ const CODE_GRAPH_TOOLS: HttpToolDef[] = [
     description: "列出 <symbol> 调用的函数。想看完整调用流程请用 explore。",
     params: {
       symbol: { type: "string", required: true, description: "要查被调用者的函数/方法/类名" },
+      file: { type: "string", required: false, description: "可选：同名符号有多个定义时，按该文件的定义收窄（路径或文件名）" },
       limit: { type: "integer", required: false, default: 20, description: "返回结果数上限（默认 20）" },
     },
   },
@@ -147,19 +153,24 @@ const CODE_GRAPH_TOOLS: HttpToolDef[] = [
     description: "列出修改 <symbol> 会影响到的符号。重构前先用它评估影响面。",
     params: {
       symbol: { type: "string", required: true, description: "要做影响分析的符号名" },
+      file: { type: "string", required: false, description: "可选：同名符号有多个定义时，按该文件的定义收窄（路径或文件名）" },
       depth: { type: "integer", required: false, default: 2, description: "依赖遍历层数（默认 2）" },
     },
   },
   {
     name: "node",
     description:
-      "【explore 之后的次选】获取单个符号的完整信息：位置、签名、调用链、以及逐字源码（includeCode=true）。名称有重载/多定义时会一次返回全部匹配定义的完整 body；可用 file/line 精确定位某个重载。需要多个相关符号或完整流程时请用 explore。",
+      "两种模式（symbol 与 file 至少给一个）：(1) 只传 file 时像 Read 一样读取该文件带行号的源码，可用 offset/limit 缩小范围、symbolsOnly=true 只看符号结构；(2) 传 symbol 时获取单个符号的位置、签名、调用链与逐字源码（includeCode=true），名称有重载/多定义时会一次返回全部匹配定义，可用 file/line 精确定位某个重载。需要多个相关符号或完整流程时请用 explore。",
     params: {
-      symbol: { type: "string", required: true, description: "要查详情的符号名" },
-      includeCode: { type: "boolean", required: false, default: false, description: "是否包含完整源码（默认 false 以节省上下文）" },
-      file: { type: "string", required: false, description: "可选：用文件路径/文件名消歧重载（如 \"harness.rs\"）" },
-      line: { type: "integer", required: false, description: "可选：用行号消歧到该位置附近的定义" },
+      symbol: { type: "string", required: false, description: "符号模式下要查详情的符号名；只传 file 时可省略" },
+      includeCode: { type: "boolean", required: false, default: false, description: "符号模式：是否包含完整源码（默认 false 以节省上下文）；file 模式忽略" },
+      file: { type: "string", required: false, description: "文件路径/文件名。单独传（不带 symbol）时读取整个文件；与 symbol 同传时用于消歧重载（如 \"harness.rs\"）" },
+      offset: { type: "integer", required: false, description: "file 模式：从该行（1-based）开始读，默认文件开头" },
+      limit: { type: "integer", required: false, description: "file 模式：最多返回的行数，默认整份文件（上限 2000 行）" },
+      symbolsOnly: { type: "boolean", required: false, default: false, description: "file 模式：只返回该文件的符号结构与依赖方，不返回源码（默认 false）" },
+      line: { type: "integer", required: false, description: "符号模式：用行号消歧到该位置附近的定义" },
     },
+    requireOneOf: ["symbol", "file"],
   },
   {
     name: "status",
@@ -173,6 +184,8 @@ const CODE_GRAPH_TOOLS: HttpToolDef[] = [
       path: { type: "string", required: false, description: "按目录前缀过滤（如 \"src/components\"），不传则返回全部" },
       pattern: { type: "string", required: false, description: "按 glob 模式过滤（如 \"*.tsx\"、\"**/*.test.ts\"）" },
       format: { type: "string", required: false, default: "tree", enum: ["tree", "flat", "grouped"], description: "输出格式：tree（层级，默认）、flat（平铺列表）、grouped（按语言分组）" },
+      includeMetadata: { type: "boolean", required: false, default: true, description: "是否包含文件元信息（默认 true）" },
+      maxDepth: { type: "integer", required: false, description: "文件树最大深度（≥1 的整数）" },
     },
   },
 ];
@@ -182,12 +195,96 @@ const WIKI_TOOL_NAMES = new Set(WIKI_TOOLS.map((t) => t.name));
 const CODE_GRAPH_TOOL_NAMES = new Set(CODE_GRAPH_TOOLS.map((t) => t.name));
 
 // ═══════════════════════════════════════════════════════════════════════
+//  Parameter validation
+// ═══════════════════════════════════════════════════════════════════════
+
+/** 判断一个已提供的值是否符合 tools/list 声明的参数类型。 */
+function matchesParamType(type: HttpToolParam["type"], value: unknown): boolean {
+  switch (type) {
+    case "string":
+      return typeof value === "string";
+    case "integer":
+      return typeof value === "number" && Number.isInteger(value);
+    case "boolean":
+      return typeof value === "boolean";
+    case "array":
+      return Array.isArray(value);
+  }
+}
+
+/** 供错误信息使用的值描述（不 echo 原值，避免把大对象写进响应）。 */
+function describeParamValue(value: unknown): string {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "array";
+  return typeof value;
+}
+
+/**
+ * 按 tools/list 已声明的 schema 校验 tools/call 的 params。
+ * 返回 null 表示通过，否则返回回给调用方的错误文案。
+ * 只校验已声明的字段：未声明的多余字段不会转发给执行层。
+ * requireOneOf 处理多模式工具的二选一必填（如 node 的 symbol / file）。
+ */
+export function validateToolParams(def: HttpToolDef, params: Record<string, unknown>): string | null {
+  for (const [name, spec] of Object.entries(def.params)) {
+    const value = params[name];
+    if (value === undefined || value === null) {
+      if (spec.required) {
+        return `params.${name} is required (${spec.type})`;
+      }
+      continue;
+    }
+    if (!matchesParamType(spec.type, value)) {
+      return `params.${name} must be ${spec.type}, got ${describeParamValue(value)}`;
+    }
+    if (spec.type === "string" && spec.required && value === "") {
+      return `params.${name} must not be empty (string)`;
+    }
+    if (spec.type === "array" && spec.items && !(value as unknown[]).every((item) => matchesParamType(spec.items!.type, item))) {
+      return `params.${name} must contain only ${spec.items.type} items`;
+    }
+    if (spec.enum && !spec.enum.includes(value as string)) {
+      return `params.${name} must be one of: ${spec.enum.join(", ")}`;
+    }
+  }
+  if (def.requireOneOf?.length) {
+    const provided = def.requireOneOf.some((name) => {
+      const value = params[name];
+      return value !== undefined && value !== null && value !== "";
+    });
+    if (!provided) {
+      return `params.${def.requireOneOf.join(" or params.")} is required (provide at least one)`;
+    }
+  }
+  return null;
+}
+
+/** 按 tools/list 声明的字段白名单组装执行参数，未声明字段不会透传给下游。
+ * 与 validateToolParams 一致：null 视为缺省，不下发给执行层。 */
+export function buildToolParams(def: HttpToolDef | undefined, params: Record<string, unknown>): Record<string, unknown> {
+  if (!def) return {};
+  const built: Record<string, unknown> = {};
+  for (const name of Object.keys(def.params)) {
+    const value = params[name];
+    if (value === undefined || value === null) continue;
+    built[name] = value;
+  }
+  return built;
+}
+
+// ═══════════════════════════════════════════════════════════════════════
 //  Route Factory
 // ═══════════════════════════════════════════════════════════════════════
 
 export function createToolsRoutes(deps: ToolsRouteDeps): Hono {
   const app = new Hono();
   const { wikiService, wikiMgr, cgService, instancePool } = deps;
+
+  const validateOrRespond = (def: HttpToolDef | undefined, params: Record<string, unknown>): Response | null => {
+    if (!def) return null;
+    const invalid = validateToolParams(def, params);
+    return invalid ? Response.json(wrapError(400, invalid), { status: 400 }) : null;
+  };
 
   // ── POST /tools/list ──
 
@@ -271,10 +368,15 @@ export function createToolsRoutes(deps: ToolsRouteDeps): Hono {
         return c.json(wrapError(403, `unknown tool: '${toolName}' for wiki resource '${knowledgeId}'. Use tools/list to discover available tools.`), 403);
       }
 
+      // Validate params against the schema tools/list advertises
+      const wikiDef = WIKI_TOOLS.find((t) => t.name === toolName);
+      const invalidWiki = validateOrRespond(wikiDef, toolParams);
+      if (invalidWiki) return invalidWiki;
+
       const row = wikiService.getById(serviceId, knowledgeId);
       if (!row) return c.json(wrapError(404, "wiki not found"), 404);
 
-      return executeWikiTool(serviceId, toolName, row, toolParams, wikiService, wikiMgr);
+      return executeWikiTool(serviceId, toolName, row, buildToolParams(wikiDef, toolParams), wikiService, wikiMgr);
     }
 
     if (isCodeGraphId(knowledgeId)) {
@@ -283,10 +385,15 @@ export function createToolsRoutes(deps: ToolsRouteDeps): Hono {
         return c.json(wrapError(403, `unknown tool: '${toolName}' for code-graph resource '${knowledgeId}'. Use tools/list to discover available tools.`), 403);
       }
 
+      // Validate params against the schema tools/list advertises
+      const codeGraphDef = CODE_GRAPH_TOOLS.find((t) => t.name === toolName);
+      const invalidCodeGraph = validateOrRespond(codeGraphDef, toolParams);
+      if (invalidCodeGraph) return invalidCodeGraph;
+
       const row = cgService.getById(serviceId, knowledgeId);
       if (!row) return c.json(wrapError(404, "code graph not found"), 404);
 
-      return executeCodeGraphTool(serviceId, toolName, row, toolParams, cgService, instancePool);
+      return executeCodeGraphTool(serviceId, toolName, row, buildToolParams(codeGraphDef, toolParams), cgService, instancePool);
     }
 
     return c.json(wrapError(400, `invalid knowledge_id format: ${knowledgeId}`), 400);
