@@ -34,8 +34,12 @@ export function buildPipelineTimerMember(
   timerType: string,
   ctx?: PipelineTimerMemberContext,
 ): string {
-  if (ctx?.teamId && ctx?.agentId) {
-    return `${SCOPED_TIMER_PREFIX}team:${encodeURIComponent(ctx.teamId)}|agent:${encodeURIComponent(ctx.agentId)}|session:${encodeURIComponent(sessionId)}:${timerType}`;
+  if (ctx?.teamId || ctx?.agentId) {
+    const parts: string[] = [];
+    if (ctx.teamId) parts.push(`team:${encodeURIComponent(ctx.teamId)}`);
+    if (ctx.agentId) parts.push(`agent:${encodeURIComponent(ctx.agentId)}`);
+    parts.push(`session:${encodeURIComponent(sessionId)}`);
+    return `${SCOPED_TIMER_PREFIX}${parts.join("|")}:${timerType}`;
   }
   return `${sessionId}:${timerType}`;
 }

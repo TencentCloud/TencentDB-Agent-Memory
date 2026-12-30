@@ -548,7 +548,7 @@ export function createL1Runner(opts: {
       let maxRecordedAtMs = 0;
       for (const m of processed) {
         if (m.recordedAtMs > maxRecordedAtMs) maxRecordedAtMs = m.recordedAtMs;
-        const groupKey = `${m.userId}\u0000${m.agentId}\u0000${m.sessionId}`;
+        const groupKey = `${m.teamId ?? ""}\u0000${m.userId}\u0000${m.agentId}\u0000${m.sessionId}\u0000${m.taskId ?? ""}`;
         let g = groupMap.get(groupKey);
         if (!g) {
           g = { sessionId: m.sessionId, teamId: m.teamId, taskId: m.taskId, userId: m.userId, agentId: m.agentId, messages: [] };
