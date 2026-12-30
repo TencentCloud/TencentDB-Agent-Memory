@@ -20,9 +20,13 @@ import path from "node:path";
 // ============================
 
 export interface ManifestStoreInfo {
-  type: "sqlite" | "tcvdb" | "mongodb";
+  type: "sqlite" | "tcvdb" | "mongodb" | "lancedb";
   sqlite?: {
     /** Relative path to the SQLite DB file (relative to dataDir). */
+    path: string;
+  };
+  lancedb?: {
+    /** Relative path to the LanceDB dataset directory (relative to dataDir). */
     path: string;
   };
   tcvdb?: {
@@ -105,8 +109,9 @@ export function writeManifest(dataDir: string, manifest: Manifest): void {
 // ============================
 
 export interface StoreConfigSnapshot {
-  type: "sqlite" | "tcvdb" | "mongodb";
+  type: "sqlite" | "tcvdb" | "mongodb" | "lancedb";
   sqlitePath?: string;
+  lancedbPath?: string;
   tcvdbUrl?: string;
   tcvdbDatabase?: string;
   tcvdbAlias?: string;
@@ -121,6 +126,8 @@ export function buildStoreInfo(snapshot: StoreConfigSnapshot): ManifestStoreInfo
   const info: ManifestStoreInfo = { type: snapshot.type };
   if (snapshot.type === "sqlite") {
     info.sqlite = { path: snapshot.sqlitePath ?? "vectors.db" };
+  } else if (snapshot.type === "lancedb") {
+    info.lancedb = { path: snapshot.lancedbPath ?? "lance" };
   } else if (snapshot.type === "mongodb") {
     info.mongodb = {
       endpoint: snapshot.mongoEndpoint!,
@@ -154,6 +161,12 @@ export function diffStoreBinding(
   if (persisted.type === "sqlite" && current.type === "sqlite") {
     if (persisted.sqlite?.path !== current.sqlite?.path) {
       diffs.push(`sqlite path changed: ${persisted.sqlite?.path} → ${current.sqlite?.path}`);
+    }
+  }
+
+  if (persisted.type === "lancedb" && current.type === "lancedb") {
+    if (persisted.lancedb?.path !== current.lancedb?.path) {
+      diffs.push(`lancedb path changed: ${persisted.lancedb?.path} → ${current.lancedb?.path}`);
     }
   }
 

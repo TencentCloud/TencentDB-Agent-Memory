@@ -42,10 +42,10 @@ export function validateResolution(resolution: BackendResolution): void {
   }
 
   // §5.1.1 + 两轴定稿（2026-09-02 收紧）: profile=rows maps files onto profile
-  // rows, and mongodb is the only DB whose store implements the profile-row
-  // methods — sqlite has no rows to map, tcvdb has not implemented them (the
-  // assembly guard would fail-fast anyway). Reject both before assembly.
-  if (fs.profile === "rows" && db.kind !== "mongodb") {
+  // rows, and mongodb / lancedb are the DBs whose stores implement the
+  // profile-row methods — sqlite has no rows to map, tcvdb has not implemented
+  // them (the assembly guard would fail-fast anyway). Reject both before assembly.
+  if (fs.profile === "rows" && db.kind !== "mongodb" && db.kind !== "lancedb") {
     throw new BackendCapabilityError({
       dbKind: db.kind,
       fsKind: "rowfs",

@@ -242,7 +242,7 @@ export interface TcvdbConfig {
 }
 
 /** Storage backend type. */
-export type StoreBackend = "sqlite" | "tcvdb" | "mongodb";
+export type StoreBackend = "sqlite" | "tcvdb" | "mongodb" | "lancedb";
 
 /** Report settings — controls metric/event reporting. */
 export interface ReportConfig {
@@ -619,6 +619,7 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
   const storeBackend: StoreBackend =
     storeBackendRaw === "tcvdb" ? "tcvdb"
     : storeBackendRaw === "mongodb" ? "mongodb"
+    : storeBackendRaw === "lancedb" ? "lancedb"
     : "sqlite";
 
   // --- TCVDB config ---

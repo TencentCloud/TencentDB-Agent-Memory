@@ -14,7 +14,7 @@
 
 import type { CosConfig, MongoConfig, VdbConfig } from "../instance-config-provider.js";
 
-export type DbKind = "sqlite" | "tcvdb" | "mongodb";
+export type DbKind = "sqlite" | "tcvdb" | "mongodb" | "lancedb";
 
 /**
  * Env-surface vocabulary for `FILE_STORE_MODE` (两轴模型定稿 §5 映射的输入侧).
@@ -45,13 +45,14 @@ export type FsProfileMode = "files" | "rows";
 export type FsOthersKind = "local" | "cos" | "mongofs";
 
 /**
- * sqlite/local/mongofs carry `conn: null` on purpose:
- * - sqlite/local connection info is process-level (dataDir/baseDir), not per-instance;
+ * sqlite/lancedb/local/mongofs carry `conn: null` on purpose:
+ * - sqlite/lancedb/local connection info is process-level (dataDir/baseDir), not per-instance;
  * - mongofs reuses the DB dimension's MongoConfig (its chunks live in the same
  *   instance database as the memory store).
  */
 export type DbChoice =
   | { kind: "sqlite"; conn: null }
+  | { kind: "lancedb"; conn: null }
   | { kind: "tcvdb"; conn: VdbConfig }
   | { kind: "mongodb"; conn: MongoConfig };
 

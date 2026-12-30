@@ -65,6 +65,8 @@ export class LocalBackendResolver implements BackendResolver {
     switch (kind) {
       case "sqlite":
         return { kind, conn: null };
+      case "lancedb":
+        return { kind, conn: null };
       case "tcvdb":
         return { kind, conn: await this.deps.source.resolveVdb(instanceId) };
       case "mongodb":

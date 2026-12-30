@@ -24,6 +24,9 @@ export function dbChoiceToStoreConfigs(db: DbChoice): StoreBackendConfigs {
     case "tcvdb":
       return { vdbConfig: db.conn, mongoConfig: null };
     case "sqlite":
+    case "lancedb":
+      // Local file-backed stores need no per-instance connection config;
+      // StorePool selects the concrete class from its `mode` (STORE_MODE).
       return { vdbConfig: null, mongoConfig: null };
   }
 }

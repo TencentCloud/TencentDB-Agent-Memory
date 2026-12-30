@@ -18,6 +18,7 @@ import { VectorStore } from "./sqlite/memory-store.js";
 import { TcvdbMemoryStore } from "./tcvdb/memory-store.js";
 import { MongoMemoryStore } from "./mongodb/memory-store.js";
 import { getSharedMongoClientPool } from "./mongodb/client-pool.js";
+import { LanceMemoryStore } from "./lancedb/memory-store.js";
 import { readMongoEnvConfig } from "../../utils/env-config.js";
 import { createEmbeddingService, NoopEmbeddingService } from "./embedding.js";
 import type { EmbeddingService } from "./embedding.js";
@@ -123,6 +124,43 @@ export function createStoreBundle(
           type: "mongodb",
           mongoEndpoint: mongoConfig.endpoint,
           mongoDatabase: mongoConfig.database,
+        },
+      };
+    }
+
+    case "lancedb": {
+      // ── Embedding service (client-side, like sqlite) ──
+      let embeddingService: EmbeddingService | undefined;
+      if (config.embedding.enabled && config.embedding.provider !== "local" &&
+          config.embedding.provider !== "none" && config.embedding.apiKey) {
+        embeddingService = createEmbeddingService({
+          provider: config.embedding.provider,
+          baseUrl: config.embedding.baseUrl,
+          apiKey: config.embedding.apiKey,
+          model: config.embedding.model,
+          dimensions: config.embedding.dimensions,
+          sendDimensions: config.embedding.sendDimensions,
+          maxInputChars: config.embedding.maxInputChars,
+        }, logger);
+      }
+      const dims = !config.embedding.enabled || config.embedding.provider === "none"
+        ? 0
+        : config.embedding.dimensions;
+      const dbPath = path.join(options.dataDir, "lance");
+      const store = new LanceMemoryStore({ uri: dbPath, dimensions: dims, logger });
+
+      logger?.debug?.(
+        `${TAG} Store created: backend=lancedb, dbPath=${dbPath}, dimensions=${dims}, ` +
+        `embedding=${embeddingService ? "enabled" : "disabled"}`,
+      );
+
+      return {
+        store,
+        embedding: embeddingService as unknown as IEmbeddingService,
+        bm25Encoder,
+        storeSnapshot: {
+          type: "lancedb",
+          lancedbPath: path.relative(options.dataDir, dbPath),
         },
       };
     }
