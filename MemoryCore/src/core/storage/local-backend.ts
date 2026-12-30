@@ -5,8 +5,20 @@
  * Maps object keys to local file paths under a configurable root directory.
  */
 
-import { readFile, writeFile, mkdir, readdir, unlink, stat, rm, appendFile } from "node:fs/promises";
+import {
+  readFile,
+  writeFile,
+  mkdir,
+  readdir,
+  unlink,
+  stat,
+  rm,
+  appendFile,
+  open,
+  rename,
+} from "node:fs/promises";
 import { existsSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { join, dirname, sep, resolve } from "node:path";
 import type {
   IStorageBackend,
@@ -20,6 +32,34 @@ import type {
 import { pageEntries } from "./list-page.js";
 
 const TAG = "[storage][local]";
+
+async function writeFileAtomic(filePath: string, content: string | Buffer): Promise<void> {
+  const directory = dirname(filePath);
+  await mkdir(directory, { recursive: true });
+  let mode: number | undefined;
+  try {
+    mode = (await stat(filePath)).mode & 0o777;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+
+  const tempPath = join(directory, `.tmp-${randomUUID()}`);
+  const handle = await open(tempPath, "wx", mode);
+  try {
+    try {
+      // Create with the target's restrictions, then restore any bits masked by umask.
+      if (mode !== undefined) await handle.chmod(mode);
+      await writeFile(handle, content);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rename(tempPath, filePath);
+  } catch (err) {
+    await unlink(tempPath).catch(() => {});
+    throw err;
+  }
+}
 
 export interface LocalStorageBackendOptions {
   /** Root directory for all stored files. */
@@ -90,15 +130,14 @@ export class LocalStorageBackend implements IStorageBackend {
 
   async putObject(key: string, content: string | Buffer, opts?: PutObjectOptions): Promise<void> {
     const filePath = this.resolvePath(key);
-    await mkdir(dirname(filePath), { recursive: true });
 
     const buf = typeof content === "string" ? Buffer.from(content, "utf-8") : content;
-    await writeFile(filePath, buf);
+    await writeFileAtomic(filePath, buf);
 
     // Store metadata as a sidecar .meta.json file if metadata is provided
     if (opts?.contentType || (opts?.metadata && Object.keys(opts.metadata).length > 0)) {
       const metaPath = filePath + ".meta.json";
-      await writeFile(metaPath, JSON.stringify({
+      await writeFileAtomic(metaPath, JSON.stringify({
         contentType: opts.contentType,
         metadata: opts.metadata,
       }));
