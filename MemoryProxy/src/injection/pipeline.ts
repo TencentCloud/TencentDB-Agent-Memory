@@ -4,6 +4,7 @@
  * Flow: raw body → Adapter.parse() → AgentContext → execute hooks → Adapter.serialize() → modified body
  */
 
+import { recordSummary } from "./last-summary.js";
 import type { ProtocolAdapter } from "./adapters/interface.js";
 import type { AgentProfile } from "./agents/interface.js";
 import type {
@@ -135,12 +136,14 @@ export class InjectionPipeline {
 
       // ── Observer: pipeline end ──────────────────────────────────────────
       const durationMs = Date.now() - pipelineStartMs;
+      safeCall(() => recordSummary(metadata, durationMs, hookResults));
       safeCall(() => this.observer.onPipelineEnd(metadata, durationMs, hookResults));
 
       return result;
     } catch (err) {
       // ── Observer: pipeline error ────────────────────────────────────────
       const error = err instanceof Error ? err : new Error(String(err));
+      safeCall(() => recordSummary(metadata, Date.now() - pipelineStartMs));
       safeCall(() => this.observer.onPipelineError(metadata, error));
       throw err; // re-throw so callers can handle it
     }

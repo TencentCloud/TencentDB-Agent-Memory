@@ -20,6 +20,7 @@ import { executeUpdateTask } from "./commands/update-task.js";
 import { executeSessionReset } from "./commands/session-reset.js";
 import { executeConfigLock } from "./commands/config-lock.js";
 import { executeConfigUnlock } from "./commands/config-unlock.js";
+import { executeExplain } from "./commands/explain.js";
 
 export { parseMemCommand, parseCommandFromText, type ParsedMemCommand } from "./parser.js";
 export { buildMemResponse } from "./response-builder.js";
@@ -38,6 +39,7 @@ const KNOWN_COMMANDS = new Set([
   "config-lock",
   "config-unlock",
   "help",
+  "explain",
 ]);
 
 /**
@@ -76,6 +78,8 @@ export async function executeMemCommand(
       return executeConfigLock(ctx);
     case "config-unlock":
       return executeConfigUnlock(ctx);
+    case "explain":
+      return executeExplain(ctx);
     default: {
       const text = `❌ 未知命令：\`mem:${cmd.command}\``;
       return {

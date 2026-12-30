@@ -53,6 +53,8 @@ POST /proxy/<spaceId>/v1/chat/completions | /v1/messages
    └─ 8. report ───── ClickHouse / Langfuse / Opik / Credit reporting
 ```
 
+Send `mem:explain` alone to inspect the most recently completed injection pipeline for your current session on this worker. It reports hook outcomes, returned context blocks and elapsed time. Block counts do not measure recalled memories or model use. Summaries expire after 10 minutes, with up to 1,000 sessions per process. Restarts, eviction or worker changes can leave no local report.
+
 ## Memory layers & injection strategy
 
 MemoryProxy mirrors MemoryCore's four-layer memory structure, plugging into the prompt via two modes — "inject" and "toolize":
