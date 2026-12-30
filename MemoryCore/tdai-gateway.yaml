@@ -10,7 +10,7 @@
 # 启动：
 #   export TDAI_LLM_API_KEY="sk-..."           # 必填
 #   export TDAI_LLM_BASE_URL="https://..."     # 可选（覆盖 yaml）
-#   export TDAI_LLM_MODEL="gpt-4o-mini"        # 可选
+#   export TDAI_LLM_MODEL="gpt-6-luna"         # 可选
 #   node --import tsx src/gateway/server.ts
 #
 # 自检：

@@ -19,7 +19,7 @@ data:
 llm:
   baseUrl: "https://api.openai.com/v1"
   apiKey: "${TDAI_LLM_API_KEY}"    # 通过环境变量注入
-  model: "gpt-4o"
+  model: "gpt-6-luna"
   maxTokens: 4096
   timeoutMs: 120000
 
