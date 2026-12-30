@@ -42,6 +42,8 @@ export interface ProfileBaseline {
   version: number;
   contentMd5: string;
   createdAtMs: number;
+  /** Key to check before inferring a deletion from a storage listing. */
+  sceneKey?: string;
 }
 
 function md5(text: string): string {
@@ -97,13 +99,13 @@ export async function listLocalProfiles(
   const profiles: ProfileRecord[] = [];
   const { scope, isolation } = resolveProfileScope(options);
 
-  // ── List L2 scene blocks ──
+  // Sync-back treats every omitted baseline ID as deleted. Never return a
+  // partial snapshot on a failed listing or a failed read of a listed file.
   if (storage) {
     try {
       const files = (await storage.readdirNames(StoragePaths.sceneBlocksDir, ".md")).sort();
       for (const filename of files) {
-        const content = await storage.readFile(`${StoragePaths.sceneBlocksDir}${filename}`);
-        if (content === null) continue;
+        const content = await storage.readFileOrThrow(`${StoragePaths.sceneBlocksDir}${filename}`);
         const stat = await storage.stat(`${StoragePaths.sceneBlocksDir}${filename}`);
         const now = Date.now();
         const createdAtMs = stat?.createdAt ?? now;
@@ -123,8 +125,8 @@ export async function listLocalProfiles(
           updatedAtMs,
         });
       }
-    } catch {
-      // ignore missing scene_blocks
+    } catch (err) {
+      throw new Error(`Failed to read L2 profiles: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
     }
   } else {
     const blocksDir = path.join(dataDir, "scene_blocks");
@@ -149,8 +151,10 @@ export async function listLocalProfiles(
           updatedAtMs,
         });
       }
-    } catch {
-      // ignore missing scene_blocks directory
+    } catch (err) {
+      // A missing directory is valid. A file that vanished after readdir is not.
+      const error = err as NodeJS.ErrnoException;
+      if (error.code !== "ENOENT" || error.path !== blocksDir) throw err;
     }
   }
 
@@ -179,8 +183,8 @@ export async function listLocalProfiles(
           createdAtMs: stat?.createdAt ?? now,
           updatedAtMs: stat?.lastModified ?? now,
         });
-      } catch {
-        // ignore missing L3 document
+      } catch (err) {
+        throw new Error(`Failed to read ${filename}: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
       }
     }
   } else {
@@ -205,8 +209,8 @@ export async function listLocalProfiles(
           createdAtMs,
           updatedAtMs,
         });
-      } catch {
-        // ignore missing L3 document
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
       }
     }
   }
@@ -258,6 +262,7 @@ export async function pullProfilesToLocal(
         version: record.version,
         contentMd5: record.contentMd5,
         createdAtMs: record.createdAtMs,
+        sceneKey: record.type === "l2" ? StoragePaths.sceneBlocksDir + record.filename : undefined,
       });
 
       if (record.type === "l2") {
@@ -433,6 +438,26 @@ export async function syncLocalProfilesToStore(
   }
   const localProfiles = await listLocalProfiles(dataDir, storage, options);
   const localIds = new Set(localProfiles.map((profile) => profile.id));
+  const deletedIds = [...baselineMap.keys()].filter((id) => !localIds.has(id));
+
+  // A storage listing can be truncated even when it succeeds. Confirm only
+  // candidate deletions by key before sending any writes from this snapshot.
+  if (storage) {
+    for (const id of deletedIds) {
+      const key = baselineMap.get(id)?.sceneKey;
+      if (!key || !(await storage.exists(key))) continue;
+
+      // On a case-insensitive volume the old spelling can still resolve
+      // after a rename. A prefix listing checks the actual directory entry.
+      if (storage.type === "local" && localProfiles.some(profile =>
+        profile.type === "l2" && (StoragePaths.sceneBlocksDir + profile.filename).toLowerCase() === key.toLowerCase()
+      )) {
+        const { entries } = await storage.readdirPage(key, { maxKeys: 1 });
+        if (!entries.some(entry => entry.key === key)) continue;
+      }
+      throw new Error(`Incomplete L2 profile listing: ${key} still exists`);
+    }
+  }
 
   const syncRecords: ProfileSyncRecord[] = localProfiles
     .filter((profile) => baselineMap.get(profile.id)?.contentMd5 !== profile.contentMd5 || !baselineMap.has(profile.id))
@@ -446,7 +471,6 @@ export async function syncLocalProfilesToStore(
     logger.info(`[memory-tdai][profile-sync] Synced ${syncRecords.length} changed profile(s)`);
   }
 
-  const deletedIds = [...baselineMap.keys()].filter((id) => !localIds.has(id));
   if (deletedIds.length > 0 && store.deleteProfiles) {
     await store.deleteProfiles(deletedIds);
     logger.info(`[memory-tdai][profile-sync] Deleted ${deletedIds.length} stale profile(s)`);
