@@ -50,6 +50,7 @@ const MEM_COMMANDS_ARGS: Record<string, boolean> = {
   //   config-unlock 严格匹配 —— 幂等清除, 无需确认。
   "config-lock": true,
   "config-unlock": false,
+  explain: false,
 };
 
 /**

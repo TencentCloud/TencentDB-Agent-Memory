@@ -17,6 +17,7 @@ const HELP_TEXT = `## 支持的 mem: 命令
 | \`mem:config-lock\` | 把当前 session 的 Team/Agent/Task 保存为**账户级默认**，之后新 Session 自动跳过选择（覆盖旧配置前会先展示待保存内容，需 \`confirm\`） |
 | \`mem:config-unlock\` | 清除账户级默认；下次新 Session 恢复手动选择（**不影响本次对话**） |
 | \`mem:help\` | 显示本帮助 |
+| \`mem:explain\` | 查看本进程最近一次注入的执行摘要（只读） |
 
 ---
 

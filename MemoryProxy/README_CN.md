@@ -53,6 +53,8 @@ POST /proxy/<spaceId>/v1/chat/completions | /v1/messages
    └─ 8. report ───── ClickHouse / Langfuse / Opik / Credit 上报
 ```
 
+单独发送 `mem:explain` 可查看当前会话在本进程最近一次完成的注入流程，包括各注入器的执行结果、返回的上下文块数和耗时。块数不能用于推算记忆条数或模型实际使用情况。摘要 10 分钟后过期，每个进程最多保留 1,000 个会话。进程重启、容量淘汰或切换实例后可能查不到摘要。
+
 ## 记忆层与注入策略
 
 MemoryProxy 对齐 MemoryCore 的四层记忆结构，按“注入 + 工具化”两种方式接入 prompt：

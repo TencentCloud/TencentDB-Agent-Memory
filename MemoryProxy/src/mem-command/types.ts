@@ -80,9 +80,12 @@ export type MemCommandName =
   //   config-lock   把当前 session 的 (team, agent, task) 存为账户级默认
   //   config-unlock 清除账户级默认
   | "config-lock"
-  | "config-unlock";
+  | "config-unlock"
+  | "explain";
 
 export interface MemCommandResult {
+  /** Diagnostic responses must not feed L0 or Skill extraction. */
+  readOnly?: boolean;
   success: boolean;
   /** 用户可读的结果文本（写入 L0 / 展示给用户） */
   messageText: string;

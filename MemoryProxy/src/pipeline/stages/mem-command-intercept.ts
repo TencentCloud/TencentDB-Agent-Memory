@@ -160,6 +160,8 @@ export async function stageMemCommandIntercept(
     upstreamProtocol,
   });
 
+  if (memResult.readOnly) return memResult.response;
+
   // L0 write (同步 await 保证落盘)
   const tdaiClientForMem = createTdaiClientFn(config, spaceId);
   const tdaiIdentityForMem = deriveTdaiIdentity({
