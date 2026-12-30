@@ -224,9 +224,11 @@ export class FileLogger {
     try {
       const entries = fs.readdirSync(this.dir);
       const prefix = this.filename + ".";
+      // Only the YYYY-MM-DD_HHmmssSSS suffix from rotate() counts toward retention.
+      const backupTimestamp = /^\d{4}-\d{2}-\d{2}_\d{9}$/;
 
       const backups = entries
-        .filter((name) => name.startsWith(prefix) && name !== this.filename)
+        .filter((name) => name.startsWith(prefix) && backupTimestamp.test(name.slice(prefix.length)))
         .sort(); // Timestamp suffix ensures lexicographic = chronological order
 
       if (backups.length > this.rotateBackupLimit) {
