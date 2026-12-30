@@ -262,4 +262,4 @@ volumes:
 
 ## License
 
-Proprietary — Tencent Cloud
+[MIT](./LICENSE) © TencentDB Agent Memory Team
