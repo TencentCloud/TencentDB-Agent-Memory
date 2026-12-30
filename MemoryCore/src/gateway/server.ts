@@ -562,7 +562,7 @@ export class TdaiGateway {
   async start(): Promise<void> {
     const { configError } = this.config.memory.embedding;
     if (configError) {
-      this.logger.warn(`[EMBEDDING CONFIG ERROR] ${configError}`);
+      this.logger.error(`[EMBEDDING CONFIG ERROR] ${configError}`);
     }
 
     // Initialize data directories

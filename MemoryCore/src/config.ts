@@ -544,13 +544,14 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
   // provider="qclaw" → requires proxyUrl for local proxy forwarding
   // Any other value → remote mode (requires apiKey, baseUrl, model, dimensions)
   let embeddingProvider: string;
-  const embeddingRequested = bool(embeddingGroup, "enabled") ?? true;
-  let embeddingEnabled = embeddingRequested;
+  // Keep an explicit opt-in distinct from the default when no provider is configured.
+  const embeddingRequested = bool(embeddingGroup, "enabled");
+  let embeddingEnabled = embeddingRequested ?? true;
 
   if (!embeddingProviderRaw || embeddingProviderRaw === "none") {
     // An empty configuration and an explicit "none" are both valid opt-outs.
-    if (!embeddingProviderRaw && (embeddingBaseUrl || embeddingApiKey || embeddingModelRaw ||
-        embeddingDimensionsRaw != null || embeddingProxyUrl)) {
+    if (!embeddingProviderRaw && (embeddingRequested === true || embeddingBaseUrl || embeddingApiKey ||
+        embeddingModelRaw || embeddingDimensionsRaw != null || embeddingProxyUrl)) {
       embeddingConfigError = "Missing: provider. Embedding has been disabled.";
     }
     embeddingProvider = "none";
@@ -755,7 +756,7 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
       recallTimeoutMs: num(embeddingGroup, "recallTimeoutMs") ?? undefined,
       captureTimeoutMs: num(embeddingGroup, "captureTimeoutMs") ?? undefined,
       modelCacheDir: optStr(embeddingGroup, "modelCacheDir"),
-      configError: embeddingRequested ? embeddingConfigError : undefined,
+      configError: embeddingRequested === false ? undefined : embeddingConfigError,
     },
     storeBackend,
     tcvdb: {

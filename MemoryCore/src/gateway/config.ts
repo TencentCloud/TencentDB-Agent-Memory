@@ -688,6 +688,7 @@ export function loadGatewayConfig(overrides?: GatewayConfigOverrides): GatewayCo
       timeoutMs: num(top, "timeoutMs") ?? nested.timeoutMs,
       recallTimeoutMs: num(top, "recallTimeoutMs") ?? nested.recallTimeoutMs,
       captureTimeoutMs: num(top, "captureTimeoutMs") ?? nested.captureTimeoutMs,
+      modelCacheDir: str(top, "modelCacheDir") ?? nested.modelCacheDir,
       proxyUrl: str(top, "proxyUrl") ?? nested.proxyUrl,
     };
   }
