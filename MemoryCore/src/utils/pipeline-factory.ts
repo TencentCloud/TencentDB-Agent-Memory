@@ -26,7 +26,7 @@ import type { ConversationMessage } from "../core/conversation/l0-recorder.js";
 import { CheckpointManager } from "./checkpoint.js";
 import type { PipelineSessionState } from "./checkpoint.js";
 import { createStoreBundle } from "../core/store/factory.js";
-import type { IMemoryStore } from "../core/store/types.js";
+import { DEFAULT_ISOLATION_ID, type IMemoryStore } from "../core/store/types.js";
 import { memoryPromptResolveKey, resolveMemoryPrompts } from "../core/memory-prompt/resolver.js";
 import {
   buildGenerationLogIdentity,
@@ -499,10 +499,10 @@ export function createL1Runner(opts: {
               content: m.content,
               timestamp: m.timestamp,
               sessionId: g.sessionId,
-              teamId: undefined,
-              taskId: undefined,
-              userId: "",
-              agentId: "",
+              teamId: m.teamId,
+              taskId: m.taskId,
+              userId: m.userId ?? DEFAULT_ISOLATION_ID,
+              agentId: m.agentId ?? DEFAULT_ISOLATION_ID,
               recordedAtMs: m.recordedAtMs,
             });
           }
@@ -548,7 +548,7 @@ export function createL1Runner(opts: {
       let maxRecordedAtMs = 0;
       for (const m of processed) {
         if (m.recordedAtMs > maxRecordedAtMs) maxRecordedAtMs = m.recordedAtMs;
-        const groupKey = `${m.userId}\u0000${m.agentId}\u0000${m.sessionId}`;
+        const groupKey = `${m.teamId ?? ""}\u0000${m.userId}\u0000${m.agentId}\u0000${m.sessionId}\u0000${m.taskId ?? ""}`;
         let g = groupMap.get(groupKey);
         if (!g) {
           g = { sessionId: m.sessionId, teamId: m.teamId, taskId: m.taskId, userId: m.userId, agentId: m.agentId, messages: [] };
