@@ -184,6 +184,8 @@ export interface EmbeddingConfig {
   sendDimensions: boolean;
   /** Top-K candidates to recall during conflict detection (default: 5) */
   conflictRecallTopK: number;
+  /** Optional absolute path to a calibrated L1 experimental shadow-gate profile. */
+  conflictRecallShadowProfile?: string;
   /** Proxy URL for qclaw provider — when provider="qclaw", requests are forwarded through this local proxy */
   proxyUrl?: string;
   /** Max input text length in characters before truncation (default: 5000). Texts exceeding this limit are truncated with a warning. */
@@ -744,6 +746,7 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
       dimensions: num(embeddingGroup, "dimensions") ?? defaultDimensions,
       sendDimensions: bool(embeddingGroup, "sendDimensions") ?? true,
       conflictRecallTopK: num(embeddingGroup, "conflictRecallTopK") ?? 5,
+      conflictRecallShadowProfile: optStr(embeddingGroup, "conflictRecallShadowProfile"),
       proxyUrl: embeddingProxyUrl,
       maxInputChars: num(embeddingGroup, "maxInputChars") ?? 5000,
       timeoutMs: num(embeddingGroup, "timeoutMs") ?? 10_000,

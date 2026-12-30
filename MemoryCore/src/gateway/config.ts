@@ -711,6 +711,7 @@ export function loadGatewayConfig(overrides?: GatewayConfigOverrides): GatewayCo
       dimensions: num(topLevelEmbedding, "dimensions") ?? memory.embedding.dimensions,
       sendDimensions: bool(topLevelEmbedding, "sendDimensions") ?? memory.embedding.sendDimensions,
       conflictRecallTopK: num(topLevelEmbedding, "conflictRecallTopK") ?? memory.embedding.conflictRecallTopK,
+      conflictRecallShadowProfile: str(topLevelEmbedding, "conflictRecallShadowProfile") ?? memory.embedding.conflictRecallShadowProfile,
       maxInputChars: num(topLevelEmbedding, "maxInputChars") ?? memory.embedding.maxInputChars,
       timeoutMs: num(topLevelEmbedding, "timeoutMs") ?? memory.embedding.timeoutMs,
       recallTimeoutMs: num(topLevelEmbedding, "recallTimeoutMs") ?? memory.embedding.recallTimeoutMs,
