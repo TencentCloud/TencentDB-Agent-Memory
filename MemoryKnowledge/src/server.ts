@@ -189,12 +189,21 @@ async function startServer(): Promise<void> {
   process.once("SIGINT", () => void shutdown("SIGINT"));
 }
 
-// Start server when run directly
-if (import.meta.url === `file://${process.argv[1]}`) {
+/**
+ * Start the HTTP server. Exported for the package bin launcher
+ * (`bin/server.mjs`): importing this module alone does not start it, because
+ * the direct-run guard below only matches when this file is process.argv[1].
+ */
+export function runServer(): void {
   void startServer().catch((err) => {
     log.error("Knowledge service failed to start", {
       error: err instanceof Error ? err.message : String(err),
     });
     process.exitCode = 1;
   });
+}
+
+// Start server when run directly
+if (import.meta.url === `file://${process.argv[1]}`) {
+  runServer();
 }
