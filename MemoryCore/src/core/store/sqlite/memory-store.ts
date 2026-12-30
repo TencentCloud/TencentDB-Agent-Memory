@@ -1716,6 +1716,8 @@ export class VectorStore implements IMemoryStore {
    * EmbeddingService to still persist metadata + FTS without constructing a
    * throwaway zero-vector, and prevents placeholder zero vectors (from
    * embedding-service failures) from polluting KNN search results.
+   * An incompatible vector must not roll back the source message. Keep an
+   * existing vector only if it still represents the same text.
    *
    * **Fault-tolerant**: catches all errors internally, never throws.
    * Returns `true` on success, `false` on failure (logged as warning).
@@ -1726,7 +1728,13 @@ export class VectorStore implements IMemoryStore {
       return false;
     }
     try {
-      const skipVec = !embedding || embedding.every(v => v === 0) || !this.vecTablesReady;
+      const wrongDimensions = this.vecTablesReady && !!embedding && embedding.length !== this.dimensions;
+      const skipVec = wrongDimensions || !this.vecTablesReady || !embedding || embedding.every(v => v === 0);
+      if (wrongDimensions) {
+        this.logger?.warn(
+          `${TAG} [L0-upsert] Skipping vector for id=${record.id}: expected ${this.dimensions} dimensions, got ${embedding.length}`,
+        );
+      }
 
       this.logger?.debug?.(
         `${TAG} [L0-upsert] START id=${record.id}, session=${record.sessionKey}, role=${record.role}, ` +
@@ -1734,12 +1742,19 @@ export class VectorStore implements IMemoryStore {
         (embedding
           ? `, embeddingDims=${embedding.length}, ` +
             `embeddingNorm=${Math.sqrt(Array.from(embedding).reduce((s, v) => s + v * v, 0)).toFixed(4)}` +
-            `${skipVec ? " (ZERO VECTOR or vec tables not ready — vec write will be skipped)" : ""}`
+            `${skipVec ? " (vec write skipped)" : ""}`
           : " (no embedding — metadata-only write)"),
       );
 
       this.db.exec("BEGIN");
       try {
+        if (wrongDimensions) {
+          const previous = this.stmtL0GetMeta.get(record.id);
+          if (previous && previous.message_text !== record.messageText) {
+            this.stmtL0DeleteVec!.run(record.id);
+          }
+        }
+
         // Legacy callers may omit isolation fields; normalize them to the
         // same default identity used by schema defaults and query filters.
         this.stmtL0UpsertMeta.run(
@@ -1759,11 +1774,8 @@ export class VectorStore implements IMemoryStore {
         if (!skipVec) {
           // vec0 does not support ON CONFLICT → delete then insert
           this.stmtL0DeleteVec!.run(record.id);
-          this.stmtL0InsertVec!.run(record.id, Buffer.from(embedding!.buffer), record.recordedAt);
-        } else {
-          this.logger?.debug?.(
-            `${TAG} [L0-upsert] Skipping vec write (${embedding ? "zero vector" : "no embedding"}) id=${record.id}`,
-          );
+          const bytes = Buffer.from(embedding.buffer, embedding.byteOffset, embedding.byteLength);
+          this.stmtL0InsertVec!.run(record.id, bytes, record.recordedAt);
         }
 
         // Sync FTS5 (delete + re-insert to handle updates).
@@ -1841,7 +1853,8 @@ export class VectorStore implements IMemoryStore {
       this.db.exec("BEGIN");
       try {
         this.stmtL0DeleteVec!.run(recordId);
-        this.stmtL0InsertVec!.run(recordId, Buffer.from(embedding.buffer), meta.recorded_at);
+        const bytes = Buffer.from(embedding.buffer, embedding.byteOffset, embedding.byteLength);
+        this.stmtL0InsertVec!.run(recordId, bytes, meta.recorded_at);
         this.db.exec("COMMIT");
       } catch (err) {
         try { this.db.exec("ROLLBACK"); } catch { /* ignore */ }
