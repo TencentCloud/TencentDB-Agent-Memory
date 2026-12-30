@@ -205,6 +205,7 @@ export class PersonaGenerator {
     // 8. Run LLM agent (sandboxed to dataDir, tools enabled — LLM writes target L3 file directly)
     // 接收返回文本作为兜底来源：模型不调工具、直接输出 persona 文本时，系统可自行落盘
     let llmText = "";
+    let textTruncated = false;
     try {
       this.logger?.debug?.(`${TAG} Calling LLM for ${targetFile} generation (timeout=180s, tools=enabled, workspaceDir=${this.dataDir})...`);
       // langfuse trace 语义：L3 persona 生成有独立 name / 顶级 user/session 列 / 可筛选 tags。
@@ -213,6 +214,7 @@ export class PersonaGenerator {
         systemPrompt,
         prompt: userPrompt,
         taskId: "persona-generation",
+        onTextTruncated: () => { textTruncated = true; },
         timeoutMs: 180_000,
         // 显式覆盖模型 catalog 值，与 prompt 的 1200/2000 字约束对齐，防止输出失控被截断（finishReason=length）
         maxTokens: 4000,
@@ -254,7 +256,7 @@ export class PersonaGenerator {
       personaWriteMarkerAfter === personaWriteMarkerBefore;
     if (!personaText || markerUnchanged) {
       // 安全兜底：仅采纳结构上确实是一份 persona 文档的文本，防止污染 L3
-      const fallback = extractPersonaFromText(llmText, this.promptMode);
+      const fallback = textTruncated ? null : extractPersonaFromText(llmText, this.promptMode);
       if (fallback) {
         this.logger?.info(
           `${TAG} LLM did not write ${targetFile} via tools, falling back to text output (${fallback.length} chars)`,

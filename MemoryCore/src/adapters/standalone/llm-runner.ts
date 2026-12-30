@@ -437,6 +437,8 @@ export class StandaloneLLMRunner implements LLMRunner {
         });
       }
 
+      // Keep the text for usage estimates when the provider omits token counts.
+      if (steps.at(-1)?.finishReason === "length") params.onTextTruncated?.();
       return text;
     } catch (err) {
       const totalMs = Date.now() - runStartMs;
