@@ -129,6 +129,23 @@ describe("AUX_SYSTEM_MARKER 行首锚定（review 负向回归）", () => {
       })).toBe("auxiliary");
     }
   });
+
+  it("if asked / when needed 条件式主提示不误判 auxiliary", () => {
+    for (const adapter of [antigravityAdapter, cursorAdapter]) {
+      expect(adapter.classifyRequest({
+        messages: [
+          { role: "system", content: "You are a summary assistant. Return a concise summary when needed." },
+          { role: "user", content: "帮我实现这个函数" },
+        ],
+      })).toBe("main");
+      expect(adapter.classifyRequest({
+        messages: [
+          { role: "system", content: "Compact the conversation if asked." },
+          { role: "user", content: "继续" },
+        ],
+      })).toBe("main");
+    }
+  });
 });
 
 
