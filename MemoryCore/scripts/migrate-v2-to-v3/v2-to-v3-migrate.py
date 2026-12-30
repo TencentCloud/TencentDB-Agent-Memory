@@ -31,6 +31,7 @@ import sqlite3
 import sys
 import time
 from datetime import datetime, timezone
+from typing import List
 
 
 # ============================================================
@@ -257,38 +258,50 @@ def migrate_l0_conversations(db: sqlite3.Connection):
 
 
 def rebuild_fts(db: sqlite3.Connection, fts_table: str, ddl: str,
-                data_table: str, columns: list[str], source_exprs: list[str]):
-    """
-    删除旧 FTS 表，创建新版，从数据表全量重建索引。
-    """
+                data_table: str, text_col: str, metadata_cols: List[str]):
+    """从主表重建索引，仅在原文一致时复用旧索引中的分词。"""
     log(f"--- FTS: {fts_table} ---")
-    # 检查旧 FTS 表是否存在
-    exists = db.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
-        (fts_table,)
-    ).fetchone()
+    original_col = f"{text_col}_original"
+    columns = [text_col, original_col, *metadata_cols]
+    old_cols = {row[1] for row in db.execute(f"PRAGMA table_info({fts_table})")}
+    if set(columns).issubset(old_cols):
+        log(f"  {fts_table} 已包含所有新列，跳过重建")
+        return
 
-    if exists:
-        # 先查旧表列数来判断是否需要重建
-        old_cols = db.execute(f"PRAGMA table_info({fts_table})").fetchall()
-        new_col_names = [c.split()[0] for c in columns]
-        old_col_names = [row[1] for row in old_cols]
+    # 旧版用 Jieba 分词，直接写入连续中文会丢失词级匹配。FTS 的 record_id
+    # 未建索引，先扫描一次并按主键暂存，避免逐条扫描或重复插入。
+    reuse_tokens = {text_col, original_col, "record_id"}.issubset(old_cols)
+    if reuse_tokens:
+        db.execute("""
+            CREATE TEMP TABLE migration_tokens (record_id TEXT PRIMARY KEY, tokens TEXT) WITHOUT ROWID
+        """)
+        # 有重复记录时，保留 rowid 最大且原文匹配的非空分词，跳过未分词的副本。
+        db.execute(f"""
+            INSERT OR REPLACE INTO temp.migration_tokens (record_id, tokens)
+            SELECT f.record_id, f.{text_col}
+            FROM {fts_table} AS f JOIN {data_table} AS d ON d.record_id = f.record_id
+            WHERE f.{original_col} = d.{text_col} AND f.{text_col} <> f.{original_col}
+              AND trim(f.{text_col}, char(9, 10, 13, 32)) <> ''
+            ORDER BY f.rowid
+        """)
 
-        if set(new_col_names).issubset(set(old_col_names)):
-            log(f"  {fts_table} 已包含所有新列，跳过重建")
-            return
-
+    if old_cols:
         log(f"  删除旧 {fts_table}...")
-        db.execute(f"DROP TABLE IF EXISTS {fts_table};")
+        db.execute(f"DROP TABLE {fts_table}")
 
     log(f"  创建新版 {fts_table}...")
     db.execute(ddl)
 
     log(f"  从 {data_table} 重建 FTS 索引...")
-    cols_str = ", ".join(columns)
-    sources_str = ", ".join(source_exprs)
-    insert_sql = f"INSERT INTO {fts_table}({cols_str}) SELECT {sources_str} FROM {data_table};"
-    db.execute(insert_sql)
+    indexed_text = f"COALESCE(saved.tokens, {text_col})" if reuse_tokens else text_col
+    join = "LEFT JOIN temp.migration_tokens AS saved USING (record_id)" if reuse_tokens else ""
+    db.execute(f"""
+        INSERT INTO {fts_table} ({', '.join(columns)})
+        SELECT {indexed_text}, {text_col}, {', '.join(metadata_cols)}
+        FROM {data_table} {join}
+    """)
+    if reuse_tokens:
+        db.execute("DROP TABLE temp.migration_tokens")
     count = db.execute(f"SELECT COUNT(*) FROM {fts_table}").fetchone()[0]
     log(f"  {fts_table} 重建完成, 行数: {count}")
 
@@ -452,14 +465,9 @@ def main():
     # FTS 表重建
     rebuild_fts(
         db, "l1_fts", L1_FTS_DDL, "l1_records",
-        columns=[
-            "content", "content_original", "record_id", "type", "priority",
-            "scene_name", "session_key", "session_id",
-            "team_id", "task_id", "user_id", "agent_id", "version",
-            "timestamp_str", "timestamp_start", "timestamp_end", "metadata_json",
-        ],
-        source_exprs=[
-            "content", "content", "record_id", "type", "priority",
+        text_col="content",
+        metadata_cols=[
+            "record_id", "type", "priority",
             "scene_name", "session_key", "session_id",
             "team_id", "task_id", "user_id", "agent_id", "version",
             "timestamp_str", "timestamp_start", "timestamp_end", "metadata_json",
@@ -467,15 +475,9 @@ def main():
     )
     rebuild_fts(
         db, "l0_fts", L0_FTS_DDL, "l0_conversations",
-        columns=[
-            "message_text", "message_text_original", "record_id",
-            "session_key", "session_id",
-            "team_id", "task_id", "user_id", "agent_id",
-            "role", "recorded_at", "timestamp",
-        ],
-        source_exprs=[
-            "message_text", "message_text", "record_id",
-            "session_key", "session_id",
+        text_col="message_text",
+        metadata_cols=[
+            "record_id", "session_key", "session_id",
             "team_id", "task_id", "user_id", "agent_id",
             "role", "recorded_at", "timestamp",
         ],
