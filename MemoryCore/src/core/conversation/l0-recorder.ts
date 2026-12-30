@@ -40,21 +40,19 @@ function generateMessageId(): string {
   return `msg_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
 }
 
-/**
- * New flat format: one message per JSONL line.
- */
-export interface L0MessageRecord {
-  sessionKey: string;
-  sessionId: string;
-  /** Three-dim tenancy isolation. Optional during rollout — see
-   *  docs/l0l3-tenant-isolation-design.md. */
+// Older JSONL lines may lack some or all of the scope written by conversation/add.
+interface RecordedMessage extends ConversationMessage {
+  teamId?: string;
   userId?: string;
   agentId?: string;
+  taskId?: string;
+}
+
+/** Flat format: one message per JSONL line. */
+export interface L0MessageRecord extends RecordedMessage {
+  sessionKey: string;
+  sessionId: string;
   recordedAt: string; // ISO timestamp
-  id: string;
-  role: "user" | "assistant";
-  content: string;
-  timestamp: number; // epoch ms
 }
 
 /**
@@ -66,7 +64,7 @@ export interface L0ConversationRecord {
   sessionId: string;
   recordedAt: string; // ISO timestamp
   messageCount: number;
-  messages: ConversationMessage[];
+  messages: RecordedMessage[];
 }
 
 const TAG = "[memory-tdai][l0]";
@@ -396,14 +394,17 @@ export async function readConversationRecords(
         if (lineSessionKey !== sessionKey) continue;
 
         if (typeof parsed.role === "string" && typeof parsed.content === "string") {
-          // Flat format: { sessionKey, sessionId, recordedAt, id, role, content, timestamp }
-          // Wrap into L0ConversationRecord for uniform downstream consumption
-          const msg: ConversationMessage = {
+          const msg: RecordedMessage = {
             id: (typeof parsed.id === "string" && parsed.id) ? parsed.id : generateMessageId(),
             role: parsed.role as "user" | "assistant",
             content: parsed.content as string,
             timestamp: typeof parsed.timestamp === "number" ? parsed.timestamp : Date.now(),
           };
+          // A session can contain interleaved tasks. Keep scope on each message until L1 batches it.
+          for (const key of ["teamId", "userId", "agentId", "taskId"] as const) {
+            const value = parsed[key];
+            if (typeof value === "string" && value) msg[key] = value;
+          }
           records.push({
             sessionKey: (parsed.sessionKey as string) || sessionKey,
             sessionId: (parsed.sessionId as string) || DEFAULT_ISOLATION_ID,
@@ -471,12 +472,12 @@ export async function readConversationMessages(
   return allMessages;
 }
 
-/**
- * A group of conversation messages sharing the same sessionId.
- */
+type TimedMessage = RecordedMessage & { recordedAtMs: number };
+
+/** A group of conversation messages sharing the same sessionId. */
 export interface SessionIdMessageGroup {
   sessionId: string;
-  messages: Array<ConversationMessage & { recordedAtMs: number }>;
+  messages: TimedMessage[];
 }
 
 /**
@@ -505,7 +506,7 @@ export async function readConversationMessagesGroupedBySessionId(
   const records = await readConversationRecords(sessionKey, baseDir, logger);
 
   // Collect all messages with their sessionId, filtering by recorded_at cursor
-  const allMessages: Array<{ sessionId: string; msg: ConversationMessage & { recordedAtMs: number } }> = [];
+  const allMessages: Array<{ sessionId: string; msg: TimedMessage }> = [];
 
   for (const record of records) {
     const sid = record.sessionId || "";
@@ -530,7 +531,7 @@ export async function readConversationMessagesGroupedBySessionId(
   }
 
   // Re-group by sessionId
-  const groupMap = new Map<string, Array<ConversationMessage & { recordedAtMs: number }>>();
+  const groupMap = new Map<string, TimedMessage[]>();
   for (const { sessionId, msg } of selected) {
     let group = groupMap.get(sessionId);
     if (!group) {
