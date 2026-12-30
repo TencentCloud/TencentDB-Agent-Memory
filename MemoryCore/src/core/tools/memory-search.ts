@@ -138,7 +138,8 @@ export async function executeMemorySearch(params: {
     vectorStore,
     embeddingService,
     logger,
-    filter: isolationFilter,
+    // Higher-ranked hits of other types can exhaust both shortlists before fusion.
+    filter: typeFilter ? { ...isolationFilter, type: typeFilter } : isolationFilter,
     logTag: TAG,
   });
 

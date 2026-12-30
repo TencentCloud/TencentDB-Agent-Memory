@@ -31,6 +31,7 @@ import type {
   IMemoryStore,
   StoreCapabilities,
   L0Record,
+  L1SearchFilter,
   L1SearchResult,
   L1FtsResult,
   L0SearchResult,
@@ -58,7 +59,7 @@ import type {
   AuditEntry,
   AuditQueryFilter,
 } from "../types.js";
-import { DEFAULT_ISOLATION_ID, rowMatchesIsolation } from "../types.js";
+import { buildIsolationWhere, DEFAULT_ISOLATION_ID, rowMatchesIsolation } from "../types.js";
 import { SKILLS_DDL, SKILL_FTS_DDL } from "../../skill/skill-store-ddl.js";
 import type { Logger } from "../../types.js";
 import type {
@@ -78,6 +79,25 @@ import {
 } from "../../memory-generation-log/types.js";
 
 export type { L1RecordRow } from "../types.js";
+
+type L1VectorCandidate = { record_id: string; distance: number | null };
+
+const L1_FTS_SELECT = `
+  SELECT record_id, content_original AS content, type, priority, scene_name,
+         session_key, session_id, team_id, task_id, user_id, agent_id, version,
+         timestamp_str, timestamp_start, timestamp_end, metadata_json,
+         bm25(l1_fts) AS rank
+  FROM l1_fts
+  WHERE l1_fts MATCH ?`;
+
+function typedL1Where(filter?: L1SearchFilter) {
+  if (!filter?.type) return;
+  const { clause, params } = buildIsolationWhere(filter);
+  return {
+    clause: clause ? `type = ? AND ${clause}` : "type = ?",
+    params: [filter.type, ...params],
+  };
+}
 
 // ============================
 // Types
@@ -997,17 +1017,7 @@ export class VectorStore implements IMemoryStore {
 
       this.stmtL1FtsDelete = this.db.prepare("DELETE FROM l1_fts WHERE record_id = ?");
 
-      this.stmtL1FtsSearch = this.db.prepare(`
-        SELECT record_id, content_original AS content, type, priority, scene_name,
-               session_key, session_id, team_id, task_id, user_id, agent_id, version,
-               timestamp_str, timestamp_start, timestamp_end,
-               metadata_json,
-               bm25(l1_fts) AS rank
-        FROM l1_fts
-        WHERE l1_fts MATCH ?
-        ORDER BY rank ASC
-        LIMIT ?
-      `);
+      this.stmtL1FtsSearch = this.db.prepare(`${L1_FTS_SELECT} ORDER BY rank ASC LIMIT ?`);
 
       // L0 FTS prepared statements
       this.stmtL0FtsInsert = this.db.prepare(`
@@ -1323,6 +1333,32 @@ export class VectorStore implements IMemoryStore {
     }
   }
 
+  private *l1VectorCandidates(query: Buffer, k: number, topK: number, filter?: L1SearchFilter) {
+    const rows = this.stmtSearchVec!.all(query, k) as L1VectorCandidate[];
+    yield* rows;
+
+    // The caller stops as soon as it has enough eligible hits. Only a full
+    // global window can hide further matches of the requested type.
+    if (rows.length < k) return;
+    const typed = typedL1Where(filter);
+    if (!typed) return;
+    try {
+      const scoped = this.db.prepare(`
+        SELECT r.record_id, vec_distance_cosine(v.embedding, ?) AS distance
+        FROM l1_records r JOIN l1_vec v ON v.record_id = r.record_id
+        WHERE ${typed.clause}
+        ORDER BY distance ASC NULLS LAST LIMIT ?
+      `).all(query, ...typed.params, topK) as L1VectorCandidate[];
+      const seen = new Set(rows.map(row => row.record_id));
+      for (const row of scoped) {
+        if (!seen.has(row.record_id)) yield row;
+      }
+    } catch (err) {
+      // Preserve hits already found by vec0 if the supplemental query fails.
+      this.logger?.warn(`${TAG} [L1-search] type lookup failed: ${err instanceof Error ? err.message : err}`);
+    }
+  }
+
   /**
    * Vector similarity search (cosine distance).
    * Returns top-k results sorted by similarity (highest first).
@@ -1330,7 +1366,7 @@ export class VectorStore implements IMemoryStore {
    * **Fault-tolerant**: returns an empty array on any error (e.g. dimension
    * mismatch, corrupted DB) so callers can fall back to keyword search.
    */
-  searchL1Vector(queryEmbedding: Float32Array, topK = 5, _queryText?: string, filter?: IsolationFilter): VectorSearchResult[] {
+  searchL1Vector(queryEmbedding: Float32Array, topK = 5, _queryText?: string, filter?: L1SearchFilter): VectorSearchResult[] {
     if (this.degraded || !this.vecTablesReady) {
       if (this.degraded) this.logger?.warn(`${TAG} [L1-search] SKIPPED (degraded mode)`);
       return [];
@@ -1343,8 +1379,9 @@ export class VectorStore implements IMemoryStore {
       // in KNN results.  A small buffer of 10 is sufficient for remnants.
       // NOTE: "AND distance IS NOT NULL" is NOT usable because vec0 does not
       // support that constraint — it causes an empty result set.
-      const ZERO_VEC_BUFFER = 10;
-      const retrieveCount = filter ? Math.max(topK * 5, topK + ZERO_VEC_BUFFER) : topK + ZERO_VEC_BUFFER;
+      const buffered = topK + VectorStore.ZERO_VEC_BUFFER;
+      // A larger first pass would exceed vec0's k limit before the typed retry can run.
+      const retrieveCount = Math.min(4096, filter ? Math.max(topK * 5, buffered) : buffered);
 
       this.logger?.debug?.(
         `${TAG} [L1-search] START topK=${topK}, retrieveCount=${retrieveCount}, ` +
@@ -1352,18 +1389,9 @@ export class VectorStore implements IMemoryStore {
         `queryNorm=${Math.sqrt(Array.from(queryEmbedding).reduce((s, v) => s + v * v, 0)).toFixed(4)}`,
       );
 
-      const rows = this.stmtSearchVec!.all(
-        Buffer.from(queryEmbedding.buffer),
-        retrieveCount,
-      ) as Array<{ record_id: string; distance: number }>;
-
-      this.logger?.debug?.(`${TAG} [L1-search] vec0 returned ${rows.length} candidate(s)`);
-
-      if (rows.length === 0) return [];
-
+      const query = Buffer.from(queryEmbedding.buffer, queryEmbedding.byteOffset, queryEmbedding.byteLength);
       const results: VectorSearchResult[] = [];
-
-      for (const { record_id, distance } of rows) {
+      for (const { record_id, distance } of this.l1VectorCandidates(query, retrieveCount, topK, filter)) {
         // sqlite-vec returns null distance for zero vectors (cosine undefined when ‖v‖=0).
         // Skip these — they are placeholder vectors from embedding-service-unavailable fallback.
         if (distance == null || Number.isNaN(distance)) {
@@ -1397,7 +1425,7 @@ export class VectorStore implements IMemoryStore {
           this.logger?.warn(`${TAG} [L1-search] record_id=${record_id} has vector but NO metadata (orphan)`);
           continue;
         }
-        if (!rowMatchesIsolation(meta, filter)) {
+        if (!rowMatchesIsolation(meta, filter) || (filter?.type && meta.type !== filter.type)) {
           continue;
         }
 
@@ -1426,13 +1454,11 @@ export class VectorStore implements IMemoryStore {
           agent_id: meta.agent_id ?? "",
           metadata_json: meta.metadata_json,
         });
+        if (results.length >= topK) break;
       }
 
-      // Trim back to the caller's requested topK (we over-fetched above).
       const trimmed = results.slice(0, topK);
-      this.logger?.info(
-        `${TAG} [L1-search] DONE returning ${trimmed.length} result(s) (from ${results.length} valid, ${rows.length} raw)`,
-      );
+      this.logger?.info(`${TAG} [L1-search] DONE returning ${trimmed.length} result(s)`);
       return trimmed;
     } catch (err) {
       this.logger?.warn(
@@ -3009,11 +3035,16 @@ export class VectorStore implements IMemoryStore {
    *
    * **Fault-tolerant**: returns an empty array on any error.
    */
-  searchL1Fts(ftsQuery: string, limit = 20, filter?: IsolationFilter): FtsSearchResult[] {
+  searchL1Fts(ftsQuery: string, limit = 20, filter?: L1SearchFilter): FtsSearchResult[] {
     if (this.degraded || !this.ftsAvailable) return [];
     try {
       const retrieveLimit = filter ? Math.max(limit * 5, limit) : limit;
-      const rows = this.stmtL1FtsSearch.all(ftsQuery, retrieveLimit) as Array<{
+      const typed = typedL1Where(filter);
+      const rows = (typed
+        ? this.db.prepare(`${L1_FTS_SELECT} AND ${typed.clause} ORDER BY rank ASC LIMIT ?`)
+            .all(ftsQuery, ...typed.params, limit)
+        : this.stmtL1FtsSearch.all(ftsQuery, retrieveLimit)
+      ) as Array<{
         record_id: string;
         content: string;
         type: string;

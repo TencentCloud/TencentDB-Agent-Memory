@@ -26,6 +26,7 @@ import type {
   StoreCapabilities,
   StoreInitResult,
   StoreLogger,
+  L1SearchFilter,
   L1SearchResult,
   L1FtsResult,
   L1RecordRow,
@@ -400,12 +401,12 @@ export class MongoMemoryStore implements IMemoryStore {
     return [];
   }
 
-  async searchL1Fts(ftsQuery: string, limit = 10, filter?: IsolationFilter): Promise<L1FtsResult[]> {
+  async searchL1Fts(ftsQuery: string, limit = 10, filter?: L1SearchFilter): Promise<L1FtsResult[]> {
     if (!this.searchIndexReady) return [];
     const searchText = ftsQueryToSearchText(ftsQuery);
     if (!searchText) return [];
     const coll = await this.coll(COLLECTIONS.L1);
-    const docs = await this.runSearch(coll, searchText, limit, filter);
+    const docs = await this.runSearch(coll, searchText, limit, filter, filter?.type);
     return docs.map(({ doc, score }) => docToL1FtsResult(doc as unknown as L1Doc, score));
   }
 
@@ -593,6 +594,7 @@ export class MongoMemoryStore implements IMemoryStore {
     searchText: string,
     limit: number,
     filter?: IsolationFilter,
+    type?: string,
   ): Promise<Array<{ doc: Document; score: number }>> {
     const filters = isolationToSearchFilters(filter);
     const compound: Record<string, unknown> = {
@@ -601,6 +603,8 @@ export class MongoMemoryStore implements IMemoryStore {
     if (filters.length > 0) compound.filter = filters;
     const pipeline: Record<string, unknown>[] = [
       { $search: { index: MEMORY_SEARCH_INDEX, compound } },
+      // The shared search index does not map L1 type as a filter field.
+      ...(type ? [{ $match: { type } }] : []),
       { $limit: Math.max(1, limit) },
       { $addFields: { __searchScore: { $meta: "searchScore" } } },
     ];

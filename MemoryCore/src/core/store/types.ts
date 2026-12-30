@@ -52,6 +52,11 @@ export type StoreLogger = Logger;
 // L1 Types (Structured Memories)
 // ============================
 
+/** Restrict L1 retrieval before ranking, independently of tenant isolation. */
+export interface L1SearchFilter extends IsolationFilter {
+  type?: string;
+}
+
 /** Result from an L1 vector similarity search. */
 export interface L1SearchResult {
   record_id: string;
@@ -624,14 +629,14 @@ export interface IMemoryStore extends MemoryPromptStore, MemoryGenerationRefStor
 
   // ── L1 Search ────────────────────────────────────────────
 
-  searchL1Vector(queryEmbedding: Float32Array, topK?: number, queryText?: string, filter?: IsolationFilter): MaybePromise<L1SearchResult[]>;
-  searchL1Fts(ftsQuery: string, limit?: number, filter?: IsolationFilter): MaybePromise<L1FtsResult[]>;
+  searchL1Vector(queryEmbedding: Float32Array, topK?: number, queryText?: string, filter?: L1SearchFilter): MaybePromise<L1SearchResult[]>;
+  searchL1Fts(ftsQuery: string, limit?: number, filter?: L1SearchFilter): MaybePromise<L1FtsResult[]>;
   searchL1Hybrid?(params: {
     query?: string;
     queryEmbedding?: Float32Array;
     sparseVector?: Array<[number, number]>;
     topK?: number;
-    filter?: IsolationFilter;
+    filter?: L1SearchFilter;
   }): MaybePromise<L1SearchResult[]>;
 
   // ── L0 Write ─────────────────────────────────────────────
