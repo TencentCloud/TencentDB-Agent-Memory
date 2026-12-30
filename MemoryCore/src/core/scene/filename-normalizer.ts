@@ -67,6 +67,11 @@ export function normalizeSceneFilename(name: string): string {
   return (safe || "scene") + ".md";
 }
 
+/** Shared case-insensitive Markdown predicate for all scene-block consumers. */
+export function isSceneMarkdownFilename(name: string): boolean {
+  return name.toLowerCase().endsWith(".md");
+}
+
 /**
  * Return whether a filename already matches its normalized form.
  * Faster than computing the normalized form when callers only need a yes/no.
@@ -89,7 +94,7 @@ export async function resolveUniqueScenePath(
   excludePath?: string,
 ): Promise<string> {
   const target = path.join(dir, desired);
-  if (!(await pathExists(target)) || target === excludePath) return target;
+  if (await availableForRename(target, excludePath)) return target;
 
   const ext = ".md";
   const stem = desired.endsWith(ext) ? desired.slice(0, -ext.length) : desired;
@@ -98,7 +103,7 @@ export async function resolveUniqueScenePath(
   // colliding names; if they do, surface the failure rather than spin).
   for (let i = 2; i < 1000; i++) {
     const candidate = path.join(dir, `${stem}-${i}${ext}`);
-    if (!(await pathExists(candidate)) || candidate === excludePath) {
+    if (await availableForRename(candidate, excludePath)) {
       return candidate;
     }
   }
@@ -107,13 +112,27 @@ export async function resolveUniqueScenePath(
   );
 }
 
-async function pathExists(p: string): Promise<boolean> {
+async function availableForRename(candidate: string, source?: string): Promise<boolean> {
+  if (candidate === source) return true;
   try {
-    await fs.access(p);
-    return true;
-  } catch {
-    return false;
+    await fs.access(candidate);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return true;
+    throw err;
   }
+  if (!source) return false;
+
+  // A case-only rename may resolve to the existing source on this volume.
+  // Never use case folding alone: two distinct files can differ only by case.
+  const [from, to] = await Promise.all([
+    fs.stat(source, { bigint: true }),
+    fs.stat(candidate, { bigint: true }),
+  ]);
+  if (from.ino !== 0n && to.ino !== 0n) {
+    return from.dev === to.dev && from.ino === to.ino;
+  }
+  // Some filesystems do not provide usable inode numbers.
+  return (await fs.realpath(source)) === (await fs.realpath(candidate));
 }
 
 export interface NormalizeRenameResult {
@@ -148,7 +167,7 @@ export async function normalizeSceneFilenames(
 
   let entries: string[];
   try {
-    entries = (await fs.readdir(blocksDir)).filter((f) => f.endsWith(".md"));
+    entries = (await fs.readdir(blocksDir)).filter(isSceneMarkdownFilename);
   } catch {
     return result;
   }
