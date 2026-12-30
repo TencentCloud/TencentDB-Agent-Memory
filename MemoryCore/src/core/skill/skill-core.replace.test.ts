@@ -12,6 +12,8 @@
  *   7. `resources: []` 表示清空全部资源；
  *   8. schema 层强制 replace_resources / resources 成对出现。
  *
+ * 另验证 `SkillCore.patch` 按字面值写入 new_string，内容不变时不升版。
+ *
  * 用真实实现跑（SqliteSkillStore + LocalStorageBackend），不 mock 存储层：
  * 版本号、manifest、storage 目录三者的一致性只有真跑才看得出来。
  */
@@ -42,7 +44,7 @@ function file(path: string, content: string): SkillResourcePayload {
   return { path, content, encoding: "utf-8" };
 }
 
-describe("SkillCore.update — replace_resources", () => {
+describe("SkillCore.update (replace_resources) / SkillCore.patch", () => {
   let db: DatabaseSync;
   let dir: string;
   let core: SkillCore;
@@ -360,6 +362,31 @@ describe("SkillCore.update — replace_resources", () => {
     const head = await core.get({ skill_id: created.skill_id, team_id: TEAM });
     expect(head.version).toBe(1);
     expect(head.manifest.map((m) => m.path).sort()).toEqual(["docs/a.md", "docs/b.md"]);
+  });
+
+  it.each([
+    { old_string: "原文", new_string: "$$E = mc^2$$", expectedVersion: 2 },
+    { old_string: "原文", new_string: 'name.replace(/Ada/g, "[$&]")', expectedVersion: 2 },
+    { old_string: "$$x$$", new_string: "$$x$$", expectedVersion: 1 },
+  ])("patch 按字面值替换 $old_string → $new_string", async ({ old_string, new_string, expectedVersion }) => {
+    const created = await core.create(createInput({
+      content: skillMd(NAME, `# Code Review\n\n${old_string}`),
+      resources: [],
+    }));
+
+    await core.patch({
+      user_id: USER,
+      team_id: TEAM,
+      agent_id: AGENT,
+      skill_id: created.skill_id,
+      expected_version: created.version,
+      old_string,
+      new_string,
+    });
+
+    const head = await core.get({ skill_id: created.skill_id, team_id: TEAM });
+    expect(head.content).toBe(skillMd(NAME, `# Code Review\n\n${new_string}`));
+    expect(head.version).toBe(expectedVersion);
   });
 });
 
