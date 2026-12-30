@@ -27,6 +27,7 @@ import type {
   ResultLink,
 } from "./types.js";
 import { graphMultiHopSearch } from "./graph-search.js";
+import { splitCodeFences } from "./code-fences.js";
 import {
   initIndexDb,
   getReadDb,
@@ -88,9 +89,9 @@ function extractFrontmatter(content: string): { title: string; type: string; sou
 function extractWikilinks(content: string): string[] {
   const links: string[] = [];
   const regex = /\[\[([^\]|]+?)(?:\|[^\]]+?)?\]\]/g;
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(content)) !== null) {
-    links.push(match[1].trim());
+  for (const { text, code } of splitCodeFences(content)) {
+    if (code) continue;
+    for (const match of text.matchAll(regex)) links.push(match[1].trim());
   }
   return links;
 }
