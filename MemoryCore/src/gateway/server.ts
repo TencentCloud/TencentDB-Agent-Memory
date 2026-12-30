@@ -560,6 +560,11 @@ export class TdaiGateway {
    * Start the Gateway HTTP server.
    */
   async start(): Promise<void> {
+    const { configError } = this.config.memory.embedding;
+    if (configError) {
+      this.logger.error(`[EMBEDDING CONFIG ERROR] ${configError}`);
+    }
+
     // Initialize data directories
     initDataDirectories(this.config.data.baseDir);
 
