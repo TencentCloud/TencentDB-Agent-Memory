@@ -130,8 +130,15 @@ export async function batchDedup(params: {
     return storeAll();
   }
 
-  // Phase 2: Batch LLM judgment
-  return runLlmJudgment(matches, memories, config, logger, model, promptMode, llmRunner, traceContext);
+  // Phase 2: Batch LLM judgment + same-batch target collision merge (#1217)
+  const decisions = await runLlmJudgment(matches, memories, config, logger, model, promptMode, llmRunner, traceContext);
+  const candidates = new Map<string, MemoryRecord>();
+  for (const m of matches) {
+    for (const c of m.candidates) {
+      if (!candidates.has(c.id)) candidates.set(c.id, c);
+    }
+  }
+  return resolveTargetCollisions({ decisions, memories, candidates, config, logger, model, llmRunner, traceContext });
 }
 
 /**
@@ -214,7 +221,7 @@ function hitToMemoryRecord(r: L1SearchResult): MemoryRecord {
     metadata: r.metadata_json
       ? (() => { try { return JSON.parse(r.metadata_json); } catch { return {}; } })()
       : {},
-    timestamps: [r.timestamp_str].filter(Boolean),
+    timestamps: [...new Set([r.timestamp_str, r.timestamp_start, r.timestamp_end].filter(Boolean))],
     createdAt: "",
     updatedAt: "",
     sessionKey: r.session_key,
@@ -420,4 +427,195 @@ function fallbackStoreAll(memories: Array<ExtractedMemory & { record_id: string 
     action: "store" as const,
     target_ids: [],
   }));
+}
+
+// ============================
+// Same-batch target collision resolution
+// ============================
+
+type CandidateTarget = Pick<MemoryRecord, "id" | "content" | "type" | "priority" | "timestamps">;
+
+const SKIP_FIELDS: Omit<DedupDecision, "record_id"> = {
+  action: "skip",
+  target_ids: [],
+  merged_content: undefined,
+  merged_type: undefined,
+  merged_priority: undefined,
+  merged_timestamps: undefined,
+};
+
+/**
+ * Merge same-batch update/merge decisions hitting overlapping existing records
+ * into ONE merged record (#1217). Reuses the in-memory Phase-1 candidate pool
+ * (no extra DB query) and fails closed if any target is missing from the pool
+ * or if the merge LLM fails.
+ */
+export async function resolveTargetCollisions(params: {
+  decisions: DedupDecision[];
+  memories: Array<ExtractedMemory & { record_id: string }>;
+  candidates?: ReadonlyMap<string, CandidateTarget>;
+  config?: unknown;
+  logger?: Logger;
+  model?: string;
+  llmRunner?: LLMRunner;
+  traceContext?: TraceContext;
+}): Promise<DedupDecision[]> {
+  const { decisions, memories, candidates, config, logger, model, llmRunner, traceContext } = params;
+  const resolved: DedupDecision[] = decisions.map((d) => ({
+    ...d,
+    target_ids: d.target_ids.map((id) => id.trim()).filter(Boolean),
+    ...(d.merged_timestamps ? { merged_timestamps: [...d.merged_timestamps] } : {}),
+  }));
+
+  const byId = new Map(memories.map((m) => [m.record_id, m]));
+  // Last-write-wins matching applyDecisions; ignore hallucinated record_ids absent from `memories`.
+  const activeMap = new Map<string, DedupDecision>();
+  for (const d of resolved) {
+    if (!byId.has(d.record_id)) continue;
+    if ((d.action === "update" || d.action === "merge") && d.target_ids.length > 0) activeMap.set(d.record_id, d);
+    else activeMap.delete(d.record_id);
+  }
+  const active = Array.from(activeMap.values());
+  if (active.length < 2) return resolved;
+
+  const root = new Map(active.map((d) => [d.record_id, d.record_id]));
+  const find = (x: string): string => {
+    while (root.get(x) !== x) x = root.get(x)!;
+    return x;
+  };
+  for (let i = 0; i < active.length; i++) {
+    for (let j = i + 1; j < active.length; j++) {
+      if (active[i].target_ids.some((t) => active[j].target_ids.includes(t))) {
+        const ra = find(active[i].record_id);
+        const rb = find(active[j].record_id);
+        if (ra !== rb) root.set(ra, rb);
+      }
+    }
+  }
+
+  const groups = new Map<string, DedupDecision[]>();
+  for (const d of active) {
+    const k = find(d.record_id);
+    const g = groups.get(k);
+    if (g) g.push(d);
+    else groups.set(k, [d]);
+  }
+
+  const memOrder = new Map(memories.map((m, i) => [m.record_id, i]));
+  const recencyMs = (id: string): number => {
+    const t = Date.parse(byId.get(id)?.event_time ?? "");
+    return Number.isFinite(t) ? t : 0;
+  };
+
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    const ordered = [...group].sort((a, b) => {
+      const diff = recencyMs(a.record_id) - recencyMs(b.record_id);
+      return diff !== 0 ? diff : (memOrder.get(a.record_id) ?? 0) - (memOrder.get(b.record_id) ?? 0);
+    });
+    const targetIds = [...new Set(ordered.flatMap((d) => d.target_ids))];
+    const merged = await mergeCollidingGroup({
+      ordered, byId, targetIds, candidates, config, logger, model, llmRunner, traceContext,
+    });
+
+    if (!merged) {
+      for (const d of ordered) Object.assign(d, SKIP_FIELDS, { target_ids: [] });
+      logger?.warn?.(
+        `${TAG} Target collision merge failed (fail closed): skipped ${ordered.length} colliding decision(s) [${ordered.map((d) => d.record_id).join(", ")}] targeting [${targetIds.join(", ")}]`,
+      );
+      continue;
+    }
+
+    // Pick newest memory as keeper so l1-writer preserves the latest event_time.
+    const keeper = ordered[ordered.length - 1];
+    Object.assign(keeper, { action: "merge", target_ids: targetIds }, merged);
+    for (const d of ordered.slice(0, -1)) Object.assign(d, SKIP_FIELDS, { target_ids: [] });
+    logger?.debug?.(`${TAG} Target collision: merged ${ordered.length} colliding memories into ${keeper.record_id}`);
+  }
+
+  return resolved;
+}
+
+async function mergeCollidingGroup(params: {
+  ordered: DedupDecision[];
+  byId: ReadonlyMap<string, ExtractedMemory & { record_id: string }>;
+  targetIds: string[];
+  candidates?: ReadonlyMap<string, CandidateTarget>;
+  config?: unknown;
+  logger?: Logger;
+  model?: string;
+  llmRunner?: LLMRunner;
+  traceContext?: TraceContext;
+}): Promise<Partial<DedupDecision> | null> {
+  const { ordered, byId, targetIds, candidates, config, logger, model, llmRunner, traceContext } = params;
+  if (!candidates || targetIds.some((id) => !candidates.has(id))) {
+    logger?.warn?.(`${TAG} Collision merge: missing target(s) in candidate pool, skipping group (fail closed)`);
+    return null;
+  }
+  try {
+    const targetItems = targetIds.map((id) => {
+      const c = candidates.get(id)!;
+      return { record_id: c.id, content: c.content, type: c.type, priority: c.priority, timestamps: c.timestamps };
+    });
+    const newItems = ordered.map((d, i) => {
+      const m = byId.get(d.record_id)!;
+      return {
+        order: i,
+        record_id: m.record_id,
+        content: m.content,
+        type: m.type,
+        priority: m.priority,
+        ...(m.event_time ? { event_time: m.event_time } : {}),
+      };
+    });
+
+    const userPrompt = [
+      "以下多条新记忆在冲突检测中命中了同一条（或同一组）已有记忆，需要合并为一条最终记忆，避免同批派生出新旧值并存的矛盾记录。",
+      "",
+      "## 被命中的已有记忆",
+      JSON.stringify(targetItems, null, 2),
+      "",
+      "## 相互冲突的新记忆",
+      JSON.stringify(newItems, null, 2),
+      "",
+      "每条新记忆带 order 字段（order 越大表示越晚）和 event_time，已有记忆带 timestamps。同一事实有多个值时，以时间更晚的为准（若已有记忆时间晚于新记忆，说明新记忆为迟到补抽，保留已有记忆的较新结论，仅补充不冲突的细节）；其余仍成立的信息保留进合并结果。输出语言与新记忆一致。",
+      '严格输出单个 JSON 对象：{"merged_content": "...", "merged_type": "persona|episodic|instruction|work_fact|work_task|work_method|work_artifact", "merged_priority": 85, "merged_timestamps": ["..."]}',
+    ].join("\n");
+
+    const runner = llmRunner ?? new CleanContextRunner({ config, modelRef: model, enableTools: false, logger });
+    const result = await runner.run({
+      prompt: userPrompt,
+      systemPrompt: "你是记忆合并器。把多条相互冲突的新记忆与命中的已有记忆合并为一条，只输出 JSON 对象，不输出任何解释。",
+      // Reuse the standard L1 dedup taskId so MetricTrackingRunner reports
+      // credit & token metrics under l1_dedup_*; traceName distinguishes this step.
+      taskId: "l1-conflict-detection",
+      timeoutMs: 120_000,
+      ...buildTraceParams("memory.l1-collision-merge", traceContext),
+    });
+
+    const cleaned = result
+      .replace(/<think>[\s\S]*?<\/think>\s*/g, "")
+      .trim()
+      .replace(/^```(?:json)?\s*\n?/, "")
+      .replace(/\n?```\s*$/, "");
+    const obj = cleaned.match(/\{[\s\S]*\}/);
+    if (!obj) {
+      logger?.warn?.(`${TAG} Collision merge: no JSON object in response`);
+      return null;
+    }
+    const parsed = JSON.parse(sanitizeJsonForParse(obj[0])) as Record<string, unknown>;
+    if (typeof parsed.merged_content !== "string" || !parsed.merged_content.trim()) {
+      logger?.warn?.(`${TAG} Collision merge: missing merged_content`);
+      return null;
+    }
+    return {
+      merged_content: parsed.merged_content.trim(),
+      ...(VALID_TYPES.includes(parsed.merged_type as MemoryType) ? { merged_type: parsed.merged_type as MemoryType } : {}),
+      ...(typeof parsed.merged_priority === "number" ? { merged_priority: parsed.merged_priority } : {}),
+      ...(Array.isArray(parsed.merged_timestamps) && parsed.merged_timestamps.length > 0 ? { merged_timestamps: parsed.merged_timestamps.map(String) } : {}),
+    };
+  } catch (err) {
+    logger?.warn?.(`${TAG} Collision merge failed, skipping colliding group (fail closed): ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
 }
