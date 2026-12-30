@@ -51,7 +51,7 @@
         "properties": {
           "enabled": { "type": "boolean", "default": true, "description": "是否启用后台提取" },
           "enableDedup": { "type": "boolean", "default": true, "description": "L1 智能去重（基于向量相似度或关键词进行冲突检测）" },
-          "maxMemoriesPerSession": { "type": "number", "default": 20, "description": "单次 L1 提取每 session 最大记忆条数" },
+          "maxMemoriesPerSession": { "type": "number", "default": 30, "description": "单次 L1 提取每 session 最大记忆条数" },
           "model": { "type": "string", "description": "提取使用模型 (格式: provider/model)，未填写时使用openclaw默认模型" }
         }
       },

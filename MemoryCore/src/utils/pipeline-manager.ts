@@ -662,13 +662,24 @@ export class MemoryPipelineManager {
     }
 
     this.l1Queue.add(async () => {
-      await this.runL1(sessionKey);
+      let shouldDrain = false;
+      try {
+        shouldDrain = await this.runL1(sessionKey);
+      } finally {
+        timers.l1Queued = false;
+      }
+      // Enqueue the next backlog round inside the task callback (right after
+      // clearing `l1Queued`, before this task settles) so `enqueueL1` passes
+      // the `l1Queued` guard and `this.l1Queue` already holds the next round
+      // before `SerialQueue` checks `queue.length === 0` for `onIdle()`.
+      if (shouldDrain && !this.destroyed) {
+        this.enqueueL1(sessionKey, "idle_timeout");
+      }
     }).catch((err) => {
+      timers.l1Queued = false;
       this.logger?.error(
         `${TAG} [${sessionKey}] L1 task failed: ${err instanceof Error ? err.stack ?? err.message : String(err)}`,
       );
-    }).finally(() => {
-      timers.l1Queued = false;
     });
   }
 
@@ -683,9 +694,9 @@ export class MemoryPipelineManager {
    * If L1 fails, conversation_count and buffer are preserved for retry
    * on next idle timeout or threshold trigger.
    */
-  private async runL1(sessionKey: string): Promise<void> {
+  private async runL1(sessionKey: string): Promise<boolean> {
     const state = this.sessionStates.get(sessionKey);
-    if (!state) return;
+    if (!state) return false;
 
     // Drain the message buffer (take ownership, clear the shared ref)
     const buffer = this.messageBuffers.get(sessionKey) ?? [];
@@ -709,7 +720,7 @@ export class MemoryPipelineManager {
       this.advanceWarmupThreshold(state);
       await this.persistStates();
       this.advanceL2Timer(sessionKey);
-      return;
+      return false;
     }
 
     let runnerResult: L1RunnerResult | void;
@@ -751,7 +762,7 @@ export class MemoryPipelineManager {
         );
       }
 
-      return; // don't advance state or trigger L2
+      return false; // don't advance state or trigger L2
     }
 
     // Success: reset retry count and advance state
@@ -784,7 +795,7 @@ export class MemoryPipelineManager {
         this.logger?.debug?.(
           `${TAG} [${sessionKey}] L0 backlog detected (full batch) — enqueueing next L1 round`,
         );
-        this.enqueueL1(sessionKey, "idle_timeout");
+        return true;
       } else if (runnerResult.hasMore) {
         this.logger?.debug?.(
           `${TAG} [${sessionKey}] L0 backlog detected (small tail) — arming L1 idle timer (${this.l1IdleTimeoutMs / 1000}s)`,
@@ -792,6 +803,7 @@ export class MemoryPipelineManager {
         timers.l1Idle.schedule(this.l1IdleTimeoutMs, () => this.onL1IdleTimeout(sessionKey));
       }
     }
+    return false;
   }
 
   // ============================

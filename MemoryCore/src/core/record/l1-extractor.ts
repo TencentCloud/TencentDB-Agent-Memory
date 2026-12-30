@@ -293,7 +293,11 @@ export async function extractL1Memories(params: {
   // Limit per session
   let extracted = allExtracted;
   if (extracted.length > maxMemoriesPerSession) {
-    logger?.debug?.(`${TAG} Limiting from ${extracted.length} to ${maxMemoriesPerSession} memories per session`);
+    logger?.warn?.(
+      `${TAG} Truncating extracted memories from ${extracted.length} to ${maxMemoriesPerSession} ` +
+      `(dropped=${extracted.length - maxMemoriesPerSession}, sessionKey=${sessionKey}); ` +
+      `increase extraction.maxMemoriesPerSession if large L1 batches routinely exceed the cap`,
+    );
     extracted = extracted.slice(0, maxMemoriesPerSession);
   }
 
