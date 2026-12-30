@@ -908,7 +908,12 @@ export interface PricingTimeRange {
   end: string;
 }
 
-/** Conditions for choosing a time-based price rule. Omitted fields match all requests. */
+/**
+ * Conditions for choosing a time-based price rule. Omitted fields match all requests.
+ * When `weekdays` is combined with an overnight `timeRange` (`start > end`), the window
+ * belongs to the weekday it starts on (e.g. `weekdays: ["fri"]` with `22:00`–`06:00`
+ * covers Friday 22:00 through Saturday 06:00, not Friday 00:00–06:00).
+ */
 export interface PricingRuleWhen {
   weekdays?: PricingWeekday[];
   timeRanges?: PricingTimeRange[];

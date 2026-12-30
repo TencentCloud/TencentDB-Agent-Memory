@@ -555,6 +555,8 @@ creditReport:
 # 旧格式（模型顶层 input/output/... 与 tiers）继续有效。若配置 rules，
 # 按优先级从高到低选择首个命中的时段规则；未命中则回退模型顶层价格。
 # 时间规则默认按 TokenHub 时区 Asia/Shanghai 判定，时间范围为 [start, end)。
+# 若 start > end 表示跨午夜窗口，归属起始日（例如 weekdays: ["fri"] 搭配
+# 22:00–06:00 覆盖周五 22:00 至周六 06:00，不会误匹配周五凌晨 00:00–06:00）。
 # 模型匹配规则：usage.model → 大小写不敏感全词匹配 → 未匹配则 credit=0
 #   （回退到 usage_raw 表并标记 reason='unknown_model'）。
 # 字段说明：
