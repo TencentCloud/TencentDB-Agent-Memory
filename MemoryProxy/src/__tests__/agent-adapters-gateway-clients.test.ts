@@ -12,6 +12,7 @@ import { describe, expect, it } from "vitest";
 import { antigravityAdapter } from "../agent-adapters/antigravity.js";
 import { cursorAdapter } from "../agent-adapters/cursor.js";
 import { resolveAgentAdapter } from "../agent-adapters/index.js";
+import { auxFromSystem } from "../agent-adapters/aux-request.js";
 import { DEFAULT_SUPPORTED_AGENTS, isSupportedAgent } from "../supported-agents.js";
 import { extractSpaceIdFromPath } from "../credit-reporter.js";
 import { isHeaderOnlyAgent } from "../session/preset.js";
@@ -144,6 +145,26 @@ describe("AUX_SYSTEM_MARKER 行首锚定（review 负向回归）", () => {
           { role: "user", content: "继续" },
         ],
       })).toBe("main");
+    }
+  });
+});
+
+describe("AUX_CONDITIONAL_MARKER 显式从句形态（review 回归）", () => {
+  const cases: [string, "main" | "auxiliary"][] = [
+    ["Compact the conversation if the user asks.", "main"],
+    ["Compact the conversation when the user asks.", "main"],
+    ["You are a summary assistant. Return a concise summary whenever the user asks.", "main"],
+    ["You are a title generator. Output a title when requested.", "auxiliary"],
+    ["You are a summary assistant. Return a concise summary, including key decisions if needed.", "auxiliary"],
+    ["You are a summary assistant. Return a concise summary when needed.", "main"],
+    ["Compact the conversation if asked.", "main"],
+  ];
+
+  it.each(cases)("%s → %s", (content, expected) => {
+    const messages = [{ role: "system", content }, { role: "user", content: "帮我实现这个函数" }];
+    expect(auxFromSystem(messages)).toBe(expected === "auxiliary");
+    for (const adapter of [antigravityAdapter, cursorAdapter]) {
+      expect(adapter.classifyRequest({ messages })).toBe(expected);
     }
   });
 });
