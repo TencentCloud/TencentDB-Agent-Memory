@@ -1,5 +1,16 @@
 # Changelog — tencentdb-agent-memory-sdk-python
 
+## Unreleased — 2026-12-26
+
+### Fixed
+
+- **Internal Tencent COS endpoint support in `StsCredential` / `cos.py`** —
+  `_parse_cos_endpoint()` now accepts both public
+  (``{bucket}.cos.{region}.myqcloud.com``) and VPC internal
+  (``{bucket}.cos-internal.{region}.tencentcos.cn``) ``CosUrl`` hosts, and
+  ``StsCredential.cos_host`` preserves the parsed host instead of
+  hard-coding the public domain.
+
 ## Unreleased — 2026-09-20
 
 ### Added
