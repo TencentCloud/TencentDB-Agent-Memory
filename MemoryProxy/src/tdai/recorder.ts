@@ -195,29 +195,18 @@ function lookupResponsesTurnKey(responseId: string, now = Date.now()): string | 
   return entry.turnKey;
 }
 
-// Every Responses tool call / result item a tool loop can append after the
-// anchor. Codex in particular uses `custom_tool_call` / `custom_tool_call_output`
-// (apply_patch) and `local_shell_call` / `local_shell_call_output`, not just
-// `function_call` / `function_call_output`; built-in tools (web search, file
-// search, code interpreter, computer use, image generation, MCP) follow the
-// same call/output naming.
-const RESPONSES_TOOL_LOOP_ITEM_TYPES = new Set([
-  "function_call",
-  "function_call_output",
-  "custom_tool_call",
-  "custom_tool_call_output",
-  "local_shell_call",
-  "local_shell_call_output",
-  "computer_call",
-  "computer_call_output",
-  "web_search_call",
-  "file_search_call",
-  "code_interpreter_call",
-  "image_generation_call",
-  "mcp_call",
-  "mcp_list_tools",
-  "mcp_approval_request",
-  "mcp_approval_response",
+// Responses items that are not tool-loop steps. Anything else with a type
+// appended after the anchor is a tool call / output (function_call,
+// custom_tool_call, local_shell_call, shell_call, apply_patch_call,
+// computer_call, web_search_call, file_search_call, code_interpreter_call,
+// image_generation_call, mcp_call, tool_search_call and their outputs, ...),
+// so classify by exclusion instead of maintaining an allow-list that new
+// built-in tools fall out of.
+const RESPONSES_NON_TOOL_ITEM_TYPES = new Set([
+  "message",
+  "reasoning",
+  "item_reference",
+  "compaction",
 ]);
 
 /**
@@ -225,14 +214,16 @@ const RESPONSES_TOOL_LOOP_ITEM_TYPES = new Set([
  * call and/or its output) after the anchor. Only those requests continue the
  * turn that produced `previous_response_id`: a new turn can also append
  * non-tool items (e.g. an `item_reference` to an earlier message) and must get
- * its own key.
+ * its own key. Untyped items are easy input messages, matching
+ * `input-char-stats.ts`.
  */
 function hasResponsesToolLoopItems(input: unknown[], anchorIndex: number): boolean {
   for (let i = anchorIndex + 1; i < input.length; i++) {
     const item = input[i];
     if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     const type = (item as Record<string, unknown>).type;
-    if (typeof type === "string" && RESPONSES_TOOL_LOOP_ITEM_TYPES.has(type)) return true;
+    if (typeof type !== "string" || type === "") continue;
+    if (!RESPONSES_NON_TOOL_ITEM_TYPES.has(type)) return true;
   }
   return false;
 }

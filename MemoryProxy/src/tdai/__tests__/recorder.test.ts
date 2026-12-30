@@ -361,6 +361,9 @@ describe("recordTdaiTurn user dedupe", () => {
     ["custom_tool_call", "custom_tool_call_output"],
     ["local_shell_call", "local_shell_call_output"],
     ["computer_call", "computer_call_output"],
+    ["shell_call", "shell_call_output"],
+    ["apply_patch_call", "apply_patch_call_output"],
+    ["tool_search_call", "tool_search_output"],
   ])("reuses the registered turn key for %s / %s tool loops", async (callType, outputType) => {
     const { client, calls } = fakeClient();
     const msg: TdaiMessage = { role: "user", content: "ok" };
@@ -402,6 +405,32 @@ describe("recordTdaiTurn user dedupe", () => {
     expect(calls).toHaveLength(2);
     expect(calls[0]).toEqual([msg, { role: "assistant", content: "first answer" }]);
     expect(calls[1]).toEqual([{ role: "assistant", content: "loop answer" }]);
+  });
+
+  it.each([
+    "web_search_call",
+    "file_search_call",
+    "code_interpreter_call",
+    "image_generation_call",
+    "mcp_call",
+    "mcp_list_tools",
+    "mcp_approval_request",
+    "mcp_approval_response",
+  ])("counts a built-in %s item after the anchor as a tool-loop continuation", (callType) => {
+    const developer = {
+      type: "message",
+      role: "developer",
+      content: [{ type: "input_text", text: "fixed instructions" }],
+    };
+    const userItem = { type: "message", role: "user", content: [{ type: "input_text", text: "ok" }] };
+    const firstInput = [developer, userItem];
+    const firstAnchor = findCodexUserMessage(firstInput)!;
+    const firstKey = buildResponsesUserTurnKey(firstInput, firstAnchor, "resp_prev");
+    rememberResponsesTurnKey("resp_1", firstKey);
+
+    const toolLoop = [developer, userItem, { type: callType }];
+    const loopAnchor = findCodexUserMessage(toolLoop)!;
+    expect(buildResponsesUserTurnKey(toolLoop, loopAnchor, "resp_1")).toBe(firstKey);
   });
 
   it("dedupes concurrent requests within the same turn", async () => {
@@ -592,6 +621,31 @@ describe("human turn fingerprints", () => {
     expect(nextKey).not.toBe(firstKey);
     expect(nextKey).toBe(buildUserTurnKey([developer], "ok", "previous_response_id:resp_1"));
     expect(buildResponsesUserTurnKey(nextTurn, nextAnchor, "resp_2")).not.toBe(nextKey);
+  });
+
+  it.each([
+    ["message", { type: "message", role: "assistant", content: [{ type: "output_text", text: "earlier" }] }],
+    ["reasoning", { type: "reasoning", summary: [] }],
+    ["item_reference", { type: "item_reference", id: "msg_previous" }],
+    ["compaction", { type: "compaction", encrypted_content: "opaque" }],
+    ["untyped message", { role: "assistant", content: [{ type: "output_text", text: "earlier" }] }],
+  ])("does not treat a trailing %s item as a tool-loop continuation", (_name, trailingItem) => {
+    const developer = {
+      type: "message",
+      role: "developer",
+      content: [{ type: "input_text", text: "fixed instructions" }],
+    };
+    const userItem = { type: "message", role: "user", content: [{ type: "input_text", text: "ok" }] };
+    const firstInput = [developer, userItem];
+    const firstAnchor = findCodexUserMessage(firstInput)!;
+    const firstKey = buildResponsesUserTurnKey(firstInput, firstAnchor, "resp_prev");
+    rememberResponsesTurnKey("resp_1", firstKey);
+
+    const nextTurn = [developer, userItem, trailingItem];
+    const nextAnchor = findCodexUserMessage(nextTurn)!;
+    const nextKey = buildResponsesUserTurnKey(nextTurn, nextAnchor, "resp_1");
+    expect(nextKey).not.toBe(firstKey);
+    expect(nextKey).toBe(buildUserTurnKey([developer], "ok", "previous_response_id:resp_1"));
   });
 
   it("sweeps expired response ids once the registry reaches its soft threshold", () => {
