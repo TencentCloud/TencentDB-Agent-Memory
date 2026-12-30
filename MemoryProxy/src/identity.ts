@@ -14,6 +14,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { extractBodySessionId, extractSessionId } from "./session/session-key.js";
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
@@ -127,16 +128,12 @@ export function extractClientIdentity(
     ? createHash("sha256").update(apiKey).digest("hex").slice(0, 8)
     : "unknown";
 
-  // Look for session/conversation ID in common header patterns
-  let sessionId: string | null =
-    headers["x-session-id"] ??
-    headers["x-conversation-id"] ??
-    headers["x-chat-id"] ??
-    headers["x-thread-id"] ??
-    headers["x-cb-session-id"] ??
-    headers["x-codebuddy-session-id"] ??
-    headers["x-request-session"] ??
-    null;
+  // Check routing headers first, then identity-only headers, then the request body.
+  let sessionId = extractSessionId(headers)
+    || headers["x-cb-session-id"]?.trim()
+    || headers["x-codebuddy-session-id"]?.trim()
+    || headers["x-request-session"]?.trim()
+    || extractBodySessionId(body);
 
   // Enterprise WeChat ID
   let wechatWorkId: string | null =

@@ -183,6 +183,29 @@ Anthropic Messages client:
 }
 ```
 
+### Dynamic topic sessions (Hermes / custom clients)
+
+For OpenAI chat and Anthropic requests, send the current topic's unique ID on
+**every request**, for example `"metadata": { "session_id": "topic-42" }`.
+The proxy uses it for conversation routing, session initialization, injection,
+and write-back, as well as identity inspection. Top-level and `metadata`
+fields `session_id`/`sessionId`, `conversation_id`/`conversationId`, and
+`thread_id`/`threadId` are accepted. Blank and non-string values are ignored.
+
+The proxy checks conversation headers (parent first), then
+`client_metadata.session_id`, then top-level fields and finally `metadata`.
+Remove fixed values from higher-priority fields when using dynamic metadata.
+Keep the ID stable within a topic and different across topics.
+
+Static Hermes `extra_headers` / `extra_body` configuration cannot supply the
+current session. Use a client request middleware that receives the current
+session ID, scopes the change to your configured Proxy endpoint, and sets
+`request.metadata.session_id`. The reporter verified Hermes' `llm_request`
+middleware on their deployment. `pre_api_request` did not allow rewriting.
+See the [integration report](https://github.com/TencentCloud/TencentDB-Agent-Memory/issues/1764#issuecomment-6350968243).
+Proxy support alone does not install that client middleware. If the client
+cannot send a dynamic ID, use its memory plugin for multi-topic sessions.
+
 ## FAQ
 
 ### Is an API key mandatory?

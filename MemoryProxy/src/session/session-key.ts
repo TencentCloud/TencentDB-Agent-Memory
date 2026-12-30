@@ -30,10 +30,27 @@ export function extractSessionId(
     const value = normalized[key]?.trim();
     if (value) return value;
   }
-  const metadata = body?.client_metadata;
+  return extractBodySessionId(body);
+}
+
+const SESSION_BODY_FIELDS = [
+  "session_id", "sessionId", "conversation_id", "conversationId", "thread_id", "threadId",
+] as const;
+
+/** Preserve client_metadata routing before considering dynamic topic IDs. */
+export function extractBodySessionId(body?: Record<string, unknown>): string | null {
+  if (!body) return null;
+  const metadata = body.client_metadata;
   if (metadata && typeof metadata === "object" && !Array.isArray(metadata)) {
     const value = (metadata as Record<string, unknown>).session_id;
     if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  for (const source of [body, body.metadata]) {
+    if (!source || typeof source !== "object" || Array.isArray(source)) continue;
+    for (const field of SESSION_BODY_FIELDS) {
+      const value = (source as Record<string, unknown>)[field];
+      if (typeof value === "string" && value.trim()) return value.trim();
+    }
   }
   return null;
 }
@@ -59,7 +76,7 @@ export function resolveSessionKeyFallback(
 }
 
 /**
- * Extract conversation ID from request headers. Returns null if no valid ID found.
+ * Extract the conversation ID from headers, then the body. Returns null if none is valid.
  *
  * ── subagent 会话归一（2026-09-20，修复 WorkBuddy 压缩后无限弹表单循环）──
  * WorkBuddy 助理派生并行 subagent 时，每个 subagent 用**独立的新 x-conversation-id**，

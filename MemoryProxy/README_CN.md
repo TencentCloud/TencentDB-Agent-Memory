@@ -183,6 +183,25 @@ Anthropic Messages 客户端：
 }
 ```
 
+### Hermes / 自定义客户端的动态话题会话
+
+OpenAI chat 和 Anthropic 请求均可在**每次请求**中传入当前话题的唯一 ID，
+例如 `"metadata": { "session_id": "topic-42" }`。代理将其用于会话路由、
+初始化、记忆注入和回写，同时用于身份检查。支持顶层及 `metadata` 中的
+`session_id`/`sessionId`、`conversation_id`/`conversationId`、`thread_id`/`threadId`。
+空白或非字符串值会被忽略。
+
+代理依次检查会话请求头（父会话优先）、`client_metadata.session_id`、顶层字段和
+`metadata`。使用动态话题 ID 时，应移除更高优先级字段中的固定值。
+同一话题的 ID 应保持稳定，不同话题使用不同 ID。
+
+Hermes 的静态 `extra_headers` / `extra_body` 配置不能提供当前会话 ID。
+需要在客户端请求中间件中取得当前 session ID，仅对配置的 Proxy 端点设置
+`request.metadata.session_id`。报告者已在其部署中验证 `llm_request` middleware
+可完成注入，`pre_api_request` 不能改写请求，详见
+[实测反馈](https://github.com/TencentCloud/TencentDB-Agent-Memory/issues/1764#issuecomment-6350968243)。
+代理升级不会自动安装客户端中间件。客户端不能动态传入 ID 时，多话题场景请使用其记忆插件。
+
 ## 主要 HTTP 端点
 
 | 方法 | 路径 | 说明 |
