@@ -27,6 +27,8 @@ import {
   buildProfileIsolationScope,
   type ProfileIsolation,
 } from "../profile/profile-scope.js";
+import { capProfileText } from "../profile/profile-length.js";
+import { l3TemplateMaxChars } from "../memory-prompt/template.js";
 import type { Logger } from "../types.js";
 
 const TAG = "[memory-tdai] [recall]";
@@ -215,8 +217,10 @@ async function performAutoRecallCore(params: {
       raw = await fs.default.readFile(path.join(profileDataDir, "persona.md"), "utf-8");
     }
     if (raw) {
-      personaContent = stripSceneNavigation(raw).trim();
-      if (!personaContent) personaContent = undefined;
+      const stripped = stripSceneNavigation(raw).trim();
+      personaContent = stripped
+        ? capProfileText(stripped, l3TemplateMaxChars(cfg.persona?.promptMode ?? "chat"))
+        : undefined;
     }
     logger?.debug?.(`${TAG} Persona loaded: ${personaContent ? `${personaContent.length} chars` : "empty"}`);
   } catch {

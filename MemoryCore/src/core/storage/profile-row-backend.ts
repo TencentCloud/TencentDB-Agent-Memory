@@ -38,7 +38,7 @@ import type {
   ProfileRowCapableStore,
   ProfileSyncRecord,
 } from "../store/types.js";
-import { pageEntries } from "./list-page.js";
+import { pageEntries, sortByKey } from "./list-page.js";
 import {
   StoragePaths,
   type IStorageBackend,
@@ -187,11 +187,30 @@ export class ProfileRowStorageBackend implements IStorageBackend {
   }
 
   async listObjects(prefix: string, opts?: ListObjectsOptions): Promise<ListResult> {
-    const recursive = opts?.recursive ?? false;
     const matches = await this.keysForPrefix(prefix);
+    return pageEntries(this.toEntries(prefix, matches, opts?.recursive ?? false), opts);
+  }
 
+  /**
+   * List every match in one query (see IStorageBackend.listAllObjects).
+   *
+   * `listObjects` re-runs `keysForPrefix` — a profile row query — for every
+   * page, so a paged caller pays one round trip and one full row set per page.
+   * Callers that need the whole set (listSceneFiles) take this path instead.
+   */
+  async listAllObjects(prefix: string, opts?: { recursive?: boolean }): Promise<ListEntry[]> {
+    const matches = await this.keysForPrefix(prefix);
+    return sortByKey(this.toEntries(prefix, matches, opts?.recursive ?? false));
+  }
+
+  /** Build listing entries from raw rows, honouring D9.2-2 fold semantics. */
+  private toEntries(
+    prefix: string,
+    matches: readonly { key: string; row: ProfileSyncRecord }[],
+    recursive: boolean,
+  ): ListEntry[] {
     if (recursive) {
-      return pageEntries(matches.map(({ key, row }) => this.fileEntry(key, row)), opts);
+      return matches.map(({ key, row }) => this.fileEntry(key, row));
     }
 
     // D9.2-2: collapse anything below the next "/" into one directory entry.
@@ -216,7 +235,7 @@ export class ProfileRowStorageBackend implements IStorageBackend {
         isDirectory: true,
       });
     }
-    return pageEntries(entries, opts);
+    return entries;
   }
 
   // ── Writes ───────────────────────────────────────────────

@@ -17,7 +17,7 @@ import type {
   ListEntry,
   StorageLogger,
 } from "./types.js";
-import { pageEntries } from "./list-page.js";
+import { pageEntries, sortByKey } from "./list-page.js";
 
 const TAG = "[storage][local]";
 
@@ -184,25 +184,24 @@ export class LocalStorageBackend implements IStorageBackend {
    * with "wo".
    */
   async listObjects(prefix: string, opts?: ListObjectsOptions): Promise<ListResult> {
-    const recursive = opts?.recursive ?? false;
-
-    const lastSlash = prefix.lastIndexOf("/");
-    const dirKey = lastSlash >= 0 ? prefix.slice(0, lastSlash + 1) : "";
-    const namePrefix = lastSlash >= 0 ? prefix.slice(lastSlash + 1) : prefix;
-    const dirPath = this.resolveDir(dirKey);
-
-    if (!existsSync(dirPath)) {
-      return { entries: [], total: 0 };
-    }
-
-    const allEntries: ListEntry[] = [];
-    if (recursive) {
-      await this.collectFiles(dirPath, dirKey, prefix, allEntries, 10_000);
-    } else {
-      await this.collectFolded(dirPath, dirKey, namePrefix, allEntries);
-    }
-
+    const allEntries = await this.collectEntries(prefix, opts?.recursive ?? false);
     return pageEntries(allEntries, opts);
+  }
+
+  /**
+   * List every match for `prefix` in one walk (see IStorageBackend.
+   * listAllObjects).
+   *
+   * This exists because `listObjects` cannot resume: every page re-runs
+   * `collectFiles`, which recurses the directory tree and `stat`s each item.
+   * A caller paging through N keys therefore pays O(pages × N) syscalls —
+   * measured at 720 `stat`s for 60 keys in 5-key pages versus 60 when the
+   * whole set is fetched at once. Callers that need the complete set use this
+   * and walk the tree exactly once.
+   */
+  async listAllObjects(prefix: string, opts?: { recursive?: boolean }): Promise<ListEntry[]> {
+    const allEntries = await this.collectEntries(prefix, opts?.recursive ?? false);
+    return sortByKey(allEntries);
   }
 
   async deleteObject(key: string): Promise<void> {
@@ -248,6 +247,28 @@ export class LocalStorageBackend implements IStorageBackend {
   /** Resolve the directory part of a key prefix; "" means the backend root. */
   private resolveDir(dirKey: string): string {
     return dirKey ? this.resolvePath(dirKey) : resolve(this.rootDir);
+  }
+
+  /**
+   * The one directory walk both listing entry points share: split the string
+   * prefix into enclosing dir + name fragment, then collect files recursively
+   * or direct children (subdirectories folded) once.
+   */
+  private async collectEntries(prefix: string, recursive: boolean): Promise<ListEntry[]> {
+    const lastSlash = prefix.lastIndexOf("/");
+    const dirKey = lastSlash >= 0 ? prefix.slice(0, lastSlash + 1) : "";
+    const namePrefix = lastSlash >= 0 ? prefix.slice(lastSlash + 1) : prefix;
+    const dirPath = this.resolveDir(dirKey);
+
+    if (!existsSync(dirPath)) return [];
+
+    const allEntries: ListEntry[] = [];
+    if (recursive) {
+      await this.collectFiles(dirPath, dirKey, prefix, allEntries, Number.MAX_SAFE_INTEGER);
+    } else {
+      await this.collectFolded(dirPath, dirKey, namePrefix, allEntries);
+    }
+    return allEntries;
   }
 
   /**

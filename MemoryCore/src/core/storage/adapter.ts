@@ -25,6 +25,22 @@ class ScopedStorageBackend implements IStorageBackend {
     this.prefix = normalized && !normalized.endsWith("/") ? `${normalized}/` : normalized;
   }
 
+  /**
+   * Forward the single-pass listing with the scope prefix added, then strip
+   * the prefix back off every key.
+   *
+   * Answers `null` — not an empty array — when the wrapped backend can only
+   * page, so the caller keeps the marker loop that is the only correct path
+   * for it. A wrapper never invents a capability its base lacks.
+   */
+  async listAllObjects(prefix: string, opts?: { recursive?: boolean }): Promise<ListEntry[] | null> {
+    const baseListAll = this.base.listAllObjects;
+    if (typeof baseListAll !== "function") return null;
+    const entries = await baseListAll.call(this.base, this.key(prefix), opts);
+    if (!entries) return null;
+    return entries.map((entry) => ({ ...entry, key: this.unkey(entry.key) }));
+  }
+
   private key(key: string): string {
     if (typeof key !== "string" || key.includes("\0") || key.startsWith("/") || key.startsWith("\\")) {
       throw new Error(`Invalid scoped storage key: ${JSON.stringify(key)}`);

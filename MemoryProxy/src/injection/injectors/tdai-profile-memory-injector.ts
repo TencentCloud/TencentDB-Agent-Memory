@@ -104,15 +104,16 @@ export class TdaiProfileMemoryInjector implements InjectionHook {
       );
       if (g.l3?.content) {
         l3Count++;
-        lines.push("<l3_core_memory>", truncate(g.l3.content, 6000), "</l3_core_memory>");
+        lines.push("<l3_core_memory>", capProfileText(g.l3.content, PERSONA_MAX_CODE_POINTS), "</l3_core_memory>");
       }
       if (g.l2Entries.length > 0) {
         lines.push("<l2_scene_index>");
         for (const e of g.l2Entries) {
           l2TotalCount++;
           // 索引行：路径 + summary（如果有）；正文用 tool 拉
-          if (e.summary) {
-            lines.push(`- \`${e.path}\` — ${truncate(e.summary, 200)}`);
+          const summary = e.summary ? capSceneSummary(e.summary, SCENE_SUMMARY_MAX_CODE_POINTS) : "";
+          if (summary) {
+            lines.push(`- \`${e.path}\` — ${summary}`);
           } else {
             lines.push(`- \`${e.path}\``);
           }
@@ -232,17 +233,126 @@ async function loadAgentProfile(client: TdaiClient, c: FixedAssetCtx): Promise<A
 
 /**
  * 剥离 persona 尾部的「Scene Navigation (Scene Index)」段。
- * 与 plugin 端 scene-navigation.ts 的 NAV_HEADER 对齐（带或不带前置 `---` 都能命中）。
+ * 同时兼容 LF/CRLF、可选前置 `---` 分隔行与可选 `(Scene Index)` 后缀，不误伤正文内引用。
  */
 export function stripSceneNavigation(personaContent: string): string {
-  const idx = personaContent.indexOf("## 🗺️ Scene Navigation");
-  if (idx === -1) return personaContent;
-  // 连同紧邻的 `---` 分隔符与前后空白一起去掉
-  let cut = personaContent.slice(0, idx);
-  cut = cut.replace(/\s*-{3,}\s*$/, "");
-  return cut.trimEnd();
+  const match = SCENE_NAV_BLOCK_RE.exec(personaContent);
+  if (!match) return personaContent;
+  return personaContent.slice(0, match.index).trimEnd();
 }
 
-function truncate(s: string, max: number): string {
-  return s.length > max ? `${s.slice(0, max)}\n...[truncated ${s.length - max} chars]` : s;
+const PERSONA_MAX_CODE_POINTS = 2000;
+const SCENE_SUMMARY_MAX_CODE_POINTS = 200;
+const ELLIPSIS = "…";
+const MIN_BOUNDARY_RATIO = 0.75;
+const CJK_SENTENCE_END = new Set(["。", "！", "？", "；"]);
+const ASCII_SENTENCE_END = new Set([".", "!", "?", ";"]);
+const CJK_CLAUSE_SEP = new Set(["，", "、", "："]);
+const BARE_HEADING_LINE_RE = /^\s*#{1,6}\s+\S[^\r\n]*$/;
+const SCENE_NAV_BLOCK_RE =
+  /(?:^|\r?\n)(?:[ \t]*-{3,}[ \t]*\r?\n)?## 🗺️ Scene Navigation(?:\s*\(Scene Index\))?[ \t]*(?:\r?\n|$)/;
+
+export function capProfileText(text: string, maxCodePoints: number = PERSONA_MAX_CODE_POINTS): string {
+  if (maxCodePoints <= 0 || text.length === 0) {
+    return maxCodePoints <= 0 ? "" : text;
+  }
+  const cps = Array.from(text);
+  if (cps.length <= maxCodePoints) return text;
+  if (maxCodePoints === 1) return ELLIPSIS;
+
+  const budget = maxCodePoints - 1;
+  let candidate = cps.slice(0, budget).join("");
+  const incompleteEntity = /&(?:#[0-9]{0,8}|#x[0-9a-fA-F]{0,8}|[a-zA-Z]{0,12})$/;
+  const entityMatch = incompleteEntity.exec(candidate);
+  if (entityMatch) {
+    candidate = candidate.slice(0, entityMatch.index);
+  }
+  const incompleteEscapedTag = /&lt;\/?[a-zA-Z0-9_-]{0,64}$/;
+  const tagMatch = incompleteEscapedTag.exec(candidate);
+  if (tagMatch) {
+    candidate = candidate.slice(0, tagMatch.index);
+  }
+
+  const candCps = Array.from(candidate);
+  if (candCps.length === 0) return ELLIPSIS;
+
+  const minCut = Math.max(1, Math.floor(budget * MIN_BOUNDARY_RATIO));
+  const snapped = snapToNaturalBoundary(candidate, candCps, minCut);
+  const trimmed = snapped.replace(/\s+$/u, "");
+  return trimmed ? `${trimmed}${ELLIPSIS}` : ELLIPSIS;
+}
+
+export function capSceneSummary(
+  summary: string,
+  maxCodePoints: number = SCENE_SUMMARY_MAX_CODE_POINTS,
+): string {
+  if (!summary || maxCodePoints <= 0) return "";
+  if (!/[\r\n\t\u2028\u2029]/.test(summary) && Array.from(summary).length <= maxCodePoints) {
+    return summary;
+  }
+  const singleLine = summary
+    .replace(/[\r\n\t\u2028\u2029]+/g, " ")
+    .replace(/ {2,}/g, " ")
+    .trim();
+  return capProfileText(singleLine, maxCodePoints);
+}
+
+function hasTrailingBareHeading(text: string): boolean {
+  const trimmedRight = text.replace(/\s+$/u, "");
+  if (!trimmedRight) return false;
+  const lastNl = trimmedRight.lastIndexOf("\n");
+  return BARE_HEADING_LINE_RE.test(trimmedRight.slice(lastNl + 1));
+}
+
+function snapToNaturalBoundary(
+  candidate: string,
+  candCps: string[],
+  minCutCp: number,
+): string {
+  if (candCps.length <= minCutCp) return candidate;
+
+  for (let i = candCps.length - 1; i >= minCutCp; i--) {
+    if (candCps[i] === "\n") {
+      const prevIdx = candCps[i - 1] === "\r" ? i - 2 : i - 1;
+      if (prevIdx >= minCutCp && candCps[prevIdx] === "\n") {
+        const cutAt = prevIdx > 0 && candCps[prevIdx - 1] === "\r" ? prevIdx - 1 : prevIdx;
+        if (cutAt >= minCutCp) {
+          const beforeCut = candCps.slice(0, cutAt).join("");
+          if (hasTrailingBareHeading(beforeCut)) continue;
+          return beforeCut;
+        }
+      }
+    }
+  }
+
+  for (let i = candCps.length - 1; i >= minCutCp; i--) {
+    if (candCps[i] === "\n") {
+      const cutAt = i > 0 && candCps[i - 1] === "\r" ? i - 1 : i;
+      if (cutAt >= minCutCp) {
+        const beforeCut = candCps.slice(0, cutAt).join("");
+        if (hasTrailingBareHeading(beforeCut)) continue;
+        return beforeCut;
+      }
+    }
+  }
+
+  for (let i = candCps.length - 1; i >= minCutCp; i--) {
+    const ch = candCps[i]!;
+    if (CJK_SENTENCE_END.has(ch)) return candCps.slice(0, i + 1).join("");
+    if (ASCII_SENTENCE_END.has(ch) && i + 1 < candCps.length && /\s/.test(candCps[i + 1]!)) {
+      return candCps.slice(0, i + 1).join("");
+    }
+  }
+
+  for (let i = candCps.length - 1; i >= minCutCp; i--) {
+    const ch = candCps[i]!;
+    if (CJK_CLAUSE_SEP.has(ch) || ch === " " || ch === "\t") {
+      return candCps.slice(0, i).join("");
+    }
+    if (ch === "," && i + 1 < candCps.length && candCps[i + 1] === " ") {
+      return candCps.slice(0, i).join("");
+    }
+  }
+
+  return candidate;
 }

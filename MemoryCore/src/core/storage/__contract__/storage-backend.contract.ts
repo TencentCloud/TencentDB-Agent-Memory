@@ -170,6 +170,31 @@ export function runStorageBackendContract(
       expect(new Set(seen).size).toBe(seen.length);
     });
 
+    // ── Clause 10 ──────────────────────────────────────────────────────────
+    it("[10] listAllObjects, when answered, equals the paged set in the same order", async () => {
+      const listAll = backend.listAllObjects;
+      if (typeof listAll !== "function") return;
+      const all = await listAll.call(backend, root, { recursive: true });
+      // `null` is the documented "this namespace can only page" answer.
+      if (all === null) return;
+
+      const paged: string[] = [];
+      let marker: string | undefined;
+      let guard = 0;
+      do {
+        const page = await backend.listObjects(root, { recursive: true, maxKeys: 2, marker });
+        paged.push(...page.entries.map((e) => e.key));
+        marker = page.nextMarker;
+        if (++guard > 20) throw new Error("pagination did not terminate");
+      } while (marker !== undefined);
+
+      expect(all.every((e) => !e.isDirectory)).toBe(true);
+      expect(sortKeys(all)).toEqual(ALL_FILES);
+      // Same set *and* same order: a caller must not be able to tell the
+      // single-pass listing from walking every marker page.
+      expect(all.map((e) => e.key)).toEqual(paged);
+    });
+
     // ── Append behaviour (rowfs must reject; see D9.2 consumers) ────────────
     it(supportsAppend
       ? "appends to an existing object"

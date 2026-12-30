@@ -1,40 +1,68 @@
 /**
- * tdai_read_file tool — reads memory pipeline artifacts (persona.md,
- * scene_blocks/*.md, ...) by relative path via SDK MemoryFileReader
- * (POST /v2/cos/secret + STS GET). COS STS bypass; independent of MemoryClient.
+ * tdai_read_file tool — reads L2/L3 profile files (`persona.md`,
+ * `scene_blocks/*.md`) through the isolated v3 `MemoryClient` so the read scope
+ * (`teamId` / `agentId` / `userId`) matches `/core/read` and `/scenario/ls`
+ * across COS, RowFS, and local storage, falling back to `MemoryFileReader`
+ * for any non-profile object storage keys.
  */
 
-import type { MemoryFileReader } from "@tencentdb-agent-memory/memory-sdk-ts-v2";
+import type { MemoryClient, MemoryFileReader } from "@tencentdb-agent-memory/memory-sdk-ts-v2";
 
 interface Logger {
   debug?: (msg: string) => void;
   warn: (msg: string) => void;
 }
 
+const SCENE_BLOCKS_PREFIX = "scene_blocks/";
+
 export async function handleReadCos(
   reader: MemoryFileReader,
   params: { path: string },
   logger?: Logger,
+  client?: Pick<MemoryClient, "readScenario" | "readCore">,
 ) {
-  const { path } = params;
+  const rawPath = params.path ?? "";
+  const trimmed = rawPath.trim();
 
-  if (!path?.trim()) {
+  if (!trimmed) {
     return { content: [{ type: "text" as const, text: "Path cannot be empty." }] };
   }
 
-  // Security: reject path traversal
-  if (path.includes("..") || path.startsWith("/")) {
-    return { content: [{ type: "text" as const, text: `Invalid path: "${path}"` }] };
+  // Security: reject path traversal and directory keys
+  if (trimmed.includes("..") || trimmed.startsWith("/") || trimmed.endsWith("/")) {
+    return { content: [{ type: "text" as const, text: `Invalid path: "${rawPath}"` }] };
   }
 
   try {
-    logger?.debug?.(`[read-cos] read: "${path}"`);
-    const content = await reader.read(path);
-    logger?.debug?.(`[read-cos] ✅ "${path}" (${content.length} chars)`);
+    logger?.debug?.(`[read-cos] read: "${trimmed}"`);
+
+    if (client) {
+      if (trimmed === "persona.md") {
+        const core = await client.readCore();
+        if (core.content == null) {
+          return { content: [{ type: "text" as const, text: `File not found: "${trimmed}"` }] };
+        }
+        logger?.debug?.(`[read-cos] ✅ "${trimmed}" via client.readCore (${core.content.length} chars)`);
+        return { content: [{ type: "text" as const, text: core.content }] };
+      }
+
+      if (trimmed.startsWith(SCENE_BLOCKS_PREFIX)) {
+        const scenarioPath = trimmed.slice(SCENE_BLOCKS_PREFIX.length);
+        const scenario = await client.readScenario({ path: scenarioPath });
+        if (scenario.content == null) {
+          return { content: [{ type: "text" as const, text: `File not found: "${trimmed}"` }] };
+        }
+        logger?.debug?.(`[read-cos] ✅ "${trimmed}" via client.readScenario (${scenario.content.length} chars)`);
+        return { content: [{ type: "text" as const, text: scenario.content }] };
+      }
+    }
+
+    const content = await reader.read(trimmed);
+    logger?.debug?.(`[read-cos] ✅ "${trimmed}" (${content.length} chars)`);
     return { content: [{ type: "text" as const, text: content }] };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    logger?.warn(`[read-cos] Failed to read "${path}": ${msg}`);
+    logger?.warn(`[read-cos] Failed to read "${trimmed}": ${msg}`);
     return { content: [{ type: "text" as const, text: `Failed to read file: ${msg}` }] };
   }
 }
