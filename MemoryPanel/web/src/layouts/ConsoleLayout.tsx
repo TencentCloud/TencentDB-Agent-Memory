@@ -3,11 +3,12 @@
  *
  * 基于 tea-component 的 `Layout` + `Menu` 组件，包含 TabBar、路由、菜单过滤等业务逻辑。
  */
-import { useEffect, useMemo, useState, useCallback } from 'react';
+import { useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { Layout, Menu } from 'tea-component';
 import { useTranslation } from 'react-i18next';
 import { useAuthStore } from '@/stores/auth';
+import { useTeams } from '@/services';
 import { useCurrentRole, type TeamRole } from '@/services/useCurrentRole';
 import { usePanelAnalyticsEnabled, useAnalyticsChConfigured } from '@/services/usePanelCapabilities';
 import { GlobalHeader } from '@/layouts/GlobalHeader';
@@ -21,7 +22,22 @@ const { Body, Sider, Content } = Layout;
 
 function legacyHashToPath(): string | null {
   const raw = window.location.hash.replace(/^#\/?/, '');
-  const leaf = raw.split('/').filter(Boolean).pop();
+  // 去掉 ?query 和 #fragment，避免新路由深链（如 #/wiki?wiki=W1&page=docs/memory）的末段被误判为旧路由
+  const pathOnly = raw.split(/[?#]/, 1)[0];
+  if (
+    pathOnly === 'wiki' ||
+    pathOnly === 'code' ||
+    pathOnly === 'skills' ||
+    pathOnly === 'memory' ||
+    pathOnly === 'analytics' ||
+    pathOnly === 'guide' ||
+    pathOnly === 'team/members' ||
+    pathOnly === 'team/agents' ||
+    pathOnly === 'team/api-keys'
+  ) {
+    return null;
+  }
+  const leaf = pathOnly.split('/').filter(Boolean).pop();
   if (!leaf) return null;
   if (leaf === 'wiki') return '/wiki';
   if (leaf === 'code') return '/code';
@@ -38,6 +54,7 @@ export function ConsoleLayout() {
   const navigate = useNavigate();
   const location = useLocation();
   const { auth, logout } = useAuthStore();
+  const { activeTeamId } = useTeams();
   const userRole: TeamRole | null = useCurrentRole();
   const PAGE_META = usePageMeta();
 
@@ -58,11 +75,27 @@ export function ConsoleLayout() {
 
   const [openPages, setOpenPages] = useState<PageId[]>(() => (isGuide ? [] : [activePage]));
 
+  const lastUrlByPageRef = useRef(new Map<PageId, string>());
+  const prevTeamIdRef = useRef(activeTeamId);
+
+  useEffect(() => {
+    if (prevTeamIdRef.current === activeTeamId) return;
+    const previousTeamId = prevTeamIdRef.current;
+    prevTeamIdRef.current = activeTeamId;
+    if (!previousTeamId) return;
+    // 切团队后清掉保活页签记住的旧深链 URL，避免切回后台页签时恢复上一个团队的资产参数
+    lastUrlByPageRef.current.clear();
+  }, [activeTeamId]);
+
   useEffect(() => {
     // /guide 独立页不把 workbench_board 等页面追加进标签栏，避免返回时多出标签
     if (isGuide) return;
+    lastUrlByPageRef.current.set(
+      activePage,
+      `${location.pathname}${location.search}${location.hash}`,
+    );
     setOpenPages((prev) => (prev.includes(activePage) ? prev : [...prev, activePage]));
-  }, [activePage, isGuide]);
+  }, [activePage, isGuide, location.pathname, location.search, location.hash]);
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
@@ -98,14 +131,17 @@ export function ConsoleLayout() {
 
   const navigateTo = useCallback(
     (id: PageId) => {
-      const path = PAGE_TO_PATH[id];
-      if (path) navigate(path);
+      const target = lastUrlByPageRef.current.get(id) ?? PAGE_TO_PATH[id];
+      if (!target) return;
+      const current = `${location.pathname}${location.search}${location.hash}`;
+      if (target !== current) navigate(target);
     },
-    [navigate],
+    [location.pathname, location.search, location.hash, navigate],
   );
 
   const closePage = useCallback(
     (id: PageId) => {
+      lastUrlByPageRef.current.delete(id);
       setOpenPages((prev) => {
         const next = prev.filter((p) => p !== id);
         if (id === activePage && next.length > 0) {
