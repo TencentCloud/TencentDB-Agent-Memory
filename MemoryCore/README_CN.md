@@ -318,6 +318,22 @@ npm run read-local-memory
 npm run seed-v2
 ```
 
+### 手动重建 SQLite 向量索引
+
+更换 Embedding 模型后，如果历史记忆只能通过关键词搜到，可在 `MemoryCore/` 下运行以下命令。安装依赖后即可运行，无需先构建。请先停止 Gateway 及其他写入进程，备份数据目录，并确认配置中的 Embedding 服务可以接收这些数据。**每次执行都会将该库所有 L1 记忆和 L0 消息重新发送给服务，可能产生费用。**
+
+```bash
+npm run reindex-local-memory -- \
+  --config ./tdai-gateway.standalone.yaml \
+  --data-dir "$HOME/.memory-tencentdb/memory-tdai"
+```
+
+- `--config` 指定已启用 Embedding 的单机版 Gateway YAML 或 JSON 文件。模板默认关闭向量检索，请先在 `memory.embedding` 下配置 `provider`、`baseUrl`、`apiKey`、`model` 和 `dimensions`。若密钥引用了环境变量，请在当前终端设置该变量。
+- `--data-dir` 指向直接包含目标 `vectors.db` 的目录。命令会检查现有数据库和模型配置。若 Gateway 已用新模型启动过，即使再次重启后也能运行此命令。
+- 如果库里记录的提供方、模型或维度与配置不符，或旧索引缺少模型信息，命令默认停止。仅在确认目标库、配置和备份后追加 `--allow-model-change`。这会在重建前删除旧的 L0 和 L1 向量表，保留原文。
+
+命令分层显示处理进度以及成功和失败条数。退出码 `0` 表示全部成功，`1` 表示校验或重建失败。单条失败不会中止其余记录，已成功写入的向量会保留。修复问题后可重新执行全量重建，再启动 Gateway。
+
 ## 安全建议
 
 - 非回环地址监听时必须配置 `TDAI_GATEWAY_API_KEY`。
