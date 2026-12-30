@@ -25,6 +25,34 @@ import type { ConfigProvider } from "./config-runtime.js";
 const handleChatCompletions = withClientFacingModel(runOpenaiChatPipeline);
 const handleAnthropicMessages = withClientFacingModel(runAnthropicPipeline);
 
+const CLAUDE_CODE_WARMUP_PATH_RE =
+  /^(?:\/api\/hello|\/claude-code(?:\/[^/]+(?:\/(?:cost-guard(?:\/(?:pre|cheap))?|analyse))?)?\/api\/hello|\/proxy\/[^/]+\/api\/hello)$/;
+
+function hasAuthCredentials(headers?: Headers): boolean {
+  if (!headers) return false;
+  return Boolean(headers.get("authorization")?.trim() || headers.get("x-api-key")?.trim());
+}
+
+/**
+ * Claude Code sends an unauthenticated `HEAD <baseURL>/api/hello` probe on
+ * startup to warm the TCP/TLS connection before the first model call.
+ *
+ * - Explicitly matches supported Claude Code / Anthropic base URL prefixes.
+ * - For `/direct`, only matches unauthenticated `HEAD /direct/api/hello` (the
+ *   direct-mode base URL shape); any non-empty `Authorization` or `x-api-key`
+ *   header (including malformed/stale values) is intentionally treated as an
+ *   explicit client probe so `/direct/*` auth and upstream passthrough
+ *   semantics are preserved.
+ */
+export function isConnectionWarmingRequest(method: string, path: string, headers?: Headers): boolean {
+  if (method.toUpperCase() !== "HEAD") return false;
+  if (CLAUDE_CODE_WARMUP_PATH_RE.test(path)) return true;
+  if (path === "/direct/api/hello") {
+    return !hasAuthCredentials(headers);
+  }
+  return false;
+}
+
 export function createApp(
   source: ProxyConfig | ConfigProvider,
   configInfo?: () => { version: number; hash: string },
@@ -35,7 +63,7 @@ export function createApp(
   const config = getConfig();
 
   const accessKeysFile = process.env.TDAI_PROXY_ACCESS_KEYS_FILE?.trim();
-  if (accessKeysFile) app.use("*", accessKeyMiddleware(accessKeysFile));
+  if (accessKeysFile) app.use("*", accessKeyMiddleware(accessKeysFile, isConnectionWarmingRequest));
 
   // Eagerly activate storage/bindingRepo so bridge-only requests (no main
   // /v1/messages hits yet) can still recover session state via L2 fallthrough
@@ -139,6 +167,18 @@ export function createApp(
 
     const keyId = apiKeyToKeyId(apiKey);
     return c.text(keyId + "\n");
+  });
+
+  // Claude Code startup connection-warming probe (`HEAD <baseURL>/api/hello`):
+  // sent asynchronously without credentials or body before the first model
+  // call. Reply locally with an empty 200 OK (registered before `/direct/*`
+  // so it never forwards upstream, triggers session/memory/usage pipelines,
+  // or pollutes 4xx metrics).
+  app.use("*", async (c, next) => {
+    if (isConnectionWarmingRequest(c.req.method, c.req.path, c.req.raw.headers)) {
+      return new Response(null, { status: 200 });
+    }
+    await next();
   });
 
   // ── /direct/* — 纯路由透传通道（必须置于所有业务路由之前） ────────────────
