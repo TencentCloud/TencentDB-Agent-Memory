@@ -35,7 +35,7 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 
 from agent.memory_provider import MemoryProvider
 
@@ -305,6 +305,63 @@ READ_SCENE_SCHEMA = {
 # MemoryProvider implementation
 # ---------------------------------------------------------------------------
 
+class _GatewayStatus:
+    """Per-initialization observations, independent of routing and retries."""
+
+    def __init__(self, notify: Optional[Callable[[Any], None]] = None) -> None:
+        self._lock = threading.Lock()
+        self._notify = notify
+        self._failed_since: Dict[str, str] = {}
+        self._unconfirmed = 0
+
+    def observe(self, operation: Literal["gateway", "capture", "recall"], ok: bool) -> None:
+        with self._lock:
+            if ok:
+                # A successful request proves reachability. A green health
+                # probe alone says nothing about rejected captures or recalls.
+                self._failed_since.pop("gateway", None)
+                self._failed_since.pop(operation, None)
+                return
+
+            if operation == "capture":
+                # A timed-out POST may have committed. Never assert data loss.
+                self._unconfirmed += 1
+            first = not self._failed_since
+            if operation not in self._failed_since:
+                self._failed_since[operation] = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
+
+        # Some Hermes versions cache the system prompt. Also warn the host
+        # once per incident, outside the status lock.
+        if first and self._notify is not None:
+            try:
+                from agent.credits_tracker import AgentNotice
+
+                self._notify(AgentNotice(
+                    text=f"memory-tencentdb {operation} failed. Memory may be incomplete.",
+                    level="warn", kind="ttl", ttl_ms=15000,
+                ))
+            except Exception as exc:
+                # The driver may include private session details in its error.
+                logger.warning("memory-tencentdb host notice failed (%s)", type(exc).__name__)
+
+    def snapshot(self) -> Tuple[str, int]:
+        with self._lock:
+            if "gateway" in self._failed_since:
+                since = self._failed_since["gateway"]
+                return f"Gateway health check failed. First observed at {since}.", self._unconfirmed
+            reasons = [
+                f"Memory {operation} failed. First observed at {since}."
+                for operation, since in self._failed_since.items()
+            ]
+            return " ".join(reasons), self._unconfirmed
+
+
+def _acknowledged(response: Any) -> bool:
+    """The v3 client returns error envelopes as well as successful replies."""
+    code = response.get("code") if isinstance(response, dict) else None
+    return type(code) in (int, float) and code == 0
+
+
 class MemoryTencentdbProvider(MemoryProvider):
     """memory-tencentdb four-layer memory via local Gateway sidecar."""
 
@@ -317,6 +374,7 @@ class MemoryTencentdbProvider(MemoryProvider):
         self._agent_id = _DEFAULT_AGENT_ID
         self._gateway_available = False
         self._initialized = False
+        self._status = _GatewayStatus()
 
         # Background sync threads.
         self._sync_lock = threading.Lock()
@@ -397,6 +455,8 @@ class MemoryTencentdbProvider(MemoryProvider):
                 logger.warning(
                     "memory-tencentdb Gateway appears down; attempting to resurrect."
                 )
+                if self._gateway_available:  # A cold start can still succeed.
+                    self._status.observe("gateway", False)
                 ok = supervisor.ensure_running()
 
             self._last_recover_attempt = time.monotonic()
@@ -406,9 +466,11 @@ class MemoryTencentdbProvider(MemoryProvider):
                 self._gateway_available = True
                 self._consecutive_failures = 0
                 self._breaker_open_until = 0.0
+                self._status.observe("gateway", True)
                 logger.info("memory-tencentdb Gateway recovery succeeded.")
                 return True
 
+            self._status.observe("gateway", False)
             logger.warning(
                 "memory-tencentdb Gateway recovery failed; will retry no sooner than %ds.",
                 _RECOVER_COOLDOWN_SECS,
@@ -416,6 +478,7 @@ class MemoryTencentdbProvider(MemoryProvider):
             return False
         except Exception as e:
             self._last_recover_attempt = time.monotonic()
+            self._status.observe("gateway", False)
             logger.warning("memory-tencentdb Gateway recovery raised: %s", e)
             return False
         finally:
@@ -478,8 +541,11 @@ class MemoryTencentdbProvider(MemoryProvider):
                         self._gateway_available = True
                         self._consecutive_failures = 0
                         self._breaker_open_until = 0.0
+                    self._status.observe("gateway", True)
                     continue
 
+                if self._gateway_available:
+                    self._status.observe("gateway", False)
                 logger.warning(
                     "memory-tencentdb watchdog: Gateway unreachable; "
                     "attempting to resurrect."
@@ -526,9 +592,13 @@ class MemoryTencentdbProvider(MemoryProvider):
         )
         try:
             result = client.health(timeout=2)
-            return result.get("status") in ("ok", "degraded")
+            available = result.get("status") in ("ok", "degraded")
         except Exception:
-            return False
+            available = False
+        # Hermes may ask for a reason instead of calling initialize().
+        if not self._initialized:
+            self._status.observe("gateway", available)
+        return available
 
     def initialize(self, session_id: str, **kwargs) -> None:
         """Start or connect to the Gateway sidecar.
@@ -553,6 +623,7 @@ class MemoryTencentdbProvider(MemoryProvider):
             api_key=api_key,
         )
 
+        self._status = status = _GatewayStatus(kwargs.get("notice_callback"))
         self._initialized = True
 
         def _background_start():
@@ -561,16 +632,19 @@ class MemoryTencentdbProvider(MemoryProvider):
                 if available:
                     self._client = self._supervisor.client
                     self._gateway_available = True
+                    status.observe("gateway", True)
                     logger.info(
                         "memory-tencentdb Gateway ready (background start, %s:%d)",
                         host, port,
                     )
                 else:
+                    status.observe("gateway", False)
                     logger.warning(
                         "memory-tencentdb Gateway not available after background start. "
                         "Memory features will be disabled until the Gateway is reachable."
                     )
             except Exception as e:
+                status.observe("gateway", False)
                 logger.warning(
                     "memory-tencentdb background Gateway start failed (non-fatal): %s", e
                 )
@@ -591,7 +665,37 @@ class MemoryTencentdbProvider(MemoryProvider):
 
         self._start_watchdog()
 
+    def _diagnostics(self) -> Tuple[str, str]:
+        reason, count = self._status.snapshot()
+        # _is_breaker_open() mutates the failure counter on expiry. Status
+        # reads must never reset the breaker or trigger a network probe.
+        if (
+            self._consecutive_failures >= _BREAKER_THRESHOLD
+            and time.monotonic() < self._breaker_open_until
+        ):
+            reason = f"Gateway circuit breaker open. {reason}".strip()
+        summary = (
+            f"\nUnconfirmed captures: {count} since initialization. "
+            "These turns may be missing from memory."
+        ) if count else ""
+        return reason, summary
+
+    def unavailable_reason(self) -> str:
+        if not self._initialized:
+            reason, _ = self._status.snapshot()
+            return reason or "Gateway not initialized. Check Gateway health and configuration."
+        reason, _ = self._diagnostics()
+        return reason or ("" if self._gateway_available else "Gateway is starting.")
+
     def system_prompt_block(self) -> str:
+        if not self._initialized:
+            return ""
+        reason, summary = self._diagnostics()
+        if reason:
+            return (
+                f"# memory-tencentdb Memory\nDEGRADED. {reason} "
+                f"Capture or recall may be incomplete.{summary}"
+            )
         if not self._gateway_available:
             return ""
         return (
@@ -601,7 +705,7 @@ class MemoryTencentdbProvider(MemoryProvider):
             "capture, structured memory extraction, scene blocks, and persona synthesis.\n"
             "Use memory_tencentdb_memory_search to find specific memories, "
             "memory_tencentdb_conversation_search to search raw conversation history, "
-            "memory_tencentdb_read_scene to read detailed scene content."
+            f"memory_tencentdb_read_scene to read detailed scene content.{summary}"
         )
 
     def prefetch(self, query: str, *, session_id: str = "") -> str:
@@ -617,14 +721,22 @@ class MemoryTencentdbProvider(MemoryProvider):
         effective_session = session_id or self._session_id
         try:
             # Parallel fetch: L1 memories + L3 core + L2 scene navigation
-            results: Dict[str, Any] = {}
-            errors: List[str] = []
+            successes: Dict[str, Any] = {}
+            failures: List[str] = []
+            result_lock = threading.Lock()
 
-            def _fetch(label: str, fn):
+            def _fetch(label: str, fn: Callable[[], Any]) -> None:
                 try:
-                    results[label] = fn()
+                    reply = fn()
                 except Exception as e:
-                    errors.append(f"{label}: {e}")
+                    with result_lock:
+                        failures.append(f"{label}: {type(e).__name__}")
+                    return
+                with result_lock:
+                    if _acknowledged(reply):
+                        successes[label] = reply
+                    else:
+                        failures.append(f"{label}: unsuccessful response")
 
             threads = [
                 threading.Thread(
@@ -662,8 +774,15 @@ class MemoryTencentdbProvider(MemoryProvider):
             for t in threads:
                 t.join(timeout=self._client._timeout if self._client else 10)
 
+            # A timed join can leave every request in flight. Use one snapshot
+            # for both the prompt and diagnostics, even if a worker finishes late.
+            with result_lock:
+                results = successes.copy()
+                errors = failures.copy()
+            if not results and not errors:
+                return ""
             if errors:
-                logger.warning("memory-tencentdb prefetch partial failures: %s", "; ".join(errors))
+                logger.warning("memory-tencentdb prefetch failures: %s", "; ".join(errors))
 
             # Build recall context from results
             parts: List[str] = []
@@ -705,9 +824,13 @@ class MemoryTencentdbProvider(MemoryProvider):
                     + "\n</scene-navigation>"
                 )
 
-            self._record_success()
+            # One acknowledged reply, even an empty result, is enough.
+            self._status.observe("recall", bool(results))
+            if results:
+                self._record_success()
             return "\n\n".join(parts) if parts else ""
         except Exception as e:
+            self._status.observe("recall", False)
             self._record_failure()
             logger.debug("memory-tencentdb prefetch failed: %s", e)
             self._try_recover_gateway()
@@ -722,7 +845,9 @@ class MemoryTencentdbProvider(MemoryProvider):
 
         v3: uses /v3/conversation/add with messages array.
         """
+        status = self._status
         if not self._ensure_alive_for_request() or not self._client:
+            status.observe("capture", False)
             return
 
         effective_session = session_id or self._session_id
@@ -740,15 +865,17 @@ class MemoryTencentdbProvider(MemoryProvider):
 
         def _sync():
             try:
-                client.conversation_add(
+                result = client.conversation_add(
                     messages=messages,
                     session_id=effective_session,
                     team_id=self._team_id,
                     agent_id=self._agent_id,
                     user_id=self._user_id,
                 )
+                status.observe("capture", _acknowledged(result))
                 self._record_success()
             except Exception as e:
+                status.observe("capture", False)
                 self._record_failure()
                 logger.warning("memory-tencentdb sync failed: %s", e)
                 self._try_recover_gateway()
@@ -816,6 +943,7 @@ class MemoryTencentdbProvider(MemoryProvider):
         self._client = None
         self._gateway_available = False
         self._initialized = False
+        self._status = _GatewayStatus()
         self._supervisor = None
 
     # -- Tools ----------------------------------------------------------------
@@ -850,6 +978,7 @@ class MemoryTencentdbProvider(MemoryProvider):
                     agent_id=self._agent_id,
                     user_id=self._user_id,
                 )
+                self._status.observe("recall", _acknowledged(result))
                 self._record_success()
                 # Unwrap v3 envelope for LLM consumption
                 items = result.get("data", {}).get("items", [])
@@ -871,6 +1000,7 @@ class MemoryTencentdbProvider(MemoryProvider):
                     agent_id=self._agent_id,
                     user_id=self._user_id,
                 )
+                self._status.observe("recall", _acknowledged(result))
                 self._record_success()
                 items = result.get("data", {}).get("items", [])
                 if not items:
@@ -893,6 +1023,7 @@ class MemoryTencentdbProvider(MemoryProvider):
                     agent_id=self._agent_id,
                     user_id=self._user_id,
                 )
+                self._status.observe("recall", _acknowledged(result))
                 self._record_success()
                 content = result.get("data", {}).get("content", "")
                 if not content:
@@ -902,6 +1033,7 @@ class MemoryTencentdbProvider(MemoryProvider):
             return json.dumps({"error": f"Unknown tool: {tool_name}"})
 
         except Exception as e:
+            self._status.observe("recall", False)
             self._record_failure()
             self._try_recover_gateway()
             return json.dumps({"error": f"Tool call failed: {e}"})
