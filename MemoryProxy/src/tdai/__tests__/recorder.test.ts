@@ -357,6 +357,53 @@ describe("recordTdaiTurn user dedupe", () => {
     expect(calls[2]).toEqual([msg, { role: "assistant", content: "next answer" }]);
   });
 
+  it.each([
+    ["custom_tool_call", "custom_tool_call_output"],
+    ["local_shell_call", "local_shell_call_output"],
+    ["computer_call", "computer_call_output"],
+  ])("reuses the registered turn key for %s / %s tool loops", async (callType, outputType) => {
+    const { client, calls } = fakeClient();
+    const msg: TdaiMessage = { role: "user", content: "ok" };
+    const developer = {
+      type: "message",
+      role: "developer",
+      content: [{ type: "input_text", text: "fixed instructions" }],
+    };
+    const userItem = { type: "message", role: "user", content: [{ type: "input_text", text: "ok" }] };
+    const firstInput = [developer, userItem];
+    const firstAnchor = findCodexUserMessage(firstInput)!;
+    const firstKey = buildResponsesUserTurnKey(firstInput, firstAnchor, "resp_prev");
+    rememberResponsesTurnKey("resp_1", firstKey);
+
+    // The tool loop appends a non-function tool call / output pair after the
+    // anchor (Codex's apply_patch custom_tool_call, local shell, computer use).
+    const toolLoop = [
+      developer,
+      userItem,
+      { type: callType, name: "apply_patch", call_id: "call_1" },
+      { type: outputType, call_id: "call_1", output: "done" },
+    ];
+    const loopAnchor = findCodexUserMessage(toolLoop)!;
+    expect(buildResponsesUserTurnKey(toolLoop, loopAnchor, "resp_1")).toBe(firstKey);
+
+    // Each loop step produces a new response id; the next step still resolves
+    // to the turn key registered for it.
+    rememberResponsesTurnKey("resp_2", firstKey);
+    const loopKey = buildResponsesUserTurnKey(toolLoop, loopAnchor, "resp_2");
+    expect(loopKey).toBe(firstKey);
+
+    // A call item alone (before its output is appended) also counts.
+    const callOnly = [developer, userItem, { type: callType, call_id: "call_2" }];
+    const callOnlyAnchor = findCodexUserMessage(callOnly)!;
+    expect(buildResponsesUserTurnKey(callOnly, callOnlyAnchor, "resp_2")).toBe(firstKey);
+
+    await recordTdaiTurn(client, identity, msg, "first answer", { turnKey: firstKey });
+    await recordTdaiTurn(client, identity, msg, "loop answer", { turnKey: loopKey });
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toEqual([msg, { role: "assistant", content: "first answer" }]);
+    expect(calls[1]).toEqual([{ role: "assistant", content: "loop answer" }]);
+  });
+
   it("dedupes concurrent requests within the same turn", async () => {
     const calls: TdaiMessage[][] = [];
     let release!: () => void;
