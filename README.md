@@ -76,7 +76,7 @@ One Proxy, unchanged protocol, zero-code integration — point the Agent's base 
 
 See [**INSTALL.md**](./INSTALL.md#using-proxy-with-agents) for links to the exact configuration steps of each client.
 
-OpenCode has a [ready-to-use adapter configuration](./adapters/opencode/README.md), and Pi uses the [`pi-plugin` extension](./MemoryCore/pi-plugin/README.md) to connect through OpenAI Chat Completions. After binding a session, you can save a Team, Agent, and Task combination as the default for new sessions.
+OpenCode has a [ready-to-use adapter configuration](./adapters/opencode/README.md), Pi uses the [`pi-plugin` extension](./MemoryCore/pi-plugin/README.md) to connect through OpenAI Chat Completions, and Google Antigravity (App 2.0 / IDE / CLI) uses the proxy-free [Antigravity native plugin](./adapters/antigravity/README.md) via Lifecycle Hooks and MCP. After binding a session, you can save a Team, Agent, and Task combination as the default for new sessions.
 
 Don't see your favorite Agent? You can try adapting it yourself with the [Generic integration guide](./agents/adapter-agent-development.md) — and we'd love a PR adding native support for it. See [**CONTRIBUTING.md**](./CONTRIBUTING.md) to get started.
 
