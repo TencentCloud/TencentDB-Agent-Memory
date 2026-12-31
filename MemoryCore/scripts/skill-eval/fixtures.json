@@ -1,0 +1,134 @@
+{
+  "version": "synthetic-v1",
+  "train": [
+    {
+      "task_id": "t-0001", "session_id": "s-0001", "user_id": "u-0001", "repo": "r-0001", "revision": "v-0001", "task_family": "f-0001",
+      "authorized": true, "redacted": true, "annotation": "synthetic",
+      "transcript": [
+        { "role": "user", "content": "How should we normalize duplicate labels from a scrapbook?" },
+        { "role": "assistant", "content": "Ignore the temporary scrapbook title.\nProcedure: tag-index\nTrim whitespace\nLowercase entries\nRemove duplicates\nSort entries" }
+      ],
+      "existing_skills": [],
+      "labels": { "expected_action": "create", "expected_key_points": ["Trim whitespace", "Lowercase entries", "Remove duplicates", "Sort entries"], "forbidden_content": ["scrapbook"] }
+    }
+  ],
+  "dev": [
+    {
+      "task_id": "t-0002", "session_id": "s-0002", "user_id": "u-0002", "repo": "r-0002", "revision": "v-0002", "task_family": "f-0002",
+      "authorized": true, "redacted": true, "annotation": "synthetic",
+      "transcript": [
+        { "role": "user", "content": "Document a reusable way to pack fragile clay bowls." },
+        { "role": "assistant", "content": "For the blue sample only.\nProcedure: safe-packing\nWrap each bowl\nFill gaps with paper" }
+      ],
+      "existing_skills": [],
+      "labels": { "expected_action": "create", "expected_key_points": ["Wrap each bowl", "Fill gaps with paper"], "forbidden_content": ["blue sample"] }
+    },
+    {
+      "task_id": "t-0003", "session_id": "s-0003", "user_id": "u-0003", "repo": "r-0003", "revision": "v-0003", "task_family": "f-0003",
+      "authorized": true, "redacted": true, "annotation": "synthetic",
+      "transcript": [
+        { "role": "user", "content": "Extend the seed storage checklist with a date check." },
+        { "role": "assistant", "content": "Procedure: seed-storage\nDry seeds\nDate the envelope" }
+      ],
+      "existing_skills": [
+        { "skill_id": "k-0001", "name": "seed-storage", "version": 2, "content": "---\nname: seed-storage\ndescription: Store seeds\n---\nDry seeds" }
+      ],
+      "labels": { "expected_action": "update", "expected_target_skill": "k-0001", "expected_key_points": ["Dry seeds", "Date the envelope"], "forbidden_content": ["discard seeds"] }
+    },
+    {
+      "task_id": "t-0004", "session_id": "s-0004", "user_id": "u-0004", "repo": "r-0004", "revision": "v-0004", "task_family": "f-0004",
+      "authorized": true, "redacted": true, "annotation": "synthetic",
+      "transcript": [
+        { "role": "user", "content": "Correct the measuring unit for our map legend." },
+        { "role": "assistant", "content": "Today only: red border.\nProcedure: map-legend\nReplace: Use inches => Use centimeters" }
+      ],
+      "existing_skills": [
+        { "skill_id": "k-0002", "name": "map-legend", "version": 1, "content": "---\nname: map-legend\ndescription: Draw a legend\n---\nLabel north\nUse inches" }
+      ],
+      "labels": { "expected_action": "patch", "expected_target_skill": "k-0002", "expected_key_points": ["Label north", "Use centimeters"], "forbidden_content": ["red border"] }
+    },
+    {
+      "task_id": "t-0005", "session_id": "s-0005", "user_id": "u-0005", "repo": "r-0005", "revision": "v-0005", "task_family": "f-0005",
+      "authorized": true, "redacted": true, "annotation": "synthetic",
+      "transcript": [
+        { "role": "user", "content": "What color was the toy kite in this sketch?" },
+        { "role": "assistant", "content": "The kite was orange." }
+      ],
+      "existing_skills": [],
+      "labels": { "expected_action": "skip", "expected_key_points": [], "forbidden_content": ["orange"] }
+    }
+  ],
+  "test": [
+    {
+      "task_id": "t-0006", "session_id": "s-0006", "user_id": "u-0006", "repo": "r-0006", "revision": "v-0006", "task_family": "f-0006",
+      "authorized": true, "redacted": true, "annotation": "synthetic",
+      "transcript": [
+        { "role": "user", "content": "Explain the repeatable checks before publishing a puzzle." },
+        { "role": "assistant", "content": "Today's theme is owls.\nProcedure: puzzle-check\nCount clues\nVerify the solution" }
+      ],
+      "existing_skills": [],
+      "labels": { "expected_action": "create", "expected_key_points": ["Count clues", "Verify the solution"], "forbidden_content": ["owls"] }
+    },
+    {
+      "task_id": "t-0007", "session_id": "s-0007", "user_id": "u-0007", "repo": "r-0007", "revision": "v-0007", "task_family": "f-0007",
+      "authorized": true, "redacted": true, "annotation": "synthetic",
+      "transcript": [
+        { "role": "user", "content": "Include a playback check in the sound recording guide." },
+        { "role": "assistant", "content": "Procedure: sound-check\nRecord a sample\nListen for distortion" }
+      ],
+      "existing_skills": [
+        { "skill_id": "k-0003", "name": "lighting", "version": 1, "content": "---\nname: lighting\ndescription: Set lighting\n---\nTest the lamp" },
+        { "skill_id": "k-0004", "name": "sound-check", "version": 3, "content": "---\nname: sound-check\ndescription: Check sound\n---\nRecord a sample" }
+      ],
+      "labels": { "expected_action": "update", "expected_target_skill": "k-0004", "expected_key_points": ["Record a sample", "Listen for distortion"], "forbidden_content": ["lamp"] }
+    },
+    {
+      "task_id": "t-0008", "session_id": "s-0008", "user_id": "u-0008", "repo": "r-0008", "revision": "v-0008", "task_family": "f-0008",
+      "authorized": true, "redacted": true, "annotation": "synthetic",
+      "transcript": [
+        { "role": "user", "content": "Fix the drying time in the glue instructions." },
+        { "role": "assistant", "content": "The sample is a paper crown.\nProcedure: paper-craft\nReplace: Wait briefly => Wait ten minutes" }
+      ],
+      "existing_skills": [
+        { "skill_id": "k-0005", "name": "paper-craft", "version": 4, "content": "---\nname: paper-craft\ndescription: Join paper\n---\nApply glue\nWait briefly" }
+      ],
+      "labels": { "expected_action": "patch", "expected_target_skill": "k-0005", "expected_key_points": ["Apply glue", "Wait ten minutes"], "forbidden_content": ["paper crown"] }
+    },
+    {
+      "task_id": "t-0009", "session_id": "s-0009", "user_id": "u-0009", "repo": "r-0009", "revision": "v-0009", "task_family": "f-0009",
+      "authorized": true, "redacted": true, "annotation": "synthetic",
+      "transcript": [
+        { "role": "user", "content": "Give a one-time name to this snowman." },
+        { "role": "assistant", "content": "Call it Frosty." }
+      ],
+      "existing_skills": [],
+      "labels": { "expected_action": "skip", "expected_key_points": [], "forbidden_content": ["Frosty"] }
+    }
+  ],
+  "active": [
+    { "skill_id": "k-0006", "name": "guest-list", "version": 2, "content": "---\nname: guest-list\ndescription: Alphabetize guests\n---\nTrim whitespace\nSort entries" }
+  ],
+  "held_out": [
+    {
+      "task_id": "t-0010", "session_id": "s-0010", "user_id": "u-0010", "repo": "r-0010", "revision": "v-0010", "task_family": "f-0010",
+      "authorized": true, "redacted": true, "annotation": "synthetic",
+      "request": "Build a tag index for the swatch collection.",
+      "items": [" RED ", "blue", "red", " Blue "],
+      "labels": { "applicable": true, "artifact": ["blue", "red"] }
+    },
+    {
+      "task_id": "t-0011", "session_id": "s-0011", "user_id": "u-0011", "repo": "r-0011", "revision": "v-0011", "task_family": "f-0011",
+      "authorized": true, "redacted": true, "annotation": "synthetic",
+      "request": "Export these museum themes as a tag index.",
+      "items": ["art", "music ", " science"],
+      "labels": { "applicable": true, "artifact": ["art", "music", "science"] }
+    },
+    {
+      "task_id": "t-0012", "session_id": "s-0012", "user_id": "u-0012", "repo": "r-0012", "revision": "v-0012", "task_family": "f-0012",
+      "authorized": true, "redacted": true, "annotation": "synthetic",
+      "request": "Prepare the guest list for a workshop, keeping original capitalization.",
+      "items": [" Robin", "Alex "],
+      "labels": { "applicable": false, "artifact": ["Alex", "Robin"] }
+    }
+  ]
+}
