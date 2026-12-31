@@ -4,6 +4,9 @@ import type { PanelDeps } from '../../../panel-deps.js';
 import { validatePanelMetaHeaders } from '../../middleware/validate-panel-headers.js';
 import { respondControlError, respondEnvelope } from '../../envelope.js';
 import type { MetaCallContext } from '../../../kernel/types.js';
+import { resolveCallerUserId } from '../knowledge/common.js';
+
+const CALLER_ID_BOUND_SKILL_ACTIONS = new Set(['create', 'update']);
 
 /**
  * 从请求路径中解析 skill action。
@@ -18,7 +21,9 @@ function readAction(path: string): string {
 }
 
 /**
- * 注册 skill 数据面透明代理：POST /api/v1/skill/{action} → 内核 POST /v3/skill/{action}。
+ * 注册 skill 数据面代理：POST /api/v1/skill/{action} → 内核 POST /v3/skill/{action}。
+ * create/update 使用已验证的 caller user_id 覆盖请求体身份，避免缺省值落成
+ * "default" 或由请求体伪造所有者；其余 action 原样透传。
  *
  * 复用 validatePanelMetaHeaders：对 /skill/* 路径 readAction 返回 ''（非 auth/verify），
  * 因此强制要求 X-Tdai-User-Key，与 skill 需要 owner 身份的语义一致。
@@ -45,6 +50,13 @@ export function registerSkillProxyRoutes(api: Hono, deps: PanelDeps): void {
       userKey: panelMeta.userKey,
       reqId: c.get('reqId'),
     };
+
+    if (CALLER_ID_BOUND_SKILL_ACTIONS.has(action)) {
+      // create/update 会把 user_id 写入所有权或版本作者字段，只能采信已验证凭证。
+      const userId = await resolveCallerUserId(deps, ctx);
+      if (!userId) return respondControlError(c, 401, 'INVALID_USER_KEY');
+      body = { ...body, user_id: userId };
+    }
 
     const envelope = await deps.skillKernel.invoke(action, body, ctx);
     return respondEnvelope(c, envelope);
