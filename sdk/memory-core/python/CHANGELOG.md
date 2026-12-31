@@ -1,5 +1,13 @@
 # Changelog — tencentdb-agent-memory-sdk-python
 
+## Unreleased — 2026-12-31
+
+### Fixed
+
+- Closing a sync or async v3 clone returned by `with_isolation()` or
+  `with_defaults()` now leaves the shared transport open. Close the original
+  client after all clones have finished to release the connection pool.
+
 ## Unreleased — 2026-09-20
 
 ### Added

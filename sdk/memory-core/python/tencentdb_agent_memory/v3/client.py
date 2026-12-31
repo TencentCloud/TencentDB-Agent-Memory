@@ -163,6 +163,9 @@ class MemoryClient:
     构造必填：``team_id`` / ``agent_id`` / ``user_id``。
     构造可选：``session_id``（不传时所有 L0–L3 接口都跨 session 聚合），``task_id``，
     ``user_key``（资产级接口如 ``clear_chat_memory`` 需要）。
+
+    在所有 ``with_isolation()`` 派生客户端用完后再关闭原始客户端。
+    关闭原始客户端会关闭共享连接，派生客户端将无法继续请求。
     """
 
     def __init__(
@@ -193,6 +196,7 @@ class MemoryClient:
                 endpoint, api_key, service_id,
                 timeout=timeout, verify=verify, user_key=user_key,
             )
+        self._closes_stub = True
         self._iso = _IsolationCtx(team_id, agent_id, user_id, session_id, task_id)
 
     # -- isolation overrides ------------------------------------------------
@@ -210,6 +214,7 @@ class MemoryClient:
 
         Pass ``session_id=None`` or ``task_id=None`` to explicitly clear a bound
         value. Omitting either argument keeps the current value.
+        Only the original client closes the transport, so keep it open while using clones.
         """
         new_team = team_id or self._iso.team_id
         new_agent = agent_id or self._iso.agent_id
@@ -219,6 +224,7 @@ class MemoryClient:
         _validate_construction(new_team, new_agent, new_user)
         clone = object.__new__(MemoryClient)
         clone._stub = self._stub
+        clone._closes_stub = False
         clone._iso = _IsolationCtx(new_team, new_agent, new_user, new_session, new_task)
         return clone
 
@@ -554,7 +560,8 @@ class MemoryClient:
     # -- Lifecycle ---------------------------------------------------------
 
     def close(self) -> None:
-        self._stub.close()
+        if self._closes_stub:
+            self._stub.close()
 
     def __enter__(self) -> "MemoryClient":
         return self
@@ -572,6 +579,9 @@ class AsyncMemoryClient:
 
     与同步版本一致：构造必填 team+agent+user；session_id 全 L0–L3 都可选
     （缺时按 (team,agent,user) 跨 session 聚合）。
+
+    在所有 ``with_isolation()`` 派生客户端用完后再关闭原始客户端。
+    关闭原始客户端会关闭共享连接，派生客户端将无法继续请求。
     """
 
     def __init__(
@@ -601,6 +611,7 @@ class AsyncMemoryClient:
                 endpoint, api_key, service_id,
                 timeout=timeout, verify=verify, user_key=user_key,
             )
+        self._closes_stub = True
         self._iso = _IsolationCtx(team_id, agent_id, user_id, session_id, task_id)
 
     def with_isolation(
@@ -612,7 +623,7 @@ class AsyncMemoryClient:
         session_id: Any = _UNSET,
         task_id: Any = _UNSET,
     ) -> "AsyncMemoryClient":
-        """Clone this client; pass ``None`` to clear a bound session/task."""
+        """Clone this client, borrowing its transport. Pass ``None`` to clear a bound session/task."""
         new_team = team_id or self._iso.team_id
         new_agent = agent_id or self._iso.agent_id
         new_user = user_id or self._iso.user_id
@@ -621,6 +632,7 @@ class AsyncMemoryClient:
         _validate_construction(new_team, new_agent, new_user)
         clone = object.__new__(AsyncMemoryClient)
         clone._stub = self._stub
+        clone._closes_stub = False
         clone._iso = _IsolationCtx(new_team, new_agent, new_user, new_session, new_task)
         return clone
 
@@ -896,7 +908,8 @@ class AsyncMemoryClient:
         return await self._stub.post(f"{_V3}/chat-memory/clear", {"memory_ids": normalized})
 
     async def close(self) -> None:
-        await self._stub.close()
+        if self._closes_stub:
+            await self._stub.close()
 
     async def __aenter__(self) -> "AsyncMemoryClient":
         return self
