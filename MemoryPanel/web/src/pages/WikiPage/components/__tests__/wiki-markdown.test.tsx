@@ -112,4 +112,21 @@ describe('WikiMarkdown wikilink 编码与导航', () => {
       page: pages[5],
     });
   });
+
+  it('uses the visible wikilink alias when generating heading anchors', () => {
+    render(
+      <WikiMarkdown
+        content={'# Read [[index|Guide]]\n\n# Read Guide\n\n# Read **[[index|Guide]]**'}
+        wikiId="wiki-1"
+        currentPageRef="index"
+        pages={pages}
+        onNavigate={vi.fn()}
+        onMissing={vi.fn()}
+      />,
+    );
+    const headings = screen.getAllByRole('heading', { name: 'Read Guide' });
+    expect(headings[0]).toHaveAttribute('id', 'read-guide');
+    expect(headings[2]).toHaveAttribute('id', 'read-guide-2');
+    expect(headings[1]).toHaveAttribute('id', 'read-guide-1');
+  });
 });
