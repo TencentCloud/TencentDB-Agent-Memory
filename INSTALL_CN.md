@@ -564,6 +564,15 @@ PANEL_FEATURE_ANALYTICS_ENABLED=true
 并在 Panel 环境设置 `PANEL_FEATURE_ANALYTICS_ENABLED=true`。这套配置独立于 Core 的
 `observability.clickhouse` trace 导出。Proxy 和 Knowledge 会自动创建埋点表。
 
+`deploy/global-images/start-memory-core.sh` 生成的
+`.memory-core-config/tdai-gateway.yaml` 会在重启时复用，不会被覆盖。
+需要按当前环境重建这份默认文件时，用 `--force-regenerate-config` 或
+`MEMORY_CORE_REGENERATE_CONFIG=1`。`MEMORY_CORE_CONFIG_FILE` 只读挂载
+已有文件，脚本不会改它。
+这两种强制重建方式均不能与 `MEMORY_CORE_CONFIG_FILE` 同时使用。
+
+如用命令行参数，请直接运行 `./start-memory-core.sh --force-regenerate-config`；`./start-all.sh` 不会转发这个参数。
+
 ### 第 3 步：重启并验证
 
 在 `deploy/global-images` 下执行 `./start-all.sh`，用新配置重建容器。
