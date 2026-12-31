@@ -29,6 +29,7 @@ export interface PipelineSessionState {
   l2_pending_l1_count: number;
   warmup_threshold: number;
   l2_last_extraction_time: string;
+  l3_pending: boolean;
 }
 
 export const DEFAULT_PIPELINE_STATE: PipelineSessionState = {
@@ -39,6 +40,7 @@ export const DEFAULT_PIPELINE_STATE: PipelineSessionState = {
   l2_pending_l1_count: 0,
   warmup_threshold: 0,
   l2_last_extraction_time: "",
+  l3_pending: false,
 };
 
 // ============================

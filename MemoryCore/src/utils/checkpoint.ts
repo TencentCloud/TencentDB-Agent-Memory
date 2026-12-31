@@ -76,6 +76,12 @@ export interface PipelineSessionState {
   warmup_threshold: number;
   /** ISO timestamp of last L2 extraction completion */
   l2_last_extraction_time: string;
+  /**
+   * True when an L2 completion's L3 cascade could not be scheduled because
+   * destroy() had already passed its deadline. The next start() consumes the
+   * marker and triggers the L3 pass, so the cascade is not lost.
+   */
+  l3_pending: boolean;
 }
 
 export interface Checkpoint {
@@ -122,6 +128,7 @@ const DEFAULT_PIPELINE_STATE: PipelineSessionState = {
   l2_pending_l1_count: 0,
   warmup_threshold: 0, // 0 = graduated (safe default for old sessions missing this field)
   l2_last_extraction_time: "",
+  l3_pending: false,
 };
 
 const DEFAULT_CHECKPOINT: Checkpoint = {

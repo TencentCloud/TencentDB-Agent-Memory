@@ -19,6 +19,7 @@ import { describe, it, expect } from "vitest";
 import { MemoryPipelineManager } from "./pipeline-manager.js";
 import type { PipelineConfig, L1RunnerResult } from "./pipeline-manager.js";
 import type { Logger } from "../types.js";
+import type { PipelineSessionState } from "./checkpoint.js";
 
 const config: PipelineConfig = {
   everyNConversations: 1,
@@ -122,6 +123,49 @@ describe("MemoryPipelineManager.destroy — L3 cascade survives the flush", () =
     expect(lines).toContain("[memory-tdai] [pipeline] Pipeline flushed successfully");
     expect(lines.join("\n")).not.toContain("Pipeline flush finished with work still pending");
     expect(lines.join("\n")).not.toContain("Pipeline flush timed out or failed");
+  });
+
+  it("revokes the cascade and keeps the checkpoint retryable when destroy times out on a gated L2", async () => {
+    const { pipeline, counters } = buildPipeline();
+    let releaseL2!: () => void;
+    pipeline.setL2Runner(async () => {
+      counters.l2 += 1;
+      await new Promise<void>((resolve) => {
+        releaseL2 = resolve;
+      });
+      return { latestCursor: new Date().toISOString() };
+    });
+    let persisted: Record<string, PipelineSessionState> = {};
+    pipeline.setPersister(async (states) => {
+      persisted = states;
+    });
+
+    await pipeline.notifyConversation("s-1", [
+      { role: "user", content: "hello", timestamp: new Date().toISOString() },
+    ]);
+    await waitForL1Idle(pipeline);
+
+    // destroy() waits for its 2s deadline while the gated L2 runner is still
+    // blocked; the timeout wins the race and destroy() returns.
+    await pipeline.destroy();
+    expect(counters.l2).toBe(1);
+    expect(counters.l3).toBe(0);
+
+    // Releasing L2 after shutdown returned must not start the L3 cascade.
+    releaseL2();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(counters.l3).toBe(0);
+
+    // The cascade was suppressed, so the checkpoint keeps it retryable for the
+    // next start().
+    expect(persisted["s-1"]?.l3_pending).toBe(true);
+
+    // A fresh start consumes the marker and runs the L3 pass.
+    const next = buildPipeline();
+    next.pipeline.start(persisted);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(next.counters.l3).toBe(1);
+    expect(next.pipeline.getSessionState("s-1")?.l3_pending).toBe(false);
   });
 
   it("keeps new L3 work out of the pipeline once shutdown is complete", async () => {

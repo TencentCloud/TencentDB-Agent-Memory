@@ -269,6 +269,15 @@ export class MemoryPipelineManager {
    */
   private flushing = false;
 
+  /**
+   * Set once `destroy()`'s deadline has expired. The shutdown window is over,
+   * so `_doFlush()` stops draining and late cascades are suppressed even if a
+   * runner it already started resolves afterwards.
+   *
+   * @see triggerL3
+   */
+  private flushTimedOut = false;
+
   /** Plugin instance ID for metric reporting (set externally after async init). */
   instanceId?: string;
 
@@ -575,6 +584,11 @@ export class MemoryPipelineManager {
         );
       }
     } catch (err) {
+      // The deadline is over: revoke the flush's permission to cascade and
+      // close the drain, so a runner that resolves after shutdown returned
+      // cannot start L3 (or another drain round) behind the caller's back.
+      this.flushing = false;
+      this.flushTimedOut = true;
       this.logger?.warn(
         `${TAG} Pipeline flush timed out or failed: ${err instanceof Error ? err.message : String(err)}. ` +
         `Pending work will be recovered on next startup.`,
@@ -617,6 +631,7 @@ export class MemoryPipelineManager {
     this.flushing = true;
     try {
       for (let round = 1; ; round++) {
+        if (this.flushTimedOut) return false;
         // Step 1: Flush all L1 idle timers — only enqueue if there are buffered messages
         for (const [sessionKey, timers] of this.sessionTimers) {
           if (timers.l1Idle.pending) {
@@ -653,7 +668,9 @@ export class MemoryPipelineManager {
         // previously-running L2 enqueued.
         this.logger?.debug?.(`${TAG} Waiting for queues to drain (l2=${this.l2Queue.size}, l3=${this.l3Queue.size})`);
         await this.l2Queue.onIdle();
+        if (this.flushTimedOut) return false;
         await this.l3Queue.onIdle();
+        if (this.flushTimedOut) return false;
 
         // Step 5: An upstream layer that produced new downstream work needs
         // another round — one layer going idle once is not proof that shutdown
@@ -1063,30 +1080,44 @@ export class MemoryPipelineManager {
     // Arm the maxInterval timer for the next cycle
     this.armL2MaxInterval(sessionKey);
 
-    // Trigger L3
-    this.triggerL3();
+    // Trigger L3. When shutdown's deadline already passed the cascade is
+    // suppressed; keep the session retryable so the next start() runs the L3
+    // pass instead of losing it.
+    if (this.triggerL3()) {
+      if (state.l3_pending) {
+        state.l3_pending = false;
+        await this.persistStates();
+      }
+    } else {
+      state.l3_pending = true;
+      await this.persistStates();
+    }
   }
 
   // ============================
   // Internal: L3 queue (global, dedup)
   // ============================
 
-  private triggerL3(): void {
+  private triggerL3(): boolean {
     // `destroy()` sets `destroyed` first and only then drains, so a bare
     // `destroyed` check here drops the L3 cascade of every L2 the flush runs
     // itself — the final persona is never generated while destroy() reports
-    // success. Allow the cascade for the duration of the flush only.
-    if (this.destroyed && !this.flushing) return;
+    // success. Allow the cascade for the duration of the flush only; once
+    // `destroy()`'s deadline has expired the permission is revoked (and
+    // `flushTimedOut` stops the drain), so a late cascade is suppressed and
+    // the caller keeps the session's checkpoint retryable.
+    if (this.destroyed && !this.flushing) return false;
 
     if (this.l3Running) {
       // L3 is in progress — mark pending so it runs again after current finishes
       this.l3Pending = true;
       this.logger?.debug?.(`${TAG} L3 already running, marking pending`);
-      return;
+      return true;
     }
 
     this.logger?.debug?.(`${TAG} Triggering L3`);
     this.enqueueL3();
+    return true;
   }
 
   private enqueueL3(): void {
@@ -1145,6 +1176,7 @@ export class MemoryPipelineManager {
         l2_pending_l1_count: 0,
         warmup_threshold: this.enableWarmup ? 1 : 0,
         l2_last_extraction_time: "",
+        l3_pending: false,
       };
       this.sessionStates.set(sessionKey, state);
       this.logger?.debug?.(`${TAG} [${sessionKey}] Created new session state`);
@@ -1246,7 +1278,9 @@ export class MemoryPipelineManager {
    * because the pipeline may be starting during management commands.
    */
   private recoverPendingSessions(): void {
+    let l3Retry = false;
     for (const [sessionKey, state] of this.sessionStates) {
+      if (state.l3_pending) l3Retry = true;
       if (state.conversation_count === 0 && state.l2_pending_l1_count === 0) continue;
 
       this.logger?.debug?.(
@@ -1260,6 +1294,16 @@ export class MemoryPipelineManager {
 
       // Arm L2 timer with delay (gives the system time to fully start)
       this.advanceL2Timer(sessionKey);
+    }
+
+    // An L3 cascade suppressed by a timed-out destroy() left a retry marker:
+    // consume it and run the L3 pass now that the pipeline is starting fresh.
+    if (l3Retry) {
+      this.logger?.debug?.(`${TAG} Recovery: L3 pass was pending at shutdown, triggering it`);
+      if (this.triggerL3()) {
+        for (const state of this.sessionStates.values()) state.l3_pending = false;
+        void this.persistStates();
+      }
     }
   }
 
