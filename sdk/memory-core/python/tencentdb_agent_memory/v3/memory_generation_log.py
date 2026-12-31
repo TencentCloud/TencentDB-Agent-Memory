@@ -51,6 +51,12 @@ class MemoryGenerationLogClient:
     def close(self) -> None:
         self._stub.close()
 
+    def __enter__(self) -> "MemoryGenerationLogClient":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
 
 class AsyncMemoryGenerationLogClient:
     def __init__(self, endpoint: str = "", api_key: str = "", service_id: Optional[str] = None,
@@ -82,3 +88,9 @@ class AsyncMemoryGenerationLogClient:
 
     async def close(self) -> None:
         await self._stub.close()  # type: ignore[misc]
+
+    async def __aenter__(self) -> "AsyncMemoryGenerationLogClient":
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.close()

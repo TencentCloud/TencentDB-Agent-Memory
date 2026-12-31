@@ -34,6 +34,25 @@ def _target(team_id: Optional[str], agent_ids: Optional[List[str]]) -> None:
             raise ParamError("team_id is required with agent_ids")
 
 
+def _validate_mode(mode: Optional[str]) -> Optional[str]:
+    if mode is not None and mode not in ("append", "template"):
+        raise ParamError("mode must be 'append' or 'template'")
+    return mode
+
+
+def _validate_setting_target(
+    target_type: Optional[str],
+    team_id: Optional[str],
+    agent_id: Optional[str],
+) -> None:
+    if agent_id and not team_id:
+        raise ParamError("team_id is required with agent_id")
+    if target_type == "instance" and (team_id or agent_id):
+        raise ParamError("instance target cannot include team_id or agent_id")
+    if target_type == "team" and agent_id:
+        raise ParamError("team target cannot include agent_id")
+
+
 class MemoryPromptClient:
     """Synchronous Prompt CRUD, target binding, resolution and setting-log client."""
 
@@ -53,10 +72,15 @@ class MemoryPromptClient:
         method = getattr(self._stub, "get", None)
         return method(path, query) if method else self._stub.post(path, query)
 
-    def create(self, *, name: str, layer: str, prompt: str) -> Dict[str, Any]:
-        return self._stub.post(f"{_ROOT}/create", {
-            "name": _required("name", name), "layer": layer, "prompt": _required("prompt", prompt),
-        })
+    def create(
+        self, *, name: str, layer: str, prompt: str, mode: Optional[str] = None
+    ) -> Dict[str, Any]:
+        return self._stub.post(f"{_ROOT}/create", _strip_none({
+            "name": _required("name", name),
+            "layer": layer,
+            "prompt": _required("prompt", prompt),
+            "mode": _validate_mode(mode),
+        }))
 
     def get(self, memory_prompt_id: str) -> Dict[str, Any]:
         return self._get(f"{_ROOT}/get", {"memory_prompt_id": _required("memory_prompt_id", memory_prompt_id)})
@@ -108,8 +132,7 @@ class MemoryPromptClient:
                       limit: Optional[int] = None, offset: Optional[int] = None,
                       time_order: Optional[str] = None) -> Dict[str, Any]:
         team, agent = team_id or self._team_id, agent_id or self._agent_id
-        if agent and not team:
-            raise ParamError("team_id is required with agent_id")
+        _validate_setting_target(target_type, team, agent)
         return self._get(f"{_ROOT}/setting/list", _strip_none({
             "memory_prompt_id": memory_prompt_id, "target_type": target_type,
             "team_id": team, "agent_id": agent, "layer": layer,
@@ -135,6 +158,12 @@ class MemoryPromptClient:
     def close(self) -> None:
         self._stub.close()
 
+    def __enter__(self) -> "MemoryPromptClient":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
 
 class AsyncMemoryPromptClient:
     """Asynchronous variant of :class:`MemoryPromptClient`."""
@@ -154,8 +183,18 @@ class AsyncMemoryPromptClient:
         method = getattr(self._stub, "get", None)
         return await method(path, query) if method else await self._stub.post(path, query)  # type: ignore[misc]
 
-    async def create(self, *, name: str, layer: str, prompt: str) -> Dict[str, Any]:
-        return await self._stub.post(f"{_ROOT}/create", {"name": _required("name", name), "layer": layer, "prompt": _required("prompt", prompt)})  # type: ignore[misc]
+    async def create(
+        self, *, name: str, layer: str, prompt: str, mode: Optional[str] = None
+    ) -> Dict[str, Any]:
+        return await self._stub.post(  # type: ignore[misc]
+            f"{_ROOT}/create",
+            _strip_none({
+                "name": _required("name", name),
+                "layer": layer,
+                "prompt": _required("prompt", prompt),
+                "mode": _validate_mode(mode),
+            }),
+        )
 
     async def get(self, memory_prompt_id: str) -> Dict[str, Any]:
         return await self._get(f"{_ROOT}/get", {"memory_prompt_id": _required("memory_prompt_id", memory_prompt_id)})
@@ -190,8 +229,7 @@ class AsyncMemoryPromptClient:
     async def list_settings(self, **kwargs: Any) -> Dict[str, Any]:
         team = kwargs.pop("team_id", None) or self._team_id
         agent = kwargs.pop("agent_id", None) or self._agent_id
-        if agent and not team:
-            raise ParamError("team_id is required with agent_id")
+        _validate_setting_target(kwargs.get("target_type"), team, agent)
         return await self._get(f"{_ROOT}/setting/list", _strip_none({**kwargs, "team_id": team, "agent_id": agent}))
 
     async def list_setting_logs(self, **kwargs: Any) -> Dict[str, Any]:
@@ -205,3 +243,9 @@ class AsyncMemoryPromptClient:
 
     async def close(self) -> None:
         await self._stub.close()  # type: ignore[misc]
+
+    async def __aenter__(self) -> "AsyncMemoryPromptClient":
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.close()
