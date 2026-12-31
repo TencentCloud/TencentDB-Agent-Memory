@@ -26,7 +26,12 @@ async function errorBodyPreview(response: Response): Promise<string> {
       bytes += value.byteLength;
       text += decoder.decode(value, { stream: true });
       if (bytes >= ERROR_BODY_PREVIEW_BYTES) {
-        await reader.cancel("upstream error preview limit").catch(() => {});
+        // The preview reads a clone(), so its body is one branch of a tee.
+        // Cancelling one branch only settles once the other branch is
+        // cancelled too — and the caller still needs that branch. Awaiting it
+        // parks the request forever once an error body crosses the limit
+        // (#2201), so cancel without waiting for the acknowledgement.
+        reader.cancel("upstream error preview limit").catch(() => {});
         break;
       }
     }
