@@ -322,8 +322,9 @@ export async function handleCreate(body: unknown, auth: V2AuthContext, requestId
     //     的静默不一致状态（用户会疑惑"我创建成功了但看不到"）。
     //   - 与 v2-router.ts handleConversationAdd 里 ensureChatMemoryAsset 的做法一致。
     if (deps.getMetadataService && r.team_id && r.owner_agent_id) {
+      let metaSvc: Awaited<ReturnType<NonNullable<SkillRouterDeps["getMetadataService"]>>> | undefined;
       try {
-        const metaSvc = await deps.getMetadataService(auth.serviceId);
+        metaSvc = await deps.getMetadataService(auth.serviceId);
         await metaSvc.ensureSkillAsset({
           skill_id: r.skill_id,
           team_id: r.team_id,
@@ -331,6 +332,41 @@ export async function handleCreate(body: unknown, auth: V2AuthContext, requestId
           name: r.name,
         });
       } catch (err) {
+        // Best-effort compensation mirroring handleDelete: remove the authoritative
+        // skill row first, and only run standalone deleteAssets cleanup if the
+        // skill row was removed (or was already absent). If deleting the skill
+        // row fails with a non-NOT_FOUND error, leave the asset untouched so a
+        // later delete/create can still converge (#1578).
+        let skillRowRemoved = false;
+        try {
+          await pre.core.delete({
+            skill_id: r.skill_id,
+            team_id: r.team_id,
+            agent_id: r.owner_agent_id,
+          });
+          skillRowRemoved = true;
+        } catch (rollbackErr) {
+          // Service mode's onSkillCreated hook (or a concurrent delete) may have
+          // already rolled back the skill row — treat SKILL_NOT_FOUND as converged.
+          if (rollbackErr instanceof SkillCoreError && rollbackErr.code === "SKILL_NOT_FOUND") {
+            skillRowRemoved = true;
+          } else {
+            deps.logger.warn(
+              `${TAG} [skill-create-rollback] delete failed for ${r.skill_id}: ` +
+                (rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)),
+            );
+          }
+        }
+        if (skillRowRemoved && metaSvc) {
+          try {
+            await metaSvc.deleteAssets([r.skill_id]);
+          } catch (assetRollbackErr) {
+            deps.logger.warn(
+              `${TAG} [skill-create-rollback] deleteAssets failed for ${r.skill_id}: ` +
+                (assetRollbackErr instanceof Error ? assetRollbackErr.message : String(assetRollbackErr)),
+            );
+          }
+        }
         deps.logger.error(
           `${TAG} ensureSkillAsset failed for ${r.skill_id}: ` +
             (err instanceof Error ? err.message : String(err)),
