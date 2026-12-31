@@ -166,6 +166,7 @@ export class StatefulPipelineManager {
           last_extraction_time: state.last_extraction_time,
           last_extraction_updated_time: state.last_extraction_updated_time,
           l2_last_extraction_time: state.l2_last_extraction_time,
+          l3_pending: state.l3_pending ?? false,
         });
         restored++;
       }
@@ -442,6 +443,7 @@ export class StatefulPipelineManager {
       l2_pending_l1_count: state.l2_pending_l1_count,
       warmup_threshold: state.warmup_threshold,
       l2_last_extraction_time: state.l2_last_extraction_time,
+      l3_pending: state.l3_pending ?? false,
     };
   }
 
@@ -494,6 +496,7 @@ export class StatefulPipelineManager {
             l2_pending_l1_count: state.l2_pending_l1_count,
             warmup_threshold: state.warmup_threshold,
             l2_last_extraction_time: state.l2_last_extraction_time,
+            l3_pending: state.l3_pending ?? false,
           };
         }
       }
