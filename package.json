@@ -1,0 +1,9 @@
+{
+  "name": "tencentdb-agent-memory-workspace",
+  "version": "0.0.0",
+  "private": true,
+  "description": "pnpm workspace root for TencentDB Agent Memory. Never published. It only lets `pnpm install` at the repo root install every Node module in one pass; each module can still be installed on its own (see CONTRIBUTING.md).",
+  "engines": {
+    "node": ">=22.16.0"
+  }
+}

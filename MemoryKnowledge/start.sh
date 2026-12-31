@@ -38,7 +38,7 @@ echo "  pnpm: $(pnpm --version)"
 # ── Step 3: 安装依赖 ──
 echo "[3/5] 安装依赖..."
 if [ ! -d "node_modules" ]; then
-  PYTHON="${PYTHON_BIN}" npm_config_python="${PYTHON_BIN}" pnpm install --ignore-scripts
+  PYTHON="${PYTHON_BIN}" npm_config_python="${PYTHON_BIN}" pnpm install --ignore-scripts --ignore-workspace
 fi
 
 # ── Step 4: 编译 better-sqlite3 ──

@@ -1,0 +1,36 @@
+# Root pnpm workspace: lets `pnpm install` at the repo root install every Node
+# package in one pass. Optional. Each module can still be installed on its own
+# with its own lockfile (see "Installing from the repo root" in CONTRIBUTING.md).
+#
+# Every directory with a package.json is listed. sdk/memory-core/python and
+# agents/ are Python packages, so they are not part of the workspace.
+packages:
+  - "MemoryCore"
+  - "MemoryCore/openclaw-plugin"
+  - "MemoryCore/pi-plugin"
+  - "MemoryKnowledge"
+  - "MemoryPanel"
+  - "MemoryPanel/web"
+  - "MemoryProxy"
+  - "sdk/memory-core/typescript"
+
+# pnpm 10+ runs a dependency's install script only when it is approved here.
+# In a workspace install only this file is read: the approvals in each module's
+# own pnpm-workspace.yaml / package.json do not apply. This list mirrors what
+# the modules already approve (MemoryProxy, MemoryPanel, MemoryKnowledge).
+allowBuilds:
+  better-sqlite3: true
+  esbuild: true
+  node-pty: true
+  protobufjs: true
+  # No module approves these today (MemoryCore lists them as undecided, and
+  # MemoryKnowledge does not list tesseract.js), so a root install skips their
+  # install scripts. Newer pnpm (seen on pnpm 12) needs an explicit value for
+  # each one, otherwise the install stops with ERR_PNPM_IGNORED_BUILDS. Set to
+  # true if a module needs the script to run.
+  '@google/genai': false
+  es5-ext: false
+  mongodb-memory-server: false
+  node-llama-cpp: false
+  openclaw: false
+  tesseract.js: false
