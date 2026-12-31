@@ -9,6 +9,16 @@
 
 ---
 
+## [Unreleased]
+
+### ⏱️ L1 抽取 / 去重与 L3 画像 LLM 超时支持配置（#2070）
+
+- 移除 `l1-extractor`、`l1-dedup`、`persona-generator` 中 5 处硬编码的 `180000ms` LLM 超时，新增分阶段配置项 `memory.extraction.llmTimeoutMs`（L1 抽取/去重）和 `memory.persona.personaTimeoutMs`（L3 画像），并支持通过环境变量 `TDAI_LLM_TIMEOUT_MS`（仅接受严格正整数毫秒，与 Gateway 解析一致）统一覆盖。
+- 未设置 `TDAI_LLM_TIMEOUT_MS` 与分阶段配置时，L1/L3 默认超时保持 `180000ms` 不变。
+- **升级行为提示**：此前上述路径不读取 `TDAI_LLM_TIMEOUT_MS`；若现有部署已显式导出 `TDAI_LLM_TIMEOUT_MS=120000`，升级后 L1 抽取/去重与 L3 画像超时会从原 `180000ms` 降至 `120000ms`，长会话场景请调大该环境变量或改用分阶段配置项。
+
+---
+
 ## [2.0.4] — 2026-11-18
 
 ### 📦 技能压缩包导入

@@ -24,6 +24,7 @@ import { latestTimestamp } from "../core/record/l1-writer.js";
 import { readConversationMessagesGroupedBySessionId } from "../core/conversation/l0-recorder.js";
 import type { ConversationMessage } from "../core/conversation/l0-recorder.js";
 import { CheckpointManager } from "./checkpoint.js";
+import { resolvePipelineStageTimeoutMs } from "./llm-timeout.js";
 import type { PipelineSessionState } from "./checkpoint.js";
 import { createStoreBundle } from "../core/store/factory.js";
 import type { IMemoryStore } from "../core/store/types.js";
@@ -640,6 +641,7 @@ export function createL1Runner(opts: {
             embeddingService,
             conflictRecallTopK: cfg.embedding.conflictRecallTopK,
             embeddingTimeoutMs: cfg.embedding.captureTimeoutMs ?? cfg.embedding.timeoutMs,
+            llmTimeoutMs: resolvePipelineStageTimeoutMs(cfg.extraction.llmTimeoutMs),
             llmRunner,
           },
           logger,
@@ -1257,6 +1259,7 @@ export function createL3Runner(opts: {
         promptMode: cfg.persona.promptMode,
         memoryPrompt: resolvedL3Prompt,
         backupCount: cfg.persona.backupCount,
+        timeoutMs: resolvePipelineStageTimeoutMs(cfg.persona.personaTimeoutMs),
         logger,
         instanceId,
         llmRunner,

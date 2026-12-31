@@ -19,6 +19,7 @@ import type { ExtractedMemory, MemoryRecord, DedupDecision, MemoryType } from ".
 import { formatBatchConflictPrompt, getConflictDetectionSystemPrompt } from "../prompts/l1-dedup.js";
 import type { CandidateMatch } from "../prompts/l1-dedup.js";
 import { CleanContextRunner } from "../../utils/clean-context-runner.js";
+import { resolveLlmTimeoutMs } from "../../utils/llm-timeout.js";
 import { sanitizeJsonForParse } from "../../utils/sanitize.js";
 import type { IMemoryStore, IsolationFilter, L1SearchResult } from "../store/types.js";
 import { hasClientEmbedding, type EmbeddingService } from "../store/embedding.js";
@@ -68,6 +69,8 @@ export async function batchDedup(params: {
   conflictRecallTopK?: number;
   /** Override embedding timeout for capture-path calls (milliseconds) */
   embeddingTimeoutMs?: number;
+  /** Override LLM call timeout (milliseconds). Falls back to TDAI_LLM_TIMEOUT_MS / 180_000. */
+  llmTimeoutMs?: number;
   /** Host-neutral LLM runner — when provided, used instead of CleanContextRunner. */
   llmRunner?: LLMRunner;
   /** Isolation filter applied to candidate recall so dedup never crosses tenants. */
@@ -131,7 +134,7 @@ export async function batchDedup(params: {
   }
 
   // Phase 2: Batch LLM judgment
-  return runLlmJudgment(matches, memories, config, logger, model, promptMode, llmRunner, traceContext);
+  return runLlmJudgment(matches, memories, config, logger, model, promptMode, llmRunner, traceContext, params.llmTimeoutMs);
 }
 
 /**
@@ -146,6 +149,7 @@ async function runLlmJudgment(
   promptMode: MemoryPromptMode,
   llmRunner?: LLMRunner,
   traceContext?: TraceContext,
+  llmTimeoutMs?: number,
 ): Promise<DedupDecision[]> {
   logger?.debug?.(`${TAG} Running batch conflict detection for ${memories.length} memories (promptMode=${promptMode})`);
 
@@ -157,6 +161,7 @@ async function runLlmJudgment(
     // langfuse trace 语义：见 l1-extractor.ts 里的说明。dedup 是 L1 的子步骤，
     // 用独立 name 便于在 UI 上区分 "抽取阶段" vs "去重判定阶段"。
     const traceParams = buildTraceParams("memory.l1-dedup", traceContext);
+    const timeoutMs = resolveLlmTimeoutMs(llmTimeoutMs);
 
     if (llmRunner) {
       // Use the host-neutral LLMRunner interface
@@ -164,7 +169,7 @@ async function runLlmJudgment(
         prompt: userPrompt,
         systemPrompt,
         taskId: "l1-conflict-detection",
-        timeoutMs: 180_000,
+        timeoutMs,
         ...traceParams,
       });
     } else {
@@ -180,7 +185,7 @@ async function runLlmJudgment(
         prompt: userPrompt,
         systemPrompt,
         taskId: "l1-conflict-detection",
-        timeoutMs: 180_000,
+        timeoutMs,
         ...traceParams,
       });
     }
