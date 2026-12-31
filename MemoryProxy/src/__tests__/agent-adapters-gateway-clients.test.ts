@@ -327,3 +327,114 @@ describe("条件式判据结构化矩阵（review 换判据回归）", () => {
     }
   });
 });
+
+/** 对抗审查验收矩阵：句首形态 × 连词 × 从句谓语槽 × 标点/句界/长度/大小写变体。
+ * 口径（历轮 review 写死）：带主语从句属整句条件式主请求例外，优先于生成器头；
+ * 压缩祈使句后缀裸被动一律 main；强分支词保守落 main；正常 system prompt 恒 main。 */
+describe("条件式判据对抗验收矩阵（换判据后口径写死）", () => {
+  const rows: [string, string, "main" | "auxiliary"][] = [
+    // 生成器头 + you 被动 / 强分支词 / 特殊动词（带主语从句优先，裸被动不短路）
+    ["Y1", "You are a title generator. Output a title when you are asked.", "main"],
+    ["Y2", "You are a title generator. Output a title whenever you are asked.", "main"],
+    ["Y3", "You are a title generator. Output a title if you are asked.", "main"],
+    ["E1", "You are a title generator. Output a concise title, otherwise no output.", "main"],
+    ["E2", "You are a summary assistant. Return a concise summary unless the summary would be empty.", "main"],
+    ["E3", "You are a title generator. Output a title only when asked.", "main"],
+    ["E7", "You are a title generator.\nOutput a title when the user\nexplicitly asks if needed.", "main"],
+    ["GEN", "You are a title generator. Generate a single title when asked.", "auxiliary"],
+    ["INCL", "You are a summary assistant. Include key decisions if needed.", "auxiliary"],
+    ["E12", "You are a title generator. Output a title when the user has explicitly and repeatedly indicated in the conversation that they really wants one.", "main"],
+    ["E11", "You are a title generator. Output a title when asked. " + "x".repeat(100), "main"],
+    // 压缩祈使头：条件从句 / 强分支 / 习语 / 句界 / 长度 / 大小写 / 标点
+    ["E4", "Compact the conversation. If needed, keep only the decisions.", "main"],
+    ["E5", "Compact the conversation when it gets long.", "main"],
+    ["E6", "Compact the conversation if it exceeds 100k tokens, keeping all decisions.", "main"],
+    ["E8", "COMPACT THE CONVERSATION IF ASKED.", "main"],
+    ["E9", "Compact the conversation; if asked, keep only decisions.", "main"],
+    ["E13", "Compact the conversation if asked", "main"],
+    ["E14", "  Compact the conversation if asked.  ", "main"],
+    ["IDIOM1", "Compact the conversation into a what-if analysis.", "auxiliary"],
+    ["IDIOM2", "Compact the conversation even if nothing happened.", "auxiliary"],
+    ["IDIOM3", "Compact the conversation when it comes to code, keep decisions.", "auxiliary"],
+    ["IDIOM4", "Compact the conversation when all is said and done.", "auxiliary"],
+    ["IDIOM5", "Compact the conversation as if nothing happened.", "auxiliary"],
+    ["E10", "Compact the conversation into a concise summary, keeping all key decisions, action items, open questions, and any code snippets verbatim for downstream reconstruction.", "auxiliary"],
+    // 跨句混合主提示：第二句是正常回答指令时恒 main（INV5）
+    ["CROSS1", "You are a title generator. Output a title when asked. Answer normally.", "main"],
+    ["CROSS2", "You are a title generator. Output a title when asked. Answer the user question normally.", "main"],
+    ["CROSS3", "Compact the conversation so far into a concise summary. Answer the user question normally.", "main"],
+    ["CROSS4", "Compact the conversation so far into a concise summary. Now answer the user question.", "main"],
+    ["CROSS5", "You are a title generator. Output a title when asked.\nAnswer the user question normally.", "main"],
+    // 正常 system prompt 恒 main（含 conversation summary / title / compaction 子串 + 全部条件词）
+    ["P1", "You are a coding assistant. Keep a conversation summary in memory when the user asks; cite the conversation summary if helpful.", "main"],
+    ["P2", "You are a helpful assistant. Generate a short conversation title for this chat later, but first answer the question.", "main"],
+    ["P3", "You are a coding assistant. Answer normally, but compact the conversation when the user explicitly asks.", "main"],
+    ["P4", "You are a coding assistant. If the user asks for a summary, otherwise answer normally, keep the reply short.", "main"],
+    ["P5", "You are a coding assistant. Compaction assistant is disabled unless the user asks for it.", "main"],
+    ["P6", "You are a coding assistant. Whenever the user requests a title, output a single short thread title.", "main"],
+    ["P7", "You are a coding assistant. Respond in Chinese if needed, and keep a conversation summary in memory.", "main"],
+    // 句界绕过与固定习语（对抗审查残余反例，句界 . ! ? ; 换行等价）
+    ["X2", "You are a title generator. Answer the user question normally.", "main"],
+    ["X3", "You are a title generator. Answer normally, then code.", "main"],
+    ["X4", "You are a title generator. Output a title when asked! Answer normally.", "main"],
+    ["X5", "You are a title generator. Output a title when asked\nAnswer normally.", "main"],
+    ["X7", "Compact the conversation, then answer the user question normally.", "main"],
+    ["X19", "You are a title generator, but answer the user question normally.", "main"],
+    ["X9", "Compact the conversation as  if nothing happened.", "auxiliary"],
+    ["X10", "Compact the conversation as-if nothing happened.", "auxiliary"],
+    ["X11", "Compact the conversation into a what-if analysis.", "auxiliary"],
+    ["X12", "Compact the conversation even if nothing happened.", "auxiliary"],
+    ["X13", "Compact the conversation when it comes to code, keep decisions.", "auxiliary"],
+    ["X14", "Compact the conversation when all is said and done.", "auxiliary"],
+    ["X15", "Compact the conversation since when the log is long.", "main"],
+    ["X16", "Compact the conversation if only briefly.", "auxiliary"],
+    ["X18", "You are a title generator. Output a title when the user " + "a".repeat(45) + " asks.", "main"],
+    // ② 必要性守卫：① 不认非人称主语 it / 谓语 gets/exceeds
+    ["E5", "Compact the conversation when it gets long.", "main"],
+    ["E6", "Compact the conversation if it exceeds 100k tokens, keeping all decisions.", "main"],
+  ];
+
+  it("INV-B 明确从句在两种头形态下都 main（含 you are asked / it gets long / it exceeds）", () => {
+    for (const clause of ["when the user explicitly asks", "when you are asked", "if the user wants it", "when it gets long", "if it exceeds 100k tokens"]) {
+      const messages = [{ role: "system", content: `Compact the conversation ${clause}.` }];
+      expect(auxFromSystem(messages)).toBe(false);
+    }
+  });
+
+  it("INV-C 句界：后半句出现正常回答指令时恒 main，! ? , 换行与 . ; 等价", () => {
+    for (const tail of [". Answer normally.", "! Answer normally.", "? Answer normally.", "; Answer normally.", "\nAnswer normally.", ", then answer the user question normally."]) {
+      const messages = [{ role: "system", content: `You are a title generator. Output a title when asked${tail}` }, { role: "user", content: "x" }];
+      expect(auxFromSystem(messages)).toBe(false);
+    }
+  });
+
+  it("判据组件：固定习语/话题状语不认作条件从句，从句谓语槽才认", () => {
+    for (const idiom of ["as if nothing happened", "what-if analysis", "even if nothing happened", "when it comes to code", "when all is said and done"]) {
+      expect(AUX_COMPACT_CONDITIONAL_TAIL.test(idiom)).toBe(false);
+    }
+    for (const clause of ["if asked", "whenever needed", "when the user explicitly asks", "when it gets long", "if it exceeds 100k tokens"]) {
+      expect(AUX_COMPACT_CONDITIONAL_TAIL.test(clause)).toBe(true);
+    }
+  });
+
+  it("INV1 矩阵一致性：同一裸被动短语在 3 连词 × 2 句式下各自同一值", () => {
+    for (const passive of ["asked", "needed", "requested"]) {
+      const generator = ["if", "when", "whenever"].map((c) =>
+        auxFromSystem([{ role: "system", content: `You are a title generator. Output a title ${c} ${passive}.` }]));
+      const compact = ["if", "when", "whenever"].map((c) =>
+        auxFromSystem([{ role: "system", content: `Compact the conversation ${c} ${passive}.` }]));
+      expect(new Set(generator).size).toBe(1);
+      expect(new Set(compact).size).toBe(1);
+      expect(generator[0]).toBe(true);
+      expect(compact[0]).toBe(false);
+    }
+  });
+
+  it.each(rows)("%s %s → %s", (_id, content, expected) => {
+    const messages = [{ role: "system", content }, { role: "user", content: "帮我实现这个函数" }];
+    expect(auxFromSystem(messages)).toBe(expected === "auxiliary");
+    for (const adapter of [antigravityAdapter, cursorAdapter]) {
+      expect(adapter.classifyRequest({ messages })).toBe(expected);
+    }
+  });
+});
