@@ -55,6 +55,7 @@ export function registerSkillProxyRoutes(api: Hono, deps: PanelDeps): void {
       // create/update 会把 user_id 写入所有权或版本作者字段，只能采信已验证凭证。
       const userId = await resolveCallerUserId(deps, ctx);
       if (!userId) return respondControlError(c, 401, 'INVALID_USER_KEY');
+      c.set('resolvedUserId', userId);
       body = { ...body, user_id: userId };
     }
 

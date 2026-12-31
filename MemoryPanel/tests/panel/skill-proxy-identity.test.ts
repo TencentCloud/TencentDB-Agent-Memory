@@ -7,6 +7,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { loadPanelConfig } from '../../src/panel/config/panel-config.js';
 import { buildPanelApp } from '../../src/panel/http/app.js';
+import type { ApiCallLogRow } from '../../src/panel/infra/api-call-telemetry.js';
 import { mapHttpStatusFromEnvelopeCode } from '../../src/panel/kernel/envelope.js';
 import { META_HEADER_SERVICE_ID, META_HEADER_USER_KEY } from '../../src/panel/kernel/headers.js';
 import { buildPanelDeps } from '../../src/panel/panel-deps.js';
@@ -31,6 +32,8 @@ interface SkillCall {
 
 interface MockState {
   skillCalls: SkillCall[];
+  authCalls: number;
+  telemetry: ApiCallLogRow[];
 }
 
 function sendJson(res: http.ServerResponse, env: Envelope): void {
@@ -51,6 +54,7 @@ async function startGateway(state: MockState): Promise<{ server: http.Server; en
     const body = await readBody(req);
 
     if (reqPath === '/v3/meta/auth/verify') {
+      state.authCalls += 1;
       const userId = body.user_key === OWNER_KEY
         ? OWNER_USER_ID
         : body.user_key === OTHER_KEY ? OTHER_USER_ID : undefined;
@@ -96,7 +100,7 @@ describe('POST /api/v1/skill/* caller identity', () => {
   }
 
   beforeEach(async () => {
-    state = { skillCalls: [] };
+    state = { skillCalls: [], authCalls: 0, telemetry: [] };
     const gw = await startGateway(state);
     gateway = gw.server;
 
@@ -116,6 +120,12 @@ describe('POST /api/v1/skill/* caller identity', () => {
     process.env.PANEL_AUTH_IDENTITY_STORE_PATH = path.join(workDir, 'identities.json');
 
     const deps = buildPanelDeps(loadPanelConfig());
+    deps.apiCallTelemetry = {
+      initialize: async () => {},
+      runBackfillIfNeeded: async () => {},
+      record: (row) => state.telemetry.push(row),
+      shutdown: async () => {},
+    };
     const app = buildPanelApp(deps);
     panel = serve({ fetch: app.fetch, hostname: '127.0.0.1', port: 0 });
     await new Promise<void>((resolve) => {
@@ -204,5 +214,23 @@ describe('POST /api/v1/skill/* caller identity', () => {
 
     expect(res.status).toBe(200);
     expect(state.skillCalls).toEqual([{ path: '/v3/skill/list', body }]);
+  });
+
+  it('passes the verified identity to telemetry without a duplicate auth lookup', async () => {
+    const res = await postSkill('create', {
+      name: 'demo',
+      content: '# Demo',
+      team_id: 'team-1',
+      agent_id: 'agt-1',
+    });
+
+    expect(res.status).toBe(200);
+    expect(state.telemetry).toHaveLength(1);
+    expect(state.telemetry[0]).toMatchObject({
+      endpoint: '/api/v1/skill/create',
+      user_id: OWNER_USER_ID,
+    });
+    await new Promise<void>((resolve) => setTimeout(resolve, 25));
+    expect(state.authCalls).toBe(1);
   });
 });
