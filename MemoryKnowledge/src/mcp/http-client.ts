@@ -12,8 +12,12 @@ const log = createLogger("mcp-http");
 
 export interface HttpClientOptions {
   baseUrl: string;
+  /** API prefix without trailing slash (default: "/v3"). */
+  apiPrefix?: string;
   /** Optional bearer token for auth. */
   token?: string;
+  /** Optional tenant/instance identifier forwarded as x-tdai-service-id. */
+  serviceId?: string;
 }
 
 export interface ApiResponse {
@@ -33,9 +37,11 @@ export async function callApi(
   endpoint: string,
   body: Record<string, unknown>,
 ): Promise<unknown> {
-  const url = `${opts.baseUrl.replace(/\/$/, "")}/v3${endpoint}`;
+  const prefix = opts.apiPrefix ? `/${opts.apiPrefix.replace(/^\/+|\/+$/g, "")}` : "/v3";
+  const url = `${opts.baseUrl.replace(/\/$/, "")}${prefix}${endpoint}`;
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (opts.token) headers["Authorization"] = `Bearer ${opts.token}`;
+  if (opts.serviceId) headers["x-tdai-service-id"] = opts.serviceId;
 
   log.debug(`POST ${url}`);
 
