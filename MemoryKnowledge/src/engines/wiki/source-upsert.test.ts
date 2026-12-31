@@ -13,8 +13,13 @@ import {
 
 it("clears ingested_at only when a same-name upload changes the content", () => {
   const wikiDir = mkdtempSync(join(tmpdir(), "wiki-source-upsert-"));
-  const original = { filename: "intro.md", sha256: sha256("Alice"), size: 5 };
-  const replacement = { ...original, sha256: sha256("Carol") };
+  const revision = (text: string) => ({
+    filename: "intro.md",
+    sha256: sha256(text),
+    size: Buffer.byteLength(text),
+  });
+  const original = revision("Alice");
+  const replacement = revision("Carol");
 
   try {
     initIndexDb(wikiDir);
@@ -31,6 +36,7 @@ it("clears ingested_at only when a same-name upload changes the content", () => 
       expect(listSources(db)[0]).toMatchObject({
         sha256: replacement.sha256,
         status: "uploaded",
+        created_at: ingested.created_at,
         ingested_at: null,
       });
     });
