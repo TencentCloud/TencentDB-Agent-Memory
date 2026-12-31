@@ -26,7 +26,7 @@ import type {
   RelatedPage,
   ResultLink,
 } from "./types.js";
-import { graphMultiHopSearch } from "./graph-search.js";
+import { graphMultiHopSearch, type GraphSearchHit } from "./graph-search.js";
 import {
   initIndexDb,
   getReadDb,
@@ -184,6 +184,8 @@ export interface PageGraph {
   /** Degree (= linkCount in nodes view). */
   degree: Map<string, number>;
 }
+
+type SearchAdjacency = Pick<PageGraph, "outAdj" | "inAdj" | "degree">;
 
 /** 页元数据（读模型；正文不在库，snippet 为写入时预生成的静态摘要）。 */
 interface PageMeta {
@@ -427,11 +429,91 @@ function loadReadModel(db: DatabaseType.Database): { pg: PageGraph; metaById: Ma
       snippet: r.snippet ?? "",
     });
   }
-  const edgeRows = db.prepare("SELECT source_id, target_id FROM graph_edge").all() as Array<{
+  // Keep the existing table-scan order explicit for equal-degree related pages.
+  const edgeRows = db.prepare("SELECT source_id, target_id FROM graph_edge ORDER BY rowid").all() as Array<{
     source_id: string;
     target_id: string;
   }>;
   const pg = buildPageGraphFromDb(metaById, edgeRows);
+  return { pg, metaById };
+}
+
+/**
+ * For direct BM25 hits, read only incident wikilinks and their endpoint metadata.
+ * Degree still counts neighbours across the entire visible graph, not just this
+ * induced subset. JSON arrays keep the number of SQL parameters constant.
+ */
+function loadKeywordReadModel(
+  db: DatabaseType.Database,
+  hitIds: string[],
+): { pg: SearchAdjacency; metaById: Map<string, PageMeta> } {
+  const edgeRows = db.prepare(`
+    WITH hits(id) AS (SELECT DISTINCT value FROM json_each(?))
+    SELECT e.rowid AS edge_order, e.source_id AS source_id, e.target_id AS target_id
+      FROM hits h CROSS JOIN graph_edge e WHERE e.source_id = h.id
+    UNION
+    SELECT e.rowid, e.source_id, e.target_id
+      FROM hits h CROSS JOIN graph_edge e WHERE e.target_id = h.id
+    ORDER BY edge_order
+  `).all(JSON.stringify(hitIds)) as Array<{ source_id: string; target_id: string }>;
+
+  const ids = new Set(hitIds);
+  for (const { source_id, target_id } of edgeRows) {
+    ids.add(source_id);
+    ids.add(target_id);
+  }
+  const metaRows = db.prepare(`
+    SELECT m.page_id, m.title, m.type, m.rel_path, m.snippet
+      FROM json_each(?) ids CROSS JOIN page_meta m WHERE m.page_id = ids.value
+  `).all(JSON.stringify([...ids])) as Array<{
+    page_id: string; title: string | null; type: string | null;
+    rel_path: string | null; snippet: string | null;
+  }>;
+  const metaById = new Map<string, PageMeta>();
+  const pg: SearchAdjacency = { outAdj: new Map(), inAdj: new Map(), degree: new Map() };
+  for (const r of metaRows) {
+    const meta = {
+      id: r.page_id, title: r.title ?? "", type: r.type ?? "other",
+      relPath: r.rel_path ?? "", snippet: r.snippet ?? "",
+    };
+    metaById.set(meta.id, meta); // Hidden pages remain searchable by BM25.
+    if (!HIDDEN_TYPES.has(meta.type)) {
+      pg.outAdj.set(meta.id, new Set());
+      pg.inAdj.set(meta.id, new Set());
+    }
+  }
+
+  const hitSet = new Set(hitIds);
+  const degreeIds = new Set<string>();
+  for (const { source_id: s, target_id: t } of edgeRows) {
+    if (!pg.outAdj.has(s) || !pg.inAdj.has(t)) continue;
+    pg.outAdj.get(s)!.add(t);
+    pg.inAdj.get(t)!.add(s);
+    if (hitSet.has(t)) degreeIds.add(idFromPath(metaById.get(s)!.relPath));
+    if (hitSet.has(s)) degreeIds.add(idFromPath(metaById.get(t)!.relPath));
+  }
+
+  if (degreeIds.size) {
+    // UNION de-duplicates reciprocal wikilinks, matching graph degree. Count
+    // only edges whose endpoints exist and are visible, as in the full model.
+    const degrees = db.prepare(`
+      WITH wanted(id) AS (SELECT DISTINCT value FROM json_each(?)),
+      neighbours(id, neighbour) AS (
+        SELECT e.source_id, e.target_id
+          FROM wanted w CROSS JOIN graph_edge e WHERE e.source_id = w.id
+        UNION
+        SELECT e.target_id, e.source_id
+          FROM wanted w CROSS JOIN graph_edge e WHERE e.target_id = w.id
+      )
+      SELECT n.id AS id, COUNT(*) + SUM(n.id = n.neighbour) AS degree
+        FROM neighbours n
+        JOIN page_meta a ON a.page_id = n.id
+        JOIN page_meta b ON b.page_id = n.neighbour
+       WHERE COALESCE(a.type, 'other') <> 'query' AND COALESCE(b.type, 'other') <> 'query'
+       GROUP BY n.id
+    `).all(JSON.stringify([...degreeIds])) as Array<{ id: string; degree: number }>;
+    for (const { id, degree } of degrees) pg.degree.set(id, degree);
+  }
   return { pg, metaById };
 }
 
@@ -453,7 +535,7 @@ const EXPANSION_CAP = 200;
  */
 function buildRelated(
   pageId: string,
-  pg: PageGraph,
+  pg: SearchAdjacency,
   metaById: Map<string, PageMeta>,
 ): RelatedPage[] {
   const out = pg.outAdj.get(pageId) ?? new Set<string>();
@@ -491,7 +573,7 @@ function clamp(n: number, lo: number, hi: number): number {
  * Only edges where both endpoints are in `resultIds`. Undirected dedup
  * via sorted-pair key. Self-loops were already excluded at graph-build time.
  */
-function buildResultLinks(resultIds: string[], pg: PageGraph, metaById: Map<string, PageMeta>): ResultLink[] {
+function buildResultLinks(resultIds: string[], pg: SearchAdjacency, metaById: Map<string, PageMeta>): ResultLink[] {
   const inResults = new Set(resultIds);
   const seen = new Set<string>();
   const links: ResultLink[] = [];
@@ -513,6 +595,34 @@ function buildResultLinks(resultIds: string[], pg: PageGraph, metaById: Map<stri
     }
   }
   return links;
+}
+
+function buildSearchResponse(
+  hits: GraphSearchHit[],
+  pg: SearchAdjacency,
+  metaById: Map<string, PageMeta>,
+): SearchResponse {
+  const results: SearchResult[] = [];
+  const resultIds: string[] = [];
+  for (const hit of hits) {
+    const meta = metaById.get(hit.id);
+    if (!meta) continue;
+    const result: SearchResult = {
+      path: meta.relPath,
+      title: meta.title,
+      snippet: meta.snippet,
+      score: hit.score,
+      type: meta.type,
+      hop: hit.hop,
+      related: buildRelated(meta.id, pg, metaById),
+    };
+    if (hit.hop > 0 && hit.via) result.via = hit.via;
+    results.push(result);
+    resultIds.push(meta.id);
+  }
+
+  const links = buildResultLinks(resultIds, pg, metaById);
+  return { results, links, count: results.length };
 }
 
 // ── 初始化模板 ──
@@ -891,9 +1001,20 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     const minScore = options.minScore ?? DEFAULT_MIN_SCORE;
     const finalLimit = limit > 0 ? limit : DEFAULT_LIMIT;
 
+    if (hop === 0) {
+      // All of the selective reads must see the same index snapshot, including FTS.
+      return db.transaction(() => {
+        const hits = ftsSearch(db, query, finalLimit)
+          .slice(0, finalLimit).map((s) => ({ id: s.id, score: s.score, hop: 0 }));
+        if (hits.length === 0) return { results: [], links: [], count: 0 };
+        const { pg, metaById } = loadKeywordReadModel(db, hits.map((h) => h.id));
+        return buildSearchResponse(hits, pg, metaById);
+      })();
+    }
+
     // Pull a slightly oversized seed pool so graph expansion still has something
     // to walk from when `limit` is small but `hop>0` is requested.
-    const seedPoolSize = Math.max(finalLimit, hop > 0 ? finalLimit * 2 : finalLimit);
+    const seedPoolSize = finalLimit * 2;
     const rawSeeds = ftsSearch(db, query, seedPoolSize);
     if (rawSeeds.length === 0) {
       return { results: [], links: [], count: 0 };
@@ -901,35 +1022,10 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
 
     const { pg, metaById } = loadReadModel(db);
 
-    let hits: { id: string; score: number; hop: number; via?: string }[];
-    if (hop === 0) {
-      hits = rawSeeds.slice(0, finalLimit).map((s) => ({ id: s.id, score: s.score, hop: 0 }));
-    } else {
-      hits = graphMultiHopSearch(pg.graph, rawSeeds, { hop, decay, minScore, maxNodes: EXPANSION_CAP });
-      hits = hits.slice(0, finalLimit);
-    }
+    const hits = graphMultiHopSearch(pg.graph, rawSeeds, { hop, decay, minScore, maxNodes: EXPANSION_CAP })
+      .slice(0, finalLimit);
 
-    const results: SearchResult[] = [];
-    const resultIds: string[] = [];
-    for (const hit of hits) {
-      const meta = metaById.get(hit.id);
-      if (!meta) continue;
-      const result: SearchResult = {
-        path: meta.relPath,
-        title: meta.title,
-        snippet: meta.snippet,
-        score: hit.score,
-        type: meta.type,
-        hop: hit.hop,
-        related: buildRelated(meta.id, pg, metaById),
-      };
-      if (hit.hop > 0 && hit.via) result.via = hit.via;
-      results.push(result);
-      resultIds.push(meta.id);
-    }
-
-    const links = buildResultLinks(resultIds, pg, metaById);
-    return { results, links, count: results.length };
+    return buildSearchResponse(hits, pg, metaById);
   }
 
   loadState();
