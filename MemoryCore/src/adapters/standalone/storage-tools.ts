@@ -66,6 +66,18 @@ export function createStorageTools(
     onReadRefused: options?.onReadRefused,
   });
   const staging = options?.staging;
+  function readOriginal(key: string) {
+    const load = async () => {
+      try {
+        return await storage.readFile(key);
+      } catch (err) {
+        options?.onReadRefused?.("io-error", 0);
+        throw err;
+      }
+    };
+    return staging ? staging.originalFor(key, load) : load();
+  }
+
   // Once a read is refused in this tool set (one run), all later write/edit
   // calls must be inert: the model could otherwise overwrite a file it never
   // read (e.g. write a 7-byte string over a 100 KiB scene). With staging,
@@ -128,13 +140,7 @@ export function createStorageTools(
         }
         try {
           if (staging) {
-            let original: string | null;
-            try {
-              original = await storage.readFile(key);
-            } catch (err) {
-              options?.onReadRefused?.("io-error", 0);
-              throw err;
-            }
+            const original = await readOriginal(key);
             staging.stage(
               key,
               args.content,
@@ -187,20 +193,12 @@ export function createStorageTools(
         }
         if (!args.edits || args.edits.length === 0) return JSON.stringify({ error: "edits array cannot be empty." });
         try {
-          let original: string | null;
-          try {
-            original = await storage.readFile(key);
-          } catch (err) {
-            options?.onReadRefused?.("io-error", 0);
-            throw err;
-          }
-          const stagedExisting = staging?.get(key);
-          const existing = stagedExisting !== undefined ? stagedExisting : original;
-          if (existing === null) {
+          const original = await readOriginal(key);
+          let content = staging?.latest(key) ?? original;
+          if (content === null) {
             logger?.debug?.(`${TAG} edit: "${args.path}" → not found`);
             return JSON.stringify({ error: `File not found: ${args.path}` });
           }
-          let content = existing;
           for (const edit of args.edits) {
             if (!edit.oldText) return JSON.stringify({ error: "oldText cannot be empty." });
             if (!content.includes(edit.oldText)) {

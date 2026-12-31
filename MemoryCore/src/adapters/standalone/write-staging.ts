@@ -36,6 +36,7 @@ export class WriteStaging {
   private staged = new Map<string, StagedEntry>();
   /** Snapshot of `staged` taken at the start of the current SDK step. */
   private visible = new Map<string, StagedEntry>();
+  private readonly originals = new Map<string, Promise<string | null>>();
 
   /**
    * Refresh the read view before an SDK step starts (wired via AI SDK
@@ -43,12 +44,32 @@ export class WriteStaging {
    * starting from the next step.
    */
   beginStep(): void {
+    this.originals.clear();
     this.visible = new Map(this.staged);
   }
 
   /** Staged content visible to reads in the current step, or undefined. */
   get(key: string): string | undefined {
     return this.visible.get(key)?.content;
+  }
+
+  /** Edit base, including all changes staged so far in this step. */
+  latest(key: string): string | undefined {
+    return this.staged.get(key)?.content;
+  }
+
+  /**
+   * The SDK starts sibling tools concurrently. Same-key mutations await the
+   * same read, so they resume in invocation order even on a slow backend.
+   * Keep the update from latest() through stage() synchronous.
+   */
+  originalFor(key: string, load: () => Promise<string | null>): Promise<string | null> {
+    let original = this.originals.get(key);
+    if (!original) {
+      original = load();
+      this.originals.set(key, original);
+    }
+    return original;
   }
 
   get size(): number {
@@ -102,12 +123,12 @@ export class WriteStaging {
       }
       throw err;
     }
-    this.staged.clear();
-    this.visible.clear();
+    this.discard();
   }
 
   /** Drop all staged writes without touching the backend. */
   discard(): void {
+    this.originals.clear();
     this.staged.clear();
     this.visible.clear();
   }

@@ -200,6 +200,46 @@ async function runRefusalCase(opts: {
   }
 }
 
+describe("StandaloneLLMRunner same-response mutations", () => {
+  for (const stream of [false, true]) {
+    it.each(["storage", "sandbox"])(
+      `composes edit → edit and write → edit on %s (stream=${stream})`,
+      async (backend) => {
+        const dir = mkdtempSync(join(tmpdir(), "runner-mutations-"));
+        let fixture: Fixture | undefined;
+        try {
+          const storage = backend === "storage"
+            ? new StorageAdapter(new LocalStorageBackend({ rootDir: dir }))
+            : undefined;
+          writeFileSync(join(dir, "existing.md"), "left right", "utf-8");
+          const edit = (path: string, oldText: string, newText: string) => ({
+            name: "edit",
+            arguments: JSON.stringify({ path, edits: [{ oldText, newText }] }),
+          });
+          fixture = await startFixture([
+            edit("existing.md", "left", "first"),
+            edit("existing.md", "right", "second"),
+            { name: "write", arguments: JSON.stringify({ path: "new.md", content: "draft" }) },
+            edit("new.md", "draft", "final"),
+          ], { stream });
+
+          await makeRunner(fixture.baseUrl, stream).run({
+            prompt: "update both files",
+            taskId: "test-same-step-mutations",
+            workspaceDir: dir,
+            storage,
+          });
+          expect(readFileSync(join(dir, "existing.md"), "utf-8")).toBe("first second");
+          expect(readFileSync(join(dir, "new.md"), "utf-8")).toBe("final");
+        } finally {
+          if (fixture) await fixture.close();
+          rmSync(dir, { recursive: true, force: true });
+        }
+      },
+    );
+  }
+});
+
 describe("StandaloneLLMRunner same-response read refusal", () => {
   for (const stream of [false, true]) {
     const mode = stream ? "stream" : "non-stream";

@@ -148,6 +148,19 @@ export function createSandboxedTools(workspaceDir: string, logger?: Logger, opti
     onReadRefused: options?.onReadRefused,
   });
   const staging = options?.staging;
+  function readOriginal(resolved: string) {
+    const load = async () => {
+      try {
+        return await fsPromises.readFile(resolved, "utf-8");
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+        options?.onReadRefused?.("io-error", 0);
+        throw err;
+      }
+    };
+    return staging ? staging.originalFor(resolved, load) : load();
+  }
+
   // Once a read is refused in this tool set (one run), all later write/edit
   // calls must be inert: the model could otherwise overwrite a file it never
   // read (e.g. write a 7-byte string over a 100 KiB scene). With staging,
@@ -206,15 +219,7 @@ export function createSandboxedTools(workspaceDir: string, logger?: Logger, opti
         }
         try {
           if (staging) {
-            let original: string | null = null;
-            try {
-              original = await fsPromises.readFile(resolved, "utf-8");
-            } catch (err) {
-              if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-                options?.onReadRefused?.("io-error", 0);
-                throw err;
-              }
-            }
+            const original = await readOriginal(resolved);
             staging.stage(
               resolved,
               args.content,
@@ -272,17 +277,8 @@ export function createSandboxedTools(workspaceDir: string, logger?: Logger, opti
         }
         if (!args.edits || args.edits.length === 0) return JSON.stringify({ error: "edits array cannot be empty." });
         try {
-          let original: string | null = null;
-          try {
-            original = await fsPromises.readFile(resolved, "utf-8");
-          } catch (err) {
-            if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-              options?.onReadRefused?.("io-error", 0);
-              throw err;
-            }
-          }
-          const stagedExisting = staging?.get(resolved);
-          let content = stagedExisting !== undefined ? stagedExisting : original;
+          const original = await readOriginal(resolved);
+          let content = staging?.latest(resolved) ?? original;
           if (content === null) {
             throw new Error(`File not found: ${args.path}`);
           }

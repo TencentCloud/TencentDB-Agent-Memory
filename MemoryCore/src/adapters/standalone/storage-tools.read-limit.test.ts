@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { StorageAdapter } from "../../core/storage/adapter.js";
 import type { IStorageBackend } from "../../core/storage/types.js";
 import { createStorageTools } from "./storage-tools.js";
@@ -137,6 +137,30 @@ describe("storage read tool size cap", () => {
     expect(files["scene_blocks/a.md"]).toBe("edited content");
   });
 
+  it("applies a concurrent edit after a pending write while reads keep the step snapshot", async () => {
+    const files = { "scene_blocks/a.md": "old" };
+    const storage = storageWithFiles(files);
+    const staging = new WriteStaging();
+    const tools = createStorageTools(storage, "scene_blocks/", undefined, { staging }) as any;
+    const original = Promise.withResolvers<string | null>();
+    const readFile = vi.spyOn(storage, "readFile").mockReturnValueOnce(original.promise);
+
+    staging.beginStep();
+    const write = tools.write.execute({ path: "a.md", content: "new draft" });
+    const edit = tools.edit.execute({ path: "a.md", edits: [{ oldText: "draft", newText: "scene" }] });
+    original.resolve("old");
+    expect(JSON.parse(await write).success).toBe(true);
+    expect(JSON.parse(await edit).success).toBe(true);
+    expect(readFile).toHaveBeenCalledTimes(1);
+    await expect(tools.read.execute({ path: "a.md" })).resolves.toBe("old");
+    expect(files["scene_blocks/a.md"]).toBe("old");
+
+    staging.beginStep();
+    await expect(tools.read.execute({ path: "a.md" })).resolves.toBe("new scene");
+    await staging.commitAll();
+    expect(files["scene_blocks/a.md"]).toBe("new scene");
+  });
+
   it("does not leak a same-step rewrite into that step's read view", async () => {
     const files: Record<string, string> = { "scene_blocks/a.md": "old" };
     const staging = new WriteStaging();
@@ -156,7 +180,7 @@ describe("storage read tool size cap", () => {
     await expect(tools.read.execute({ path: "a.md" })).resolves.toBe("v2");
   });
 
-  it("rolls back paths already written when a later commit write fails", async () => {
+  it("rolls back to the original before a write and edit when a later commit fails", async () => {
     const files: Record<string, string> = {
       "scene_blocks/a.md": "old-a",
       "scene_blocks/b.md": "old-b",
@@ -177,6 +201,8 @@ describe("storage read tool size cap", () => {
 
     staging.beginStep();
     await tools.write.execute({ path: "a.md", content: "new-a" });
+    const edit = await tools.edit.execute({ path: "a.md", edits: [{ oldText: "new", newText: "edited" }] });
+    expect(JSON.parse(edit).success).toBe(true);
     await tools.write.execute({ path: "b.md", content: "new-b" });
 
     await expect(staging.commitAll()).rejects.toThrow("simulated storage failure");
@@ -235,7 +261,7 @@ describe("storage read tool size cap", () => {
     expect(files["scene_blocks/c.md"]).toBeUndefined();
   });
 
-  it("does not treat a non-ENOENT storage read error as a missing file", async () => {
+  it("rejects both mutations on a shared storage read error and reports it once", async () => {
     const backend = {
       type: "local",
       getObject: async () => { throw Object.assign(new Error("EACCES"), { code: "EACCES" }); },
@@ -248,8 +274,12 @@ describe("storage read tool size cap", () => {
       onReadRefused: (kind, totalBytes) => events.push([kind, totalBytes]),
     }) as any;
 
-    const res = await tools.write.execute({ path: "a.md", content: "x" });
-    expect(JSON.parse(res).error).toContain("EACCES");
+    const [write, edit] = await Promise.all([
+      tools.write.execute({ path: "a.md", content: "x" }),
+      tools.edit.execute({ path: "a.md", edits: [{ oldText: "x", newText: "y" }] }),
+    ]);
+    expect(JSON.parse(write).error).toContain("EACCES");
+    expect(JSON.parse(edit).error).toContain("EACCES");
     expect(events).toEqual([["io-error", 0]]);
     expect(staging.size).toBe(0);
   });
