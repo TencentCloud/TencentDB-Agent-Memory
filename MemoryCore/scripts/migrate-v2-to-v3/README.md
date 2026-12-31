@@ -84,3 +84,30 @@ Yes. The script is idempotent — existing columns and files are skipped.
 **Q: Do I need to run this on a fresh install?**
 
 No. The migration script is only for upgrading existing v1.x data to v2.0.0+. Fresh installations of the new Gateway automatically create v3-format data.
+
+## Map an existing legacy session to a Panel asset
+
+For historical Hermes or other v1 captures in a **v3 SQLite** database, stop the
+Gateway and verify the existing Chat Memory asset's team, agent and user IDs.
+The Panel's owner view queries the asset owner's user ID. Use that ID only if
+the records belong to that person. Check the session key against your own
+history. If multiple people shared one legacy key, do not move that key as a unit.
+
+```bash
+python3 remap_legacy_memory.py /path/to/vectors.db --list
+# Preview counts. Replace the sample key and IDs with verified values.
+python3 remap_legacy_memory.py /path/to/vectors.db --session-key hermes:a \
+  --team-id team-a --agent-id agt-a --user-id alice
+# Apply only after checking the counts. The backup path must be new.
+python3 remap_legacy_memory.py /path/to/vectors.db --session-key hermes:a \
+  --team-id team-a --agent-id agt-a --user-id alice \
+  --apply --backup /path/to/vectors.before.db
+```
+
+Only rows with the exact `session_key` and all three IDs equal to `default`
+move. L0, L1 and their existing FTS5 entries change in one transaction. Record
+IDs, vectors, timestamps, task IDs, L2/L3 profiles and future writes stay unchanged.
+The tool cannot verify asset ownership against a separate metadata service.
+After restarting, open the asset and select a time range containing the old records.
+To roll back before new writes, stop the Gateway, set aside the database and
+its WAL/SHM sidecars together, and restore the standalone backup as `vectors.db`.
