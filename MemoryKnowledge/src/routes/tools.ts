@@ -302,7 +302,7 @@ export function createToolsRoutes(deps: ToolsRouteDeps): Hono {
 async function executeWikiTool(
   serviceId: string,
   toolName: string,
-  row: { wiki_id: string; team_id: string; status: string; name: string },
+  row: { wiki_id: string; team_id: string; status: string; name: string; version: number },
   params: Record<string, unknown>,
   wikiService: WikiService,
   wikiMgr: WikiSourceManager,
@@ -320,7 +320,7 @@ async function executeWikiTool(
       if (typeof query !== "string" || !query) {
         return Response.json(wrapError(400, "query is required"), { status: 400 });
       }
-      if (row.status !== "ready") {
+      if (!wikiMgr.canQuery(row)) {
         return Response.json(wrapOk({ results: [], links: [], count: 0 }));
       }
       const limit = typeof params.limit === "number" ? params.limit : 20;
@@ -328,7 +328,7 @@ async function executeWikiTool(
       return Response.json(wrapOk(response));
     }
     case "list_pages": {
-      if (row.status !== "ready") {
+      if (!wikiMgr.canQuery(row)) {
         return Response.json(wrapOk({ items: [] }));
       }
       const items = wikiService.pageLs(serviceId, team_id, wiki_id);
@@ -340,14 +340,14 @@ async function executeWikiTool(
       if (!Array.isArray(refs) || refs.length === 0) {
         return Response.json(wrapError(400, "refs is required (non-empty array)"), { status: 400 });
       }
-      if (row.status !== "ready") {
+      if (!wikiMgr.canQuery(row)) {
         return Response.json(wrapOk({ items: [] }));
       }
       const result = wikiService.pageReadMany(serviceId, team_id, wiki_id, refs as string[]);
       return Response.json(wrapOk({ items: result }));
     }
     case "get_graph": {
-      if (row.status !== "ready") {
+      if (!wikiMgr.canQuery(row)) {
         return Response.json(wrapOk({ nodes: [], edges: [], communities: [] }));
       }
       const graphData = wikiMgr.graph(wiki_id);

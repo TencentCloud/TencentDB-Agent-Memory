@@ -11,6 +11,8 @@
 
 import { existsSync, lstatSync, readFileSync, readdirSync, statSync, writeFileSync, mkdirSync } from "fs";
 import { join, basename, relative } from "path";
+import { createHash } from "node:crypto";
+import { readSources } from "./ingest-v2/frontmatter.js";
 import Graph from "graphology";
 import type DatabaseType from "better-sqlite3";
 import pLimit, { type LimitFunction } from "p-limit";
@@ -29,6 +31,7 @@ import type {
 import { graphMultiHopSearch } from "./graph-search.js";
 import {
   initIndexDb,
+  createPreviewDb,
   getReadDb,
   withWriteDb,
   evictWikiDb,
@@ -148,12 +151,31 @@ export function createThrottledProgressFn(
   };
 }
 
+type Publication = { version: number; isCurrent: () => boolean };
+
 export interface IngestExecOptions {
+  publication?: Publication;
   onProgress?: ProgressFn;
   globalLlmLimit?: LimitFunction;
 }
 
+type WikiVersion = { wiki_id: string; status: string; version: number };
+// 每次发布都会重建 FTS 和图，最多预览默认并发量（3）个有效源。
+const MAX_PREVIEW_SOURCES = 3;
+type Preview = Publication & (
+  | { pages?: "disk"; db?: never }
+  | { pages: Map<string, WikiPage>; db: DatabaseType.Database }
+);
+
+interface PreviewHooks {
+  begin(disk: Array<{ filename: string; sha256: string }>, toIngest: Set<string>): void;
+  extracted(filename: string, candidates: Map<string, string>): void;
+  beforeCommit(): void;
+}
+
 export interface WikiSourceManager {
+  canQuery(row: WikiVersion): boolean;
+  previewPages(row: WikiVersion): ReadonlyMap<string, WikiPage> | "disk" | undefined;
   register(config: WikiSourceConfig): WikiSourceState;
   sync(name: string): WikiSourceState;
   get(name: string): WikiSourceState | undefined;
@@ -565,6 +587,7 @@ export async function runIngestIncremental(
   llmConfig: any,
   onProgress?: ProgressFn,
   globalLlmLimit?: LimitFunction,
+  publication?: PreviewHooks,
 ): Promise<IngestOutcome> {
   const { extractSource, commitCandidates, scanExistingPages } = await import("./ingest-v2/index.js");
   const report = createThrottledProgressFn(onProgress);
@@ -599,6 +622,7 @@ export async function runIngestIncremental(
     deleted: deleted.length,
   });
 
+  publication?.begin(disk, toIngestSet);
   const existingPages = scanExistingPages(projectPath);
   const concurrency = getIngestConcurrency();
   const wikiLimit = pLimit(concurrency);
@@ -639,6 +663,10 @@ export async function runIngestIncremental(
           candidates: candidates.size,
           ms: Date.now() - t0,
         });
+        // 完成顺序只影响空库预览，正式合并仍按 Promise.all 的输入顺序。
+        if (publication && !existingPages.length && !deleted.length && toIngestDisk.length > 1) {
+          publication.extracted(d.filename, candidates);
+        }
         return { ...d, ok: true as const, candidates, error: null };
       } catch (err) {
         failed++;
@@ -666,6 +694,7 @@ export async function runIngestIncremental(
   );
 
   const extractResults = await Promise.all(tasks);
+  publication?.beforeCommit();
 
   // ── 已删源级联清理（与现有逻辑对齐）──
   if (deleted.length > 0) {
@@ -821,6 +850,30 @@ function scanSourceDir(dir: string, exts: ReadonlySet<string>, files: string[]):
 
 export function createWikiSourceManager(dataDir: string): WikiSourceManager {
   const sources = new Map<string, WikiSourceState>();
+  // 只信任本进程成功构建的快照。重启、失败、删除后保守地等待下次完整提交。
+  const manifests = new Map<string, string>();
+  const previews = new Map<string, Preview>();
+
+  function previewPages(row: WikiVersion) {
+    if (row.status !== "processing") return;
+    const preview = previews.get(row.wiki_id);
+    if (preview?.version === row.version) return preview.pages;
+  }
+
+  // 构建中没有有效视图时禁止回退到磁盘，直接调用 manager 也遵守版本撤销。
+  function queryDb(name: string, path: string) {
+    const preview = previews.get(name);
+    if (!preview) return getReadDb(name, path);
+    if (!preview.pages || !preview.isCurrent()) return;
+    return preview.db ?? getReadDb(name, path);
+  }
+
+  function clearPreview(name: string, active?: Publication) {
+    previews.get(name)?.db?.close();
+    if (active) previews.set(name, active);
+    else previews.delete(name);
+  }
+
   const stateFile = join(dataDir, "wiki-sources.json");
 
   mkdirSync(dataDir, { recursive: true });
@@ -848,6 +901,16 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     return pages;
   }
 
+  function toPage(full: string, rel: string, content: string): WikiPage {
+    const id = rel.replace(/\.md$/, "").replace(/\\/g, "/");
+    const fm = extractFrontmatter(content);
+    return {
+      id, title: fm.title || basename(rel, ".md").replace(/-/g, " "), type: fm.type,
+      path: full, relPath: "wiki/" + rel, content, sources: fm.sources,
+      links: extractWikilinks(content), description: fm.description,
+    };
+  }
+
   function scanRecursive(baseDir: string, dir: string, pages: WikiPage[]) {
     for (const entry of readdirSync(dir)) {
       const full = join(dir, entry);
@@ -857,9 +920,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
         try {
           const content = readFileSync(full, "utf-8");
           const rel = full.slice(baseDir.length + 1);
-          const id = rel.replace(/\.md$/, "").replace(/\\/g, "/");
-          const fm = extractFrontmatter(content);
-          pages.push({ id, title: fm.title || basename(entry, ".md").replace(/-/g, " "), type: fm.type, path: full, relPath: `wiki/${rel}`, content, sources: fm.sources, links: extractWikilinks(content), description: fm.description });
+          pages.push(toPage(full, rel, content));
         } catch { /* skip */ }
       }
     }
@@ -880,7 +941,9 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
 
     let db: DatabaseType.Database;
     try {
-      db = getReadDb(name, state.path);
+      const current = queryDb(name, state.path);
+      if (!current) return { results: [], links: [], count: 0 };
+      db = current;
     } catch {
       // 库不存在（wiki 未 ingest/未建索引）→ 返回空，与旧"无引擎"行为一致。
       return { results: [], links: [], count: 0 };
@@ -1003,7 +1066,99 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     return register(config);
   }
 
+  function createPreview(
+    name: string,
+    projectPath: string,
+    publication: Publication,
+  ): PreviewHooks & { remember(): void } {
+    previews.set(name, publication);
+    const previous = manifests.get(name);
+    let manifest: string | undefined;
+    const seen = new Set<string>();
+    const pagesById = new Map<string, WikiPage>();
+    let remaining = Math.min(getIngestConcurrency(), MAX_PREVIEW_SOURCES);
+
+    // 只展示最先完成的几个源。后来的同路径候选撤下冲突页，交由正式 merge 处理。
+    function extracted(filename: string, candidates: Map<string, string>) {
+      let preview = previews.get(name);
+      if (!preview || preview.pages === "disk") return;
+      const include = remaining > 0;
+      if (!include && !pagesById.size) return;
+      try {
+        let added = false;
+        let removed = false;
+        for (const [path, content] of candidates) {
+          const id = idFromPath(path);
+          if (seen.has(id)) {
+            if (pagesById.delete(id)) removed = true;
+            continue;
+          }
+          if (!include) continue;
+          seen.add(id);
+          if (!/^wiki\/(?!media\/)[^/\\]+\/[^\\]+\.md$/.test(path) || path.includes("..")) continue;
+          const full = join(projectPath, path);
+          if (existsSync(full)) continue;
+          const sources = readSources(content);
+          if (sources.length !== 1 || sources[0] !== basename(filename)) continue;
+          pagesById.set(id, toPage(full, path.slice(5), content));
+          added = true;
+        }
+        if (!added && !removed) return;
+        if (added) remaining--;
+        if (!pagesById.size || !publication.isCurrent()) {
+          clearPreview(name, publication);
+          return;
+        }
+        if (!preview.db) {
+          preview = { ...publication, db: createPreviewDb(), pages: pagesById };
+          previews.set(name, preview);
+        }
+        const { db } = preview;
+        db.transaction(() => writeIndex(db, [...pagesById.values()]))();
+      } catch (err) {
+        remaining = 0;
+        pagesById.clear();
+        clearPreview(name, publication);
+        log.warn("预览索引不可用，继续正式构建", { error: String(err) });
+      }
+    }
+
+    return {
+      extracted,
+      begin(disk, toIngest) {
+        // 按相同的扫描顺序比较上次全集与本次未变文件。每个 Wiki 只保留一个摘要。
+        const all = createHash("sha256");
+        const unchanged = createHash("sha256");
+        for (const { filename, sha256 } of disk) {
+          const entry = JSON.stringify([filename, sha256]);
+          all.update(entry);
+          if (!toIngest.has(filename)) unchanged.update(entry);
+        }
+        if (disk.length) manifest = all.digest("hex");
+        if (previous === unchanged.digest("hex") && publication.isCurrent()) {
+          previews.set(name, { ...publication, pages: "disk" });
+        }
+      },
+      beforeCommit() {
+        // 纯追加仅抽取阶段可查旧索引。合并会改写磁盘正文，直到索引提交前暂停检索。
+        // 首次构建的正文和索引都在内存中，合并期间仍可一起读取。
+        if (previews.get(name)?.pages === "disk") clearPreview(name, publication);
+      },
+      remember() {
+        if (manifest && publication.isCurrent()) manifests.set(name, manifest);
+      },
+    };
+  }
+
   async function ingest(name: string, llmConfig: any, opts?: IngestExecOptions): Promise<any[]> {
+    try {
+      return await build(name, llmConfig, opts);
+    } finally {
+      clearPreview(name);
+    }
+  }
+
+  async function build(name: string, llmConfig: any, opts?: IngestExecOptions): Promise<any[]> {
     const state = sources.get(name);
     if (!state) throw new Error(`Not found: ${name}`);
     const projectPath = state.path;
@@ -1017,6 +1172,8 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       /* 库刚建 / 无 source 行 → 全部视为新增 */
     }
 
+    const preview = opts?.publication && createPreview(name, projectPath, opts.publication);
+    manifests.delete(name);
     const outcome = await withSpan("wiki-ingest", async (span) => {
       span.setAttribute("wiki.name", name);
       return runIngestIncremental(
@@ -1025,6 +1182,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
         llmConfig,
         opts?.onProgress,
         opts?.globalLlmLimit,
+        preview,
       );
     });
 
@@ -1068,16 +1226,21 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       throw err;
     }
     persist();
+    if (outcome.processed.every(p => p.ok)) preview?.remember();
     return outcome.results;
   }
 
   return {
     register, sync, init, ingest,
+    previewPages,
+    canQuery: row => row.status === "ready" || !!previewPages(row),
     get: (name) => sources.get(name),
     list: () => [...sources.values()],
     remove: (name) => {
       const state = sources.get(name);
       sources.delete(name);
+      manifests.delete(name);
+      clearPreview(name);
       // 先关读连接（内部 checkpoint+close），目录 rmSync 由调用方（wiki-service/route）负责。
       evictWikiDb(name);
       if (state) { /* index.db 随目录删除一并清理 */ }
@@ -1088,7 +1251,8 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       const state = sources.get(name);
       if (!state) return { nodes: [], edges: [], communities: [] };
       try {
-        const db = getReadDb(name, state.path);
+        const db = queryDb(name, state.path);
+        if (!db) return { nodes: [], edges: [], communities: [] };
         return loadReadModel(db).pg.view;
       } catch {
         return { nodes: [], edges: [], communities: [] };

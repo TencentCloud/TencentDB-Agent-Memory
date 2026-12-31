@@ -520,7 +520,7 @@ export function createWikiRoutes(deps: WikiRouteDeps): Hono {
     const row = wikiService.getById(serviceId, wikiId);
     if (!row) return c.json(wrapError(404, "wiki not found"), 404);
 
-    if (row.status !== "ready") {
+    if (!wikiMgr.canQuery(row)) {
       return c.json(wrapOk({ nodes: [], edges: [], communities: [] }));
     }
     const graphData = wikiMgr.graph(wikiId);
@@ -540,7 +540,7 @@ export function createWikiRoutes(deps: WikiRouteDeps): Hono {
     const row = wikiService.getById(serviceId, wikiId);
     if (!row) return c.json(wrapError(404, "wiki not found"), 404);
 
-    if (row.status !== "ready") {
+    if (!wikiMgr.canQuery(row)) {
       return c.json(wrapOk({ results: [], links: [], count: 0 }));
     }
 
