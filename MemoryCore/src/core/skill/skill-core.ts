@@ -375,7 +375,7 @@ export class SkillCore {
         resourcesToWrite = await this.filterChangedResources(head, incoming);
       }
 
-      const result = await this.versioning.appendNextVersion(head, this.ctxOf(input), {
+      const result = await this.versioning.appendNextVersion(head, this.ctxOf(input, head), {
         content: input.content,
         name: head.name,
         description: file.frontmatter.description,
@@ -416,7 +416,7 @@ export class SkillCore {
     }
 
     try {
-      const result = await this.versioning.appendNextVersion(head, this.ctxOf(input), {
+      const result = await this.versioning.appendNextVersion(head, this.ctxOf(input, head), {
         content: newContent,
         name: head.name,
         description: file.frontmatter.description,
@@ -461,7 +461,7 @@ export class SkillCore {
     assertVersionFreshWrap(head, input.expected_version);
 
     try {
-      const result = await this.versioning.appendNextVersion(head, this.ctxOf(input), {
+      const result = await this.versioning.appendNextVersion(head, this.ctxOf(input, head), {
         content: head.content,
         name: head.name,
         description: head.description,
@@ -490,7 +490,7 @@ export class SkillCore {
     }
 
     try {
-      const result = await this.versioning.appendNextVersion(head, this.ctxOf(input), {
+      const result = await this.versioning.appendNextVersion(head, this.ctxOf(input, head), {
         content: head.content,
         name: head.name,
         description: head.description,
@@ -775,10 +775,19 @@ export class SkillCore {
     return changed;
   }
 
-  private ctxOf(input: { user_id?: string; team_id?: string; agent_id?: string; task_id?: string }) {
+  /**
+   * Write endpoints accept an optional `team_id` and locate the target skill
+   * globally by `skill_id` via `requireHead`. Preserve `head.team_id` when the
+   * caller omits `team_id` so `store.appendVersion` never falls back to `"default"`
+   * and miscomputes `newVersion = 1`.
+   */
+  private ctxOf(
+    input: { user_id?: string; team_id?: string; agent_id?: string; task_id?: string },
+    head: Skill,
+  ) {
     return {
       user_id: input.user_id,
-      team_id: input.team_id,
+      team_id: input.team_id ?? head.team_id,
       agent_id: input.agent_id,
       task_id: input.task_id,
     };
