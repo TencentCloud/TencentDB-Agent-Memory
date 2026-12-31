@@ -647,6 +647,8 @@ export function loadGatewayConfig(overrides?: GatewayConfigOverrides): GatewayCo
     model: env("TDAI_LLM_MODEL") ?? str(llmConfig, "model") ?? "gpt-4o",
     maxTokens: envInt("TDAI_LLM_MAX_TOKENS") ?? num(llmConfig, "maxTokens") ?? 4096,
     timeoutMs: envInt("TDAI_LLM_TIMEOUT_MS") ?? num(llmConfig, "timeoutMs") ?? 120_000,
+    readMaxBytes: envInt("TDAI_LLM_READ_MAX_BYTES") ?? num(llmConfig, "readMaxBytes"),
+    readBudgetBytes: envInt("TDAI_LLM_READ_BUDGET_BYTES") ?? num(llmConfig, "readBudgetBytes"),
     provider: llmProvider,
     proxy: {
       useMemorySystemUserKey: bool(llmProxyConfig, "useMemorySystemUserKey") ?? true,
@@ -688,6 +690,8 @@ export function loadGatewayConfig(overrides?: GatewayConfigOverrides): GatewayCo
       model: llm.model,
       maxTokens: llm.maxTokens ?? 4096,
       timeoutMs: llm.timeoutMs ?? 120_000,
+      readMaxBytes: llm.readMaxBytes,
+      readBudgetBytes: llm.readBudgetBytes,
       provider: llm.provider,
       proxy: {
         useMemorySystemUserKey: llm.proxy?.useMemorySystemUserKey ?? true,

@@ -89,6 +89,12 @@ export interface LLMRunParams {
   /** Cap iterations of the per-call tool-call loop. Default 20 in standalone runner. */
   maxIterations?: number;
   /**
+   * Per-call override for the read tool's per-call byte limit. The L2 scene
+   * extractor derives this as max(configured readMaxBytes, maxSceneBytes) so
+   * a valid scene file up to the configured scene limit stays readable.
+   */
+  readMaxBytes?: number;
+  /**
    * Working directory for tool-enabled runs.
    * When `enableTools` is true, the LLM's file tools resolve paths relative to this dir.
    * When omitted, a clean empty workspace is used.

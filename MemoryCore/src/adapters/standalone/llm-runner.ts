@@ -29,6 +29,8 @@ import type {
   Logger,
 } from "../../core/types.js";
 import type { LLMUsage } from "../../core/report/metric-tracking-runner.js";
+import { ReadLimiter, type ReadRefusalKind, type ReadToolOptions } from "./read-limit.js";
+import { WriteStaging } from "./write-staging.js";
 
 const TAG = "[memory-tdai] [standalone-runner]";
 
@@ -109,6 +111,18 @@ export interface StandaloneLLMConfig {
    * 透传给调用方,只是"以流式协议请求上游后等待完整文本"的兼容层。
    */
   stream?: boolean;
+  /**
+   * Max UTF-8 bytes returned by one tool `read` call (default 256 KiB, matching the default scene limit).
+   * Oversized files are refused with an explicit error instead of being
+   * injected verbatim, which otherwise wedges the tool loop in 400
+   * context_length_exceeded errors (#1997).
+   */
+  readMaxBytes?: number;
+  /**
+   * Cumulative byte budget for `read` results within one LLM run
+   * (default 512 KiB). Bounds a loop that reads several large files.
+   */
+  readBudgetBytes?: number;
 }
 
 // ============================
@@ -127,10 +141,36 @@ function resolveSandboxedPath(workspaceDir: string, relativePath: string): strin
 // Tool definitions (Vercel AI SDK `tool()` format)
 // ============================
 
-function createSandboxedTools(workspaceDir: string, logger?: Logger) {
+export function createSandboxedTools(workspaceDir: string, logger?: Logger, options?: ReadToolOptions) {
+  const readLimiter = new ReadLimiter({
+    maxBytes: options?.readMaxBytes,
+    totalBudgetBytes: options?.readBudgetBytes,
+    onReadRefused: options?.onReadRefused,
+  });
+  const staging = options?.staging;
+  function readOriginal(resolved: string) {
+    const load = async () => {
+      try {
+        return await fsPromises.readFile(resolved, "utf-8");
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+        options?.onReadRefused?.("io-error", 0);
+        throw err;
+      }
+    };
+    return staging ? staging.originalFor(resolved, load) : load();
+  }
+
+  // Once a read is refused in this tool set (one run), all later write/edit
+  // calls must be inert: the model could otherwise overwrite a file it never
+  // read (e.g. write a 7-byte string over a 100 KiB scene). With staging,
+  // earlier writes are buffered and discarded by the runner on failure too.
+  let readRefused = false;
   return {
     read: tool({
-      description: "Read the contents of a file at the given relative path.",
+      description:
+        `Read the contents of a file at the given relative path. ` +
+        `Files larger than ${readLimiter.maxBytes} bytes are refused with an error instead of returning partial content.`,
       inputSchema: jsonSchema<{ path: string }>({
         type: "object",
         properties: {
@@ -142,9 +182,17 @@ function createSandboxedTools(workspaceDir: string, logger?: Logger) {
         const resolved = resolveSandboxedPath(workspaceDir, args.path);
         if (!resolved) return JSON.stringify({ error: `Path "${args.path}" escapes workspace boundary.` });
         try {
-          const content = await fsPromises.readFile(resolved, "utf-8");
-          logger?.debug?.(`${TAG} read: "${args.path}" → ${content.length} chars`);
-          return content;
+          const staged = staging?.get(resolved);
+          const content = staged !== undefined ? staged : await fsPromises.readFile(resolved, "utf-8");
+          const result = readLimiter.read(content);
+          if (result.error) {
+            readRefused = true;
+            logger?.warn?.(
+              `${TAG} read: "${args.path}" refused (${result.error}): ${result.bytes} bytes exceeds the read limit`,
+            );
+          }
+          logger?.debug?.(`${TAG} read: "${args.path}" → ${result.content.length} chars`);
+          return result.content;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           logger?.warn?.(`${TAG} read failed: ${msg}`);
@@ -166,7 +214,28 @@ function createSandboxedTools(workspaceDir: string, logger?: Logger) {
       execute: (async (args: { path: string; content: string }) => {
         const resolved = resolveSandboxedPath(workspaceDir, args.path);
         if (!resolved) return JSON.stringify({ error: `Path "${args.path}" escapes workspace boundary.` });
+        if (readRefused) {
+          return JSON.stringify({ error: "Write refused: an earlier read was refused in this run; no files were changed." });
+        }
         try {
+          if (staging) {
+            const original = await readOriginal(resolved);
+            staging.stage(
+              resolved,
+              args.content,
+              async (content) => {
+                if (content === null) {
+                  await fsPromises.rm(resolved, { force: true });
+                } else {
+                  await fsPromises.mkdir(path.dirname(resolved), { recursive: true });
+                  await fsPromises.writeFile(resolved, content, "utf-8");
+                }
+              },
+              original,
+            );
+            logger?.debug?.(`${TAG} write: "${args.path}" → ${Buffer.byteLength(args.content, "utf8")} bytes (staged)`);
+            return JSON.stringify({ success: true });
+          }
           await fsPromises.mkdir(path.dirname(resolved), { recursive: true });
           await fsPromises.writeFile(resolved, args.content, "utf-8");
           logger?.debug?.(`${TAG} write: "${args.path}" → ${Buffer.byteLength(args.content, "utf8")} bytes`);
@@ -203,9 +272,16 @@ function createSandboxedTools(workspaceDir: string, logger?: Logger) {
       execute: (async (args: { path: string; edits: Array<{ oldText: string; newText: string }> }) => {
         const resolved = resolveSandboxedPath(workspaceDir, args.path);
         if (!resolved) return JSON.stringify({ error: `Path "${args.path}" escapes workspace boundary.` });
+        if (readRefused) {
+          return JSON.stringify({ error: "Edit refused: an earlier read was refused in this run; no files were changed." });
+        }
         if (!args.edits || args.edits.length === 0) return JSON.stringify({ error: "edits array cannot be empty." });
         try {
-          let content = await fsPromises.readFile(resolved, "utf-8");
+          const original = await readOriginal(resolved);
+          let content = staging?.latest(resolved) ?? original;
+          if (content === null) {
+            throw new Error(`File not found: ${args.path}`);
+          }
           for (const edit of args.edits) {
             if (!edit.oldText) return JSON.stringify({ error: "oldText cannot be empty." });
             if (!content.includes(edit.oldText)) {
@@ -216,6 +292,25 @@ function createSandboxedTools(workspaceDir: string, logger?: Logger) {
             // special patterns -- `$'` (matched substring's suffix) duplicates the rest
             // of the file on every edit, growing scene blocks exponentially.
             content = content.replace(edit.oldText, () => edit.newText);
+          }
+          if (staging) {
+            staging.stage(
+              resolved,
+              content,
+              async (stagedContent) => {
+                if (stagedContent === null) {
+                  await fsPromises.rm(resolved, { force: true });
+                } else {
+                  await fsPromises.mkdir(path.dirname(resolved), { recursive: true });
+                  await fsPromises.writeFile(resolved, stagedContent, "utf-8");
+                }
+              },
+              original,
+            );
+            logger?.debug?.(
+              `${TAG} edit: "${args.path}" → ${args.edits.length} replacement(s), ${Buffer.byteLength(content, "utf8")} bytes (staged)`,
+            );
+            return JSON.stringify({ success: true });
           }
           await fsPromises.writeFile(resolved, content, "utf-8");
           logger?.debug?.(
@@ -314,16 +409,28 @@ export class StandaloneLLMRunner implements LLMRunner {
     // enableTools=false: omit tools entirely so the model cannot hallucinate calls.
     // Caller-provided tools (params.tools) override the defaults — used by
     // SkillExtractor to inject domain-specific tools (skill_list, etc.).
+    let readRefusal: { kind: ReadRefusalKind; totalBytes: number } | undefined;
+    const refusalAbort = new AbortController();
+    const writeStaging = new WriteStaging();
+    const readToolOptions: ReadToolOptions = {
+      readMaxBytes: params.readMaxBytes ?? this.config.readMaxBytes,
+      readBudgetBytes: this.config.readBudgetBytes,
+      onReadRefused: (kind, totalBytes) => {
+        readRefusal ??= { kind, totalBytes };
+        refusalAbort.abort();
+      },
+      staging: writeStaging,
+    };
     let tools: Record<string, unknown> | undefined;
     if (callerProvidedTools && effectiveEnableTools) {
       tools = params.tools;
       this.logger?.debug?.(`${tag} Using caller-provided tools: [${Object.keys(tools!).join(", ")}]`);
     } else if (effectiveEnableTools && params.storage) {
       const { createStorageTools } = await import("./storage-tools.js");
-      tools = createStorageTools(params.storage, params.storagePrefix ?? "", this.logger);
+      tools = createStorageTools(params.storage, params.storagePrefix ?? "", this.logger, readToolOptions);
       this.logger?.debug?.(`${tag} Using storage-backed tools (prefix="${params.storagePrefix ?? ""}")`);
     } else if (effectiveEnableTools) {
-      tools = createSandboxedTools(workspaceDir, this.logger);
+      tools = createSandboxedTools(workspaceDir, this.logger, readToolOptions);
     } else {
       tools = undefined; // pure-text task — never expose any tool to the model
     }
@@ -334,8 +441,8 @@ export class StandaloneLLMRunner implements LLMRunner {
       // AbortSignal.any (Node 20+) aborts when ANY of the listed signals abort.
       const timeoutSignal = AbortSignal.timeout(timeoutMs);
       const combinedSignal = params.abortSignal
-        ? AbortSignal.any([timeoutSignal, params.abortSignal])
-        : timeoutSignal;
+        ? AbortSignal.any([timeoutSignal, params.abortSignal, refusalAbort.signal])
+        : AbortSignal.any([timeoutSignal, refusalAbort.signal]);
 
       const callParams = {
         model: provider.chat(this.model),
@@ -345,7 +452,17 @@ export class StandaloneLLMRunner implements LLMRunner {
         // (or even a tools-only-with-`read`) makes some OpenAI-compatible
         // backends emit spurious tool calls on pure-text tasks.
         ...(tools && Object.keys(tools).length > 0
-          ? { tools, stopWhen: stepCountIs(maxIterations) }
+          ? {
+              tools,
+              stopWhen: stepCountIs(maxIterations),
+              // Snapshot staged writes at the start of each SDK step so a
+              // sibling read in the same assistant turn cannot see (and thus
+              // mask the size of) a write staged earlier in that same step.
+              prepareStep: () => {
+                writeStaging.beginStep();
+                return {};
+              },
+            }
           : {}),
         maxOutputTokens: maxTokens,
         abortSignal: combinedSignal,
@@ -423,6 +540,26 @@ export class StandaloneLLMRunner implements LLMRunner {
         }
       }
 
+      // A refused read must not be swallowed as an ordinary tool result:
+      // SceneExtractor would see success and the L2 cursor would advance past
+      // records that were never processed. Surface it as a failed run, and
+      // discard any writes staged before the refusal.
+      if (readRefusal) {
+        writeStaging.discard();
+        throw new Error(
+          `read tool refused a file (${readRefusal.kind}, ${readRefusal.totalBytes} bytes): ` +
+          `the tool loop could not complete, so this batch must not be treated as processed`,
+        );
+      }
+
+      // Commit buffered write/edit mutations only now that the tool loop
+      // completed without a refusal (or any other error). A storage-backed run
+      // has no BackupManager rollback, so committing earlier could leave
+      // partial changes behind on a failed run. Note commitAll() is sequential,
+      // not a multi-file transaction: if a storage write fails partway through,
+      // earlier paths are already committed (documented in write-staging.ts).
+      await writeStaging.commitAll();
+
       // Metric
       if (params.instanceId) {
         report("llm_call", {
@@ -439,9 +576,15 @@ export class StandaloneLLMRunner implements LLMRunner {
 
       return text;
     } catch (err) {
+      writeStaging.discard();
       const totalMs = Date.now() - runStartMs;
       let errMsg = err instanceof Error ? err.message : String(err);
-      if (APICallError.isInstance(err)) {
+      if (readRefusal) {
+        errMsg =
+          `read tool refused a file (${readRefusal.kind}, ${readRefusal.totalBytes} bytes): ` +
+          `the tool loop was aborted, so this batch must not be treated as processed`;
+      }
+      if (!readRefusal && APICallError.isInstance(err)) {
         // err.message alone can be as terse as "Not Found"; the failing URL,
         // status and response body only exist on APICallError, so surface them
         // here (preview + remainder counter, same convention as l1-extractor).
@@ -469,7 +612,7 @@ export class StandaloneLLMRunner implements LLMRunner {
         });
       }
 
-      throw err;
+      throw readRefusal ? new Error(errMsg) : err;
     }
   }
 }
