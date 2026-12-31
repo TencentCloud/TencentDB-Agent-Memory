@@ -120,9 +120,10 @@ skill:
   routing:
     mode: "bm25"          # bm25 | embedding | hybrid（后两者需 memory.embedding 启用，否则降级 bm25）
     searchTopK: 20        # listing 接口最多注入多少条 skill（name+description）
+    # 清单渲染预算由 /v3/skill/listing 的 char_budget 请求参数控制（默认 8000 字符）。
+    # 原 charBudgetPercent 从未生效，可从已有配置中删除。
     # 以下为预留字段：resolver 有默认值但运行时暂无消费者，保持默认即可。
     # hybridAlpha: 0.3
-    # charBudgetPercent: 0.01
     # fastPathMinNameLength: 4
 
   extraction:
