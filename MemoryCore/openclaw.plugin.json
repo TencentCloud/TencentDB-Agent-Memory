@@ -39,7 +39,7 @@
         "description": "对话自动捕获设置 (L0)",
         "properties": {
           "enabled": { "type": "boolean", "default": true, "description": "是否启用自动对话捕获" },
-          "excludeAgents": { "type": "array", "items": { "type": "string" }, "default": [], "description": "排除的 Agent glob 模式列表（如 bench-judge-*），匹配的 agent 不会被捕获、召回或参与 pipeline 调度" },
+          "excludeAgents": { "type": "array", "items": { "type": "string" }, "default": [], "description": "排除的 Agent 模式列表（如 bench-judge-*），仅 * 是通配符，? 等其余正则元字符按字面量处理；匹配的 agent 不会被捕获、召回或参与 pipeline 调度" },
           "l0l1RetentionDays": { "type": "number", "default": 0, "description": "L0/L1 本地文件保留天数（单位天）。0=不清理；非0时默认必须>=3。若为1或2，需显式开启 allowAggressiveCleanup" },
           "allowAggressiveCleanup": { "type": "boolean", "default": false, "description": "是否允许高风险清理配置（l0l1RetentionDays=1或2）" },
           "cleanTime": { "type": "string", "default": "03:00", "description": "每日清理执行时间（HH:mm）" }
