@@ -31,7 +31,7 @@ import {
   getInstanceUpstreamConfigs,
   resolveForAgent,
 } from "../../instance-upstream-cache.js";
-import { SKIP_REQUEST_HEADERS_WITH_INTERNAL, SKIP_RESPONSE_HEADERS, filterResponseHeaders } from "../../common/constants.js";
+import { SKIP_REQUEST_HEADERS_WITH_INTERNAL, SKIP_RESPONSE_HEADERS, copyRequestHeaders, filterResponseHeaders } from "../../common/constants.js";
 import { withStreamIdleWarning } from "../../common/stream-idle-watchdog.js";
 
 function buildAuxUpstreamHeaders(
@@ -39,12 +39,7 @@ function buildAuxUpstreamHeaders(
   config: ProxyConfig,
   entry: WhitelistEndpoint,
 ): Record<string, string> {
-  const headers: Record<string, string> = {};
-  for (const [k, v] of c.req.raw.headers.entries()) {
-    if (!SKIP_REQUEST_HEADERS_WITH_INTERNAL.has(k.toLowerCase())) {
-      headers[k] = v;
-    }
-  }
+  const headers = copyRequestHeaders(c.req.raw.headers, SKIP_REQUEST_HEADERS_WITH_INTERNAL);
   headers["content-type"] = headers["content-type"] ?? "application/json";
 
   if (config.upstream.apiKey) {

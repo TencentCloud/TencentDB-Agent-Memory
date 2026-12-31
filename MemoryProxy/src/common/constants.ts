@@ -36,6 +36,9 @@ export const SKIP_REQUEST_HEADERS_HOP_BY_HOP: ReadonlySet<string> = new Set([
   "content-length",
   "transfer-encoding",
   "connection",
+  // undici (Node fetch) cannot send `Expect`, and an upstream request carrying
+  // it fails with UND_ERR_NOT_SUPPORTED, so it must not reach the forwarder.
+  "expect",
 ]);
 
 /**
@@ -49,6 +52,8 @@ export const SKIP_REQUEST_HEADERS_WITH_INTERNAL: ReadonlySet<string> = new Set([
   "transfer-encoding",
   "connection",
   "x-tdai-user-key",
+  // See SKIP_REQUEST_HEADERS_HOP_BY_HOP: undici rejects `Expect`.
+  "expect",
 ]);
 
 /**
@@ -67,6 +72,18 @@ export const SKIP_RESPONSE_HEADERS: ReadonlySet<string> = new Set([
  * 复制响应头, 剥掉 SKIP_RESPONSE_HEADERS 里的字段。
  * 提取自 direct/utility/codex/wb runner 各一份完全相同的实现 (Phase 4 stage 化)。
  */
+/**
+ * Copy client request headers, dropping every name in `skip` (case-insensitive).
+ * `skip` carries the hop-by-hop names the forwarder must not send upstream.
+ */
+export function copyRequestHeaders(source: Headers, skip: ReadonlySet<string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of source.entries()) {
+    if (!skip.has(key.toLowerCase())) out[key] = value;
+  }
+  return out;
+}
+
 export function filterResponseHeaders(source: Headers): Headers {
   const out = new Headers();
   source.forEach((value, key) => {

@@ -47,6 +47,7 @@ import { writeLog } from "./logger.js";
 import { log } from "./report/log.js";
 import { readIncomingRequestId, safeTraceIds, withRequestId } from "./request-id.js";
 import { joinUrl } from "./guard-adapter.js";
+import { copyRequestHeaders } from "./common/constants.js";
 import { extractSpaceIdFromPath, tryReportCreditFromPath } from "./credit-reporter.js";
 import { extractSseUsage } from "./pipeline/runners/openai-chat.js";
 import {
@@ -78,6 +79,8 @@ const SKIP_REQUEST_HEADERS = new Set([
   "content-length",
   "transfer-encoding",
   "connection",
+  // undici (Node fetch) rejects `Expect`; see common/constants.ts.
+  "expect",
 ]);
 
 /** Response headers that would confuse the client if forwarded verbatim. */
@@ -99,12 +102,7 @@ const SKIP_RESPONSE_HEADERS = new Set([
  * shipping two conflicting auth headers upstream.
  */
 function buildPassthroughHeaders(c: Context, config: ProxyConfig): Record<string, string> {
-  const headers: Record<string, string> = {};
-  for (const [k, v] of c.req.raw.headers.entries()) {
-    if (!SKIP_REQUEST_HEADERS.has(k.toLowerCase())) {
-      headers[k] = v;
-    }
-  }
+  const headers = copyRequestHeaders(c.req.raw.headers, SKIP_REQUEST_HEADERS);
   if (config.upstream.apiKey) {
     for (const k of Object.keys(headers)) {
       const lower = k.toLowerCase();
