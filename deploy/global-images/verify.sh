@@ -187,7 +187,7 @@ if [[ ! -f "$ENV_FILE" ]]; then
   echo "${C_RED}[error]${C_RST} $ENV_FILE 不存在。执行：cp .env.example .env" >&2
 else
   ok ".env 存在"
-  set -a; source "$ENV_FILE"; set +a
+  load_env
 
   # 3. 必填参数
   MISSING=()
