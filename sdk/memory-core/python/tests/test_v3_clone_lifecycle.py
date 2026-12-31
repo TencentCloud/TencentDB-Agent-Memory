@@ -1,3 +1,7 @@
+"""Check clone lifetimes through public requests. The final white-box checks
+inspect HTTPX directly because the SDK has no public transport state accessor.
+"""
+
 import pytest
 import respx
 
