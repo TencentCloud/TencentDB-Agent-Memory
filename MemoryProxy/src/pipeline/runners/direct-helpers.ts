@@ -27,7 +27,10 @@ export function stripDirectPrefix(requestPath: string): string {
   return rest;
 }
 
-/** upstream URL 拼接: upstream.url + 剥离后的路径 + query string。 */
+/**
+ * /direct 将 upstream.url 的路径视为前缀（例如 /v1），始终追加剥离后的请求路径。
+ * 配置时不要包含 /chat/completions 等具体端点，否则路径会重复。
+ */
 export function buildDirectUpstreamUrl(
   upstreamBase: string,
   requestPath: string,
@@ -42,11 +45,12 @@ export function buildDirectUpstreamUrl(
   const baseQuery = separator < 0 ? "" : base.slice(separator + 1);
   const pathPart = stripped.startsWith("/") ? stripped : stripped ? `/${stripped}` : "";
 
-  // 保留重复键、参数顺序与原始编码，避免重新序列化查询串。
-  const request = requestUrl.split("#", 1)[0];
+  // 直接拼接原始查询串，避免 URLSearchParams 重新编码（如将 %20 改为 +）。
+  const [request] = requestUrl.split("#");
   const qIdx = request.indexOf("?");
   const requestQuery = qIdx < 0 ? "" : request.slice(qIdx + 1);
-  const query = [baseQuery, requestQuery].filter(Boolean).join("&");
+  const needsSeparator = baseQuery && requestQuery && !baseQuery.endsWith("&") && !requestQuery.startsWith("&");
+  const query = baseQuery + (needsSeparator ? "&" : "") + requestQuery;
   return basePath.replace(/\/+$/, "") + pathPart + (query ? "?" + query : "") + fragment;
 }
 

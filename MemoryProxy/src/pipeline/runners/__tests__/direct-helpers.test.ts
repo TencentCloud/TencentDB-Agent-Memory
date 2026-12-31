@@ -25,6 +25,16 @@ describe("buildDirectUpstreamUrl", () => {
     expect(url).toBe(base + "/chat/completions?x=1&y=2#note");
   });
 
+  it("keeps a fragment-only suffix after the endpoint and request query", () => {
+    const url = buildDirectUpstreamUrl(base + "#note", path, request + "?trace=1#client");
+    expect(url).toBe(base + "/chat/completions?trace=1#note");
+  });
+
+  it("reuses a trailing query separator without adding an empty parameter", () => {
+    const url = buildDirectUpstreamUrl(base + "?tag=a&", path, request + "?tag=b");
+    expect(url).toBe(base + "/chat/completions?tag=a&tag=b");
+  });
+
   it("does not add an empty query parameter", () => {
     expect(buildDirectUpstreamUrl(base + "?", path, request + "?y=2")).toBe(base + "/chat/completions?y=2");
   });
