@@ -1,4 +1,4 @@
-# Changelog — tencentdb-agent-memory-sdk-python
+# Changelog — tencentdb-agent-memory-sdk-python-v2
 
 ## Unreleased — 2026-09-20
 

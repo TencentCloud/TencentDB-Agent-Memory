@@ -435,7 +435,7 @@ cp .env.example .env && $EDITOR .env    # 填入两组 LLM 参数
   顶级 export 就是 v3 严格 isolation 版本；老代码走 `.../v2/v3` 子路径也
   能继续用（子路径保留为向后兼容别名）。
 
-- **Python** — `pip install tencentdb-agent-memory-sdk-python`
+- **Python** — 历史包名 `tencentdb-agent-memory-sdk-python`。当前安装方式见 [Python SDK 安装说明](./sdk/memory-core/python/README_CN.md#安装)。
 
   ```python
   from tencentdb_agent_memory import MemoryClient                     # 默认（v2 兼容）
@@ -529,7 +529,7 @@ cp .env.example .env && $EDITOR .env    # 填入两组 LLM 参数
   顶级 export 就是 v3 严格 isolation 版本；老代码走 `.../v2/v3` 子路径也
   能继续用（子路径保留为向后兼容别名）。
 
-- **Python** — `pip install tencentdb-agent-memory-sdk-python`
+- **Python** — 历史包名 `tencentdb-agent-memory-sdk-python`。当前安装方式见 [Python SDK 安装说明](./sdk/memory-core/python/README_CN.md#安装)。
 
   ```python
   from tencentdb_agent_memory import MemoryClient                     # 默认（v2 兼容）

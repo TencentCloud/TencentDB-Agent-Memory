@@ -1,20 +1,33 @@
-# tencentdb-agent-memory-sdk-python
+# tencentdb-agent-memory-sdk-python-v2
 
-Python SDK for the **TencentDB Agent Memory v2 API**.
+Python SDK for the **TencentDB Agent Memory v2 and v3 APIs**.
 
 Provides synchronous (`MemoryClient`) and asynchronous (`AsyncMemoryClient`) clients.
 
-> **Distribution name**: `tencentdb-agent-memory-sdk-python` (PyPI / `pip install`)
+> **Distribution name**: `tencentdb-agent-memory-sdk-python-v2` (PyPI / `pip install`)
 > **Import path**: `tencentdb_agent_memory` (Python module)
 
 ## Install
 
-```bash
-# From PyPI (after publish)
-pip install tencentdb-agent-memory-sdk-python
+Install the [PyPI pre-release](https://pypi.org/project/tencentdb-agent-memory-sdk-python-v2/1.0.1b1/#files) in a fresh virtual environment.
 
-# From local .whl
-pip install ./tencentdb_agent_memory_sdk_python-0.1.0-py3-none-any.whl
+```bash
+pip install tencentdb-agent-memory-sdk-python-v2==1.0.1b1
+```
+
+Alternatively, build and install the wheel locally, starting at the repository root.
+
+```bash
+cd sdk/memory-core/python
+python -m pip install build
+python -m build
+pip install ./dist/tencentdb_agent_memory_sdk_python_v2-1.0.1b1-py3-none-any.whl
+```
+
+Verify the v3 import after either installation. Top-level clients default to v2.
+
+```bash
+python -I -c "from tencentdb_agent_memory.v3 import MemoryClient; print(MemoryClient.__module__)"
 ```
 
 ## Quick Start
@@ -276,7 +289,7 @@ except TDAMError as e:
 ```bash
 # Build wheel
 python -m build
-# → dist/tencentdb_agent_memory_sdk_python-0.1.0-py3-none-any.whl
+# → dist/tencentdb_agent_memory_sdk_python_v2-1.0.1b1-py3-none-any.whl
 
 # Or just wheel
 pip wheel . --no-deps -w dist/
