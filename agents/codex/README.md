@@ -35,6 +35,15 @@ stream_idle_timeout_ms = 120000
 - `disable_response_storage = true` — 关闭本地缓存，确保每轮都经过 Proxy 注入
 - `stream_idle_timeout_ms = 120000` — session-init 等待用户操作时避免被超时
 
+> ⚠️ **上游必须实现 OpenAI Responses API**：MemoryProxy 将 Codex 的 `POST /v1/responses` 原样转发给上游，不做 Responses → chat/completions 协议转换。只实现 `/v1/chat/completions` 的 OpenAI 兼容上游无法服务 Codex（通常表现为上游返回 400/404）。如果共享上游不支持 Responses API，请在 MemoryProxy 配置中通过 `upstream.agents.codex.url`（以及可选的 `apiKey`）把 Codex 单独指向支持 Responses API 的兼容网关，例如：
+>
+> ```yaml
+> upstream:
+>   agents:
+>     codex:
+>       url: "https://responses-compatible.example.com/v1"
+> ```
+
 > ⚠️ **首次对话前必须切到 Plan 模式**（`Shift+Tab`）。Codex 默认 Agent 模式会自动执行 tool call 跳过用户选择，导致 session-init 永远完不成。选完 Team→Agent→Task 后再切回 Agent 模式。
 
 请求路径：
