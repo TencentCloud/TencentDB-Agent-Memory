@@ -222,6 +222,8 @@ export interface IMetadataStore {
   upsertUserSessionDefault(input: UpsertUserSessionDefaultInput): MaybePromise<UserSessionDefaultEntity>;
   /** 返回被删除的行数:1 表示存在被删,0 表示本来就不存在。幂等。 */
   deleteUserSessionDefault(userId: string): MaybePromise<number>;
+  /** 列出把指定 agent 设为会话默认的全部用户绑定（供 agent 所属者审计查看）。 */
+  listUserSessionDefaultsByAgent(agentId: string): MaybePromise<UserSessionDefaultEntity[]>;
 
   // ── InstanceUpstreamConfig (v2 模型组) ──
   //

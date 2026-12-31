@@ -1598,6 +1598,14 @@ export class MongoMetadataStore implements IMetadataStore {
     return res.deletedCount ?? 0;
   }
 
+  async listUserSessionDefaultsByAgent(agentId: string): Promise<UserSessionDefaultEntity[]> {
+    const docs = await this.col("meta_user_session_defaults")
+      .find({ agent_id: agentId } as Document, { projection: PROJECT_NO_ID })
+      .sort({ updated_at: -1, user_id: 1 })
+      .toArray();
+    return docs as unknown as UserSessionDefaultEntity[];
+  }
+
   // ── InstanceUpstreamConfig (v2 模型组) ─────────────────────────────────
   //
   // 与 SQLite 实现语义等价,并发写入靠 `version` 乐观锁 + 单例 UNIQUE 索引兜底。

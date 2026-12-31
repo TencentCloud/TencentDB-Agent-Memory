@@ -1020,6 +1020,44 @@ export function runMetadataStoreContract(
         expect(await store.getUserSessionDefault(u2.user_id))
           .toMatchObject({ team_id: "t2" });
       });
+
+      it("listUserSessionDefaultsByAgent 返回所有使用该 agent 的用户绑定", async () => {
+        const u1 = await store.createUser(uniqueUserInput());
+        const u2 = await store.createUser(uniqueUserInput());
+        const u3 = await store.createUser(uniqueUserInput());
+        await store.upsertUserSessionDefault({
+          user_id: u1.user_id, team_id: "t1", agent_id: "agent-shared", task_id: "default",
+        });
+        await store.upsertUserSessionDefault({
+          user_id: u2.user_id, team_id: "t1", agent_id: "agent-shared", task_id: "task-1",
+        });
+        await store.upsertUserSessionDefault({
+          user_id: u3.user_id, team_id: "t1", agent_id: "agent-other", task_id: "default",
+        });
+
+        const rows = await store.listUserSessionDefaultsByAgent("agent-shared");
+        expect(rows.map((r) => r.user_id).sort()).toEqual([u1.user_id, u2.user_id].sort());
+        expect(rows.find((r) => r.user_id === u2.user_id)).toMatchObject({
+          team_id: "t1", agent_id: "agent-shared", task_id: "task-1",
+        });
+        expect(await store.listUserSessionDefaultsByAgent("agent-missing")).toEqual([]);
+      });
+
+      it("listUserSessionDefaultsByAgent 在覆盖或删除后反映最新绑定", async () => {
+        const u1 = await store.createUser(uniqueUserInput());
+        await store.upsertUserSessionDefault({
+          user_id: u1.user_id, team_id: "t1", agent_id: "agent-old", task_id: "default",
+        });
+        await store.upsertUserSessionDefault({
+          user_id: u1.user_id, team_id: "t1", agent_id: "agent-new", task_id: "default",
+        });
+        expect(await store.listUserSessionDefaultsByAgent("agent-old")).toEqual([]);
+        expect((await store.listUserSessionDefaultsByAgent("agent-new")).map((r) => r.user_id))
+          .toEqual([u1.user_id]);
+
+        await store.deleteUserSessionDefault(u1.user_id);
+        expect(await store.listUserSessionDefaultsByAgent("agent-new")).toEqual([]);
+      });
     });
 
     // ── InstanceUpstreamConfig (v2 模型组) ─────────────────────────────────

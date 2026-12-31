@@ -2022,6 +2022,18 @@ export class SqliteMetadataStore implements IMetadataStore {
     return info.changes;
   }
 
+  listUserSessionDefaultsByAgent(agentId: string): UserSessionDefaultEntity[] {
+    const rows = this.all<Row>(
+      `SELECT * FROM meta_user_session_defaults
+        WHERE agent_id = ?
+        ORDER BY updated_at DESC, user_id ASC`,
+      agentId,
+    );
+    return rows
+      .map((row) => this.mapUserSessionDefault(row))
+      .filter((row): row is UserSessionDefaultEntity => row !== null);
+  }
+
   private mapUserSessionDefault(row: Row | null): UserSessionDefaultEntity | null {
     if (!row) return null;
     const r = row as Record<string, unknown>;
