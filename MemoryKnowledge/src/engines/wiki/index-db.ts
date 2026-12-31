@@ -224,7 +224,7 @@ export function sha256Bytes(bytes: Buffer): string {
 /**
  * rawWrite 登记 source（设计 §3.4，先查再更新，非盲 UPSERT）。必须在 withWriteDb 事务内调用。
  * - 新文件 → INSERT，status=uploaded，last_modified_by=创建人；
- * - sha 变化 → UPDATE，**保留 created_at**，重置 uploaded、记最后变更人、清 ingest_error；
+ * - sha 变化 → UPDATE，**保留 created_at**，重置 uploaded、记最后变更人、清 ingested_at 和 ingest_error；
  * - sha 未变 → 幂等，什么都不动（相同内容重复上传，方案 a）。
  */
 export function upsertSource(
@@ -244,7 +244,7 @@ export function upsertSource(
   }
   if (old.sha256 !== entry.sha256) {
     db.prepare(
-      `UPDATE source SET sha256 = ?, size = ?, status = 'uploaded', updated_at = ?, last_modified_by = ?, ingest_error = NULL
+      `UPDATE source SET sha256 = ?, size = ?, status = 'uploaded', updated_at = ?, last_modified_by = ?, ingested_at = NULL, ingest_error = NULL
        WHERE filename = ?`,
     ).run(entry.sha256, entry.size, now, entry.userId ?? null, entry.filename);
     return "updated";
