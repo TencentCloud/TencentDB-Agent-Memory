@@ -62,6 +62,7 @@ export function remarkWikiLinks(): (tree: unknown) => void {
         if (last < value.length) out.push({ type: 'text', value: value.slice(last) });
         return out;
       });
+      // Compute slugs after expanding children so nested wikilinks use their visible aliases.
       if (node.type === 'heading') {
         const slug = slugifyHeading(textOf(node));
         if (slug) {
