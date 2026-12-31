@@ -895,7 +895,7 @@ async function forwardToUpstream(
 /**
  * WorkBuddy tap context —— consumeWorkbuddyStream 的参数类型。
  */
-interface WorkbuddyTapContext {
+export interface WorkbuddyTapContext {
   startTime: string;
   modelId: string;
   keyId: string;
@@ -948,7 +948,7 @@ interface WorkbuddyTapContext {
  *   - buildWorkbuddyLangfuseInput(inputBody)：把 body.input + instructions
  *     结构化写入 langfuse observation.input，便于排障
  */
-async function consumeWorkbuddyStream(
+export async function consumeWorkbuddyStream(
   stream: ReadableStream<Uint8Array>,
   ctx: WorkbuddyTapContext,
 ): Promise<void> {
@@ -1165,7 +1165,9 @@ async function consumeWorkbuddyStream(
   // 对齐 codexHandler triggerCodexArchiveHooks: langfuse 上报后触发归档。
   // archiveCtx=null (aux/未初始化 session/bypass) 直接跳过。
   // Q: toolUseCount 透传给 skill 归档，作为 round 边界判据。
-  if (ctx.archiveCtx && assistantText) {
+  // 纯 tool-call 轮次 assistantText 为空但仍有工具调用，必须照常归档，
+  // 否则 L0 写入与 skill 提取会被整轮跳过（对齐 codex runner 的 `if (archiveCtx)`）。
+  if (ctx.archiveCtx) {
     await triggerWorkbuddyArchiveHooks(ctx.archiveCtx, assistantText, toolUseCount).catch(
       (err: unknown) => {
         ctx.pipe.info(
