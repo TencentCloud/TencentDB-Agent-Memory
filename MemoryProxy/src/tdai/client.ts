@@ -345,6 +345,11 @@ export class TdaiClient {
         return {} as T;
       }
       const envelope = await res.json() as TdaiEnvelope<T>;
+      // A successful HTTP exchange alone does not acknowledge an L0 write.
+      // Only the strict write path requires an explicit numeric result code.
+      if (options.throwOnError && typeof envelope?.code !== "number") {
+        throw new Error(`TDAI ${path} failed: invalid response envelope`);
+      }
       if (typeof envelope.code === "number" && envelope.code !== 0) {
         if (options.throwOnError) throw new Error(`TDAI ${path} failed: code ${envelope.code}`);
         return {} as T;
