@@ -1,7 +1,7 @@
 # v3 接口文档 · 卷二 MemoryKnowledge
 
 > 服务：MemoryKnowledge（知识服务，KS），端口 `8421`
-> 本卷覆盖 MemoryKnowledge 暴露的全部 `/v3/*` 接口。MemoryCore 见卷一，MemoryProxy 见卷三。
+> 本卷与 OpenAPI 描述 Wiki、Code-Graph、Tools、Internal LLM-Binding 和 Auto-Sync 五组接口。MemoryCore 见卷一，MemoryProxy 见卷三。
 > 维护约定：接口变更须在同一 PR 内更新本文档。
 
 ---
@@ -15,10 +15,10 @@
 | 服务 | MemoryKnowledge（知识服务，KS） |
 | 端口 | 8421（`PORT`，默认 `8421`） |
 | API 前缀 | `/v3`（`API_PREFIX`，默认 `/v3`） |
-| 方法 | 除 `GET /v3/auto-sync/status`、`GET /health` 外，**其余全部 `POST`** |
+| 方法 | 本卷的 v3 接口中仅 `/v3/auto-sync/status` 使用 `GET`，其余使用 `POST` |
 | Content-Type | `application/json` |
 | 健康检查 | `GET /health`（**非 v3**，返回裸 JSON `{ status, timestamp }`） |
-| Swagger | `GET /docs`（UI）、`GET /openapi.json`（spec，非 v3） |
+| Swagger | `GET /docs`（UI）、`GET /openapi.json`（YAML 格式，非 v3） |
 
 ### 1.2 响应信封
 
@@ -32,7 +32,7 @@
 |---|---|---|
 | code | number | `0` 成功；非 0 失败，且 **HTTP 状态码 = code**（`wrapError(code, ...)` 后 `c.json(..., code)`） |
 | message | string | 成功固定 `"ok"`；失败为**小写英文句子**（非枚举，见 §1.5） |
-| data | any | 业务数据；失败时为 `null` |
+| data | any | 业务数据。常规错误返回 `null`，忙碌冲突可返回当前进度 |
 
 > `wrapOk` 的实现里 `request_id` 是可选的，但**所有路由均未传**，因此实际响应恒为 `{ code, message, data }` 三项。
 
@@ -40,13 +40,17 @@
 
 ### 1.3 鉴权
 
-KS 走 **内网信任模型**，与 MemoryCore 的 user-key 体系不同：
+`KNOWLEDGE_SERVICE_KEY` 非空时，受保护的接口要求 `Authorization: Bearer <key>`，缺失或错误返回 HTTP 401。留空时不校验 Bearer。租户标识 `x-tdai-service-id` 的要求独立于此设置。
 
-| 项 | 说明 |
-|---|---|
-| 唯一必填 Header | `x-tdai-service-id`（租户/service 标识，即内核路由键） |
-| 其他鉴权 | 可选 Bearer：`KNOWLEDGE_SERVICE_KEY` 非空时，除只读白名单外的端点需 `Authorization: Bearer <key>`（含 `internal/llm-binding/*` 全部）；为空则不启用（向后兼容，内网信任） |
-| 例外 | `POST /v3/internal/llm-binding/list` 不需要 `x-tdai-service-id` 头（返回全部 binding，供 Panel 启动缓存；key 启用时仍需 Bearer） |
+| 接口（省略 `/v3`） | 启用服务密钥时需要 Bearer | 需要 `x-tdai-service-id` |
+|---|---|---|
+| `GET /auto-sync/status` | 否 | 否 |
+| `POST /auto-sync/trigger`、`/wiki/formats`、`/internal/llm-binding/list` | 是 | 否 |
+| `POST /tools/list`、`/tools/call`、`/code-graph/get`、`/code-graph/list` | 否 | 是 |
+| Wiki 下的 `get`、`list`、`raw/ls`、`raw/read`、`page/ls`、`page/read`、`graph`、`search` | 否 | 是 |
+| 本卷其余接口（含 `/internal/llm-binding/status` 和 Code-Graph 的 8 个查询工具） | 是 | 是 |
+
+白名单按方法和路径匹配，详见 [auth.ts](src/middleware/auth.ts)。
 
 > `service_id` / `team_id` / 资源 ID 统一做**路径分段白名单校验**（`^[A-Za-z0-9_-]+$`、长度 ≤200），防止路径穿越。
 
@@ -56,7 +60,7 @@ KS 走 **内网信任模型**，与 MemoryCore 的 user-key 体系不同：
 |---|---|
 | Wiki ID | `wiki-` + 8 位 `[0-9a-z]`（如 `wiki-a1b2c3d4`） |
 | Code-Graph ID | `cg-` + 8 位 `[0-9a-z]`（如 `cg-e5f6g7h8`） |
-| 多租户 | 所有接口按 `service_id` 收敛；**id-only 接口用 `getById(service_id, id)`，跨租户资源统一返回 404（不暴露存在性）** |
+| 多租户 | 租户级接口按 `service_id` 收敛，**id-only 接口用 `getById(service_id, id)`，跨租户资源统一返回 404（不暴露存在性）** |
 
 ### 1.5 错误 message 格式
 
@@ -66,9 +70,10 @@ KS 走 **内网信任模型**，与 MemoryCore 的 user-key 体系不同：
 |---|---|---|
 | 400 | `x-tdai-service-id header is required` / `wiki_id is required` / `query is required` | 参数缺失 |
 | 400 | `invalid path: traversal detected` / `forbidden path (structural file or outside wiki/)` | 路径非法 |
+| 401 | `unauthorized: valid service key required` | 缺少或未通过 Bearer 鉴权 |
 | 404 | `wiki not found` / `code graph not found` | 资源不存在（含跨租户） |
 | 409 | `wiki is processing; cannot write/delete` | 状态冲突 |
-| 409 | `busy` | 并发拒绝（ingest/sync） |
+| 409 | `busy` | 并发拒绝（ingest/sync/build） |
 | 413 | `content exceeds size limit` / `too many files (max 10)` | 超限 |
 | 503 | `code graph instance not loaded` | 依赖未就绪 |
 
@@ -87,22 +92,21 @@ KS 走 **内网信任模型**，与 MemoryCore 的 user-key 体系不同：
 
 | 模块 | 接口数 | 前缀 |
 |---|---|---|
-| Wiki | 16 | `/v3/wiki/*` |
-| Code-Graph | 14 | `/v3/code-graph/*` |
+| Wiki | 17 | `/v3/wiki/*` |
+| Code-Graph | 15 | `/v3/code-graph/*` |
 | Tools（Agent 自发现） | 2 | `/v3/tools/*` |
 | Internal LLM-Binding | 3 | `/v3/internal/llm-binding/*` |
 | Auto-Sync | 2 | `/v3/auto-sync/*` |
 
-**合计 37 个接口。**
+**本卷共 39 个接口。**
 
 ---
 
 ## 3. 接口明细
 
-## 3.1 Wiki（16）
+## 3.1 Wiki（17）
 
-> 注释写"15 endpoints"，实际代码 16 个（多一个 `update-meta`）。
-> 分两类：**id-only**（仅 `x-tdai-service-id` + `wiki_id`，跨租户 404）与 **with-team**（需 `team_id`）。
+> 除 `formats` 外，Wiki 接口分两类：**id-only**（仅 `x-tdai-service-id` + `wiki_id`，跨租户 404）与 **with-team**（需 `team_id`）。
 
 **WikiDetail 统一出参**：
 
@@ -121,6 +125,12 @@ KS 走 **内网信任模型**，与 MemoryCore 的 user-key 体系不同：
 | page_count | number\|null | 页面数 |
 | last_sync_at | string\|null | 最近同步时间 |
 | created_at / updated_at | string | 时间 |
+
+### POST /v3/wiki/formats
+
+查询支持的文件格式和大小限制。无需请求体和租户头，启用服务密钥时需 Bearer。
+
+**响应** `data.items` 为格式列表，每项含 `ext`（不含点）、`sizeTier`、`preview`、`converter`、`maxBytes`（单文件上限）及可选的 `note`。
 
 ### POST /v3/wiki/create
 
@@ -182,7 +192,7 @@ id-only 单查。
 
 ### POST /v3/wiki/update-meta
 
-更新 name / summary。
+更新名称或摘要。传 `summary: null` 清空摘要。
 
 **请求体**：`wiki_id`(必)、`name?`、`summary?`（至少一个）。
 
@@ -344,10 +354,9 @@ POST /v3/wiki/search
 
 ---
 
-## 3.2 Code-Graph（14）
+## 3.2 Code-Graph（15）
 
-> 注释写"13 endpoints"，实际 14 个（多一个 `update-meta`）。
-> 分两类：**Management**（6：create/list/get/update-meta/sync/delete）与 **Query**（8：search/explore/callers/callees/impact/node/status/files）。
+> 分两类：**Management**（7：create/list/get/update-meta/sync/build/delete）与 **Query**（8：search/explore/callers/callees/impact/node/status/files）。
 > Query 委托 `engines/code executeTool`，返回 `{ text, isError }` 文本块。
 
 **CodeGraphDetail 统一出参**：
@@ -432,7 +441,7 @@ id-only 单查。
 
 ### POST /v3/code-graph/update-meta
 
-更新 repo_name / summary。
+更新仓库名称或摘要。传 `summary: null` 清空摘要。
 
 **请求体**：`code_graph_id`、`repo_name?`、`summary?`（至少一个）。
 
@@ -449,6 +458,14 @@ id-only 单查。
 **响应** `data`：`{ code_graph_id, status }`（HTTP `202`）。
 
 **错误**：`404`、`409`(busy，data 带 `{ status, step }`)。
+
+### POST /v3/code-graph/build
+
+使用已有本地目录重建索引，不拉取远端仓库。供内部运维和调试使用。
+
+**请求体**需包含 `code_graph_id`，可选 `user_id`。
+
+**响应**为 HTTP 202，`data` 含 `code_graph_id` 和 `status`。目录缺失或为空返回 400，资源不存在返回 404，已有任务排队或运行时返回 409 并在 `data` 中给出 `status`、`step`。
 
 ### POST /v3/code-graph/delete
 
@@ -618,13 +635,13 @@ upsert binding（`proxy`\|`byo`）。**幂等**：重复 set 覆盖。
 
 ## 3.5 Auto-Sync（2）
 
-> 定时同步调度器的状态查询 + 手动触发。**无鉴权**。是 v3 里罕见的含 GET 的模块。
+> 两个接口均无需请求体和租户头。查询状态免 Bearer，手动触发在设置 `KNOWLEDGE_SERVICE_KEY` 时需要 Bearer。
 
 ### GET /v3/auto-sync/status
 
 查询调度器运行状态 + 配置。
 
-**响应** `data`：`{ running, activeSyncs, scanning, ... , config: { enabled, scanIntervalMs, maxConcurrentSyncs } }`。
+**响应** `data`：`{ running, activeSyncs, queueLength, scanning, config: { enabled, scanIntervalMs, maxConcurrentSyncs } }`。
 
 ### POST /v3/auto-sync/trigger
 
@@ -641,19 +658,12 @@ upsert binding（`proxy`\|`byo`）。**幂等**：重复 set 覆盖。
 | 维度 | MemoryCore（卷一） | MemoryKnowledge（本卷） |
 |---|---|---|
 | 信封 | `{ code, message, request_id, data }` | `{ code, message, data }`（**无 request_id**） |
-| 鉴权 | Bearer + service-id + user-key 分层 | 仅 `x-tdai-service-id`（内网信任） |
+| 鉴权 | Bearer + service-id + user-key 分层 | 租户头与可选的服务间 Bearer 鉴权，见 §1.3 |
 | 错误 message | 三类格式（枚举 / 5 位 code / `CODE: detail`） | 小写英文句子（按 HTTP code 分支） |
 | 分页出参 | `{ items, total, limit, offset }` | `{ items, total }`（无 limit/offset 回显） |
 | ID 前缀 | skill `skl-` 等 | wiki `wiki-`、code-graph `cg-` |
 
-### 4.2 接口计数修正说明
-
-| 文件 | 注释声明 | 实际 | 差异 |
-|---|---|---|---|
-| `wiki.ts` | 15 endpoints | 16 | 多 `update-meta` |
-| `code-graph.ts` | 13 endpoints | 14 | 多 `update-meta` |
-
-### 4.3 幂等约定汇总
+### 4.2 幂等约定汇总
 
 | 接口 | 幂等行为 |
 |---|---|

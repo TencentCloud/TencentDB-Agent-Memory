@@ -2,8 +2,7 @@
  * LLM Binding Routes — internal, per-instance LLM routing config.
  *
  * Mounted under /v3/internal/llm-binding (prefix applied at server.ts).
- * service_id is REQUIRED via the `x-tdai-service-id` header (unified KS convention),
- * never in the body.
+ * /set and /status require the `x-tdai-service-id` header. /list spans all tenants.
  *
  *   POST /set     upsert binding (proxy|byo). Idempotent — re-posting overwrites,
  *                 which is how a lost binding is re-bound (TMC startup / manual curl).
@@ -12,8 +11,8 @@
  *   POST /list    列出所有 binding（不要求 service-id 头）。返回 has_api_key 标志，
  *                 不返回 api_key 明文。供 Panel 启动时缓存状态用。
  *
- * These endpoints are internal (TMC control plane / operator curl). KS trusts the
- * internal network like its other routes; no extra auth layer is added here.
+ * When KNOWLEDGE_SERVICE_KEY is set, the shared middleware requires Bearer
+ * authentication for all three routes, including /status and /list.
  */
 
 import { Hono } from "hono";

@@ -1,15 +1,15 @@
 /**
- * Wiki Routes — 15 endpoints (Hono rewrite).
+ * Wiki routes (mounted under /v3/wiki by server.ts).
  *
- * Asset (5): create / get / list / delete / ingest
+ * Asset: create / get / list / update-meta / delete / ingest
+ * Upload formats: formats
  * File (8): raw/{ls,read,write,rm} + page/{ls,read,write,rm}
  * Derived (2): graph / search
  *
  * All POST, unified ApiResponseEnvelope.
- * Routes are defined WITHOUT /v2 prefix — the prefix is applied once at server.ts mount level.
  *
  * Multi-tenancy (001): `service_id` is REQUIRED via the `x-tdai-service-id` header on
- * EVERY endpoint (unified with the kernel routing key). id-only endpoints resolve
+ * all endpoints except /formats. ID-only endpoints resolve
  * `getById(service_id, wiki_id)` so a foreign tenant's resource is never exposed (R1).
  * service_id / wiki_id are validated as safe path segments before use (R5).
  *
