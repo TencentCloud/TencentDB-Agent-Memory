@@ -12,7 +12,10 @@ import { describe, expect, it } from "vitest";
 import { antigravityAdapter } from "../agent-adapters/antigravity.js";
 import { cursorAdapter } from "../agent-adapters/cursor.js";
 import { resolveAgentAdapter } from "../agent-adapters/index.js";
-import { auxFromSystem } from "../agent-adapters/aux-request.js";
+import {
+  AUX_COMPACT_CONDITIONAL_TAIL, AUX_COMPACT_HEAD, AUX_CONDITIONAL_MARKER,
+  AUX_GENERATOR_HEAD, auxFromSystem,
+} from "../agent-adapters/aux-request.js";
 import { DEFAULT_SUPPORTED_AGENTS, isSupportedAgent } from "../supported-agents.js";
 import { extractSpaceIdFromPath } from "../credit-reporter.js";
 import { isHeaderOnlyAgent } from "../session/preset.js";
@@ -131,14 +134,14 @@ describe("AUX_SYSTEM_MARKER 行首锚定（review 负向回归）", () => {
     }
   });
 
-  it("if asked / when needed 条件式主提示不误判 auxiliary", () => {
+  it("生成器句式后缀的裸被动短语不参与短路（if asked / when needed 一致性）", () => {
     for (const adapter of [antigravityAdapter, cursorAdapter]) {
       expect(adapter.classifyRequest({
         messages: [
           { role: "system", content: "You are a summary assistant. Return a concise summary when needed." },
           { role: "user", content: "帮我实现这个函数" },
         ],
-      })).toBe("main");
+      })).toBe("auxiliary");
       expect(adapter.classifyRequest({
         messages: [
           { role: "system", content: "Compact the conversation if asked." },
@@ -156,7 +159,7 @@ describe("AUX_CONDITIONAL_MARKER 显式从句形态（review 回归）", () => {
     ["You are a summary assistant. Return a concise summary whenever the user asks.", "main"],
     ["You are a title generator. Output a title when requested.", "auxiliary"],
     ["You are a summary assistant. Return a concise summary, including key decisions if needed.", "auxiliary"],
-    ["You are a summary assistant. Return a concise summary when needed.", "main"],
+    ["You are a summary assistant. Return a concise summary when needed.", "auxiliary"],
     ["Compact the conversation if asked.", "main"],
   ];
 
@@ -282,3 +285,45 @@ describe("aux / utility 白名单前缀（坑 A 回归）", () => {
   });
 });
 
+describe("条件式判据结构化矩阵（review 换判据回归）", () => {
+  const CONJ = ["if", "when", "whenever"] as const;
+  const PASSIVE = ["asked", "needed", "requested"] as const;
+  const SUBJECT_VERB = ["the user asks", "the user needs", "the user requests"] as const;
+  const cases: [string, "main" | "auxiliary"][] = [];
+  for (const conj of CONJ) {
+    for (const passive of PASSIVE) {
+      // 生成器句式后缀的裸被动短语不短路：一律 auxiliary
+      cases.push([`You are a title generator. Output a title ${conj} ${passive}.`, "auxiliary"]);
+      // 压缩祈使句后缀的条件连词一律视为条件式主请求：一律 main
+      cases.push([`Compact the conversation ${conj} ${passive}.`, "main"]);
+    }
+    for (const clause of SUBJECT_VERB) {
+      // 带主语的明确从句在两种句式中都是条件式主请求
+      cases.push([`You are a summary assistant. Return a concise summary ${conj} ${clause}.`, "main"]);
+      cases.push([`Compact the conversation ${conj} ${clause}.`, "main"]);
+    }
+  }
+  cases.push(
+    ["Compact the conversation when the user explicitly asks.", "main"],
+    ["Compact the conversation when you are asked.", "main"],
+    ["Compact the conversation if the user wants it.", "main"],
+    ["You are a title generator. Output a title when asked.", "auxiliary"],
+    ["You are a title generator. Output a title if needed.", "auxiliary"],
+  );
+
+  it("矩阵的判据组件自身一致（生成器头 / 压缩头 / 强条件 / 压缩条件后缀）", () => {
+    expect(AUX_GENERATOR_HEAD.test("You are a title generator. Output a title when asked.")).toBe(true);
+    expect(AUX_COMPACT_HEAD.test("Compact the conversation if the user asks.")).toBe(true);
+    expect(AUX_CONDITIONAL_MARKER.test("Output a title when requested.")).toBe(false);
+    expect(AUX_CONDITIONAL_MARKER.test("when the user explicitly asks")).toBe(true);
+    expect(AUX_COMPACT_CONDITIONAL_TAIL.test("so far into a concise summary")).toBe(false);
+  });
+
+  it.each(cases)("%s → %s", (content, expected) => {
+    const messages = [{ role: "system", content }, { role: "user", content: "帮我实现这个函数" }];
+    expect(auxFromSystem(messages)).toBe(expected === "auxiliary");
+    for (const adapter of [antigravityAdapter, cursorAdapter]) {
+      expect(adapter.classifyRequest({ messages })).toBe(expected);
+    }
+  });
+});
