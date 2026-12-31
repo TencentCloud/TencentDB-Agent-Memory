@@ -177,7 +177,7 @@ openclaw gateway restart
 | `server.apiKey` | `local` | Bearer token; use `local` for default standalone |
 | `server.instanceId` | `default` | Sent as `x-tdai-service-id` |
 | `server.teamId` | `default` | v3 isolation `team_id` |
-| `server.agentId` | `default` | v3 isolation `agent_id` |
+| `server.agentId` | `default` | Fallback v3 isolation `agent_id` when the runtime context has no agent id |
 | `server.userId` | `default` | v3 isolation `user_id` |
 | `server.rejectUnauthorized` | `true` | TLS certificate verification |
 | `recall.maxResults` | `5` | Max L1 memories injected per turn |
@@ -186,6 +186,10 @@ openclaw gateway restart
 | `capture.enabled` | `true` | Auto-capture completed turns |
 | `hooks.allowPromptInjection` | `true` | Only write on OpenClaw `>= 2026.4.24` |
 | `hooks.allowConversationAccess` | `true` | Only write on OpenClaw `>= 2026.4.24`; required for L0 on non-bundled plugins |
+
+**Upgrade note:** Existing memories stay under the `server.agentId` used when they were written
+(or `default` if none was configured). If the runtime supplies a different agent ID, it will not
+recall those memories. The plugin does not migrate them automatically.
 
 ## Files
 

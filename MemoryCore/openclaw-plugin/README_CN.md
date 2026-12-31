@@ -177,7 +177,7 @@ openclaw gateway restart
 | `server.apiKey` | `local` | Bearer；standalone 默认可用 `local` |
 | `server.instanceId` | `default` | 经 `x-tdai-service-id` 发送 |
 | `server.teamId` | `default` | v3 isolation `team_id` |
-| `server.agentId` | `default` | v3 isolation `agent_id` |
+| `server.agentId` | `default` | 运行时上下文没有 agent id 时的 v3 isolation `agent_id` 兜底 |
 | `server.userId` | `default` | v3 isolation `user_id` |
 | `server.rejectUnauthorized` | `true` | 是否校验 HTTPS 证书 |
 | `recall.maxResults` | `5` | 每轮最多注入的 L1 条数 |
@@ -186,6 +186,9 @@ openclaw gateway restart
 | `capture.enabled` | `true` | 是否自动捕获对话 |
 | `hooks.allowPromptInjection` | `true` | 仅在 OpenClaw `>= 2026.4.24` 写入 |
 | `hooks.allowConversationAccess` | `true` | 仅在 OpenClaw `>= 2026.4.24` 写入；non-bundled 上 L0 必需 |
+
+**升级提示：** 旧记忆仍保存在写入时配置的 `server.agentId` 下（未配置时为 `default`）。
+如果运行时提供的 agent ID 与原 ID 不同，就不会召回这些记忆。插件不会自动迁移旧记忆。
 
 ## 文件结构
 
