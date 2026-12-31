@@ -227,8 +227,7 @@ export function prependNoticeToAnthropicStream(
       while (true) {
         const { value, done } = await reader.read();
         if (done) {
-          // 收尾: buffer 里还有不完整的 block → 原样输出 (理论上不该发生,
-          // 但万一发生要走已 emit 的 rewrite 规则, 保持前后一致)。
+          buffer += decoder.decode();
           if (buffer.length > 0) {
             const tail = noticeEmitted ? rewriteBlock(buffer) : buffer;
             controller.enqueue(encoder.encode(tail));
@@ -451,8 +450,11 @@ export function prependNoticeToResponsesStream(
       while (true) {
         const { value, done } = await reader.read();
         if (done) {
-          // 收尾: 如果 buffer 里还有不完整的 block, 原样输出 (理论上不该发生)。
-          if (buffer.length > 0) controller.enqueue(encoder.encode(buffer));
+          buffer += decoder.decode();
+          if (buffer.length > 0) {
+            const tail = noticeEmitted ? rewriteBlock(buffer) : buffer;
+            controller.enqueue(encoder.encode(tail));
+          }
           controller.close();
           return;
         }
