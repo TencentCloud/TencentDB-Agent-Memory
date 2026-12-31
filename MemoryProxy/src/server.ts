@@ -373,6 +373,32 @@ export function createApp(
     app.post("/opencode/:spaceId/analyse/chat/completions", (c) => handleChatCompletions(c, getConfig()));
   }
 
+  // ── Antigravity / Cursor endpoints (header-only, OpenAI Chat) ─────────────
+  // 两者的自建网关通道都走标准 Chat Completions：Antigravity 用
+  // AGY_LLM_GATEWAY_URL(企业自建 LLM Gateway 配置面)，Cursor localMode 用
+  // CURSOR_LOCAL_AGENT_BASE_URL。路径形态与 dsh / opencode 同族：带/不带 /v1
+  // 都接受，cost-guard / analyse marker 段对称注册，否则 5 段路径会 fall
+  // through 到 catch-all POST /* 让 marker 静默失效。
+  // 无交互 form UI，身份由 x-team-id / x-agent-id / x-task-id 预选，preset
+  // 失败走 HEADER_ONLY_AGENTS bypass（session/preset.ts）。
+  for (const agent of ["antigravity", "cursor"] as const) {
+    app.post(`/${agent}/:spaceId/chat/completions`, (c) => handleChatCompletions(c, getConfig()));
+    app.post(`/${agent}/:spaceId/v1/chat/completions`, (c) => handleChatCompletions(c, getConfig()));
+    app.post(`/${agent}/:spaceId/v1/embeddings`, (c) => handleAuxiliaryEndpoint(c, getConfig()));
+    app.post(`/${agent}/:spaceId/v1/completions`, (c) => handleAuxiliaryEndpoint(c, getConfig()));
+    app.post(`/${agent}/:spaceId/v1/moderations`, (c) => handleAuxiliaryEndpoint(c, getConfig()));
+    // 带 /v1 的 6 段 marker 路径已由上面通用 `/:agent/:spaceId/...` 注册覆盖，
+    // 这里只补通用未覆盖的无 /v1 字面量变体，避免同一 handler 重复注册。
+    if (config.costGuard.markerOptIn) {
+      app.post(`/${agent}/:spaceId/cost-guard/chat/completions`, (c) => handleChatCompletions(c, getConfig()));
+      app.post(`/${agent}/:spaceId/cost-guard/pre/chat/completions`, (c) => handleChatCompletions(c, getConfig()));
+      app.post(`/${agent}/:spaceId/cost-guard/cheap/chat/completions`, (c) => handleChatCompletions(c, getConfig()));
+    }
+    if (config.injection?.assetReflection?.markerOptIn) {
+      app.post(`/${agent}/:spaceId/analyse/chat/completions`, (c) => handleChatCompletions(c, getConfig()));
+    }
+  }
+
   // OpenAI Models API — tenant-scoped and generated locally from the public pricing catalog.
   app.get("/:agent/:spaceId/v1/models", (c) => handleModels(c, getConfig()));
   app.post("/:agent/:spaceId/v1/messages", (c) => handleAnthropicMessages(c, getConfig()));

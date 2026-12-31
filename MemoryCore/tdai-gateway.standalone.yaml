@@ -61,6 +61,13 @@ upstream:
     - agent_source: openclaw
       protocol: anthropic
       display_name: OpenClaw
+    # ── 自建 LLM Gateway 通道(openai-chat):header 预选身份,无交互 form ──
+    - agent_source: antigravity
+      protocol: openai-chat
+      display_name: Antigravity
+    - agent_source: cursor
+      protocol: openai-chat
+      display_name: Cursor
 
 # ── Memory 引擎配置 ──
 memory:

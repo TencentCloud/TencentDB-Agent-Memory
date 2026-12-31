@@ -9,6 +9,16 @@
 
 ---
 
+## [Unreleased]
+
+### ✨ 新功能
+
+- Memory Proxy 新增 `antigravity` / `cursor` 两个 agent-source（OpenAI Chat 协议、Header 预选、无交互 Form）：独立 adapter 与 agent strategy、路由与 marker 段、计费路径白名单、会话标识 header fallback。
+- `agents/setup-proxy.sh` 及配套 Skill 支持配置这两个客户端，新增两份接入文档。
+- 新增回归单测 `MemoryProxy/src/__tests__/agent-adapters-gateway-clients.test.ts`（13 项，含 server 路由注册冒烟），并校验 Core `tdai-gateway.standalone.yaml` 的 `supportedAgents` 与 Proxy 事实源一致。
+
+---
+
 ## [2.0.4] — 2026-11-18
 
 ### 📦 技能压缩包导入

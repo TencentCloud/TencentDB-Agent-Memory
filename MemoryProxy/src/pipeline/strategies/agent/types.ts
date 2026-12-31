@@ -160,7 +160,9 @@ export interface AgentStrategy extends AgentAdapter {
  * pipeline/run.ts 入口处 assertValidCombo() 校验, 防 server.ts 60+ 条路由替换时组错。
  */
 export const VALID_COMBOS: ReadonlySet<string> = new Set([
+  "openai-chat:antigravity",
   "openai-chat:codebuddy",
+  "openai-chat:cursor",
   "openai-chat:dsh",
   "openai-chat:opencode",
   "openai-chat:pi",

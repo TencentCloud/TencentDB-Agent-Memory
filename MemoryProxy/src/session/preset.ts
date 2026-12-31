@@ -33,6 +33,11 @@ export const HEADER_ONLY_AGENTS: ReadonlySet<string> = new Set([
   "hermes",
   "openclaw",
   "pi",
+  // 自建 LLM Gateway 通道（无 form UI，失败一律 bypass）：
+  //   antigravity — AGY_LLM_GATEWAY_* → openai-chat
+  //   cursor      — CURSOR_LOCAL_AGENT_BASE_URL → openai-chat
+  "antigravity",
+  "cursor",
 ]);
 
 /** True when the agent has no interactive form UI to fall back on. */

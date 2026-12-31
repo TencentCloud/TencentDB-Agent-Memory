@@ -57,6 +57,10 @@ export const DEFAULT_SUPPORTED_AGENTS: SupportedAgent[] = [
   { agent_source: "pi",          protocol: "openai-chat",      display_name: "Pi" },
   { agent_source: "hermes",      protocol: "anthropic",        display_name: "Hermes" },
   { agent_source: "openclaw",    protocol: "anthropic",        display_name: "OpenClaw" },
+  // ── 自建 LLM Gateway 通道（openai-chat）:无交互 form UI,header 预选身份,
+  //    与 pi/hermes/openclaw 同属 HEADER_ONLY_AGENTS(preset.ts)。
+  { agent_source: "antigravity", protocol: "openai-chat",      display_name: "Antigravity" },
+  { agent_source: "cursor",      protocol: "openai-chat",      display_name: "Cursor" },
 ];
 
 /** O(1) 查表:agent_source → SupportedAgent。 */

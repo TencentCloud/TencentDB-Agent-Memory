@@ -334,7 +334,7 @@ docker run -d --name tdai-memory-hub \
 
 ## 通过 Proxy 接入各类 Agent
 
-Proxy 目前支持 8 类 AI Agent 客户端。每个 agent 的**完整接入配置、适配细节、常见问题**
+Proxy 目前支持 11 类 AI Agent 客户端。每个 agent 的**完整接入配置、适配细节、常见问题**
 已拆分到独立文档，按需查阅：
 
 | Agent | 配置方式 | 详细文档 |
@@ -347,7 +347,10 @@ Proxy 目前支持 8 类 AI Agent 客户端。每个 agent 的**完整接入配�
 | **OpenCode** | `~/.config/opencode/opencode.json` | [`agents/opencode/`](./agents/opencode/) |
 | **Hermes** | `~/.hermes/config.yaml` + Header 预选 | [`agents/hermes/`](./agents/hermes/) |
 | **OpenClaw** | `~/.openclaw/openclaw.json` + Header 预选 | [`agents/openclaw/`](./agents/openclaw/) |
-| **其他平台** | Header 预选（通用） | [`agents/README.md`](./agents/README.md) |
+| **Pi** | Header 预选（通用） | [`agents/README.md`](./agents/README.md) |
+| **Antigravity** | `~/.config/agy-gateway/memory-proxy.env` + Header 预选 | [`agents/antigravity/`](./agents/antigravity/) |
+| **Cursor** | `~/.cursor/memory-proxy.env` + Header 预选 + localMode 补丁 | [`agents/cursor/`](./agents/cursor/) |
+| **其他平台** | Header 预选（通用兜底，非独立 agent-source） | [`agents/README.md`](./agents/README.md) |
 
 Proxy 会依次做：`auth`（校验 user_key）→ `sessionInit`（选 team/agent/task
 表单）→ `injection`（把 L2/L3 记忆、skill、knowledge 注入 system prompt）→

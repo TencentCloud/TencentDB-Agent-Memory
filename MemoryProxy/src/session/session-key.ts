@@ -13,6 +13,9 @@ const SESSION_HEADER_PRIORITY = [
   "session-id",
   "x-claude-code-session-id",
   "x-deepseek-harness-session-id",
+  "x-antigravity-conversation-id",
+  "x-cursor-conversation-id",
+  "x-cursor-session-id",
   "x-chat-id",
   "x-thread-id",
 ] as const;
