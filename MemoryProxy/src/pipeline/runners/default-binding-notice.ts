@@ -103,6 +103,16 @@ export function prependNoticeToOpenAIJson(
   return jsonResp;
 }
 
+// 仅规范化完整事件，保留尾部可能被分块截断的 CRLF。
+function splitNoticeEvents(buffer: string) {
+  const blocks = buffer.split(/\r?\n\r?\n/);
+  const tail = blocks.pop() ?? "";
+  return {
+    blocks: blocks.map(block => block.replace(/\r\n/g, "\n") + "\n\n"),
+    tail,
+  };
+}
+
 /**
  * Anthropic `/v1/messages` 流式响应前缀.
  *
@@ -227,12 +237,10 @@ export function prependNoticeToAnthropicStream(
           return;
         }
         buffer += decoder.decode(value, { stream: true });
-        // 按 "\n\n" 切分 SSE event。
-        let idx: number;
+        const { blocks, tail } = splitNoticeEvents(buffer);
+        buffer = tail;
         let out = "";
-        while ((idx = buffer.indexOf("\n\n")) !== -1) {
-          const block = buffer.slice(0, idx + 2); // 含结尾 "\n\n"
-          buffer = buffer.slice(idx + 2);
+        for (const block of blocks) {
           const type = blockType(block);
           // 时机 1: 在 message_start 之后插入(正常路径)。
           if (!noticeEmitted && seenMessageStart) {
@@ -449,12 +457,10 @@ export function prependNoticeToResponsesStream(
           return;
         }
         buffer += decoder.decode(value, { stream: true });
-        // 按 "\n\n" 切分 SSE event (每个 event 以空行结尾)。
-        let idx: number;
+        const { blocks, tail } = splitNoticeEvents(buffer);
+        buffer = tail;
         let out = "";
-        while ((idx = buffer.indexOf("\n\n")) !== -1) {
-          const block = buffer.slice(0, idx + 2); // 含结尾 "\n\n"
-          buffer = buffer.slice(idx + 2);
+        for (const block of blocks) {
           const type = blockType(block);
           // 时机: 在 "response.in_progress" 之后、"response.output_item.added"
           // 之前插入 notice (若还没插过)。
