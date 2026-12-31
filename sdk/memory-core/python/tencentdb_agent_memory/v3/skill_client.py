@@ -184,6 +184,7 @@ class SkillClient:
             if not service_id:
                 raise ParamError("service_id must be provided")
             self._stub = HttpStub(endpoint, api_key, service_id, timeout=timeout, verify=verify)
+        self._owns_stub = True
         self._defaults = _SkillDefaults(team_id, agent_id, user_id, task_id)
 
     # ── defaults / cloning ─────────────────────────────────────────────
@@ -196,9 +197,10 @@ class SkillClient:
         user_id: Optional[str] = None,
         task_id: Optional[str] = None,
     ) -> "SkillClient":
-        """Return a clone sharing the transport but with overridden defaults."""
+        """Override defaults on a clone. Only the original client closes the transport."""
         clone = object.__new__(SkillClient)
         clone._stub = self._stub
+        clone._owns_stub = False
         clone._defaults = _SkillDefaults(
             team_id if team_id is not None else self._defaults.team_id,
             agent_id if agent_id is not None else self._defaults.agent_id,
@@ -680,7 +682,8 @@ class SkillClient:
     # ── lifecycle ─────────────────────────────────────────────────────
 
     def close(self) -> None:
-        self._stub.close()
+        if self._owns_stub:
+            self._stub.close()
 
     def __enter__(self) -> "SkillClient":
         return self
@@ -716,6 +719,7 @@ class AsyncSkillClient:
             if not service_id:
                 raise ParamError("service_id must be provided")
             self._stub = AsyncHttpStub(endpoint, api_key, service_id, timeout=timeout, verify=verify)
+        self._owns_stub = True
         self._defaults = _SkillDefaults(team_id, agent_id, user_id, task_id)
 
     def with_defaults(
@@ -726,8 +730,10 @@ class AsyncSkillClient:
         user_id: Optional[str] = None,
         task_id: Optional[str] = None,
     ) -> "AsyncSkillClient":
+        """Override defaults on a clone. Only the original client closes the transport."""
         clone = object.__new__(AsyncSkillClient)
         clone._stub = self._stub
+        clone._owns_stub = False
         clone._defaults = _SkillDefaults(
             team_id if team_id is not None else self._defaults.team_id,
             agent_id if agent_id is not None else self._defaults.agent_id,
@@ -1112,7 +1118,8 @@ class AsyncSkillClient:
     # ── lifecycle ─────────────────────────────────────────────────────
 
     async def close(self) -> None:
-        await self._stub.close()
+        if self._owns_stub:
+            await self._stub.close()
 
     async def __aenter__(self) -> "AsyncSkillClient":
         return self
