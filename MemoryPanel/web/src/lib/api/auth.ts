@@ -21,6 +21,22 @@ export const authVerifyApi = {
     ),
 };
 
+export interface LocalAdminSession {
+  authenticated: boolean;
+  instance_id?: string;
+  instance_name?: string;
+  user?: PublicUser;
+  user_key?: string;
+}
+
+/**
+ * 本地自用免登录（#2081）：无 IdP 的单机部署下，后端仅对本机回环请求返回
+ * 默认实例的 system_admin 会话；远程 / IdP 部署返回 404 / 403。
+ */
+export const localAdminApi = {
+  get: () => request<LocalAdminSession>('GET', '/api/v1/meta/local-admin'),
+};
+
 export interface AuthMethod {
   id: string;
   type: 'user_key' | 'woa';
