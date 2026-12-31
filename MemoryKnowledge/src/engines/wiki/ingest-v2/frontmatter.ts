@@ -75,6 +75,66 @@ export function readSources(content: string): string[] {
   return [];
 }
 
+const FM_BLOCK_RE = /^(---\r?\n)([\s\S]*?)(\r?\n---\r?\n?)/;
+
+/** YAML 标量需要加引号时用双引号包（保留任意文件名原样）。 */
+function yamlScalar(value: string): string {
+  return /^[\w.\-/]+$/.test(value) ? value : JSON.stringify(value);
+}
+
+/**
+ * 就地改写 frontmatter 的 `sources` 字段，其余内容（`locked`、自定义字段、正文）逐字保留。
+ *
+ * 与 buildPage 不同：不丢 `locked`、不重排字段、不 trim 正文（正文里以四空格开头的代码块会原样保留）。
+ * 无法安全改写（没有 frontmatter、没有 sources 键、或其他形态）时返回 null，调用方自行回退。
+ */
+export function rewriteSources(content: string, sources: string[]): string | null {
+  const text = content ?? "";
+  const m = text.match(FM_BLOCK_RE);
+  if (!m) return null;
+  const [, open, yamlText, close] = m;
+  const lines = yamlText.split("\n");
+  const start = lines.findIndex((line) => /^sources\s*:/.test(line));
+  if (start < 0) return null;
+  const head = lines[start];
+  const valuePart = head.slice(head.indexOf(":") + 1).trim();
+
+  if (valuePart.startsWith("[")) {
+    // 流式列表，可能跨行：消费到方括号配平为止
+    let end = start;
+    let depth = 0;
+    for (let i = start; i < lines.length; i++) {
+      const segment = i === start ? valuePart : lines[i];
+      for (const ch of segment) {
+        if (ch === "[") depth++;
+        else if (ch === "]") depth--;
+      }
+      end = i;
+      if (depth <= 0) break;
+    }
+    if (depth > 0) return null;
+    lines.splice(start, end - start + 1, `sources: [${sources.map(yamlScalar).join(", ")}]`);
+  } else if (valuePart === "") {
+    // 块式列表：沿用首项的缩进与 `- ` 形态
+    let end = start;
+    let indent: string | null = null;
+    for (let i = start + 1; i < lines.length; i++) {
+      const dm = lines[i].match(/^(\s*)-\s+/);
+      if (!dm) break;
+      if (indent === null) indent = dm[1];
+      if (dm[1] !== indent) break;
+      end = i;
+    }
+    if (indent === null) return null;
+    const rewritten = ["sources:", ...sources.map((s) => `${indent}- ${yamlScalar(s)}`)];
+    lines.splice(start, end - start + 1, ...rewritten);
+  } else {
+    return null;
+  }
+
+  return `${open}${lines.join("\n")}${close}${text.slice(m[0].length)}`;
+}
+
 /**
  * 把 frontmatter + 正文拼成合规页内容。
  *

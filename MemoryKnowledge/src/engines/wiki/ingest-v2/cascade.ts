@@ -11,7 +11,7 @@
 
 import { readFileSync, writeFileSync, existsSync, rmSync, readdirSync, statSync } from "node:fs";
 import { join, basename, relative } from "node:path";
-import { parseFrontmatter, buildPage } from "./frontmatter.js";
+import { parseFrontmatter, buildPage, rewriteSources } from "./frontmatter.js";
 import { slugify } from "./slug.js";
 
 export interface DeleteSourceFilesResult {
@@ -116,7 +116,9 @@ export async function deleteSourceFiles(
     } else {
       // 共享 → 重写去掉被删源
       try {
-        const rewritten = buildPage({ ...parsed.frontmatter, sources: remaining }, parsed.body);
+        // 就地改 sources：保留 locked 与正文逐字不变（buildPage 会丢 locked 并 trim 正文）。
+        const rewritten = rewriteSources(content, remaining)
+          ?? buildPage({ ...parsed.frontmatter, sources: remaining }, parsed.body);
         writeFileSync(pagePath, rewritten, "utf-8");
         rewrittenSourcePages++;
       } catch {
