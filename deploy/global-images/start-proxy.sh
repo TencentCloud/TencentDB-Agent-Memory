@@ -124,6 +124,9 @@ auth:
 
 sessionInit:
   enabled: $(bool $PROXY_ENABLE_SESSION_INIT)
+  # dsh 表单文案语言（zh|en，默认 zh）：PROXY_SESSION_INIT_LOCALE=en 切英文表单。
+  # 仅影响 dsh 的 ask_user_question 渲染，答案解析双语兼容。
+  locale: "${PROXY_SESSION_INIT_LOCALE:-zh}"
   maxRetries: 3
   injectAgentContext: true
   injectTaskContext: true

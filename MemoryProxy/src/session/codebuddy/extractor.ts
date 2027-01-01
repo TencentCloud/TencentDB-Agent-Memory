@@ -14,8 +14,12 @@
  * 不含任何 Claude Code 逻辑（不解析 JSON tool_result）。
  */
 
-import type { SessionInitData, TeamOption } from "../types.js";
+import { DEFAULT_TASK_LABEL, type SessionInitData, type TeamOption } from "../types.js";
 import { SKIP_LABEL, PATH_SEP, ASSET_CONFIRM_YES, ASSET_CONFIRM_NO } from "./form.js";
+// dsh 表单 en locale 的选项 label（见 session/dsh/form.ts）。asset_confirm 的
+// 答案匹配必须双语兼容：进行中的会话可能是在 zh 表单下开始、用 en label
+// （或反过来）作答——只认一种语言会让选择识别失败、表单循环重试。
+import { ASSET_CONFIRM_YES_EN, ASSET_CONFIRM_NO_EN, DEFAULT_TASK_LABEL_EN } from "../dsh/form.js";
 
 // ── Markers ────────────────────────────────────────────────────────────────────
 
@@ -97,8 +101,10 @@ export function extractAssetConfirm(content: string): boolean | null {
   if (!answer) return null;
 
   // 精准匹配 (无长度限制): 完整选项文本命中即返
-  if (answer.includes(ASSET_CONFIRM_YES)) return true;
-  if (answer.includes(ASSET_CONFIRM_NO)) return false;
+  // 双语：zh label（CB/dsh zh 表单）与 en label（dsh en locale 表单）都认，
+  // 与当前实际渲染表单的 locale 无关，避免切换语言后进行中会话答不上来。
+  if (answer.includes(ASSET_CONFIRM_YES) || answer.includes(ASSET_CONFIRM_YES_EN)) return true;
+  if (answer.includes(ASSET_CONFIRM_NO) || answer.includes(ASSET_CONFIRM_NO_EN)) return false;
 
   // 安全阀: 超过 80 字符大概率是问题原文 + 答案粘一起, 不走宽松正则
   const allowLoosePattern = answer.length <= 80;
@@ -107,6 +113,9 @@ export function extractAssetConfirm(content: string): boolean | null {
     if (/^(?:是|确认)[，,\s]/i.test(answer)) return true;
     // 宽松"否"匹配: 必须以"否"或"不"开头 (自由文本 "否" / "不" / "不关联")
     if (/^(?:否|不[，,\s]?|本次不)/i.test(answer)) return false;
+    // 宽松 en 匹配: 锚定开头 + 单词边界, 与 zh 锚点同等克制（自由文本 yes/no/skip 兜底）
+    if (/^(?:yes|confirm|associate)\b/i.test(answer)) return true;
+    if (/^(?:no\b|skip\b|do not\b|not associate\b)/i.test(answer)) return false;
   }
   return null;
 }
@@ -269,6 +278,15 @@ function matchTaskInTeam(text: string, team: TeamOption): string | undefined {
   const exactName = team.tasks.find((t) => t.task_name === trimmed);
   if (exactName) return exactName.task_id;
 
+  // dsh en locale 把虚拟 default 任务渲染为英文 label（见 dsh/form.ts），其
+  // task_name 仍是注入时的 zh sentinel，exactName 匹配不到。这里双语都认：
+  // 命中的是虚拟任务 → 返回 defaultTaskId（"跳过 task 但保留 agent" 契约，
+  // 与 zh 路径一致），而不是 BYPASS。
+  if (trimmed === DEFAULT_TASK_LABEL || trimmed.includes(DEFAULT_TASK_LABEL_EN)) {
+    const def = team.tasks.find((t) => t.isDefault);
+    if (def) return def.task_id;
+  }
+
   const suffixMatch = trimmed.match(/\((\w{8})\)$/);
   if (suffixMatch) {
     const exactSuffix = team.tasks.find((t) => t.task_id.slice(-8) === suffixMatch[1]);
@@ -408,7 +426,8 @@ export function extractTaskOnly(
   const trimmed = content.trim();
   if (!trimmed) return null;
   // 先尝试匹配真实/虚拟 task 条目（虚拟条目由 fetchTeamsAndAgents 头部注入,
-  // label="暂时跳过"命中后返回的是 defaultTaskId，符合"跳过 task 但保
+  // label="暂时跳过"，en locale 为 "Skip for now"，matchTaskInTeam 双语兼容），
+  // 命中后返回的是 defaultTaskId，符合"跳过 task 但保
   // 留 agent"契约，不当作 BYPASS）。未命中再看是否 SKIP_LABEL 精确文本 → BYPASS。
   // SKIP_RE 自由文本兜底已删（见文件顶部说明）。
   const matched = matchTaskInTeam(trimmed, team);

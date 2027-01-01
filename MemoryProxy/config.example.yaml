@@ -702,6 +702,9 @@ extraction:
 sessionInit:
   enabled: true             # 是否启用会话初始化
   maxRetries: 3             # 表单解析失败最大重试次数，超出后 bypass（跳过 session init）
+  # locale: zh                # 表单文案语言（当前仅 dsh 的 ask_user_question 表单生效）：
+                              # zh=中文（默认）| en=英文。答案解析双语兼容，
+                              # 切换语言不会打断进行中的会话。
   # skipAssetConfirm: true  # 跳过"是否关联团队资产"前置对话框，默认视为选"是"直接进入 team/agent/task 选择
   # 历史注释: 曾经有 keepInitArtifacts 开关用来在 session_init 完成后剥离
   # 假表单对话；已删除。现在**永远保留**用户的所有真实对话（含 session_init
