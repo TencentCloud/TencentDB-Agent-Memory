@@ -12,6 +12,7 @@ import { readFile, writeFile, appendFile, mkdir, readdir, unlink } from "node:fs
 import { existsSync } from "node:fs";
 import { join, dirname, basename } from "node:path";
 import { homedir } from "node:os";
+import { createHash } from "node:crypto";
 import type { OffloadEntry, PluginLogger } from "./types.js";
 
 /** Default root data directory (parent of all agent subdirectories) */
@@ -535,7 +536,14 @@ export async function writeRefMd(
   toolName: string,
   content: string,
 ): Promise<string> {
-  const filename = `${isoToFilename(timestamp)}.md`;
+  // Parallel tool results can share the same timestamp (nowChinaISO() is
+  // millisecond-resolution). Add a content digest so one result cannot
+  // overwrite another ref file written in the same millisecond.
+  const digest = createHash("sha256")
+    .update(content)
+    .digest("hex")
+    .slice(0, 12);
+  const filename = `${isoToFilename(timestamp)}_${digest}.md`;
   const filePath = join(ctx.refsDir, filename);
   const safeContent = (content ?? "").replace(UNSAFE_CHAR_RE, "");
   const header = `# Tool Result: ${toolName}\n\n**Timestamp:** ${timestamp}\n\n---\n\n`;
