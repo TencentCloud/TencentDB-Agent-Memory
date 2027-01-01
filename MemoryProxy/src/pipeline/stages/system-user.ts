@@ -29,9 +29,10 @@ export async function stageSystemUser(
   config: ProxyConfig,
   userId: string,
   body?: Record<string, unknown>,
+  clientSignal?: AbortSignal,
 ): Promise<Response | null> {
   if (!hasSystemUsers()) return null;
   const sysMatch = matchSystemUserByUserId(userId);
   if (!sysMatch) return null;
-  return handleSystemUserPassthrough(c, config, sysMatch, body);
+  return handleSystemUserPassthrough(c, config, sysMatch, body, clientSignal);
 }
