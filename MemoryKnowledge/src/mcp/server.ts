@@ -5,11 +5,14 @@
  * the server forwards the request to the Hono HTTP API via callApi().
  *
  * Usage:
- *   KNOWLEDGE_API_URL=http://localhost:8421 node dist/mcp/server.mjs
+ *   KNOWLEDGE_API_URL=http://localhost:8421 KNOWLEDGE_SERVICE_ID=default node dist/mcp/server.mjs
  *
  * The agent connects via stdio; the server translates tool calls to HTTP
- * requests against the knowledge service.
+ * requests against the knowledge service. `x-tdai-service-id` is taken from
+ * KNOWLEDGE_SERVICE_ID (default: "default").
  */
+
+import { pathToFileURL } from "node:url";
 
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -93,6 +96,7 @@ export function createMcpServer(httpOpts: HttpClientOptions): Server {
 export interface StartMcpServerOptions {
   baseUrl?: string;
   token?: string;
+  serviceId?: string;
 }
 
 /**
@@ -103,10 +107,11 @@ export interface StartMcpServerOptions {
 export function startMcpServer(opts: StartMcpServerOptions = {}): void {
   const baseUrl = opts.baseUrl ?? (process.env.KNOWLEDGE_API_URL || "http://localhost:8421");
   const token = opts.token ?? process.env.KNOWLEDGE_API_TOKEN;
+  const serviceId = opts.serviceId ?? (process.env.KNOWLEDGE_SERVICE_ID || "default");
 
   log.info(`MCP server starting, API URL: ${baseUrl}`);
 
-  const server = createMcpServer({ baseUrl, token });
+  const server = createMcpServer({ baseUrl, token, serviceId });
   const transport = new StdioServerTransport();
 
   server.connect(transport).then(() => {
@@ -117,7 +122,8 @@ export function startMcpServer(opts: StartMcpServerOptions = {}): void {
   });
 }
 
-// Start server when run directly
-if (import.meta.url === `file://${process.argv[1]}`) {
+// Start server when run directly. pathToFileURL normalizes Windows
+// drive-letter paths (D:\...) to the file:///D:/... form used by import.meta.url.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   startMcpServer();
 }

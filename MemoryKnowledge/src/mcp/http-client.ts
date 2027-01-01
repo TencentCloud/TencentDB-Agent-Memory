@@ -15,6 +15,8 @@ export interface HttpClientOptions {
   baseUrl: string;
   /** Optional bearer token for auth. */
   token?: string;
+  /** Tenant/service ID sent as `x-tdai-service-id`. Defaults to KNOWLEDGE_SERVICE_ID or "default". */
+  serviceId?: string;
 }
 
 export interface ApiResponse {
@@ -36,6 +38,7 @@ export async function callApi(
 ): Promise<unknown> {
   const url = `${opts.baseUrl.replace(/\/$/, "")}/v3${endpoint}`;
   const headers: Record<string, string> = { "Content-Type": "application/json" };
+  headers["x-tdai-service-id"] = opts.serviceId || process.env.KNOWLEDGE_SERVICE_ID || "default";
   if (opts.token) headers["Authorization"] = `Bearer ${opts.token}`;
 
   log.debug(`POST ${url}`);
