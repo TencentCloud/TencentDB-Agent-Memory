@@ -339,6 +339,9 @@ function makeSnippet(page: WikiPage): string {
  * 经此函数分词后以空格拼接存入，查询时对 query 用同一分词，保证中文逻辑一致。
  */
 export function tokenize(text: string): string[] {
+  const cjkRe = /\p{Script=Han}/u;
+  const mixedBoundaryRe =
+    /(?<=[a-z0-9])(?=\p{Script=Han})|(?<=\p{Script=Han})(?=[a-z0-9])/u;
   const rawTokens = text
     .toLowerCase()
     .split(/[\s,，。！？、；：""''（）()\-_/\\·~～…\[\]【】{}《》<>]+/)
@@ -346,14 +349,14 @@ export function tokenize(text: string): string[] {
 
   const result: string[] = [];
   for (const token of rawTokens) {
-    const hasCJK = /[\u4e00-\u9fff\u3400-\u4dbf]/.test(token);
+    const hasCJK = cjkRe.test(token);
     const hasLatin = /[a-z]/.test(token);
 
     if (hasCJK && hasLatin) {
       // 混合 token（如 "l0录入"）：拆分中英文部分分别处理
-      const parts = token.split(/(?<=[a-z0-9])(?=[\u4e00-\u9fff])|(?<=[\u4e00-\u9fff])(?=[a-z0-9])/);
+      const parts = token.split(mixedBoundaryRe);
       for (const part of parts) {
-        if (/[\u4e00-\u9fff]/.test(part) && part.length > 1) {
+        if (cjkRe.test(part) && part.length > 1) {
           const chars = [...part];
           for (let i = 0; i < chars.length - 1; i++) result.push(chars[i] + chars[i + 1]);
           result.push(part);
