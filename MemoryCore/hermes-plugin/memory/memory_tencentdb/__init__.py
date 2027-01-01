@@ -82,6 +82,71 @@ _DEFAULT_TEAM_ID = "default"
 _DEFAULT_AGENT_ID = "default"
 _DEFAULT_USER_ID = "default"
 
+# /v3/conversation/add caps one message at 8192 characters and one request at
+# 100 messages (src/gateway/generated/schemas.ts). A turn is sent as a whole,
+# so a single long message used to make the Gateway reject the request and
+# lose both sides of the exchange.
+_MAX_MESSAGE_CHARS = 8192
+_MAX_MESSAGES_PER_ADD = 100
+
+
+def _split_content(content: str, limit: int = _MAX_MESSAGE_CHARS) -> List[str]:
+    """Split one message into chunks of at most ``limit`` UTF-16 code units.
+
+    The Gateway validates ``content`` with a JavaScript string length check,
+    so astral characters count as two units and a chunk boundary never lands
+    inside a surrogate pair.
+    """
+    if len(content) <= limit:
+        return [content]
+    chunks: List[str] = []
+    start = 0
+    units = 0
+    for index, char in enumerate(content):
+        width = 2 if ord(char) > 0xFFFF else 1
+        if units + width > limit:
+            chunks.append(content[start:index])
+            start = index
+            units = 0
+        units += width
+    chunks.append(content[start:])
+    return chunks
+
+
+def _split_turn_messages(
+    user_content: str,
+    assistant_content: str,
+    user_ts: str,
+    assistant_ts: str,
+) -> List[Dict[str, str]]:
+    """Build the /v3/conversation/add messages for one turn.
+
+    Long sides are split into consecutive same-role chunks so that the whole
+    turn stays acceptable to the Gateway; empty sides are dropped because the
+    endpoint requires at least one character.
+    """
+    messages: List[Dict[str, str]] = []
+    for role, content, timestamp in (
+        ("user", user_content, user_ts),
+        ("assistant", assistant_content, assistant_ts),
+    ):
+        if not content:
+            continue
+        for chunk in _split_content(content):
+            messages.append({
+                "role": role,
+                "content": chunk,
+                "timestamp": timestamp,
+            })
+    if len(messages) > _MAX_MESSAGES_PER_ADD:
+        logger.warning(
+            "memory-tencentdb sync: turn needs %d messages, Gateway accepts %d; "
+            "the rest of the turn is not captured.",
+            len(messages), _MAX_MESSAGES_PER_ADD,
+        )
+        messages = messages[:_MAX_MESSAGES_PER_ADD]
+    return messages
+
 
 def _resolve_gateway_port(default: int = _DEFAULT_GATEWAY_PORT) -> int:
     """Resolve MEMORY_TENCENTDB_GATEWAY_PORT with validation."""
@@ -733,10 +798,10 @@ class MemoryTencentdbProvider(MemoryProvider):
         now = datetime.now(timezone.utc)
         user_ts = now.replace(microsecond=max(0, now.microsecond - 1000)).isoformat().replace("+00:00", "Z")
         assistant_ts = now.isoformat().replace("+00:00", "Z")
-        messages = [
-            {"role": "user", "content": user_content, "timestamp": user_ts},
-            {"role": "assistant", "content": assistant_content, "timestamp": assistant_ts},
-        ]
+        messages = _split_turn_messages(user_content, assistant_content, user_ts, assistant_ts)
+        if not messages:
+            logger.debug("memory-tencentdb sync skipped: empty turn")
+            return
 
         def _sync():
             try:
