@@ -60,6 +60,9 @@ export TDAI_LLM_MODEL="deepseek-chat"                     # 默认 gpt-4o
 export TDAI_LLM_MAX_TOKENS=4096
 export TDAI_LLM_TIMEOUT_MS=120000
 
+# 可选 — MemoryCore 单次 LLM 调用超时（L1 提取、L1 去重、Persona 生成），默认 180000
+export TDAI_MEMORY_LLM_TIMEOUT_MS=180000
+
 # 可选 — 服务配置
 export TDAI_GATEWAY_PORT=8420            # 监听端口，默认 8420
 export TDAI_GATEWAY_HOST="127.0.0.1"    # 监听地址，默认 127.0.0.1
@@ -458,6 +461,7 @@ memory:
 | `TDAI_LLM_MODEL` | `gpt-4o` | 全部 | 模型名称 |
 | `TDAI_LLM_MAX_TOKENS` | `4096` | 全部 | 最大输出 token |
 | `TDAI_LLM_TIMEOUT_MS` | `120000` | 全部 | LLM 请求超时 |
+| `TDAI_MEMORY_LLM_TIMEOUT_MS` | `180000` | 全部 | MemoryCore 单次 LLM 调用超时（L1 提取、L1 去重、Persona 生成）；与 `TDAI_LLM_TIMEOUT_MS` 相互独立，未设置时保持 180000 |
 | **Service 模式** |
 | `STATE_BACKEND` | (auto) | service | `redis` 或 `local` |
 | `REDIS_HOST` | `127.0.0.1` | service | Redis 地址 |

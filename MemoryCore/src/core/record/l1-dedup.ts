@@ -25,6 +25,7 @@ import { hasClientEmbedding, type EmbeddingService } from "../store/embedding.js
 import type { LLMRunner, Logger, TraceContext } from "../types.js";
 import { buildTraceParams } from "../types.js";
 import { recallL1Candidates } from "../tools/l1-candidate-recall.js";
+import { resolveLlmTimeoutMs } from "../llm-timeout.js";
 
 const TAG = "[memory-tdai][l1-dedup]";
 
@@ -164,7 +165,7 @@ async function runLlmJudgment(
         prompt: userPrompt,
         systemPrompt,
         taskId: "l1-conflict-detection",
-        timeoutMs: 180_000,
+        timeoutMs: resolveLlmTimeoutMs(),
         ...traceParams,
       });
     } else {
@@ -180,7 +181,7 @@ async function runLlmJudgment(
         prompt: userPrompt,
         systemPrompt,
         taskId: "l1-conflict-detection",
-        timeoutMs: 180_000,
+        timeoutMs: resolveLlmTimeoutMs(),
         ...traceParams,
       });
     }
