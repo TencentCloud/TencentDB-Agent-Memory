@@ -14,7 +14,7 @@ import { Hono } from "hono";
 import { serve } from "@hono/node-server";
 import { swaggerUI } from "@hono/swagger-ui";
 import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, join } from "node:path";
 
 import { loadConfig } from "./config.js";
@@ -203,7 +203,8 @@ export function runServer(): void {
   });
 }
 
-// Start server when run directly
-if (import.meta.url === `file://${process.argv[1]}`) {
+// Start server when run directly. pathToFileURL normalizes Windows
+// drive-letter paths (D:\...) to the file:///D:/... form used by import.meta.url.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   runServer();
 }
