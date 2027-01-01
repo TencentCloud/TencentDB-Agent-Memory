@@ -396,7 +396,7 @@ export class StandaloneLLMRunner implements LLMRunner {
       }
 
       this.logger?.debug?.(
-        `${tag} run() completed: ${totalMs}ms, steps=${steps.length}, output=${text.length} chars`,
+        `${tag} run() completed: taskId=${params.taskId}, ${totalMs}ms, steps=${steps.length}, output=${text.length} chars`,
       );
 
       // Log each step's activity (tool calls + text output)
@@ -454,7 +454,7 @@ export class StandaloneLLMRunner implements LLMRunner {
             : "") +
           ")";
       }
-      this.logger?.error(`${tag} run() failed after ${totalMs}ms: ${errMsg}`);
+      this.logger?.error(`${tag} run() failed: taskId=${params.taskId}, after ${totalMs}ms: ${errMsg}`);
 
       if (params.instanceId) {
         report("llm_call", {
