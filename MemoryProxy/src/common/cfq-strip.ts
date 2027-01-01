@@ -50,9 +50,9 @@ import {
 import {
   collectToolCallsFromBody,
   createToolCallCollector,
-  sseDataValue,
   type ToolCallCollector,
 } from "./cfq-settle-collector.js";
+import { replaceSseFrameData, sseFrameData, splitSseLines } from "./sse.js";
 import { log } from "../report/log.js";
 
 /** 结束帧被扣住超过这个时长就告警：客户端能感知到的首字/收尾延迟。 */
@@ -261,23 +261,14 @@ function trackEligible(
  */
 interface SseFrame {
   lines: string[];
-  /** 所有 `data:` 行的下标，按出现顺序。 */
-  dataLineIdxs: number[];
   /** 按 SSE 规范用 `\n` 拼接的全部 data 值。 */
   dataStr: string;
 }
 
 function parseFrame(block: string): SseFrame | null {
-  const lines = block.split(/\r?\n/);
-  const dataLineIdxs: number[] = [];
-  const values: string[] = [];
-  for (let i = 0; i < lines.length; i++) {
-    const value = sseDataValue(lines[i]);
-    if (value === null) continue;
-    dataLineIdxs.push(i);
-    values.push(value);
-  }
-  return dataLineIdxs.length > 0 ? { lines, dataLineIdxs, dataStr: values.join("\n") } : null;
+  const lines = splitSseLines(block);
+  const dataStr = sseFrameData(lines);
+  return dataStr === null ? null : { lines, dataStr };
 }
 
 /**
@@ -285,14 +276,7 @@ function parseFrame(block: string): SseFrame | null {
  * data 行的位置——`JSON.stringify` 不产生换行，单行足够；其它行（`event:` 等）原样保留。
  */
 function rebuildFrame(frame: SseFrame, data: unknown): string {
-  const [first, ...rest] = frame.dataLineIdxs;
-  const drop = new Set(rest);
-  const lines: string[] = [];
-  frame.lines.forEach((line, i) => {
-    if (i === first) lines.push(`data: ${JSON.stringify(data)}`);
-    else if (!drop.has(i)) lines.push(line);
-  });
-  return `${lines.join("\n")}\n\n`;
+  return `${replaceSseFrameData(frame.lines, JSON.stringify(data)).join("\n")}\n\n`;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
