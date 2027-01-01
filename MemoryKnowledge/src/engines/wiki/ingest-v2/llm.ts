@@ -38,6 +38,15 @@ export interface RawLlmConfig {
    * 完整文本"的兼容层。
    */
   stream?: boolean;
+  /**
+   * 上游会话 id，经 `x-opencode-session` 头发给 OpenCode 网关（Go/Zen 以及
+   * 转发到它的本地 context proxy）。缺这个头网关直接 400 `MissingSessionID`。
+   *
+   * 粒度由调用方决定（见 `wikiSessionId`）：同一「工作单元」内必须稳定，
+   * 否则每次请求都是冷缓存；粒度太粗（全局固定值）会让不相关请求共用一份
+   * prompt cache 命名空间，命中率与路由亲和都会变差。
+   */
+  sessionId?: string;
 }
 
 /** 归一化后的配置。 */
@@ -49,6 +58,7 @@ export interface NormalizedLlmConfig {
   maxTokens: number;
   timeoutMs: number;
   stream: boolean;
+  sessionId: string;
 }
 
 const DEFAULT_MODEL = "Memory-Model";
@@ -71,7 +81,24 @@ export function normalizeLlmConfig(raw: RawLlmConfig | undefined): NormalizedLlm
   const maxTokens = cfg.maxTokens ?? cfg.maxContextSize ?? DEFAULT_MAX_TOKENS;
   const timeoutMs = cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const stream = cfg.stream ?? false;
-  return { protocol, baseUrl, apiKey, model, maxTokens, timeoutMs, stream };
+  const sessionId = cfg.sessionId ?? "";
+  return { protocol, baseUrl, apiKey, model, maxTokens, timeoutMs, stream, sessionId };
+}
+
+/**
+ * wiki 侧统一的上游会话 id 约定：`wiki-<wikiId>-<scope>`。
+ *
+ * - `scope` 用工作单元而不是随机值：抽取/合并同一份源文件复用同一个 id，
+ *   才能命中上游 prompt cache（实测同 session 第二发 cache_read≈全量，
+ *   换 session 首发热缓存为 0）。
+ * - `scope` 会做 URL 编码：源文件名可能是中文/含斜杠，直接塞进 HTTP 头
+ *   会被 undici 拒绝。
+ */
+export function wikiSessionId(wikiId: string, scope: string): string {
+  // 调用方传进来的通常是 `wiki-<slug>`（目录名 / asset_id 都是这个形态），
+  // 已经带前缀时不再重复拼，避免出现 `wiki-wiki-xxx`。
+  const base = wikiId.startsWith("wiki-") ? wikiId : `wiki-${wikiId}`;
+  return `${base}-${encodeURIComponent(scope)}`;
 }
 
 export interface ChatParams {
@@ -112,9 +139,24 @@ export function createLlmClient(raw: RawLlmConfig | undefined): LlmClient {
   }
 
   // 按 protocol 选 AI SDK provider 工厂（两者都实现 LanguageModelV3 接口）。
+  // sessionId 非空时透传 x-opencode-session：OpenCode Go/Zen（以及转发到它的
+  // context proxy）缺这个头会直接 400 MissingSessionID。其他兼容上游不认识该头，
+  // 忽略即可，所以不做 hostname 判断（proxy 模式下 baseUrl 是本地地址，
+  // 按 opencode.ai 域名判断会漏掉）。
+  const headers = config.sessionId
+    ? { "x-opencode-session": config.sessionId }
+    : undefined;
   const provider = config.protocol === "anthropic"
-    ? createAnthropic({ baseURL: config.baseUrl, apiKey: config.apiKey })
-    : createOpenAI({ baseURL: config.baseUrl, apiKey: config.apiKey });
+    ? createAnthropic({
+        baseURL: config.baseUrl,
+        apiKey: config.apiKey,
+        ...(headers ? { headers } : {}),
+      })
+    : createOpenAI({
+        baseURL: config.baseUrl,
+        apiKey: config.apiKey,
+        ...(headers ? { headers } : {}),
+      });
 
   return {
     config,
@@ -133,6 +175,7 @@ export function createLlmClient(raw: RawLlmConfig | undefined): LlmClient {
         promptChars,
         maxOutputTokens: params.maxOutputTokens ?? config.maxTokens,
         timeoutMs: config.timeoutMs,
+        sessionId: config.sessionId || undefined,
       });
       log.debug(`LLM system prompt [${label}] (model=${config.model})`, { text: params.system.slice(0, 200) });
       log.debug(`LLM user prompt [${label}] (model=${config.model})`, { text: params.prompt.slice(0, 500) });

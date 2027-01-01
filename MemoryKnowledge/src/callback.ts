@@ -129,7 +129,7 @@ export function buildProgressFn(
  * Reads page titles + descriptions, asks LLM for a ≤100 char Chinese summary.
  * 复用 createLlmClient（自动走正确协议 openai/anthropic + Langfuse 追踪 + 超时处理）。
  */
-import { createLlmClient } from "./engines/wiki/ingest-v2/llm.js";
+import { createLlmClient, wikiSessionId } from "./engines/wiki/ingest-v2/llm.js";
 
 export async function generateWikiSummary(
   wikiId: string,
@@ -155,7 +155,7 @@ ${pageList}`;
 
   console.info(`${TAG} wiki summary LLM call start for ${wikiId} (model=${llm.model}, protocol=${llm.protocol}, pages=${pages.length})`);
   try {
-    const client = createLlmClient(llm);
+    const client = createLlmClient({ ...llm, sessionId: wikiSessionId(wikiId, "summary") });
     const text = await client.chat({
       system: "你是一个知识库摘要生成器。只输出摘要文本，不要输出其他内容。",
       prompt,

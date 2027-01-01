@@ -29,6 +29,7 @@ import type { BackendResolver } from "../core/backend-selection/index.js";
 import { applyMetadataEnvFromGatewayConfig } from "./metadata-env.js";
 import { applyTaskSourceEnvFromGatewayConfig } from "./task-source-env.js";
 import { initDataDirectories } from "../utils/pipeline-factory.js";
+import { buildLlmSessionHeaders } from "../core/llm-headers.js";
 import { SessionFilter } from "../utils/session-filter.js";
 import { WorkerPermitPool } from "../services/worker-permit-pool.js";
 import { createExtractorAdapter, SkillExtractor as SkillExtractorClass } from "../core/skill/skill-extractor.js";
@@ -3365,6 +3366,8 @@ export class TdaiGateway {
             headers: {
               "Content-Type": "application/json",
               Authorization: `Bearer ${effective.apiKey}`,
+              // OpenCode 网关缺会话头会 400 MissingSessionID（见 core/llm-headers.ts）。
+              ...buildLlmSessionHeaders(undefined),
             },
             body: JSON.stringify({
               model: effective.model || params.model,

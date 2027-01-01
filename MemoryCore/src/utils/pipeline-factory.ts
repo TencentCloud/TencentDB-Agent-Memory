@@ -601,6 +601,10 @@ export function createL1Runner(opts: {
 
       let totalExtracted = 0;
       let totalStored = 0;
+      // 抽取失败的分组：一旦有失败就**不能**推进游标，否则这一批 L0 消息会被
+      // 永久跳过（见上游 issue #1618）。旧实现无条件调 markL1ExtractionComplete，
+      // 上游一次 400/超时就会静默丢掉整批记忆。
+      const failedGroups: string[] = [];
       let lastSceneName: string | undefined;
       const profileScopes = new Set<string>();
       const l1PromptTargets = groups.map((group) => ({
@@ -649,6 +653,14 @@ export function createL1Runner(opts: {
 
         totalExtracted += l1Result.extractedCount;
         totalStored += l1Result.storedCount;
+        if (!l1Result.success) {
+          // LLM 调用失败（如上游 400/超时）。成功的分组照常落库，失败的这一批
+          // 靠「不推进游标 + 抛错」交给 pipeline-manager 的退避重试。
+          failedGroups.push(group.sessionId || "(empty)");
+          logger.error?.(
+            `${TAG} [l1] 分组抽取失败，游标不前进 session=${sessionKey} group=${group.sessionId || "(empty)"}`,
+          );
+        }
         if (l1Result.storedCount > 0) {
           // L2/L3 output is team+agent scoped, but each L2 extraction input must
           // stay bounded to the source session that just produced L1. Encode the
@@ -664,6 +676,16 @@ export function createL1Runner(opts: {
         if (l1Result.lastSceneName) {
           lastSceneName = l1Result.lastSceneName;
         }
+      }
+
+      if (failedGroups.length > 0) {
+        // 抛给 pipeline-manager：它已经有 30s 退避 + 最多 5 次的重试与告警，
+        // 且「失败时把消息放回 buffer」。这里抛错等价于「本批未完成」，
+        // 比无脑推进游标安全 —— 重试可能重复抽取已成功的分组，由 enableDedup 兜住。
+        throw new Error(
+          `${TAG} [l1] ${failedGroups.length}/${groups.length} 个分组抽取失败，游标未前进 ` +
+          `session=${sessionKey} groups=${failedGroups.join(",")}`,
+        );
       }
 
       // Use maxRecordedAtMs (write time) of the **processed** slice as cursor —

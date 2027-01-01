@@ -20,6 +20,7 @@ import fsPromises from "node:fs/promises";
 import path from "node:path";
 import { APICallError, generateText, streamText, tool, stepCountIs, jsonSchema } from "ai";
 import { createOpenAI } from "@ai-sdk/openai";
+import { buildLlmSessionHeaders } from "../../core/llm-headers.js";
 import { report } from "../../core/report/reporter.js";
 import type {
   LLMRunner,
@@ -306,6 +307,9 @@ export class StandaloneLLMRunner implements LLMRunner {
       baseURL: this.config.baseUrl,
       apiKey: this.config.apiKey,
       compatibility: "compatible",
+      // OpenCode 网关要求稳定会话头，缺失会 400 MissingSessionID；用本次运行的
+      // 业务会话 id（L1/技能抽取都有），保证同一会话命中同一份 prompt cache。
+      headers: buildLlmSessionHeaders(params.sessionId),
     });
 
     // Select tools based on mode + storage
