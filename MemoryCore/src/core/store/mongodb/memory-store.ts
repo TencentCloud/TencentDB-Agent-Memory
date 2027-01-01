@@ -417,12 +417,12 @@ export class MongoMemoryStore implements IMemoryStore {
     const coll = await this.coll(COLLECTIONS.L0);
     const doc = l0RecordToDoc(record);
     // Shard-key-safe upsert: see upsertL1.
-    await coll.replaceOne(
+    const write = await coll.replaceOne(
       { _id: doc._id, team_id: doc.team_id, agent_id: doc.agent_id } as never,
       doc as never,
       { upsert: true },
     );
-    return true;
+    return write.acknowledged;
   }
 
   /**
@@ -441,7 +441,7 @@ export class MongoMemoryStore implements IMemoryStore {
     const coll = await this.coll(COLLECTIONS.L0);
     const docs = records.map((r) => l0RecordToDoc(r));
     const res = await coll.insertMany(docs as never[], { ordered: true });
-    return res.insertedCount;
+    return res.acknowledged ? res.insertedCount : 0;
   }
 
   async deleteL0(recordId: string, filter?: IsolationFilter): Promise<boolean> {
