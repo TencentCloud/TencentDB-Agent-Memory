@@ -14,6 +14,7 @@ import {
   mergeResponsesToolCalls,
   serializeArguments,
 } from "./responses-payload.js";
+import { joinSseData } from "./sse.js";
 
 export type SettleCollectProtocol = "anthropic" | "openai" | "responses";
 
@@ -46,25 +47,6 @@ export interface CollectorDiagnostics {
 
 function newDiagnostics(): CollectorDiagnostics {
   return { blocks: 0, parseErrors: 0, endFrame: null, failed: false, unclosed: 0, droppedNoId: 0 };
-}
-
-/** 一行是 `data:` 字段时返回它的值（按规范去掉冒号后的一个空格），否则 null。 */
-export function sseDataValue(line: string): string | null {
-  if (!line.startsWith("data:")) return null;
-  return line.slice(line.startsWith("data: ") ? 6 : 5);
-}
-
-/**
- * 一个 SSE 事件块的 data 载荷：按规范把所有 `data:` 行的值用 `\n` 拼接。
- * 没有 data 行时返回 null。
- */
-export function joinSseData(block: string): string | null {
-  let values: string[] | null = null;
-  for (const line of block.split(/\r?\n/)) {
-    const value = sseDataValue(line);
-    if (value !== null) (values ??= []).push(value);
-  }
-  return values ? values.join("\n") : null;
 }
 
 function parseData(
