@@ -46,10 +46,13 @@ export function sanitizeText(text: string): string {
   cleaned = cleaned.replace(/¥¥\[[\s\S]*?\]¥¥/g, "");
 
   // Remove line-leading timestamps, e.g. "[Tue 2026-03-24 03:48 UTC]"
-  // or "[Tue 2026-03-24 20:21 GMT+8]", "[Thu 2026-03-24 01:51 GMT+5:30]"
-  // Matches brackets containing word chars, digits, hyphens, colons, plus signs,
-  // and spaces — the '+' is needed for timezone offsets like GMT+8, GMT+5:30.
-  cleaned = cleaned.replace(/^\[[\w\d\-:+ ]+\]\s*/gm, "");
+  // or "[Tue 2026-03-24 20:21 GMT+8]", "[Thu 2026-03-24 01:51 GMT+5:30]".
+  // Require a date + time so ordinary bracketed labels like "[TODO]" or "[1]"
+  // are not mistaken for framework timestamps and stripped from user content.
+  cleaned = cleaned.replace(
+    /^\[(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?(?:\s+(?:UTC|GMT(?:[+-]\d{1,2}(?::\d{2})?)?))?\]\s*/gmi,
+    "",
+  );
 
   // Remove gateway media-attachment markers:
   //   [media attached: /path/to/file.png (image/png) | /path/to/file.png]

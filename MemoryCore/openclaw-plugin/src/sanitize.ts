@@ -35,7 +35,12 @@ export function sanitizeText(text: string): string {
   cleaned = cleaned.replace(/¥¥\[[\s\S]*?\]¥¥/g, "");
 
   // Line-leading timestamps: [Tue 2026-03-24 03:48 UTC] / GMT+8 / GMT+5:30
-  cleaned = cleaned.replace(/^\[[\w\d\-:+ ]+\]\s*/gm, "");
+  // Keep the pattern aligned with src/utils/sanitize.ts: require date + time
+  // so ordinary bracketed labels like [TODO] / [x] / [1] stay intact.
+  cleaned = cleaned.replace(
+    /^\[(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?(?:\s+(?:UTC|GMT(?:[+-]\d{1,2}(?::\d{2})?)?))?\]\s*/gmi,
+    "",
+  );
 
   // Gateway media-attachment markers
   cleaned = cleaned.replace(/\[media attached:[^\]]*\]\s*/g, "");
