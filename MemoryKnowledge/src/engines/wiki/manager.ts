@@ -429,7 +429,7 @@ function loadReadModel(db: DatabaseType.Database): { pg: PageGraph; metaById: Ma
       snippet: r.snippet ?? "",
     });
   }
-  // Keep the existing table-scan order explicit for equal-degree related pages.
+  // Match the existing edge order for ties in this snapshot; re-indexing may change it.
   const edgeRows = db.prepare("SELECT source_id, target_id FROM graph_edge ORDER BY rowid").all() as Array<{
     source_id: string;
     target_id: string;
@@ -496,6 +496,9 @@ function loadKeywordReadModel(
   if (degreeIds.size) {
     // UNION de-duplicates reciprocal wikilinks, matching graph degree. Count
     // only edges whose endpoints exist and are visible, as in the full model.
+    // Drive the metadata lookups from those neighbours, not from all wiki pages.
+    const hiddenTypes = [...HIDDEN_TYPES];
+    const hiddenParams = hiddenTypes.map(() => "?").join(", ");
     const degrees = db.prepare(`
       WITH wanted(id) AS (SELECT DISTINCT value FROM json_each(?)),
       neighbours(id, neighbour) AS (
@@ -507,11 +510,12 @@ function loadKeywordReadModel(
       )
       SELECT n.id AS id, COUNT(*) + SUM(n.id = n.neighbour) AS degree
         FROM neighbours n
-        JOIN page_meta a ON a.page_id = n.id
-        JOIN page_meta b ON b.page_id = n.neighbour
-       WHERE COALESCE(a.type, 'other') <> 'query' AND COALESCE(b.type, 'other') <> 'query'
+        CROSS JOIN page_meta a ON a.page_id = n.id
+        CROSS JOIN page_meta b ON b.page_id = n.neighbour
+       WHERE COALESCE(a.type, 'other') NOT IN (${hiddenParams})
+         AND COALESCE(b.type, 'other') NOT IN (${hiddenParams})
        GROUP BY n.id
-    `).all(JSON.stringify([...degreeIds])) as Array<{ id: string; degree: number }>;
+    `).all(JSON.stringify([...degreeIds]), ...hiddenTypes, ...hiddenTypes) as Array<{ id: string; degree: number }>;
     for (const { id, degree } of degrees) pg.degree.set(id, degree);
   }
   return { pg, metaById };
@@ -1002,10 +1006,10 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     const finalLimit = limit > 0 ? limit : DEFAULT_LIMIT;
 
     if (hop === 0) {
-      // All of the selective reads must see the same index snapshot, including FTS.
+      // Keep FTS and metadata on one synchronous read snapshot. If this connection
+      // already has a transaction, better-sqlite3 uses a savepoint for this scope.
       return db.transaction(() => {
-        const hits = ftsSearch(db, query, finalLimit)
-          .slice(0, finalLimit).map((s) => ({ id: s.id, score: s.score, hop: 0 }));
+        const hits = ftsSearch(db, query, finalLimit).map((s) => ({ id: s.id, score: s.score, hop: 0 }));
         if (hits.length === 0) return { results: [], links: [], count: 0 };
         const { pg, metaById } = loadKeywordReadModel(db, hits.map((h) => h.id));
         return buildSearchResponse(hits, pg, metaById);

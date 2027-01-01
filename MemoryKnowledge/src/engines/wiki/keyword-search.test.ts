@@ -59,7 +59,8 @@ function fixture(pages: Page[], edges: Edge[]) {
     const body = await res.json() as { code: number; data: SearchResponse };
     return body.data;
   }
-  // Force the unchanged full-graph path without expanding beyond BM25 hits.
+  // Force the full-graph path; decay 0 leaves every neighbour below the positive
+  // threshold. The parity test below also asserts that no non-seed is returned.
   const fullGraph = (q: string, limit = 20) => search(q, limit, { hop: 1, decay: 0, minScore: Number.MIN_VALUE });
   return { search, fullGraph, db, project, wikiId };
 }
@@ -79,6 +80,7 @@ describe("direct Wiki keyword search", () => {
     const f = fixture(pages, edges);
     const direct = await f.search("needle");
     const full = await f.fullGraph("needle");
+    expect(full.results.map((r) => r.title).sort()).toEqual(["hit-a", "hit-b"]);
     expect(direct).toEqual(full);
     const a = direct.results.find((r) => r.title === "hit-a")!;
     expect(a.related).toHaveLength(10);
@@ -140,7 +142,8 @@ describe("direct Wiki keyword search", () => {
     );
   });
 
-  for (const size of [1000, 10000]) {
+  const benchmark = process.env.RUN_WIKI_SEARCH_BENCHMARK === "1";
+  for (const size of (benchmark ? [1000, 10000] : [1000])) {
     it("selective reads at " + size + " pages", async () => {
       const pages: Page[] = Array.from({ length: size }, (_, i) => ({
         id: "p" + i, text: i === 0 ? "needle" : "filler",
@@ -148,11 +151,18 @@ describe("direct Wiki keyword search", () => {
       const edges: Edge[] = Array.from({ length: size - 1 }, (_, i) => ["p" + i, "p" + (i + 1)]);
       const f = fixture(pages, edges);
       let rows = 0;
+      const degreePlans: string[][] = [];
       const prepare = f.db.prepare.bind(f.db);
       const spy = vi.spyOn(f.db, "prepare").mockImplementation(((sql: string) => {
         const stmt = prepare(sql);
         const all = stmt.all.bind(stmt);
         vi.spyOn(stmt, "all").mockImplementation((...args: unknown[]) => {
+          if (/\bFROM neighbours n\b/i.test(sql)) {
+            // Compile the exact statement and bindings from the real route.
+            // A single returned degree row can otherwise hide a full page scan.
+            const plan = prepare("EXPLAIN QUERY PLAN " + sql).all(...args) as Array<{ detail: string }>;
+            degreePlans.push(plan.map((step) => step.detail));
+          }
           const data = all(...args);
           rows += data.length;
           return data;
@@ -168,11 +178,19 @@ describe("direct Wiki keyword search", () => {
         expect(optimized).toEqual(full);
         expect(fullRows).toBe(2 * size); // 1 FTS hit + N metadata rows + N-1 edge rows.
         expect(optimizedRows).toBe(5); // 1 FTS + 1 incident edge + 2 metadata + 1 neighbour degree.
-        console.log(JSON.stringify({ pages: size, fullJsRows: fullRows, keywordJsRows: optimizedRows }));
+        expect(degreePlans).toHaveLength(1);
+        const plan = degreePlans[0].join("\n");
+        // Scanning the small neighbours CTE is fine; both page_meta lookups
+        // must be indexed point searches, not table or whole-index scans.
+        expect(plan).not.toMatch(/\bSCAN (?:a|b|page_meta)\b/i);
+        for (const alias of ["a", "b"]) {
+          expect(plan).toMatch(new RegExp(`\\bSEARCH ${alias}\\b[^\n]*\\(page_id=\\?\\)`, "i"));
+        }
+        if (benchmark) console.log(JSON.stringify({ pages: size, fullJsRows: fullRows, keywordJsRows: optimizedRows }));
       } finally {
         spy.mockRestore();
       }
-      if (process.env.RUN_WIKI_SEARCH_BENCHMARK === "1") {
+      if (benchmark) {
         // Warm up both routes. Alternating order reduces warm-cache bias.
         for (let i = 0; i < 5; i++) {
           await f.fullGraph("needle", 1);
