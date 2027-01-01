@@ -100,6 +100,8 @@ function initSchema(db: Database.Database): void {
        PRIMARY KEY (source_id, target_id)
      );`,
   );
+  // Reverse adjacency lookups need an index too; the primary key covers outgoing edges.
+  db.exec("CREATE INDEX IF NOT EXISTS graph_edge_target_idx ON graph_edge(target_id)");
 
   // ④ Source 管理表（003：源文件一等实体）。DDL 本轮建好保持 schema 稳定，
   //    读写方法（readSources/writeSource/markIngested/deleteSource）在 003 阶段补齐。
