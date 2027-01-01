@@ -104,6 +104,34 @@ export function isDshRuntimeContextSnapshot(text: string): boolean {
 }
 
 /**
+ * dsh 0.2.2+ 在每个 LLM step 前追加的时间采样前言（issue #2055）。
+ *
+ * rc.5 实测：Anthropic Messages 协议下 serialize.ts 会把它并进前一条 user
+ * 消息的最后一个 text block，形如：
+ *
+ *   Time sampled while preparing turn 1, step 2: 2026-12-04T22:59:30+08:00[Asia/Shanghai]
+ *   Browser time zone for this request: unavailable. ...
+ *   Elapsed since the preceding step context: 0s.
+ *
+ * 必须按「行首 + 完整模板 + ISO 时间戳」匹配：只凭自然语言前缀会误伤用户
+ * 真的在问这句话；真实用户输入不会自带 ISO 时间戳。
+ */
+const DSH_TIME_SAMPLED_RE =
+  /(?:^|\n)[ \t]*Time sampled while preparing turn \d+, step \d+: \d{4}-\d{2}-\d{2}T/;
+
+/**
+ * 剥掉 dsh 追加在消息末尾的时间采样前言。
+ *
+ * dsh 总是把它 append 在真实输入之后、位于消息末尾，所以从标记行截断即可；
+ * 未命中时原样返回。返回空串表示「整条消息只有前言」，调用方
+ * （extractLatestUserMessage）会继续向前找真实提问。
+ */
+function stripDshTimeSampled(text: string): string {
+  const match = DSH_TIME_SAMPLED_RE.exec(text);
+  return match ? text.slice(0, match.index).trimEnd() : text;
+}
+
+/**
  * 从原始 user content 文本抽取用户真实键入。
  *
  * 返回空字符串意味着"这条 user message 全是 harness 噪声"，调用方应据此
@@ -113,6 +141,10 @@ export function isDshRuntimeContextSnapshot(text: string): boolean {
  * agent-adapters 各自的 extractUserText 实现）。
  */
 export function extractUserQueryText(raw: string): string {
+  // DSH 每步追加的时间采样前言不是用户键入：先剥掉，避免它（或它前面的
+  // 真实输入）被当成最后一条 user 消息写进 L0。见 issue #2055。
+  raw = stripDshTimeSampled(raw);
+
   // 0) CC 内部 prompt / tool_result 伪装 / 表单回执 → 整条丢弃（不写 L0）
   //    这是最高优先级：即便同时含 <user_query> 也整条判定为非人类输入。
   //    真实用户输入不会命中这些锚定在开头/整串的模式。
