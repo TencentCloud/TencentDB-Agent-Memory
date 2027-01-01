@@ -320,6 +320,20 @@ function parseHeaderMap(raw: unknown): Record<string, string> | undefined {
  * noise (and would make "did I configure this right?" harder to answer at
  * a glance).
  */
+function parseHttpOrigin(raw: string, fieldName: string): string {
+  const trimmed = raw.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`${fieldName} is not a valid URL: ${raw}`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`${fieldName} must use http or https scheme: ${raw}`);
+  }
+  return trimmed.replace(/\/+$/, "");
+}
+
 function parseUpstreamAgents(
   raw: Record<string, { url?: string; apiKey?: string } | null | undefined> | undefined,
 ): Record<string, { url: string; apiKey?: string }> {
@@ -576,6 +590,23 @@ export function buildConfig(
       ? yaml.sessionInit.debugForceUserId.trim()
       : undefined,
     debugVerboseLogging: yaml.sessionInit?.debugVerboseLogging ?? false,
+    initLink: (() => {
+      const raw = yaml.sessionInit?.initLink;
+      if (typeof raw?.hubOrigin !== "string" || !raw.hubOrigin.trim()) return undefined;
+      const hubOrigin = parseHttpOrigin(raw.hubOrigin, "sessionInit.initLink.hubOrigin");
+      const proxyOrigin = typeof raw.proxyOrigin === "string" && raw.proxyOrigin.trim()
+        ? parseHttpOrigin(raw.proxyOrigin, "sessionInit.initLink.proxyOrigin")
+        : undefined;
+      return {
+        hubOrigin,
+        ...(proxyOrigin ? { proxyOrigin } : {}),
+        ttlMinutes: typeof raw.ttlMinutes === "number"
+          && Number.isFinite(raw.ttlMinutes)
+          && raw.ttlMinutes > 0
+          ? Math.min(raw.ttlMinutes, 60)
+          : undefined,
+      };
+    })(),
   },
     tdai: {
       enabled: yaml.tdai?.enabled ?? DEFAULT_CONFIG.tdai.enabled,

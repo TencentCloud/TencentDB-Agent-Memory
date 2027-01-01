@@ -1,6 +1,7 @@
 /** Hono app factory — registers all routes. */
 
 import { Hono } from "hono";
+import { cors } from "hono/cors";
 import { accessKeyMiddleware } from "./accessKeys.js";
 import { runOpenaiChatPipeline } from "./pipeline/runners/openai-chat.js";
 import { runAnthropicPipeline } from "./pipeline/runners/anthropic.js";
@@ -14,6 +15,7 @@ import { apiKeyToKeyId, extractBearerToken } from "./opik.js";
 import { createSkillBridgeHandler } from "./skill/skill-bridge.js";
 import { createMemoryBridgeHandler } from "./memory/memory-bridge.js";
 import { createInstanceDestroyHandler } from "./routes/instance-destroy.js";
+import { registerSessionInitLinkRoutes } from "./routes/session-init-link.js";
 import { createRateLimitHandlers } from "./routes/rate-limits.js";
 import { createModelAliasHandler } from "./routes/model-aliases.js";
 import { hasAnalyseMarker, hasCostGuardMarker } from "./routes/whitelist.js";
@@ -34,8 +36,21 @@ export function createApp(
   // Route registration and stateful infrastructure are intentionally pinned.
   const config = getConfig();
 
+  const initLinkHubOrigin = config.sessionInit?.initLink?.hubOrigin;
   const accessKeysFile = process.env.TDAI_PROXY_ACCESS_KEYS_FILE?.trim();
-  if (accessKeysFile) app.use("*", accessKeyMiddleware(accessKeysFile));
+  if (accessKeysFile) {
+    app.use(
+      "*",
+      accessKeyMiddleware(
+        accessKeysFile,
+        initLinkHubOrigin
+          // Match ONLY the exact single-segment `/v3/session/init-link/:token`
+          // route so multi-segment paths cannot bypass auth and reach `POST /*`.
+          ? { publicPathPatterns: [/^\/v3\/session\/init-link\/[^/]+$/] }
+          : undefined,
+      ),
+    );
+  }
 
   // Eagerly activate storage/bindingRepo so bridge-only requests (no main
   // /v1/messages hits yet) can still recover session state via L2 fallthrough
@@ -181,6 +196,19 @@ export function createApp(
       createSessionForceArchiveHandler(getConfig())(c),
     );
   });
+
+  // ── Session-init web link（headless 弹链接方案的浏览器端点） ───────────────
+  // 页面托管在 Memory Hub（不同 origin），需要 CORS。256-bit 一次性 token 本身即
+  // 能力凭证（无 cookie）；仅允许配置的 Hub origin，未知/过期/已消费 token 在
+  // handler 内拒绝。未配置 sessionInit.initLink.hubOrigin 时不注册，零副作用。
+  if (initLinkHubOrigin) {
+    app.use("/v3/session/init-link/:token", cors({
+      origin: new URL(initLinkHubOrigin).origin,
+      allowMethods: ["GET", "POST", "OPTIONS"],
+      allowHeaders: ["Content-Type"],
+    }));
+    registerSessionInitLinkRoutes(app, getConfig);
+  }
 
   // ── Whitelisted primary endpoints ────────────────────────────────────────
   app.post("/v1/messages", (c) => handleAnthropicMessages(c, getConfig()));

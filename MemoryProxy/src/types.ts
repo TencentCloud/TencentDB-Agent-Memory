@@ -210,6 +210,29 @@ export interface SessionInitConfig {
   /** Max retries before degrading (bypass session init on next request). */
   maxRetries: number;
   /**
+   * Web-link fallback for headless agents (dsh without `ask_user_question` or
+   * Hermes without `clarify`, carrying a stable conversation/session id).
+   *
+   * When configured, an unbound headless request that misses recovery, account
+   * defaults, and header presets is answered directly with a protocol-compatible
+   * init link (`{hubOrigin}/#/session-init?proxy=...&token=...`); once the user
+   * binds in the browser, subsequent requests recover via SessionStore. Unset
+   * (default): headless requests keep existing silent bypass. `mem:session-reset`
+   * under headless returns a rebind link when configured.
+   *
+   * Deployment note: init-link tokens live in proxy process memory, so browser
+   * requests must reach the pod that minted the token (single pod or
+   * sticky-session routing); a pod restart drops outstanding tokens.
+   */
+  initLink?: {
+    /** Memory Hub page origin (http/https), e.g. `http://127.0.0.1:8125`. Presence enables the feature. */
+    hubOrigin: string;
+    /** Browser-reachable public MemoryProxy origin (http/https). Defaults to the request origin. */
+    proxyOrigin?: string;
+    /** Token TTL in minutes. Default 10, capped at 60. */
+    ttlMinutes?: number;
+  };
+  /**
    * Whether to append the `[Agent]` section of the `<session_context>` block
    * (agent id / name / description / prompt) to the system prompt on every
    * request after session init completes.
@@ -1112,6 +1135,11 @@ export interface RawYamlConfig {
       agentHeader?: string;
       taskHeader?: string;
       onMismatch?: "form" | "bypass";
+    };
+    initLink?: {
+      hubOrigin?: string;
+      proxyOrigin?: string;
+      ttlMinutes?: number;
     };
   };
   tdai?: {

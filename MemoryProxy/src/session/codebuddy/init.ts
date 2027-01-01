@@ -93,6 +93,13 @@ export interface SessionRequestContext {
    * 未设置时默认 true（向新版对齐）。
    */
   questionsAsArray?: boolean;
+  /**
+   * True for headless dsh (no `ask_user_question`) or Hermes (no `clarify`)
+   * requests that cannot render interactive tool forms. When `initLink.hubOrigin`
+   * is configured and automatic binding misses, handleSessionInit defers to the
+   * web-link fallback instead of persisting a permanent bypass.
+   */
+  headless?: boolean;
 }
 
 export interface SessionInitResult {
@@ -147,6 +154,14 @@ export interface SessionInitResult {
    * interface so `session/index.ts`'s union type stays uniform.
    */
   systemAppend?: string | null;
+  /**
+   * True when an unbound headless request missed automatic binding (recovery /
+   * account default / header preset) and `config.initLink.hubOrigin` is set.
+   * Caller mints an init link and answers directly without persisting bypass.
+   */
+  needsInitLink?: boolean;
+  /** User-readable reason why account default fell back (for init-link notice). */
+  defaultFallbackNotice?: string;
   /**
    * 原始 FormData —— 当 `intercepted === true` 时**总是**填充。
    *
@@ -307,7 +322,7 @@ function isFreshCBConversation(messages: MessageArr): boolean {
   return userCount <= 1;
 }
 
-async function fetchTeamsAndAgents(
+export async function fetchTeamsAndAgents(
   userId: string,
   config: SessionInitConfig,
   metadataClient: MetadataClient,
@@ -948,7 +963,7 @@ async function handleSessionInitInner(
     // 与下面通用 header-preselect 块分开写:非 header-only agent(codebuddy /
     // workbuddy / dsh / opencode / codex)保留"只有 team → advance 到 agent form"
     // 的旧语义,form 对这些客户端本来就有效。
-    if (isHeaderOnlyAgent(agentSource)) {
+    if (isHeaderOnlyAgent(agentSource) || reqCtx.headless === true) {
       const prHo = presetIdentity && config.headerAutoSelect?.enabled
         ? resolvePresetIdentity(teams, presetIdentity)
         : null;
@@ -980,8 +995,8 @@ async function handleSessionInitInner(
           config, store, messages, metadataClient, userKey, spaceId,
         );
       }
-      // preset 未命中 → bypass(不弹 form,不注入)。下次请求头修对了会 recreate
-      // uninitialized state,重新走一遍 canRegister 判定。
+      // preset 未命中 → headless 且配置了 initLink 时交给 web-link 兜底（不落 bypass，
+      // 让用户浏览器完成绑定后下一轮直接 recover）；否则按原有逻辑静默 bypass。
       const reason = !presetIdentity
         ? "no-preset-headers"
         : !config.headerAutoSelect?.enabled
@@ -989,6 +1004,18 @@ async function handleSessionInitInner(
           : prHo?.hadMismatch
             ? "preset-mismatch"
             : "preset-partial (team resolved but agent missing/invalid)";
+      if (reqCtx.headless === true && config.initLink?.hubOrigin) {
+        console.log(
+          `[session-init:cb] session=${compositeKey} headless agent=${agentSource} ${reason} → defer to init-link`,
+        );
+        return {
+          intercepted: false,
+          bypassed: true,
+          needsInitLink: true,
+          defaultFallbackNotice: pendingDefaultFallbackNotice,
+          resetFlow: state?.resetFlow ?? false,
+        };
+      }
       console.warn(
         `[session-init:cb] session=${compositeKey} header-only agent=${agentSource} ${reason} → bypass (no form popup)`,
       );

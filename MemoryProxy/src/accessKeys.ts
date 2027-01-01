@@ -38,7 +38,11 @@ export function isAllowed(presented: string[], keys: string[]): boolean {
   return ok;
 }
 
-export function accessKeyMiddleware(path: string): MiddlewareHandler {
+export function accessKeyMiddleware(
+  path: string,
+  options?: { publicPathPatterns?: readonly RegExp[] },
+): MiddlewareHandler {
+  const publicPathPatterns = options?.publicPathPatterns ?? [];
   let mtimeMs = -1;
   let keys: string[] = [];
   const load = (): string[] => {
@@ -52,7 +56,12 @@ export function accessKeyMiddleware(path: string): MiddlewareHandler {
   load();
 
   return async (c, next) => {
-    if (c.req.path === "/health") return next();
+    if (
+      c.req.path === "/health" ||
+      publicPathPatterns.some((pattern) => pattern.test(c.req.path))
+    ) {
+      return next();
+    }
     let current = keys;
     try {
       current = load();

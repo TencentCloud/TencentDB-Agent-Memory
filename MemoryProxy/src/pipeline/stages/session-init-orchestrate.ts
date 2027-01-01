@@ -57,6 +57,7 @@ import type {
 } from "../../session/index.js";
 import type { PresetIdentity } from "../../session/preset.js";
 import type { MetadataClient } from "../../meta/client.js";
+import { stageResponseTailFix } from "./response-tail-fix.js";
 
 /** Recover 命中时由 caller 自定的 initResult 构造 (protocol 特化); 可 async 以便 caller dynamic import */
 export type RecoverApplyFn = (
@@ -111,6 +112,10 @@ export interface SessionInitOrchestrateInput {
    *   if (requestKind === "fork" && !recovered?.status !== "initialized") → passthrough
    */
   forkPassthroughHook?: (recovered: Awaited<ReturnType<SessionStore["getOrRecover"]>>) => SessionInitResult | null;
+  /** Raw request URL used as proxyOrigin fallback when minting headless init links. */
+  requestUrl?: string;
+  /** Anthropic extended-thinking flag forwarded to buildMemResponse when minting init links. */
+  thinking?: boolean;
 }
 
 export interface SessionInitOrchestrateResult {
@@ -184,6 +189,7 @@ export async function stageSessionInitOrchestrate(
     };
   }
 
+  let reqCtx: SessionRequestContext | undefined;
   if (recovered && isTerminalState) {
     // Recover branch — protocol-specific rebuild via callback
     const applied = await input.buildRecoverInitResult(recovered, input.recoveryMessages);
@@ -199,19 +205,46 @@ export async function stageSessionInitOrchestrate(
   } else {
     wentThroughStateMachine = true;
     const synthesizedMessages = input.synthesizeMessages();
+    reqCtx = input.buildReqCtx();
     initResult = await handleSessionInit(
       input.sessionKey,
       input.userId,
       synthesizedMessages,
       input.config.sessionInit,
       store,
-      input.buildReqCtx(),
+      reqCtx,
       input.agentSourceForState,
       metadataClient,
       input.kernelUserKey,
       input.spaceId,
       presetIdentity,
     );
+  }
+
+  // Headless web-link fallback (dsh without ask_user_question / hermes without clarify)
+  if (initResult.needsInitLink && reqCtx) {
+    const { tryBuildInitLinkResponse } = await import("../../session/init-link.js");
+    const linkResp = tryBuildInitLinkResponse({
+      config: input.config,
+      compositeKey,
+      sessionId: input.sessionKey,
+      agentSource: input.agentSourceForState,
+      userId: input.userId,
+      userKey: input.kernelUserKey,
+      spaceId: input.spaceId,
+      purpose: "init",
+      requestUrl: input.requestUrl,
+      protocol: reqCtx.protocol ?? "openai",
+      stream: reqCtx.stream,
+      thinking: input.thinking,
+      noticePrefix: initResult.defaultFallbackNotice,
+    });
+    if (linkResp) {
+      const response = reqCtx.protocol === "anthropic"
+        ? stageResponseTailFix(linkResp, input.agentSourceForState, reqCtx.stream)
+        : linkResp;
+      return { proceed: false, response, initResult, wentThroughStateMachine };
+    }
   }
 
   // Intercept branch (form / reset confirmation)
