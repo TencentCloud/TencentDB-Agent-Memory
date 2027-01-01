@@ -13,6 +13,7 @@
 
 import { createWriteStream, mkdirSync, existsSync, type WriteStream } from "node:fs";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { hostname } from "node:os";
 import { log } from "./report/log.js";
 
@@ -74,6 +75,17 @@ export interface ArchivedSpan {
 }
 
 // ── Lifecycle ────────────────────────────────────────────────────────────────
+
+/**
+ * Resolve the project root from a module URL.
+ *
+ * `URL.pathname` keeps a leading slash on Windows paths (e.g. `/C:/repo`) and
+ * percent-encodes spaces, so passing it to `resolve()` produces an invalid or
+ * wrong directory. `fileURLToPath` returns a native path on every platform.
+ */
+export function resolveProjectRoot(metaUrl: string): string {
+  return resolve(fileURLToPath(new URL("../", metaUrl)));
+}
 
 /**
  * initTraceArchive 初始化 trace 归档系统。
