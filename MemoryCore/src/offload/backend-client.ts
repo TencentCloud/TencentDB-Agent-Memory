@@ -313,8 +313,10 @@ export class BackendClient {
         },
         (res) => {
           let data = "";
-          res.on("data", (chunk: Buffer) => {
-            data += chunk.toString();
+          // 按块 toString() 会把跨块的多字节字符解成 U+FFFD；setEncoding 内部带 StringDecoder
+          res.setEncoding("utf8");
+          res.on("data", (chunk: string) => {
+            data += chunk;
           });
           res.on("end", () => {
             clearTimeout(timer);
