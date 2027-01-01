@@ -317,15 +317,21 @@ async function reclaimExpiredMmds(
 
     // Read activeMmdFile from state.json to protect it
     let activeMmdFile: string | null = null;
+    let stateAvailable = false;
     try {
       const stateFile = join(agentDir, "state.json");
       if (existsSync(stateFile)) {
         const stateRaw = await readFile(stateFile, "utf-8");
         const state = JSON.parse(stateRaw) as Record<string, unknown>;
         activeMmdFile = typeof state.activeMmdFile === "string" ? state.activeMmdFile : null;
+        stateAvailable = true;
       }
     } catch {
-      /* state.json unreadable — proceed without protection (conservative: skip all) */
+      /* handled below: skip MMD reclamation when active file cannot be determined */
+    }
+    if (!stateAvailable) {
+      logger.debug?.(`${TAG} Step 3: state.json missing or unreadable for ${agentDir}, skipping MMD reclamation`);
+      continue;
     }
 
     let mmdFiles: string[];
