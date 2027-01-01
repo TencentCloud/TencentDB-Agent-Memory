@@ -10,6 +10,7 @@
  * replacement. L3 compression must skip messages carrying this marker.
  */
 import { readMmd, listMmds } from "./storage.js";
+import { computeMmdFingerprint } from "./mmd-fingerprint.js";
 import { PLUGIN_DEFAULTS, type PluginConfig, type PluginLogger } from "./types.js";
 import { createL3TokenCounter } from "./l3-token-counter.js";
 import { traceOffloadDecision } from "./opik-tracer.js";
@@ -151,7 +152,7 @@ export async function maybeUpdateMmdInMessages(
   }
   if (!mmdContent) return false;
 
-  const newFp = computeFingerprint(mmdContent);
+  const newFp = computeMmdFingerprint(mmdContent);
   const lastFp = stateManager.getInjectedMmdVersion(activeMmdFile);
   if (newFp === lastFp) return false;
 
@@ -307,7 +308,6 @@ function removeMmdMessages(messages: any[]): void {
     }
   }
 }
-
 async function buildActiveMmdText(
   stateManager: OffloadStateManager,
   logger: PluginLogger,
@@ -327,7 +327,7 @@ async function buildActiveMmdBlock(
     if (!mmdContent) return null;
     stateManager.setInjectedMmdVersion(
       activeMmdFile,
-      computeFingerprint(mmdContent),
+      computeMmdFingerprint(mmdContent),
     );
     const metaMatch = mmdContent.match(/^%%\{\s*(.*?)\s*\}%%/);
     let taskGoal = "";
@@ -367,8 +367,4 @@ async function buildActiveMmdBlock(
     );
     return null;
   }
-}
-
-function computeFingerprint(content: string): string {
-  return `${content.length}:${content.slice(0, 64)}`;
 }
