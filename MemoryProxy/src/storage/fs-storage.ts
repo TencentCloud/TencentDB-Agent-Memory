@@ -38,15 +38,26 @@ export class FsStorage implements ProxyStorage {
   }
 
   private async ensureDir(filePath: string): Promise<void> {
-    await fs.mkdir(dirname(filePath), { recursive: true });
+    const dir = dirname(filePath);
+    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+    try {
+      await fs.chmod(dir, 0o700);
+    } catch {
+      /* ignore — non-POSIX FS */
+    }
   }
 
   async putText(key: string, value: string): Promise<void> {
     const full = this.resolve(key);
     await this.ensureDir(full);
-    // atomic write: tmp + rename
+    // atomic write: tmp + rename (owner-only 0600 permissions)
     const tmp = full + "." + randomBytes(6).toString("hex") + ".tmp";
-    await fs.writeFile(tmp, value, "utf-8");
+    await fs.writeFile(tmp, value, { encoding: "utf-8", mode: 0o600 });
+    try {
+      await fs.chmod(tmp, 0o600);
+    } catch {
+      /* ignore — non-POSIX FS */
+    }
     await fs.rename(tmp, full);
   }
 
@@ -58,7 +69,7 @@ export class FsStorage implements ProxyStorage {
     const full = this.resolve(key);
     await this.ensureDir(full);
     try {
-      const handle = await fs.open(full, "wx"); // O_CREAT | O_EXCL
+      const handle = await fs.open(full, "wx", 0o600); // O_CREAT | O_EXCL, owner-only
       try {
         await handle.writeFile(value, "utf-8");
       } finally {

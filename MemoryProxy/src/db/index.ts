@@ -11,13 +11,18 @@
  * continues to operate in-memory only (degraded mode).
  */
 
-import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 
 import type Database from "better-sqlite3";
 
+import {
+  ENCRYPTION_KEY_ENV,
+  ensureSqliteParentDir,
+  getActiveStorageEncryptionKey,
+  tightenSqliteFilePermissions,
+} from "../storage/crypto.js";
 import { SCHEMA_SQL, SCHEMA_VERSION } from "./schema.js";
 
 // ESM has no global `require`. We use createRequire here so that getDb()
@@ -32,18 +37,6 @@ export function resolveDbPath(): string {
   const fromEnv = process.env.PROXY_DB_PATH;
   if (fromEnv && fromEnv.trim().length > 0) return fromEnv.trim();
   return path.join(os.homedir(), ".tdai-memory-proxy", "proxy.db");
-}
-
-/** Ensure the parent directory for the DB exists with mode 0700. */
-function ensureDbDir(dbPath: string): void {
-  const dir = path.dirname(dbPath);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  // mkdirSync with mode is honored on first creation only; tighten anyway.
-  try {
-    fs.chmodSync(dir, 0o700);
-  } catch {
-    /* ignore — non-POSIX FS */
-  }
 }
 
 /** Run schema creation + meta version bookkeeping. */
@@ -74,7 +67,7 @@ export function getDb(): Database.Database | null {
 
   const dbPath = resolveDbPath();
   try {
-    ensureDbDir(dbPath);
+    ensureSqliteParentDir(dbPath);
 
     // better-sqlite3 is a native CJS module — load it via createRequire so
     // the call stays synchronous (dynamic `import()` would force the whole
@@ -88,12 +81,14 @@ export function getDb(): Database.Database | null {
     runSchema(db);
 
     // Tighten file permissions (DB file + WAL/SHM siblings if present).
-    for (const p of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
-      try {
-        if (fs.existsSync(p)) fs.chmodSync(p, 0o600);
-      } catch {
-        /* ignore */
-      }
+    tightenSqliteFilePermissions(dbPath);
+
+    if (!getActiveStorageEncryptionKey()) {
+      console.warn(
+        `[session-db] WARNING: at-rest encryption is disabled ` +
+          `(set ${ENCRYPTION_KEY_ENV} or storage.encryptionKey). ` +
+          `SQLite state file (mode 0600) may contain plaintext user_key credentials and cached injection blocks.`,
+      );
     }
 
     _db = db;

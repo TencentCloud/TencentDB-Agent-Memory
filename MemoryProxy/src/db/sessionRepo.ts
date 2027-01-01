@@ -25,6 +25,7 @@ import type Database from "better-sqlite3";
 
 import { getDb } from "./index.js";
 import type { SessionInitState } from "../session/types.js";
+import { maybeDecryptStorageValue, maybeEncryptStorageValue } from "../storage/crypto.js";
 
 export interface PersistedSessionRow {
   session_id: string;
@@ -76,6 +77,7 @@ function rowFromState(
   state: SessionInitState,
 ): PersistedSessionRow {
   const now = Date.now();
+  const sessionInfoJson = jsonOrNull(state.sessionInfo ?? null);
   return {
     session_id: sessionRowId(spaceId, userId, agentSource, sessionId),
     session_key: sessionId,
@@ -86,8 +88,8 @@ function rowFromState(
     cb_user_id: state.userId ?? null,
     agent_detail_json: jsonOrNull(state.agentDetail ?? null),
     task_detail_json: jsonOrNull(state.taskDetail ?? null),
-    session_info_json: jsonOrNull(state.sessionInfo ?? null),
-    state_json: JSON.stringify(state),
+    session_info_json: sessionInfoJson ? maybeEncryptStorageValue(sessionInfoJson) : null,
+    state_json: maybeEncryptStorageValue(JSON.stringify(state)),
     created_at: now,
     updated_at: now,
   };
@@ -96,7 +98,7 @@ function rowFromState(
 function safeParse<T>(s: string | null | undefined): T | null {
   if (!s) return null;
   try {
-    return JSON.parse(s) as T;
+    return JSON.parse(maybeDecryptStorageValue(s)) as T;
   } catch {
     return null;
   }
