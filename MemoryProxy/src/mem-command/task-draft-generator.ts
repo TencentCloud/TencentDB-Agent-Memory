@@ -171,20 +171,33 @@ function firstAttemptTimeoutMs(configuredTimeoutMs: number): number {
  * 参考主链路 joinUrl 的处理（guard-adapter.ts:326）。
  */
 export function joinTaskDraftUrl(base: string, endpoint: string): string {
-  const normalized = base.replace(/\/+$/, "");
+  const hashAt = base.indexOf("#");
+  const baseWithoutHash = hashAt >= 0 ? base.slice(0, hashAt) : base;
+  const hash = hashAt >= 0 ? base.slice(hashAt) : "";
+  const queryAt = baseWithoutHash.indexOf("?");
+  const baseWithoutQuery = queryAt >= 0 ? baseWithoutHash.slice(0, queryAt) : baseWithoutHash;
+  const baseQuery = queryAt >= 0 ? baseWithoutHash.slice(queryAt + 1) : "";
+  const endpointQueryAt = endpoint.indexOf("?");
+  const endpointPath = endpointQueryAt >= 0 ? endpoint.slice(0, endpointQueryAt) : endpoint;
+  const endpointQuery = endpointQueryAt >= 0 ? endpoint.slice(endpointQueryAt + 1) : "";
+  const normalized = baseWithoutQuery.replace(/\/+$/, "");
+  const append = (path: string): string => {
+    const query = [baseQuery, endpointQuery].filter(Boolean).join("&");
+    return path + (query ? `?${query}` : "") + hash;
+  };
   // 规则 1：完全相等
-  if (normalized.endsWith(endpoint)) return normalized;
+  if (normalized.endsWith(endpointPath)) return append(normalized);
   // 规则 2：endpoint 可分段（如 "/v1/messages" → ["v1", "messages"]），从长到短
   // 检查 base 是否已经带了 endpoint 的开头段。命中即剥离。
-  const segs = endpoint.split("/").filter(Boolean);
+  const segs = endpointPath.split("/").filter(Boolean);
   for (let i = segs.length - 1; i > 0; i--) {
     const prefix = "/" + segs.slice(0, i).join("/");
     if (normalized.endsWith(prefix)) {
-      return normalized + "/" + segs.slice(i).join("/");
+      return append(normalized + "/" + segs.slice(i).join("/"));
     }
   }
   // 规则 3：无重合，直接拼
-  return normalized + endpoint;
+  return append(normalized + endpointPath);
 }
 
 /**
