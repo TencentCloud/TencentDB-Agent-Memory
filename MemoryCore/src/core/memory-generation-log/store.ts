@@ -130,6 +130,7 @@ export class MemoryGenerationLogStore {
     if (!match) return null;
     const layer = match[1] as MemoryGenerationLayer;
     const timestamp = Number(match[3]);
+    if (!Number.isSafeInteger(timestamp) || timestamp < 0 || timestamp > MAX_TS) return null;
     const anchor = match[4];
     const { date, hour } = utcParts(timestamp);
     const key = `${ROOT}/layer=${layer}/date=${date}/hour=${hour}/${reverseTimestamp(timestamp)}__mid=${anchor}__lid=${logId}.json`;
