@@ -29,7 +29,7 @@ import { initLogger, shutdownLogger, log } from "./report/log.js";
 import { installUpstreamDispatcher } from "./common/upstream-dispatcher.js";
 import { initClickHouse, shutdownClickHouse } from "./clickhouse.js";
 import { initLangfuse, shutdownLangfuse } from "./langfuse.js";
-import { initTraceArchive, shutdownTraceArchive } from "./trace-archive.js";
+import { initTraceArchive, resolveProjectRoot, shutdownTraceArchive } from "./trace-archive.js";
 import { initAuth } from "./auth.js";
 import { initSystemUsers } from "./systemUser.js";
 import { checkConnectivity } from "./connectivity.js";
@@ -62,7 +62,7 @@ initClickHouse(config.clickhouse);
 
 // ── Initialize local JSONL trace archive (disabled by default) ───────────────
 {
-  const projectRoot = new URL("../", import.meta.url).pathname;
+  const projectRoot = resolveProjectRoot(import.meta.url);
   initTraceArchive(projectRoot, config.traceArchive);
 }
 
