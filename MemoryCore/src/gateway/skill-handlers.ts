@@ -1346,7 +1346,7 @@ export async function handleForceArchive(
     session_id: input.session_id,
   };
 
-  try {
+  const flush = async (checkOwner: () => Promise<void>) => {
     // 读取当前 buffer
     const [current, meta] = await Promise.all([
       wired.buffer.readCurrent(sess),
@@ -1362,6 +1362,8 @@ export async function handleForceArchive(
     // 无条件调 trigger.archive（跳过阈值判断）
     const archiveRes = await wired.trigger.archive({
       session: sess,
+      checkOwner,
+      previousArchivedAtMs: meta.last_archived_at_ms,
       bufferAtTrigger: { messages: current.messages },
       taskRefId: input.task_id,
       reason: input.reason,
@@ -1369,21 +1371,13 @@ export async function handleForceArchive(
     });
 
     // 归档后清空 buffer + 重置 meta（与 add-handler 归档后行为一致）
-    const nowMs = Date.now();
-    await Promise.all([
-      wired.buffer.writeCurrent(sess, { messages: [] }),
-      wired.buffer.writeMeta(sess, {
-        session_id: sess.session_id,
-        space_id: sess.space_id,
-        user_id: sess.user_id,
-        team_id: sess.team_id,
-        agent_id: sess.agent_id,
-        tool_call_count: 0,
-        byte_count: 0,
-        last_appended_at_ms: nowMs,
-        last_archived_at_ms: archiveRes.archivedAtMs,
-      }),
-    ]);
+    await wired.buffer.writeSession(sess, { messages: [] }, {
+      ...meta,
+      tool_call_count: 0,
+      byte_count: 0,
+      last_appended_at_ms: Date.now(),
+      last_archived_at_ms: archiveRes.archivedAtMs,
+    }, checkOwner);
 
     obsLogger.info("skill.handleForceArchive.done", {
       req_id: requestId, code: 0, dur_ms: Date.now() - t0,
@@ -1395,6 +1389,10 @@ export async function handleForceArchive(
       archived_at_ms: archiveRes.archivedAtMs,
       archive_key: archiveRes.archiveKey,
     }, requestId);
+  };
+
+  try {
+    return await wired.trigger.withSessionMutex(sess, flush);
   } catch (err) {
     deps.logger.warn(`${TAG} /v3/skill/conversation/force-archive failed: ${(err as Error).message} req_id=${requestId}`);
     obsLogger.error("skill.handleForceArchive.done", { req_id: requestId, dur_ms: Date.now() - t0 }, err instanceof Error ? err : undefined);
