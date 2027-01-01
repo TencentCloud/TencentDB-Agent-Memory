@@ -21,16 +21,18 @@ import type { TeamOption } from "./types.js";
  * form UI** to fall back on:
  *
  *   - `pi`       — openai-chat, no `ask_followup_question` tool in body.tools
- *   - `hermes`   — anthropic, no ask-user tool available
- *   - `openclaw` — anthropic, same as hermes
+ *   - `openclaw` — anthropic, no ask-user tool available
+ *
+ * (`hermes` supports interactive `clarify` forms when the client advertises the
+ * `clarify` tool; headless Hermes requests without `clarify` opt into this same
+ * header-only bypass per-request via `reqCtx.hermesHeadless`.)
  *
  * For these clients, `handleSessionInit` MUST NOT emit a fake tool_call form
  * on preset failure/mismatch — the client renders unknown tool_use as an
- * error. See `session/codebuddy/init.ts` header-preselect branch and the
- * `mem:session-reset` pre-hooks in `handler.ts` / `anthropicHandler.ts`.
+ * error. See `session/codebuddy/init.ts` header-preselect branch and
+ * `pipeline/stages/session-reset-pre-hook.ts`.
  */
 export const HEADER_ONLY_AGENTS: ReadonlySet<string> = new Set([
-  "hermes",
   "openclaw",
   "pi",
 ]);

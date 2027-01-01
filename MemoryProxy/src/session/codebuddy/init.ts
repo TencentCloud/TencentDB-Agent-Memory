@@ -21,7 +21,10 @@ import type {
 import { DEFAULT_TASK_LABEL } from "../types.js";
 import { SessionStore } from "../store.js";
 import { buildSessionInfo } from "../registrar.js";
-import { injectSessionContextWithToggles } from "../context-injector.js";
+import {
+  buildSessionContextBlockWithToggles,
+  injectSessionContextWithToggles,
+} from "../context-injector.js";
 import type { MetadataClient } from "../../meta/client.js";
 import { isHeaderOnlyAgent, resolvePresetIdentity, type PresetIdentity } from "../preset.js";
 import {
@@ -46,6 +49,7 @@ import {
 import { getLastUserMessageText } from "./cleaner.js";
 import { emitSessionInitTelemetryIfCompleted } from "../init-telemetry.js";
 import { isDshRuntimeContextSnapshot } from "../../common/user-query-extractor.js";
+import { unwrapClarifyJson } from "../hermes/extractor.js";
 import {
   CODEX_MORE_LABEL,
   DEFAULT_GATE_PREFIX,
@@ -93,6 +97,12 @@ export interface SessionRequestContext {
    * 未设置时默认 true（向新版对齐）。
    */
   questionsAsArray?: boolean;
+  /**
+   * Hermes headless (body.tools omits `clarify`): treat this request as
+   * header-only (user default / header preset still registers; otherwise bypass
+   * instead of emitting a fake `clarify` tool call).
+   */
+  hermesHeadless?: boolean;
 }
 
 export interface SessionInitResult {
@@ -262,6 +272,11 @@ function withCodexPageIndex(
  * @param total       当前 stage 候选总数（agents.length / tasks.length / teams.length）
  * @returns null=非 MORE；number=翻页后的 pageIndex（越界回绕 0）
  */
+function getAnswerText(messages: MessageArr, agentSource: string): string {
+  const raw = getLastUserMessageText(messages);
+  return agentSource === "hermes" ? unwrapClarifyJson(raw) : raw;
+}
+
 function detectWorkbuddyMorePage(
   answerText: string,
   currentPage: number,
@@ -389,9 +404,22 @@ function applyArtifactsAndContext(
   taskDetail: TaskDetail | null | undefined,
   sessionKey: string,
   config: SessionInitConfig,
-): MessageArr {
+  protocol?: "openai" | "anthropic",
+): { messages: MessageArr; systemAppend: string | null } {
   // 曾经这里会按 config.keepInitArtifacts 决定要不要 stripInitArtifacts,
   // 现在**永远保留** session_init form 交互, 不做任何删除。
+  if (protocol === "anthropic") {
+    const systemAppend = buildSessionContextBlockWithToggles(
+      agentDetail, taskDetail, config, sessionKey,
+    );
+    if (systemAppend !== null) {
+      console.log(
+        `[session-init:cb] session=${sessionKey} processed: ${messages.length} msgs, ` +
+          `ctx=${agentDetail ? "Y" : "N"}/${taskDetail ? "Y" : "N"} protocol=anthropic systemAppend=Y`,
+      );
+    }
+    return { messages, systemAppend };
+  }
   const injected = injectSessionContextWithToggles(
     messages, agentDetail, taskDetail, config, sessionKey,
   );
@@ -402,7 +430,7 @@ function applyArtifactsAndContext(
         `ctx=${agentDetail ? "Y" : "N"}/${taskDetail ? "Y" : "N"} final=[${finalRoles.join(",")}]`,
     );
   }
-  return injected as MessageArr;
+  return { messages: injected as MessageArr, systemAppend: null };
 }
 
 /**
@@ -422,6 +450,7 @@ export async function completeRegistration(
   metadataClient?: MetadataClient,
   userKey?: string,
   spaceId?: string,
+  protocol?: "openai" | "anthropic",
 ): Promise<SessionInitResult> {
   const regUserId = (state as any).userId || userId;
   if (!regUserId) {
@@ -542,8 +571,8 @@ export async function completeRegistration(
   };
   await store.set(compositeKey, nextState);
 
-  const out = applyArtifactsAndContext(
-    messages, agentDetail, taskDetail, compositeKey, config,
+  const { messages: out, systemAppend } = applyArtifactsAndContext(
+    messages, agentDetail, taskDetail, compositeKey, config, protocol,
   );
 
   // v3.3 user-session-default: 命中账户默认时, 为"用户完全无感跳过表单"场景
@@ -557,6 +586,7 @@ export async function completeRegistration(
   return {
     intercepted: false,
     messages: out,
+    ...(systemAppend !== null ? { systemAppend } : {}),
     sessionInfo,
     justRegistered: true,
     agentDetail,
@@ -596,11 +626,9 @@ export async function handleSessionInit(
       sessionKey, userId, messages, config, store, reqCtx,
       metadataClient, userKey, spaceId, presetIdentity, agentSource,
     );
-    // codex-only 后置增强：把最新 state 里的 codexPageIndex 塞进 formData,
-    // 让 codexHandler 的 buildCodexFormResponse 拿到正确的翻页页码。这样
-    // handleSessionInitInner 内部所有 return { intercepted: true } 站点都
-    // 不用逐个改。CB 客户端会忽略这些字段。
-    if (agentSource === "codex" && result.intercepted && result.formData) {
+    // codex / hermes 后置增强：把最新 state 里的 codexPageIndex 塞进 formData,
+    // 让重试 / 重渲染保持在当前页而不是静默退回第 0 页。
+    if ((agentSource === "codex" || agentSource === "hermes") && result.intercepted && result.formData) {
       const latest = store.get(compositeKey);
       if (latest?.codexPageIndex) {
         result.formData = withCodexPageIndex(result.formData, latest.codexPageIndex);
@@ -649,6 +677,12 @@ async function handleSessionInitInner(
   // gate/MORE 识别；空 input 首帧不需要，但依然按 codex 语义走后续 stage 拆分。
   const codexInput = reqCtx.codexAnswerInput;
   const isCodexClient = agentSource === "codex";
+  const usesSplitAssetStages =
+    isCodexClient ||
+    agentSource === "workbuddy" ||
+    agentSource === "dsh" ||
+    agentSource === "opencode" ||
+    agentSource === "hermes";
   const isCodexSource = isCodexClient && Array.isArray(codexInput);
 
   // A. Default 模式 gate —— codex 客户端拦截了 request_user_input 并回填了
@@ -808,6 +842,7 @@ async function handleSessionInitInner(
       metadataClient,
       userKey,
       spaceId,
+      reqCtx.protocol,
     );
   }
 
@@ -923,7 +958,7 @@ async function handleSessionInitInner(
           task_id: userDefaultResolution.taskId,
         },
         seedState, teamsForDefault, compositeKey, sessionKey, userId,
-        config, store, messages, metadataClient, userKey, spaceId,
+        config, store, messages, metadataClient, userKey, spaceId, reqCtx.protocol,
       );
     }
     // 未命中: 把 fallback 原因挂到 state (非空才有意义), 便于失败路径最终
@@ -948,7 +983,7 @@ async function handleSessionInitInner(
     // 与下面通用 header-preselect 块分开写:非 header-only agent(codebuddy /
     // workbuddy / dsh / opencode / codex)保留"只有 team → advance 到 agent form"
     // 的旧语义,form 对这些客户端本来就有效。
-    if (isHeaderOnlyAgent(agentSource)) {
+    if (isHeaderOnlyAgent(agentSource) || reqCtx.hermesHeadless === true) {
       const prHo = presetIdentity && config.headerAutoSelect?.enabled
         ? resolvePresetIdentity(teams, presetIdentity)
         : null;
@@ -977,7 +1012,7 @@ async function handleSessionInitInner(
         return completeRegistration(
           { agent_id: prHo.agentId!, task_id: prHo.taskId },
           seedState, teams, compositeKey, sessionKey, userId,
-          config, store, messages, metadataClient, userKey, spaceId,
+          config, store, messages, metadataClient, userKey, spaceId, reqCtx.protocol,
         );
       }
       // preset 未命中 → bypass(不弹 form,不注入)。下次请求头修对了会 recreate
@@ -1058,17 +1093,14 @@ async function handleSessionInitInner(
         return completeRegistration(
           { agent_id: pr.agentId!, task_id: pr.taskId },
           seedState, teams, compositeKey, sessionKey, userId,
-          config, store, messages, metadataClient, userKey, spaceId,
+          config, store, messages, metadataClient, userKey, spaceId, reqCtx.protocol,
         );
       } else if (pr.teamId) {
         // only team resolved → jump straight to agent+task selection (skip
-        // asset_confirm + team_select). codex/WB/dsh/opencode 走两步 stage 拆分，先 agent_select；
+        // asset_confirm + team_select). codex/WB/dsh/opencode/hermes 走两步 stage 拆分，先 agent_select；
         // CB 客户端保持老 pending_agent_task 一发同时问的语义。
-        //
-        // opencode 说明：opencode 客户端原生 `question` tool 每次只能弹一个题，
-        // 无法承载"同时问 agent+task"的语义，必须拆 stage（同 codex/wb/dsh）。
-        const nextStatus = (isCodexClient || agentSource === "workbuddy" || agentSource === "dsh" || agentSource === "opencode") ? "pending_agent_select" : "pending_agent_task";
-        const nextStage: FormData["stage"] = (isCodexClient || agentSource === "workbuddy" || agentSource === "dsh" || agentSource === "opencode") ? "agent_select" : "agent_task";
+        const nextStatus = usesSplitAssetStages ? "pending_agent_select" : "pending_agent_task";
+        const nextStage: FormData["stage"] = usesSplitAssetStages ? "agent_select" : "agent_task";
         await store.set(compositeKey, {
           status: nextStatus,
           keyId: sessionKey,
@@ -1136,7 +1168,7 @@ async function handleSessionInitInner(
             return await completeRegistration(
               { agent_id: soloAgent.agent_id, task_id: onlyTeam.tasks[0].task_id },
               nextState, teams, compositeKey, sessionKey, userId,
-              config, store, messages, metadataClient, userKey, spaceId,
+              config, store, messages, metadataClient, userKey, spaceId, reqCtx.protocol,
             );
           }
           // ≥2 tasks
@@ -1152,7 +1184,7 @@ async function handleSessionInitInner(
           return { intercepted: true, response: buildFormResponse(fd), formData: fd };
         }
         // ≥2 agents
-        const useSplitStage = isCodexClient || agentSource === "workbuddy" || agentSource === "dsh" || agentSource === "opencode";
+        const useSplitStage = usesSplitAssetStages;
         const nextStatus = useSplitStage ? "pending_agent_select" : "pending_agent_task";
         const nextStage: FormData["stage"] = useSplitStage ? "agent_select" : "agent_task";
         await store.set(compositeKey, {
@@ -1307,7 +1339,7 @@ async function handleSessionInitInner(
 
   // ── Case 1.25: Awaiting asset_confirm ────────────────────────────────────
   if (state.status === "pending_asset_confirm") {
-    const lastUserText = getLastUserMessageText(messages);
+    const lastUserText = getAnswerText(messages, agentSource);
     const choice = extractAssetConfirm(lastUserText);
     if (config.debugVerboseLogging) {
       console.log(
@@ -1379,7 +1411,7 @@ async function handleSessionInitInner(
             return await completeRegistration(
               { agent_id: soloAgent.agent_id, task_id: soleTaskId },
               nextState, teams, compositeKey, sessionKey, userId,
-              config, store, messages, metadataClient, userKey, spaceId,
+              config, store, messages, metadataClient, userKey, spaceId, reqCtx.protocol,
             );
           }
           // ≥2 tasks：切到 task_select stage 出 task form。
@@ -1405,12 +1437,9 @@ async function handleSessionInitInner(
           return { intercepted: true, response: buildFormResponse(fd), formData: fd };
         }
 
-        // ≥2 agents：CB 老路径 pending_agent_task 一发同时问；codex/WB/dsh/opencode 拆 stage
-        // 走 pending_agent_select。WB 的 form 本来就按 CC 风格拆开问，让它走
-        // codex 分支，避免落到 legacy agent_task stage 后 form 里只问 agent
-        // 却按老语义处理的语义歧义。opencode 原生 `question` tool 每次只能弹
-        // 一个题，也必须走 split stage。
-        const useSplitStage = isCodexClient || agentSource === "workbuddy" || agentSource === "dsh" || agentSource === "opencode";
+        // ≥2 agents：CB 老路径 pending_agent_task 一发同时问；codex/WB/dsh/opencode/hermes 拆 stage
+        // 走 pending_agent_select。
+        const useSplitStage = usesSplitAssetStages;
         const nextStatus = useSplitStage ? "pending_agent_select" : "pending_agent_task";
         const nextStage: FormData["stage"] = useSplitStage ? "agent_select" : "agent_task";
         await store.set(compositeKey, {
@@ -1499,7 +1528,7 @@ async function handleSessionInitInner(
 
   // ── Case 1.5: Awaiting team selection ─────────────────────────────────────
   if (state.status === "pending_team_select") {
-    const lastUserText = getLastUserMessageText(messages);
+    const lastUserText = getAnswerText(messages, agentSource);
     const cachedTeamsForMore = state.cachedTeams ?? [];
 
     // ── WorkBuddy / opencode: team MORE 翻页拦截 ──
@@ -1510,7 +1539,7 @@ async function handleSessionInitInner(
     // 重渲染分支按 stage 从 codexPageIndex.teamPage 挑出，传给 WB/OC form 的
     // pageIndex）。dsh 客户端无 options 上限，team 不分页，即使误触也无害。
     // 2026-09-03 新增，对齐 agent_select / task_select 分支的姿势。
-    if (agentSource === "workbuddy" || agentSource === "opencode" || agentSource === "dsh") {
+    if (agentSource === "workbuddy" || agentSource === "opencode" || agentSource === "dsh" || agentSource === "hermes") {
       const curTeamPage = state.codexPageIndex?.teamPage ?? 0;
       const nextTeamPage = detectWorkbuddyMorePage(lastUserText, curTeamPage, cachedTeamsForMore.length);
       if (nextTeamPage !== null) {
@@ -1559,10 +1588,7 @@ async function handleSessionInitInner(
     }
 
     if (teamId && teamId !== BYPASS_MARKER) {
-      const useSplitStage = isCodexClient
-        || agentSource === "workbuddy"
-        || agentSource === "dsh"
-        || agentSource === "opencode";
+      const useSplitStage = usesSplitAssetStages;
 
       // ── Single-agent auto-select 级联 (2026-09-21 fix, 只对拆 stage 客户端生效) ──
       //
@@ -1661,6 +1687,7 @@ async function handleSessionInitInner(
             metadataClient,
             userKey,
             spaceId,
+            reqCtx.protocol,
           );
         }
         // B.3: ≥2 tasks → 推进到 pending_task_select 弹 task form
@@ -1752,7 +1779,7 @@ async function handleSessionInitInner(
       return { intercepted: false, bypassed: true, justRegistered: true, resetFlow: state?.resetFlow ?? false };
     }
 
-    const lastUserText = getLastUserMessageText(messages);
+    const lastUserText = getAnswerText(messages, agentSource);
 
     // ── WorkBuddy-only: MORE 翻页拦截 ──
     // WorkBuddy 复用 CB 状态机 + workbuddy/form.ts 的分页 form（MORE_LABEL="更多 →"）。
@@ -1760,7 +1787,7 @@ async function handleSessionInitInner(
     // 无限重发第 1 页。命中则 bump agentPage 并重发 agent_select form（页码经
     // session/index.ts 的 workbuddy/opencode 重渲染分支按 stage 从 codexPageIndex.agentPage 挑出）。
     // opencode 与 workbuddy 共用 `更多 →` MORE_LABEL 与分页语义，一并拦截。
-    if (agentSource === "workbuddy" || agentSource === "opencode") {
+    if (agentSource === "workbuddy" || agentSource === "opencode" || agentSource === "hermes") {
       const curAgentPage = state.codexPageIndex?.agentPage ?? 0;
       const nextAgentPage = detectWorkbuddyMorePage(lastUserText, curAgentPage, team.agents.length);
       if (nextAgentPage !== null) {
@@ -1837,7 +1864,7 @@ async function handleSessionInitInner(
         return await completeRegistration(
           { agent_id: resolvedAgentId, task_id: soleTaskId },
           state, cachedTeams, compositeKey, sessionKey, userId,
-          config, store, messages, metadataClient, userKey, spaceId,
+          config, store, messages, metadataClient, userKey, spaceId, reqCtx.protocol,
         );
       }
       // ≥2 tasks → 进 task_select stage 出下一 form。
@@ -1908,13 +1935,13 @@ async function handleSessionInitInner(
       return { intercepted: false, bypassed: true, justRegistered: true, resetFlow: state?.resetFlow ?? false };
     }
 
-    const lastUserText = getLastUserMessageText(messages);
+    const lastUserText = getAnswerText(messages, agentSource);
 
     // ── WorkBuddy-only: MORE 翻页拦截 ──
     // 同 pending_agent_select：extractTaskOnly 不识别 "更多 →"，必须先拦截。命中则
     // bump taskPage 并重发 task_select form（页码经 session/index.ts 的 workbuddy/opencode
     // 重渲染分支按 stage 从 codexPageIndex.taskPage 挑出）。
-    if (agentSource === "workbuddy" || agentSource === "opencode") {
+    if (agentSource === "workbuddy" || agentSource === "opencode" || agentSource === "hermes") {
       const curTaskPage = state.codexPageIndex?.taskPage ?? 0;
       const nextTaskPage = detectWorkbuddyMorePage(lastUserText, curTaskPage, team.tasks.length);
       if (nextTaskPage !== null) {
@@ -1967,7 +1994,7 @@ async function handleSessionInitInner(
       return await completeRegistration(
         { agent_id: selectedAgentId, task_id: picked },
         state, cachedTeams, compositeKey, sessionKey, userId,
-        config, store, messages, metadataClient, userKey, spaceId,
+        config, store, messages, metadataClient, userKey, spaceId, reqCtx.protocol,
       );
     }
 
@@ -1999,7 +2026,7 @@ async function handleSessionInitInner(
 
   // ── Case 2: Awaiting agent + task selection ───────────────────────────────
   if (state.status === "pending_agent_task" || state.status === "pending_form") {
-    const lastUserText = getLastUserMessageText(messages);
+    const lastUserText = getAnswerText(messages, agentSource);
     const cachedTeams = state.cachedTeams ?? [];
     const selectedTeamId = state.selectedTeamId;
 
@@ -2029,7 +2056,7 @@ async function handleSessionInitInner(
 
       return await completeRegistration(
         resolved, state, cachedTeams, compositeKey, sessionKey, userId,
-        config, store, messages, metadataClient, userKey, spaceId,
+        config, store, messages, metadataClient, userKey, spaceId, reqCtx.protocol,
       );
     }
 
@@ -2062,8 +2089,16 @@ async function handleSessionInitInner(
   const bypassed = (state as any).bypassed === true;
   const agent = bypassed ? null : (state.agentDetail ?? null);
   const task = bypassed ? null : (state.taskDetail ?? null);
-  const out = applyArtifactsAndContext(messages, agent, task, sessionKey, config);
-  return { intercepted: false, messages: out, sessionInfo: state.sessionInfo, bypassed };
+  const { messages: out, systemAppend } = applyArtifactsAndContext(
+    messages, agent, task, sessionKey, config, reqCtx.protocol,
+  );
+  return {
+    intercepted: false,
+    messages: out,
+    ...(systemAppend !== null ? { systemAppend } : {}),
+    sessionInfo: state.sessionInfo,
+    bypassed,
+  };
 }
 
 // ── CP3 · Text-Mode Preprocess Helpers ─────────────────────────────────────

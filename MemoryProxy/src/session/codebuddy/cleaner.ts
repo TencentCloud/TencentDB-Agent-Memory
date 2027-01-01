@@ -85,18 +85,21 @@ export function getLastUserMessageText(messages: RawMessage[]): string {
     // dsh 的 `call_dsh_session_init_`（dsh/form.ts TOOLCALL_PREFIX）、
     // opencode 的 `call_oc_session_init_`（opencode/form.ts TOOLCALL_PREFIX）。
     const tcid = (messages[i] as any).tool_call_id as string | undefined;
-    if (role === "tool" && tcid && /call_(wb_|dsh_|oc_)?session_init_/.test(tcid)) {
+    if (role === "tool" && tcid && /call_(wb_|dsh_|oc_|hermes_)?session_init_/.test(tcid)) {
       return text;
     }
 
-    // anthropic 分支(dsh v0.2+):role=user 消息里含 tool_result block,
-    // block.tool_use_id 匹配 session-init 前缀就直接命中(与 openai 分支等价)。
+    // anthropic 分支(dsh v0.2+ / hermes):role=user 消息里含 tool_result block,
+    // block.tool_use_id 匹配 session-init 前缀就直接返回该 block 的纯内容（避免同消息里
+    // 并列的 <system-reminder> text block 拼进来破坏 clarify JSON 解析）。
     if (role === "user" && Array.isArray(messages[i].content)) {
-      for (const raw of messages[i].content as AnthropicBlock[]) {
+      const blocks = messages[i].content as AnthropicBlock[];
+      for (let j = blocks.length - 1; j >= 0; j--) {
+        const raw = blocks[j];
         if (raw.type !== "tool_result") continue;
         const tuid = typeof raw.tool_use_id === "string" ? raw.tool_use_id : "";
-        if (/call_(wb_|dsh_|oc_)?session_init_|toolu_cc_session_init_/.test(tuid)) {
-          return text;
+        if (/call_(wb_|dsh_|oc_|hermes_)?session_init_|toolu_cc_session_init_/.test(tuid)) {
+          return getToolResultText(raw) || text;
         }
       }
     }
@@ -114,6 +117,19 @@ export function getLastUserMessageText(messages: RawMessage[]): string {
   return best;
 }
 
+function getToolResultText(block: AnthropicBlock): string {
+  const inner = block.content;
+  if (typeof inner === "string") return inner;
+  if (Array.isArray(inner)) {
+    const parts: string[] = [];
+    for (const c of inner as AnthropicBlock[]) {
+      if (c.type === "text" && typeof c.text === "string") parts.push(c.text);
+    }
+    return parts.join("\n");
+  }
+  return "";
+}
+
 function getMessageText(msg: RawMessage): string {
   const content = msg.content;
   if (typeof content === "string") return content;
@@ -125,17 +141,11 @@ function getMessageText(msg: RawMessage): string {
         parts.push(raw.text);
         continue;
       }
-      // anthropic tool_result block(dsh v0.2+ / CC 同款):
+      // anthropic tool_result block(dsh v0.2+ / hermes / CC 同款):
       //   { type:"tool_result", tool_use_id, content: <string 或 [{type:"text",text}]> }
       if (type === "tool_result") {
-        const inner = raw.content;
-        if (typeof inner === "string") {
-          parts.push(inner);
-        } else if (Array.isArray(inner)) {
-          for (const c of inner as AnthropicBlock[]) {
-            if (c.type === "text" && typeof c.text === "string") parts.push(c.text);
-          }
-        }
+        const innerText = getToolResultText(raw);
+        if (innerText) parts.push(innerText);
       }
     }
     return parts.join("\n");

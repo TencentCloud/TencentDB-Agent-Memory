@@ -729,10 +729,14 @@ export async function runOpenaiChatPipeline(
   // 其他客户端（codebuddy / claude-code / dsh / codex / opencode / hermes /
   // openclaw）一律 askUserQuestion=true，保持既有行为不变。dsh headless 场景走
   // 上面独立的 _dshHeadless bypass 分支，不受本探测影响。
-  const { detectClientCapabilities } = await import("../../session/client-capabilities.js");
+  const { detectClientCapabilities, isHermesHeadless } = await import("../../session/client-capabilities.js");
   const _capabilities = detectClientCapabilities(agentSource, body);
   if (agentSource === "workbuddy" && !_capabilities.askUserQuestion) {
     console.log(`[request-classify] session=${sessionKey} agent=workbuddy no-AskUserQuestion tool → text-mode session-init`);
+  }
+  const _hermesHeadless = isHermesHeadless(agentSource, body);
+  if (_hermesHeadless) {
+    console.log(`[request-classify] session=${sessionKey} agent=hermes headless (no clarify tool) → header-only fallback`);
   }
 
   // Instance-level team_memory master switch. Flipping to "0" at Core bypasses
@@ -746,9 +750,12 @@ export async function runOpenaiChatPipeline(
   }
 
   // ── mem:session-reset pre-hook (via shared stage) ──
+  // 与 _dshHeadless 不同：_hermesHeadless 不放进 enabled、也不短路下方 session-init，
+  // 从而保留 mem:session-reset 不支持提示、既有 header 预选、账户默认和 L2b 恢复；无预选时
+  // 在 codebuddy/init.ts 的 header-only 分支安全 bypass。
   const resetResp = await stageSessionResetPreHook({
     c, config, body, agentSource, sessionKey, spaceId, userId,
-    isAuxiliary, dshHeadless: _dshHeadless, isStream,
+    isAuxiliary, dshHeadless: _dshHeadless, hermesHeadless: _hermesHeadless, isStream,
     protocol: "openai",
     enabled: !isAuxiliary && !_dshHeadless && teamMemoryEnabled,
   });
@@ -818,7 +825,7 @@ export async function runOpenaiChatPipeline(
           } else if (clientTools.length === 0) {
             questionsAsArray = false;
           }
-          return { stream: isStream, modelId: modelId as string, protocol: "openai", questionsAsArray, capabilities: _capabilities };
+          return { stream: isStream, modelId: modelId as string, protocol: "openai", questionsAsArray, capabilities: _capabilities, hermesHeadless: _hermesHeadless };
         },
         buildInterceptResponse: (initResult) => initResult.response ?? null,
       });
