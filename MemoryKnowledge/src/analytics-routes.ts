@@ -97,6 +97,10 @@ function safeStr(v: string): string {
   return v.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
 }
 
+function safeLikeStr(v: string): string {
+  return safeStr(v.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_"));
+}
+
 function timeClause(p: TimeWindow): string {
   if (p.from) {
     let clause = `timestamp >= parseDateTime64BestEffort('${safeStr(p.from)}')`;
@@ -252,7 +256,7 @@ ORDER BY day ASC
     const limit = Math.max(1, Math.min(200, body.limit ?? 50));
     let extraFilter = "";
     if (body.user_id) extraFilter += ` AND user_id = '${safeStr(body.user_id)}'`;
-    if (body.executed_endpoint) extraFilter += ` AND executed_endpoint LIKE '%${safeStr(body.executed_endpoint)}%'`;
+    if (body.executed_endpoint) extraFilter += ` AND executed_endpoint LIKE '%${safeLikeStr(body.executed_endpoint)}%'`;
 
     const countSql = `SELECT count() AS total FROM ${TABLE} WHERE ${BASE_WHERE} AND ${tc} ${sc} ${extraFilter}`;
     const dataSql = `
