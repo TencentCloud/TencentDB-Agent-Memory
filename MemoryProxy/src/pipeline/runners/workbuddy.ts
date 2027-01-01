@@ -656,7 +656,7 @@ async function forwardToUpstream(
       pipe.info("WORKBUDDY_FORWARD_ERR", `Timeout after ${wbForwardTimeoutMs / 1000}s`);
     }
     const msg = err instanceof Error ? err.message : String(err);
-    pipe.info("WORKBUDDY_FORWARD_ERR", msg);
+    pipe.error("WORKBUDDY_FORWARD", err);
     // 网络层失败 → langfuse failure 上报，让线上可视化能看到
     if (lf) {
       try {
