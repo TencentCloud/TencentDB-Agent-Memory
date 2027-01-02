@@ -188,14 +188,17 @@ memory-core 通过 `MEMORY_PROMPT_MODE` 切换 L1/L2/L3 pipeline 的提示词族
 
 - `tdai-memory-core-data`（named volume）→ memory-core 的 SQLite / 记忆数据
 - `tdai-panel-data`（named volume）→ memory-hub 里 knowledge 的 SQLite / git clone / wiki 文件
+- `tdai-proxy-data`（named volume）→ proxy 的会话数据库（`/data/tdai-memory-proxy/proxy.db`）与会话绑定状态（`/data/tdai-memory-proxy/proxy-state`）
 
-`docker volume rm` 之前数据一直保留。改名可在 `.env` 里改 `MEMORY_CORE_VOLUME` / `PANEL_VOLUME`。
+`docker volume rm` 之前数据一直保留。改名可在 `.env` 里改 `MEMORY_CORE_VOLUME` / `PANEL_VOLUME` / `PROXY_VOLUME`。
+
+> **存量升级提示**：此前未挂载 `tdai-proxy-data` 卷的旧部署中，`proxy.db` 位于旧容器可写层的 `/data/tdai-memory-proxy`，而未设 `PROXY_DATA_DIR` 时的绑定状态默认落在 `$HOME/.memory-tencentdb/proxy-state`（官方非 root `app` 镜像为 `/home/app/.memory-tencentdb/proxy-state`，若以 root 运行则为 `/root/.memory-tencentdb/proxy-state`）。升级脚本首次重建 `tdai-proxy` 时会挂载全新空卷，不会自动导入旧容器层内的数据；如需保留既有会话和绑定，请在重建前先将两处目录一并备份（例如 `docker cp tdai-proxy:/data/tdai-memory-proxy ./proxy-backup` 与 `docker cp tdai-proxy:/home/app/.memory-tencentdb/proxy-state ./proxy-backup/proxy-state`）。
 
 ## 停止 / 清理
 
 ```bash
-./stop-all.sh            # 停容器，保留 volume（下次启动数据还在）
-./stop-all.sh --purge    # 停容器 + 删 volume + 删网络（彻底清理）
+./stop-all.sh            # 停容器，保留全部 volume（含 proxy 会话与绑定，下次启动数据还在）
+./stop-all.sh --purge    # 停容器 + 删全部 volume（含 tdai-proxy-data / PROXY_VOLUME 的 proxy 会话与绑定）+ 删网络（彻底清理）
 ```
 
 ## 查看日志
