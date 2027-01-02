@@ -192,7 +192,7 @@ memory-core 通过 `MEMORY_PROMPT_MODE` 切换 L1/L2/L3 pipeline 的提示词族
 
 `docker volume rm` 之前数据一直保留。改名可在 `.env` 里改 `MEMORY_CORE_VOLUME` / `PANEL_VOLUME` / `PROXY_VOLUME`。
 
-> **存量升级提示**：此前未挂载 `tdai-proxy-data` 卷的旧部署，其 `proxy.db` 与 `proxy-state` 位于旧容器的可写层中。升级脚本首次重建 `tdai-proxy` 时会挂载全新空卷，不会自动导入旧容器层内的数据；如需保留既有会话和绑定，请在重建前先备份（例如 `docker cp tdai-proxy:/data/tdai-memory-proxy ./proxy-backup`）。
+> **存量升级提示**：此前未挂载 `tdai-proxy-data` 卷的旧部署中，`proxy.db` 位于旧容器可写层的 `/data/tdai-memory-proxy`，而未设 `PROXY_DATA_DIR` 时的绑定状态默认落在 `$HOME/.memory-tencentdb/proxy-state`（官方非 root `app` 镜像为 `/home/app/.memory-tencentdb/proxy-state`，若以 root 运行则为 `/root/.memory-tencentdb/proxy-state`）。升级脚本首次重建 `tdai-proxy` 时会挂载全新空卷，不会自动导入旧容器层内的数据；如需保留既有会话和绑定，请在重建前先将两处目录一并备份（例如 `docker cp tdai-proxy:/data/tdai-memory-proxy ./proxy-backup` 与 `docker cp tdai-proxy:/home/app/.memory-tencentdb/proxy-state ./proxy-backup/proxy-state`）。
 
 ## 停止 / 清理
 
