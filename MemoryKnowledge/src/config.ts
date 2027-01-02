@@ -57,6 +57,13 @@ export interface ClickHouseTelemetryConfig {
   requestTimeoutMs: number;
 }
 
+export interface McpHttpConfig {
+  /** Whether remote Streamable HTTP MCP endpoint is mounted. Disabled by default. */
+  enabled: boolean;
+  /** Route path for the MCP Streamable HTTP endpoint (default: /mcp). */
+  path: string;
+}
+
 export interface ServiceConfig {
   /** HTTP server port. */
   port: number;
@@ -89,6 +96,8 @@ export interface ServiceConfig {
   tmcCallbackUrl: string;
   /** Optional ClickHouse request telemetry. Disabled by default. */
   clickhouse: ClickHouseTelemetryConfig;
+  /** Optional remote MCP Streamable HTTP transport. Disabled by default. */
+  mcp: McpHttpConfig;
 }
 
 function env(key: string, fallback: string): string {
@@ -200,6 +209,18 @@ function validateClickHouseConfig(config: ClickHouseTelemetryConfig): void {
   if (config.requestTimeoutMs < 100) throw new Error("KNOWLEDGE_CLICKHOUSE_REQUEST_TIMEOUT_MS must be >= 100");
 }
 
+function normalizeRoutePath(raw: string, fallback: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  const withLeading = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  const normalized = withLeading.replace(/\/+$/, "");
+  if (!normalized) return fallback;
+  if (normalized.includes("*") || normalized.includes(":")) {
+    throw new Error(`Invalid KNOWLEDGE_MCP_HTTP_PATH "${raw}": wildcard (*) and param (:) segments are not allowed`);
+  }
+  return normalized;
+}
+
 /**
  * Load service configuration from environment variables.
  */
@@ -234,6 +255,10 @@ export function loadConfig(): ServiceConfig {
     publicBaseUrl: env("KNOWLEDGE_PUBLIC_BASE_URL", ""),
     tmcCallbackUrl: env("TMC_CALLBACK_URL", ""),
     clickhouse,
+    mcp: {
+      enabled: envBool("KNOWLEDGE_MCP_HTTP_ENABLED", false),
+      path: normalizeRoutePath(env("KNOWLEDGE_MCP_HTTP_PATH", "/mcp"), "/mcp"),
+    },
     llm: {
       mode: env("LLM_MODE", "proxy") === "custom" ? "custom" : "proxy",
       protocol: env("LLM_PROTOCOL", "openai") === "anthropic" ? "anthropic" : "openai",

@@ -33,7 +33,7 @@ MemoryKnowledge/
 │   │   └── code/           # CodeGraph bridge
 │   ├── store/              # SQLite（Drizzle）+ 构建队列 + llm_binding
 │   ├── source-fetcher/     # Git 拉取
-│   ├── mcp/                # MCP stdio（转发到本机 HTTP API）
+│   ├── mcp/                # MCP stdio 与可选 Streamable HTTP（转发到本机 HTTP API）
 │   ├── db/                 # schema / client
 │   └── middleware/
 ├── docs/                   # 设计与 API 细节
@@ -127,3 +127,17 @@ KNOWLEDGE_AUTO_SYNC_MAX_CONCURRENT=3       # 最大并发 sync worker 数，范�
 ```
 
 启动后延迟 30 秒执行首次扫描；禁用期间调用 `POST /v3/auto-sync/trigger` 为空操作（返回 `triggered: false`）。
+
+## 可选：MCP Streamable HTTP
+
+默认关闭（stdio 模式不受影响）。设置以下环境变量后，Knowledge Service 会在同一端口挂载无状态 MCP Streamable HTTP 端点，复用现有全部 12 个 Wiki 与 Code-Graph 查询工具：
+
+```dotenv
+KNOWLEDGE_MCP_HTTP_ENABLED=true
+KNOWLEDGE_MCP_HTTP_PATH=/mcp               # 可选，默认 /mcp（不允许包含 * 或 :）
+KNOWLEDGE_SERVICE_KEY=<your-service-key>   # 必填；未配置时请求一律返回 401
+```
+
+* **信任模型**：调用方需要持有 **service key** 并自行声明 `x-tdai-service-id`（缺失返回 `400`），因此 key 持有者可读取任意租户数据。与 `/v3` 只读白名单相比，此处多了一层 service key 校验；专用只读凭据暂缓。
+* **协议约束**：无状态模式仅接受 `POST`（非 `POST` 返回 `405` 且 `Allow: POST`），且请求头必须同时包含 `Accept: application/json, text/event-stream`（否则 SDK 返回 `406`）。
+* **部署说明**：暂不提供 CORS / `OPTIONS`（面向桌面端与 Agent 客户端）；工具执行通过进程内回环地址 `http://127.0.0.1:${PORT}` 调用本地 API，前置 TLS 终止时仍走本机回环。

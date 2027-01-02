@@ -40,6 +40,7 @@ import {
   createKnowledgeTelemetryMiddleware,
 } from "./clickhouse-telemetry.js";
 import { createAnalyticsRoutes } from "./analytics-routes.js";
+import { createMcpHttpRoutes } from "./mcp/http-routes.js";
 
 const log = createLogger("server");
 
@@ -136,6 +137,20 @@ export function createApp() {
 
   app.route(config.apiPrefix, api);
 
+  // Optional remote MCP Streamable HTTP endpoint (disabled by default).
+  if (config.mcp.enabled) {
+    app.route(
+      "/",
+      createMcpHttpRoutes({
+        apiBaseUrl: `http://127.0.0.1:${config.port}`,
+        apiPrefix: config.apiPrefix,
+        auth: config.auth,
+        path: config.mcp.path,
+      }),
+    );
+    log.info(`MCP Streamable HTTP mounted at ${config.mcp.path}`);
+  }
+
   // Swagger UI — serve OpenAPI spec from the package root (kept out of docs/
   // so the runtime never depends on documentation files).
   const currentDir = dirname(fileURLToPath(import.meta.url));
@@ -163,6 +178,12 @@ async function startServer(): Promise<void> {
   log.info(`DB path: ${config.dbPath}`);
   log.info(`API prefix: ${config.apiPrefix}`);
   log.info(`ClickHouse telemetry: ${config.clickhouse.enabled ? "enabled" : "disabled"}`);
+  log.info(`MCP HTTP transport: ${config.mcp.enabled ? `enabled (${config.mcp.path})` : "disabled"}`);
+  if (config.mcp.enabled && !config.auth.serviceKey) {
+    log.warn(
+      "MCP HTTP transport is enabled without KNOWLEDGE_SERVICE_KEY; requests will be rejected (fail-closed).",
+    );
+  }
   // Security posture：空 key 只 warn 不拒启（向后兼容），与 Core gateway 的默认开放语义一致。
   if (config.auth.serviceKey) {
     log.info("Service auth: enabled (KNOWLEDGE_SERVICE_KEY) — write/admin endpoints require Bearer");
