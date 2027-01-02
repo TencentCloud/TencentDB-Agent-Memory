@@ -37,7 +37,8 @@ const FM_RE = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/;
 
 /**
  * 拆分页内容为 frontmatter + 正文。无 frontmatter 时返回 `{type:"other"}` 占位。
- * 解析失败（坏 YAML）时宽容降级，不抛错。
+ * 解析失败（坏 YAML）或解析结果不是普通 mapping（如数组、标量、Buffer/Set 等）时
+ * 丢弃该 frontmatter 块并宽容降级为 `{type:"other"}`、`hasFrontmatter: false`，不抛错。
  */
 export function parseFrontmatter(content: string): ParsedPage {
   const text = content ?? "";
@@ -54,6 +55,10 @@ export function parseFrontmatter(content: string): ParsedPage {
     return { frontmatter: { type: "other" }, body, hasFrontmatter: false };
   }
   if (!parsed || typeof parsed !== "object") {
+    return { frontmatter: { type: "other" }, body, hasFrontmatter: false };
+  }
+  const proto = Object.getPrototypeOf(parsed);
+  if (proto !== Object.prototype && proto !== null) {
     return { frontmatter: { type: "other" }, body, hasFrontmatter: false };
   }
   const fm = parsed as Record<string, unknown>;
