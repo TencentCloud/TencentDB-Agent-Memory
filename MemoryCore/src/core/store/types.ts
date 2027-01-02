@@ -18,7 +18,7 @@
 import type { MemoryRecord } from "../record/l1-writer.js";
 import type { EmbeddingProviderInfo } from "./embedding.js";
 import type { Logger } from "../types.js";
-import type { IsolationFilter } from "./isolation.js";
+import type { IsolationFilter, SearchFilter } from "./isolation.js";
 import type { MemoryPromptStore } from "../memory-prompt/types.js";
 import type { MemoryGenerationRefStore } from "../memory-generation-log/types.js";
 
@@ -29,6 +29,7 @@ export type { MemoryRecord, EmbeddingProviderInfo };
 export type {
   IsolationContext,
   IsolationFilter,
+  SearchFilter,
   IsolationConfig,
 } from "./isolation.js";
 export {
@@ -38,6 +39,7 @@ export {
   assertIsolation,
   buildIsolationWhere,
   rowMatchesIsolation,
+  hasTimeRange,
   IsolationError,
 } from "./isolation.js";
 
@@ -624,14 +626,14 @@ export interface IMemoryStore extends MemoryPromptStore, MemoryGenerationRefStor
 
   // ── L1 Search ────────────────────────────────────────────
 
-  searchL1Vector(queryEmbedding: Float32Array, topK?: number, queryText?: string, filter?: IsolationFilter): MaybePromise<L1SearchResult[]>;
-  searchL1Fts(ftsQuery: string, limit?: number, filter?: IsolationFilter): MaybePromise<L1FtsResult[]>;
+  searchL1Vector(queryEmbedding: Float32Array, topK?: number, queryText?: string, filter?: SearchFilter): MaybePromise<L1SearchResult[]>;
+  searchL1Fts(ftsQuery: string, limit?: number, filter?: SearchFilter): MaybePromise<L1FtsResult[]>;
   searchL1Hybrid?(params: {
     query?: string;
     queryEmbedding?: Float32Array;
     sparseVector?: Array<[number, number]>;
     topK?: number;
-    filter?: IsolationFilter;
+    filter?: SearchFilter;
   }): MaybePromise<L1SearchResult[]>;
 
   // ── L0 Write ─────────────────────────────────────────────
@@ -661,14 +663,14 @@ export interface IMemoryStore extends MemoryPromptStore, MemoryGenerationRefStor
 
   // ── L0 Search ────────────────────────────────────────────
 
-  searchL0Vector(queryEmbedding: Float32Array, topK?: number, queryText?: string, filter?: IsolationFilter): MaybePromise<L0SearchResult[]>;
-  searchL0Fts(ftsQuery: string, limit?: number, filter?: IsolationFilter): MaybePromise<L0FtsResult[]>;
+  searchL0Vector(queryEmbedding: Float32Array, topK?: number, queryText?: string, filter?: SearchFilter): MaybePromise<L0SearchResult[]>;
+  searchL0Fts(ftsQuery: string, limit?: number, filter?: SearchFilter): MaybePromise<L0FtsResult[]>;
   searchL0Hybrid?(params: {
     query?: string;
     queryEmbedding?: Float32Array;
     sparseVector?: Array<[number, number]>;
     topK?: number;
-    filter?: IsolationFilter;
+    filter?: SearchFilter;
   }): MaybePromise<L0SearchResult[]>;
 
   pullProfiles?(): Promise<ProfileRecord[]>;

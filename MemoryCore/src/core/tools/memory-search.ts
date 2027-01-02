@@ -10,7 +10,7 @@
  * The tool is registered via `api.registerTool()` in index.ts.
  */
 
-import type { IMemoryStore, IsolationFilter, L1SearchResult } from "../store/types.js";
+import type { IMemoryStore, L1SearchResult, SearchFilter } from "../store/types.js";
 import { hasClientEmbedding, type EmbeddingService } from "../store/embedding.js";
 import type { Logger } from "../types.js";
 import { recallL1Candidates } from "./l1-candidate-recall.js";
@@ -80,7 +80,7 @@ export async function executeMemorySearch(params: {
   limit: number;
   type?: string;
   scene?: string;
-  filter?: IsolationFilter;
+  filter?: SearchFilter;
   vectorStore?: IMemoryStore;
   embeddingService?: EmbeddingService;
   logger?: Logger;

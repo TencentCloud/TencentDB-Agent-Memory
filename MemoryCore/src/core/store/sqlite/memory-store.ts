@@ -45,6 +45,7 @@ import type {
   L1PaginatedFilter,
   L1PaginatedResult,
   IsolationFilter,
+  SearchFilter,
   TeamEntity,
   UserEntity,
   AgentEntity,
@@ -58,7 +59,7 @@ import type {
   AuditEntry,
   AuditQueryFilter,
 } from "../types.js";
-import { DEFAULT_ISOLATION_ID, rowMatchesIsolation } from "../types.js";
+import { buildIsolationWhere, DEFAULT_ISOLATION_ID, hasTimeRange, rowMatchesIsolation } from "../types.js";
 import { SKILLS_DDL, SKILL_FTS_DDL } from "../../skill/skill-store-ddl.js";
 import type { Logger } from "../../types.js";
 import type {
@@ -78,6 +79,60 @@ import {
 } from "../../memory-generation-log/types.js";
 
 export type { L1RecordRow } from "../types.js";
+
+// ============================
+// Search SQL
+// ============================
+
+/** What a search of each layer reads. `time` is the column that query and count filter by. */
+const SEARCH_LAYERS = {
+  L0: {
+    records: "l0_conversations",
+    time: "timestamp",
+    vectors: "l0_vec",
+    fts: "l0_fts",
+    ftsSelect: `
+      SELECT record_id, message_text_original AS message_text,
+             session_key, session_id, team_id, task_id, user_id, agent_id, role, recorded_at, timestamp,
+             bm25(l0_fts) AS rank
+      FROM l0_fts
+      WHERE l0_fts MATCH ?`,
+  },
+  L1: {
+    records: "l1_records",
+    time: "updated_time",
+    vectors: "l1_vec",
+    fts: "l1_fts",
+    ftsSelect: `
+      SELECT record_id, content_original AS content, type, priority, scene_name,
+             session_key, session_id, team_id, task_id, user_id, agent_id, version,
+             timestamp_str, timestamp_start, timestamp_end,
+             metadata_json,
+             bm25(l1_fts) AS rank
+      FROM l1_fts
+      WHERE l1_fts MATCH ?`,
+  },
+} as const;
+
+type SearchLayer = keyof typeof SEARCH_LAYERS;
+type VectorRow = { record_id: string; distance: number };
+
+/**
+ * Conditions on the base table `r` for a search with a time range. The FTS and
+ * vec0 tables do not have both times: l1_fts lacks updated_time, and l0_vec
+ * holds the write time instead of the message time.
+ */
+function timeRangeWhere(layer: SearchLayer, filter: SearchFilter): { clause: string; params: SQLInputValue[] } {
+  const isolation = buildIsolationWhere(filter, "r.");
+  const clauses = isolation.clause ? [isolation.clause] : [];
+  const params: SQLInputValue[] = [...isolation.params];
+  for (const [operator, ms] of [[">=", filter.timeStartMs], ["<=", filter.timeEndMs]] as const) {
+    if (ms === undefined) continue;
+    clauses.push(`r.${SEARCH_LAYERS[layer].time} ${operator} ?`);
+    params.push(layer === "L0" ? ms : new Date(ms).toISOString());
+  }
+  return { clause: clauses.join(" AND "), params };
+}
 
 // ============================
 // Types
@@ -997,17 +1052,7 @@ export class VectorStore implements IMemoryStore {
 
       this.stmtL1FtsDelete = this.db.prepare("DELETE FROM l1_fts WHERE record_id = ?");
 
-      this.stmtL1FtsSearch = this.db.prepare(`
-        SELECT record_id, content_original AS content, type, priority, scene_name,
-               session_key, session_id, team_id, task_id, user_id, agent_id, version,
-               timestamp_str, timestamp_start, timestamp_end,
-               metadata_json,
-               bm25(l1_fts) AS rank
-        FROM l1_fts
-        WHERE l1_fts MATCH ?
-        ORDER BY rank ASC
-        LIMIT ?
-      `);
+      this.stmtL1FtsSearch = this.db.prepare(`${SEARCH_LAYERS.L1.ftsSelect} ORDER BY rank ASC LIMIT ?`);
 
       // L0 FTS prepared statements
       this.stmtL0FtsInsert = this.db.prepare(`
@@ -1018,15 +1063,7 @@ export class VectorStore implements IMemoryStore {
 
       this.stmtL0FtsDelete = this.db.prepare("DELETE FROM l0_fts WHERE record_id = ?");
 
-      this.stmtL0FtsSearch = this.db.prepare(`
-        SELECT record_id, message_text_original AS message_text,
-               session_key, session_id, team_id, task_id, user_id, agent_id, role, recorded_at, timestamp,
-               bm25(l0_fts) AS rank
-        FROM l0_fts
-        WHERE l0_fts MATCH ?
-        ORDER BY rank ASC
-        LIMIT ?
-      `);
+      this.stmtL0FtsSearch = this.db.prepare(`${SEARCH_LAYERS.L0.ftsSelect} ORDER BY rank ASC LIMIT ?`);
 
       this.ftsAvailable = true;
       this.logger?.debug?.(`${TAG} FTS5 tables initialized (l1_fts, l0_fts) [schema v2 — jieba segmented]`);
@@ -1324,13 +1361,52 @@ export class VectorStore implements IMemoryStore {
   }
 
   /**
+   * FTS rows within a time range, best first. The range is part of the query:
+   * filtering after LIMIT would lose rows to better matches outside the range.
+   */
+  private ftsRowsInRange(layer: SearchLayer, ftsQuery: string, limit: number, filter: SearchFilter) {
+    const { records, fts, ftsSelect } = SEARCH_LAYERS[layer];
+    const { clause, params } = timeRangeWhere(layer, filter);
+    return this.db.prepare(`${ftsSelect}
+        AND EXISTS (SELECT 1 FROM ${records} r WHERE r.record_id = ${fts}.record_id AND ${clause})
+      ORDER BY rank ASC
+      LIMIT ?
+    `).all(ftsQuery, ...params, limit);
+  }
+
+  /**
+   * vec0 rows within a time range, nearest first. The `k` rows of a KNN query
+   * are global, so closer vectors outside the range can take all of them. When
+   * fewer than `topK` are left, rank the range itself. KNN still goes first:
+   * the exact ranking reads one vector per record in the range, which is slower
+   * than the KNN scan once the range is wide.
+   */
+  private vectorRowsInRange(layer: SearchLayer, query: Buffer, topK: number, k: number, filter: SearchFilter): VectorRow[] {
+    const { records, vectors } = SEARCH_LAYERS[layer];
+    const { clause, params } = timeRangeWhere(layer, filter);
+    const knn = (layer === "L0" ? this.stmtL0SearchVec! : this.stmtSearchVec!).all(query, k) as VectorRow[];
+    const inRange = this.db.prepare(`SELECT 1 FROM ${records} r WHERE r.record_id = ? AND ${clause}`);
+    const rows = knn.filter(({ distance, record_id }) =>
+      distance != null && !Number.isNaN(distance) && inRange.get(record_id, ...params)
+    );
+    if (rows.length >= topK || knn.length < k) return rows;
+    return this.db.prepare(`
+      SELECT r.record_id, vec_distance_cosine(v.embedding, ?) AS distance
+      FROM ${records} r JOIN ${vectors} v ON v.record_id = r.record_id
+      WHERE ${clause}
+      ORDER BY distance ASC NULLS LAST
+      LIMIT ?
+    `).all(query, ...params, topK) as VectorRow[];
+  }
+
+  /**
    * Vector similarity search (cosine distance).
    * Returns top-k results sorted by similarity (highest first).
    *
    * **Fault-tolerant**: returns an empty array on any error (e.g. dimension
    * mismatch, corrupted DB) so callers can fall back to keyword search.
    */
-  searchL1Vector(queryEmbedding: Float32Array, topK = 5, _queryText?: string, filter?: IsolationFilter): VectorSearchResult[] {
+  searchL1Vector(queryEmbedding: Float32Array, topK = 5, _queryText?: string, filter?: SearchFilter): VectorSearchResult[] {
     if (this.degraded || !this.vecTablesReady) {
       if (this.degraded) this.logger?.warn(`${TAG} [L1-search] SKIPPED (degraded mode)`);
       return [];
@@ -1352,10 +1428,10 @@ export class VectorStore implements IMemoryStore {
         `queryNorm=${Math.sqrt(Array.from(queryEmbedding).reduce((s, v) => s + v * v, 0)).toFixed(4)}`,
       );
 
-      const rows = this.stmtSearchVec!.all(
-        Buffer.from(queryEmbedding.buffer),
-        retrieveCount,
-      ) as Array<{ record_id: string; distance: number }>;
+      const queryBytes = Buffer.from(queryEmbedding.buffer);
+      const rows = hasTimeRange(filter)
+        ? this.vectorRowsInRange("L1", queryBytes, topK, retrieveCount, filter)
+        : this.stmtSearchVec!.all(queryBytes, retrieveCount) as VectorRow[];
 
       this.logger?.debug?.(`${TAG} [L1-search] vec0 returned ${rows.length} candidate(s)`);
 
@@ -1862,7 +1938,7 @@ export class VectorStore implements IMemoryStore {
    *
    * **Fault-tolerant**: returns an empty array on any error.
    */
-  searchL0Vector(queryEmbedding: Float32Array, topK = 5, _queryText?: string, filter?: IsolationFilter): L0VectorSearchResult[] {
+  searchL0Vector(queryEmbedding: Float32Array, topK = 5, _queryText?: string, filter?: SearchFilter): L0VectorSearchResult[] {
     if (this.degraded || !this.vecTablesReady) {
       if (this.degraded) this.logger?.warn(`${TAG} [L0-search] SKIPPED (degraded mode)`);
       return [];
@@ -1883,10 +1959,10 @@ export class VectorStore implements IMemoryStore {
         `queryNorm=${Math.sqrt(Array.from(queryEmbedding).reduce((s, v) => s + v * v, 0)).toFixed(4)}`,
       );
 
-      const rows = this.stmtL0SearchVec!.all(
-        Buffer.from(queryEmbedding.buffer),
-        retrieveCount,
-      ) as Array<{ record_id: string; distance: number }>;
+      const queryBytes = Buffer.from(queryEmbedding.buffer);
+      const rows = hasTimeRange(filter)
+        ? this.vectorRowsInRange("L0", queryBytes, topK, retrieveCount, filter)
+        : this.stmtL0SearchVec!.all(queryBytes, retrieveCount) as VectorRow[];
 
       this.logger?.debug?.(`${TAG} [L0-search] vec0 returned ${rows.length} candidate(s)`);
 
@@ -3009,11 +3085,13 @@ export class VectorStore implements IMemoryStore {
    *
    * **Fault-tolerant**: returns an empty array on any error.
    */
-  searchL1Fts(ftsQuery: string, limit = 20, filter?: IsolationFilter): FtsSearchResult[] {
+  searchL1Fts(ftsQuery: string, limit = 20, filter?: SearchFilter): FtsSearchResult[] {
     if (this.degraded || !this.ftsAvailable) return [];
     try {
       const retrieveLimit = filter ? Math.max(limit * 5, limit) : limit;
-      const rows = this.stmtL1FtsSearch.all(ftsQuery, retrieveLimit) as Array<{
+      const rows = (hasTimeRange(filter)
+        ? this.ftsRowsInRange("L1", ftsQuery, retrieveLimit, filter)
+        : this.stmtL1FtsSearch.all(ftsQuery, retrieveLimit)) as Array<{
         record_id: string;
         content: string;
         type: string;
@@ -3072,11 +3150,13 @@ export class VectorStore implements IMemoryStore {
    *
    * **Fault-tolerant**: returns an empty array on any error.
    */
-  searchL0Fts(ftsQuery: string, limit = VectorStore.FTS_DEFAULT_LIMIT, filter?: IsolationFilter): L0FtsSearchResult[] {
+  searchL0Fts(ftsQuery: string, limit = VectorStore.FTS_DEFAULT_LIMIT, filter?: SearchFilter): L0FtsSearchResult[] {
     if (this.degraded || !this.ftsAvailable) return [];
     try {
       const retrieveLimit = filter ? Math.max(limit * 5, limit) : limit;
-      const rows = this.stmtL0FtsSearch.all(ftsQuery, retrieveLimit) as Array<{
+      const rows = (hasTimeRange(filter)
+        ? this.ftsRowsInRange("L0", ftsQuery, retrieveLimit, filter)
+        : this.stmtL0FtsSearch.all(ftsQuery, retrieveLimit)) as Array<{
         record_id: string;
         message_text: string;
         session_key: string;

@@ -155,6 +155,8 @@ v3 接口按鉴权方式分四层（均需 `Authorization: Bearer <KERNEL_AUTH_T
 
 **请求体**：`query`(1–2048)、`limit?`(默认5/上限100)、`session_id?`、`time_start?`、`time_end?` + 隔离字段。
 
+时间范围两端包含，比较的时间字段与 `/v3/conversation/query` 相同。
+
 **响应** `data`：`{ messages: (ConversationItem & { score })[] }`。
 
 ### POST /v3/conversation/delete
@@ -236,6 +238,8 @@ L0 计数（**仅 v3，无 v2 入口**）。
 关键词检索 L1。
 
 **请求体**：`query`(1–2048)、`limit?`(默认5/上限100)、`type?`、`time_start?`、`time_end?` + 隔离字段。
+
+时间范围两端包含，比较的时间字段与 `/v3/atomic/query` 相同。
 
 **响应** `data`：`{ items: (AtomicDetail & { score })[] }`。
 
