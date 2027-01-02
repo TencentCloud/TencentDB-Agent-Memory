@@ -161,7 +161,18 @@ function isWorkbuddyAuxiliary(
  * 修复策略：**先按形态 2 找（保持 aux 行为不变），找不到再按形态 1 找**。
  * block type 同时认 `input_text` 与 `text`，两条形态共用同一套拼接语义。
  */
-function extractWorkbuddyUserText(input: unknown): string | null {
+export interface WorkbuddyUserMessageAnchor {
+  /** Index of the user message item in the Responses `input[]` array. */
+  index: number;
+  text: string;
+}
+
+/**
+ * Locate the last user message in a workbuddy `input[]` array and return its
+ * index plus text, using the same two shapes as extractWorkbuddyUserText:
+ * typed Responses messages first, then untyped `{role:"user"}` items.
+ */
+export function findWorkbuddyUserMessage(input: unknown): WorkbuddyUserMessageAnchor | null {
   if (!Array.isArray(input)) return null;
 
   // ── 形态 1: Responses API (aux 端点) —— {type:"message", role:"user"} ──
@@ -181,7 +192,7 @@ function extractWorkbuddyUserText(input: unknown): string | null {
         texts.push(b.text);
       }
     }
-    return texts.length > 0 ? texts.join("\n") : null;
+    return texts.length > 0 ? { index: i, text: texts.join("\n") } : null;
   }
 
   // ── 形态 2: Chat Completions (主对话) —— {role:"user"}，无 type:"message" ──
@@ -207,10 +218,14 @@ function extractWorkbuddyUserText(input: unknown): string | null {
         texts.push(b.text);
       }
     }
-    if (texts.length > 0) return texts.join("\n");
+    if (texts.length > 0) return { index: i, text: texts.join("\n") };
   }
 
   return null;
+}
+
+function extractWorkbuddyUserText(input: unknown): string | null {
+  return findWorkbuddyUserMessage(input)?.text ?? null;
 }
 
 // ── Adapter export ───────────────────────────────────────────────────────────

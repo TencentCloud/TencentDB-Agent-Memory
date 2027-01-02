@@ -64,7 +64,7 @@ import { stageIdentity } from "../stages/identity.js";
 import { stageModelGate } from "../stages/model-gate.js";
 import { resolveAgentStrategy } from "../strategies/agent/index.js";
 import { enforceRateLimit, isRateLimitExceededError } from "../../rate-limit/guard.js";
-import { workbuddyAdapter } from "../../agent-adapters/workbuddy.js";
+import { workbuddyAdapter, findWorkbuddyUserMessage } from "../../agent-adapters/workbuddy.js";
 import {
   buildWorkbuddyInjectionBlock,
   type WorkbuddyInjectionInput,
@@ -88,6 +88,7 @@ import {
 // ── TDAI L0 + Skill extraction imports ────────────────────────────────────────
 import { TdaiClient, buildTdaiClientForRequest } from "../../tdai/client.js";
 import { deriveTdaiIdentity } from "../../tdai/identity.js";
+import { buildResponsesUserTurnKey, rememberResponsesTurnKey } from "../../tdai/recorder.js";
 import {
   ResponsesAssembler,
   buildSessionCallContext,
@@ -318,6 +319,8 @@ export interface WorkbuddyArchiveCtx {
   tdaiClient: TdaiClient | null;
   tdaiIdentity: TdaiIdentity | null;
   tdaiUserMessage: TdaiMessage | null;
+  /** Fingerprint of the human turn for scoped L0 user dedupe. */
+  turnKey: string;
   /**
    * 资产能力开关（chat_memory / skill / ...）；用于 gate 归档 hook。
    * 与 codexHandler.CodexArchiveCtx.assetCapabilities 对齐。
@@ -326,13 +329,16 @@ export interface WorkbuddyArchiveCtx {
 }
 
 /**
- * 从 responses API body.input[] 提取 latest user message 用于 L0 write。
+ * 从 responses API body.input[] 提取 latest user message 及其 turn fingerprint。
  */
-function extractLatestWorkbuddyUserMessage(input: unknown): TdaiMessage | null {
+function extractLatestWorkbuddyUserTurn(input: unknown, previousResponseId?: unknown): { message: TdaiMessage; turnKey: string } | null {
   if (!Array.isArray(input)) return null;
-  const text = workbuddyAdapter.extractUserText(input);
-  if (!text) return null;
-  return { role: "user", content: text };
+  const anchor = findWorkbuddyUserMessage(input);
+  if (!anchor || !anchor.text) return null;
+  return {
+    message: { role: "user", content: anchor.text },
+    turnKey: buildResponsesUserTurnKey(input, anchor, previousResponseId),
+  };
 }
 
 // createWorkbuddyTdaiClient 老实现漏传 spaceId (bug: multi-tenant 时写错 tenant),
@@ -345,6 +351,8 @@ function buildWorkbuddyArchiveCtx(args: {
   sessionInfo: Record<string, unknown> | null | undefined;
   injectionSkipped: boolean;
   input: unknown[];
+  /** Responses `previous_response_id`; present for incremental sessions that send only new items. */
+  previousResponseId?: unknown;
   sessionKey: string;
   userId: string;
   callerUserKey?: string | null;
@@ -364,7 +372,7 @@ function buildWorkbuddyArchiveCtx(args: {
     sessionKey: args.sessionKey,
     userKey: args.callerUserKey ?? null,
   });
-  const tdaiUserMessage = extractLatestWorkbuddyUserMessage(args.input);
+  const userTurn = extractLatestWorkbuddyUserTurn(args.input, args.previousResponseId);
 
   return {
     config: args.config,
@@ -375,7 +383,8 @@ function buildWorkbuddyArchiveCtx(args: {
     input: args.input,
     tdaiClient,
     tdaiIdentity,
-    tdaiUserMessage,
+    tdaiUserMessage: userTurn?.message ?? null,
+    turnKey: userTurn?.turnKey ?? "",
     assetCapabilities: args.assetCapabilities,
   };
 }
@@ -411,6 +420,7 @@ async function triggerWorkbuddyArchiveHooks(
     tdaiClient: ctx.tdaiClient,
     tdaiIdentity: ctx.tdaiIdentity ?? undefined,
     tdaiUserMessage: ctx.tdaiUserMessage ?? undefined,
+    tdaiTurnKey: ctx.turnKey,
     isAuxiliary: false,
     dshHeadless: false,
     tdaiWriteMode: "fire-and-forget-tracked",
@@ -999,14 +1009,23 @@ async function consumeWorkbuddyStream(
             // 有些上游会在这里把 usage/response.id 一起吐出（stream 内多次
             // done），下面 completed 分支才是权威 usage 来源。
             const resp = (evt.response ?? evt) as Record<string, unknown>;
-            if (typeof resp?.id === "string") responseId = resp.id as string;
+            if (typeof resp?.id === "string") {
+              responseId = resp.id as string;
+              if (ctx.archiveCtx) rememberResponsesTurnKey(responseId, ctx.archiveCtx.turnKey);
+            }
             if (resp?.usage && typeof resp.usage === "object") {
               usage = resp.usage as Record<string, unknown>;
             }
           }
           if (evtType === "response.completed") {
             const resp = (evt.response ?? evt) as Record<string, unknown>;
-            if (typeof resp?.id === "string") responseId = resp.id as string;
+            if (typeof resp?.id === "string") {
+              responseId = resp.id as string;
+              // 绑定本次响应的 id → 本 turn 的 key，供同一 turn 的工具循环续请求
+              // (previous_response_id = 本次响应 id) 复用 key，避免重复写 user。
+              // 在解析到终态事件时就登记，客户端读到后立刻发续请求也来得及。
+              if (ctx.archiveCtx) rememberResponsesTurnKey(responseId, ctx.archiveCtx.turnKey);
+            }
             if (resp?.usage && typeof resp.usage === "object") {
               usage = resp.usage as Record<string, unknown>;
             }
@@ -1164,6 +1183,11 @@ async function consumeWorkbuddyStream(
   // ── TDAI L0 write + Skill extraction ──
   // 对齐 codexHandler triggerCodexArchiveHooks: langfuse 上报后触发归档。
   // archiveCtx=null (aux/未初始化 session/bypass) 直接跳过。
+  if (ctx.archiveCtx) {
+    // 兜底登记：正常已在解析到终态事件时立即登记，避免客户端从 tee 分支读到
+    // response.completed 后抢先发出工具循环续请求。
+    rememberResponsesTurnKey(responseId, ctx.archiveCtx.turnKey);
+  }
   // Q: toolUseCount 透传给 skill 归档，作为 round 边界判据。
   if (ctx.archiveCtx && assistantText) {
     await triggerWorkbuddyArchiveHooks(ctx.archiveCtx, assistantText, toolUseCount).catch(
@@ -1751,6 +1775,7 @@ export async function runWorkbuddyPipeline(
     sessionInfo,
     injectionSkipped,
     input,
+    previousResponseId: body.previous_response_id,
     sessionKey,
     userId: userId || "",
     callerUserKey,

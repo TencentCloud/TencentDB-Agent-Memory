@@ -78,7 +78,18 @@ function isCodexAuxiliary(
  *
  * 只关心 type=message && role=user 的 content 里 type=input_text 段。
  */
-function extractCodexUserText(input: unknown): string | null {
+export interface CodexUserMessageAnchor {
+  /** Index of the user message item in the Responses `input[]` array. */
+  index: number;
+  text: string;
+}
+
+/**
+ * Locate the last `type=message && role=user` item in a Responses `input[]`
+ * and return its index plus the joined `input_text` blocks. The index lets
+ * callers fingerprint the human turn from the history before that item.
+ */
+export function findCodexUserMessage(input: unknown): CodexUserMessageAnchor | null {
   if (!Array.isArray(input)) return null;
 
   // 从后往前找最后一条 role=user 的 message
@@ -98,10 +109,14 @@ function extractCodexUserText(input: unknown): string | null {
         texts.push(b.text);
       }
     }
-    return texts.length > 0 ? texts.join("\n") : null;
+    return texts.length > 0 ? { index: i, text: texts.join("\n") } : null;
   }
 
   return null;
+}
+
+function extractCodexUserText(input: unknown): string | null {
+  return findCodexUserMessage(input)?.text ?? null;
 }
 
 // ── Adapter export ───────────────────────────────────────────────────────────
