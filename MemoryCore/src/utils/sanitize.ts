@@ -3,6 +3,14 @@
  * Removes injected tags, gateway metadata, media noise, etc.
  */
 
+// Line-leading framework timestamps, e.g. "[Tue 2026-03-24 03:48 UTC]",
+// "[Tue 2026-03-24 20:21 GMT+8]" or "[2026-03-24T03:48:51.123+08:00]".
+// Requires a real date or clock time so ordinary bracketed labels such as
+// "[TODO]", "[x]" or "[1]" are preserved as user content.
+// Keep in sync with openclaw-plugin/src/sanitize.ts.
+const LINE_LEADING_TIMESTAMP_RE =
+  /^\[(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\s+)?(?:\d{4}-\d{1,2}-\d{1,2}(?:[T ]\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?)?|\d{1,2}:\d{2}(?::\d{2})?)(?:\s*(?:Z|[+-]\d{2}:?\d{2}|(?:UTC|GMT|CST|CDT|PST|PDT|EST|EDT|MST|MDT|CET|CEST|EET|EEST|WET|WEST|BST|IST|JST|KST|HKT|SGT|AEST|AEDT|NZST|NZDT)(?:[+-]\d{1,2}(?::\d{2})?)?))?\]\s*/gmi;
+
 /**
  * Clean text for the memory pipeline: remove injected tags, metadata,
  * timestamps, media markers and base64 image data.
@@ -45,11 +53,8 @@ export function sanitizeText(text: string): string {
   // Remove injected skill-selection wrappers, e.g. ¥¥[... ]¥¥
   cleaned = cleaned.replace(/¥¥\[[\s\S]*?\]¥¥/g, "");
 
-  // Remove line-leading timestamps, e.g. "[Tue 2026-03-24 03:48 UTC]"
-  // or "[Tue 2026-03-24 20:21 GMT+8]", "[Thu 2026-03-24 01:51 GMT+5:30]"
-  // Matches brackets containing word chars, digits, hyphens, colons, plus signs,
-  // and spaces — the '+' is needed for timezone offsets like GMT+8, GMT+5:30.
-  cleaned = cleaned.replace(/^\[[\w\d\-:+ ]+\]\s*/gm, "");
+  // Remove line-leading timestamps (see LINE_LEADING_TIMESTAMP_RE).
+  cleaned = cleaned.replace(LINE_LEADING_TIMESTAMP_RE, "");
 
   // Remove gateway media-attachment markers:
   //   [media attached: /path/to/file.png (image/png) | /path/to/file.png]

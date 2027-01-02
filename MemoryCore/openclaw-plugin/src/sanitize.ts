@@ -4,6 +4,14 @@
  * — kept in sync to ensure the client and server filter the same noise.
  */
 
+// Line-leading framework timestamps, e.g. "[Tue 2026-03-24 03:48 UTC]",
+// "[Tue 2026-03-24 20:21 GMT+8]" or "[2026-03-24T03:48:51.123+08:00]".
+// Requires a real date or clock time so ordinary bracketed labels such as
+// "[TODO]", "[x]" or "[1]" are preserved as user content.
+// Keep in sync with src/utils/sanitize.ts.
+const LINE_LEADING_TIMESTAMP_RE =
+  /^\[(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\s+)?(?:\d{4}-\d{1,2}-\d{1,2}(?:[T ]\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?)?|\d{1,2}:\d{2}(?::\d{2})?)(?:\s*(?:Z|[+-]\d{2}:?\d{2}|(?:UTC|GMT|CST|CDT|PST|PDT|EST|EDT|MST|MDT|CET|CEST|EET|EEST|WET|WEST|BST|IST|JST|KST|HKT|SGT|AEST|AEDT|NZST|NZDT)(?:[+-]\d{1,2}(?::\d{2})?)?))?\]\s*/gmi;
+
 /** Strip injected memory tags + framework metadata blocks + media markers. */
 export function sanitizeText(text: string): string {
   let cleaned = text;
@@ -34,8 +42,8 @@ export function sanitizeText(text: string): string {
   // Skill-selection wrappers: ¥¥[ ... ]¥¥
   cleaned = cleaned.replace(/¥¥\[[\s\S]*?\]¥¥/g, "");
 
-  // Line-leading timestamps: [Tue 2026-03-24 03:48 UTC] / GMT+8 / GMT+5:30
-  cleaned = cleaned.replace(/^\[[\w\d\-:+ ]+\]\s*/gm, "");
+  // Line-leading timestamps (pattern mirrors src/utils/sanitize.ts).
+  cleaned = cleaned.replace(LINE_LEADING_TIMESTAMP_RE, "");
 
   // Gateway media-attachment markers
   cleaned = cleaned.replace(/\[media attached:[^\]]*\]\s*/g, "");
