@@ -84,6 +84,7 @@ function setup(bodies: Record<string, string | Error>, batch: boolean) {
     },
     fetchPages,
     filenames: () => wikiService.rawLs(serviceId, teamId, wikiId)?.map((file) => file.filename),
+    nameMap: () => wikiService.readImportNameMap(serviceId, teamId, wikiId, "fixture"),
     read: (filename: string) => wikiService.rawRead(serviceId, teamId, wikiId, filename),
   };
 }
@@ -126,4 +127,45 @@ it("preserves a previously imported file when its source becomes blank (#1832)",
   });
   expect(wiki.filenames()).toEqual(["page.md"]);
   expect(wiki.read("page.md")).toBe("# Previous content");
+});
+
+it.each([true, false])("isolates oversized Markdown by UTF-8 byte length with batch fetch = %s", async (batch) => {
+  vi.stubEnv("WIKI_BINARY_FILE_MAX_BYTES", "1024");
+  const atLimit = "页".repeat(341) + "!"; // 1024 UTF-8 bytes
+  const wiki = setup({ before: "# First", large: atLimit + "!", after: atLimit }, batch);
+
+  expect(await wiki.importPages()).toEqual({
+    imported: 2, skippedDirs: 0, warnings: [],
+    failed: [{
+      id: "large",
+      error: "markdown too large: 1025 bytes (max 1024, configurable via WIKI_BINARY_FILE_MAX_BYTES)",
+    }],
+  });
+  expect(wiki.read("before.md")).toBe("# First");
+  expect(wiki.read("after.md")).toBe(atLimit);
+  expect(wiki.filenames()?.sort()).toEqual(["after.md", "before.md"]);
+  expect(wiki.nameMap()).toEqual({ ok: true, map: { before: "before.md", after: "after.md" } });
+});
+
+it("reuses the original filename after a page exceeds the write limit and shrinks again", async () => {
+  vi.stubEnv("WIKI_BINARY_FILE_MAX_BYTES", "1024");
+  const atLimit = "x".repeat(1024);
+  const bodies = { page: atLimit };
+  const wiki = setup(bodies, false);
+  expect(await wiki.importPages()).toMatchObject({ imported: 1, failed: [] });
+  const originalMap = wiki.nameMap();
+  expect(originalMap).toEqual({ ok: true, map: { page: "page.md" } });
+
+  bodies.page = atLimit + "!";
+  expect(await wiki.importPages()).toMatchObject({
+    imported: 0, failed: [{ id: "page", error: expect.stringContaining("WIKI_BINARY_FILE_MAX_BYTES") }],
+  });
+  expect(wiki.read("page.md")).toBe(atLimit);
+  expect(wiki.nameMap()).toEqual(originalMap);
+
+  bodies.page = "# Smaller";
+  expect(await wiki.importPages()).toMatchObject({ imported: 1, failed: [] });
+  expect(wiki.filenames()).toEqual(["page.md"]);
+  expect(wiki.read("page.md")).toBe("# Smaller");
+  expect(wiki.nameMap()).toEqual(originalMap);
 });
