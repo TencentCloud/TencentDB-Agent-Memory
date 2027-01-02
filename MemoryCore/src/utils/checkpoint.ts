@@ -156,10 +156,10 @@ const noopLogger: CheckpointLogger = { info() {} };
 const fileLocks = new Map<string, Promise<void>>();
 
 /**
- * Serialize async critical sections per file path.
+ * Serialize async critical sections per file path (or any other process-wide key).
  * Under no contention the overhead is a single resolved-promise await.
  */
-async function withFileLock<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
+export async function withFileLock<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
   // Chain after whatever is currently queued for this path
   const prev = fileLocks.get(filePath) ?? Promise.resolve();
   let release!: () => void;
@@ -364,7 +364,7 @@ export class CheckpointManager {
   private async mutate(fn: (cp: Checkpoint) => void | Promise<void>): Promise<Checkpoint> {
     // 进程内锁先行：同进程内的并发直接串行，避免无谓的分布式锁往返。
     return withFileLock(this.filePath, () =>
-      this.withDistributedLock(async () => {
+      this.withCheckpointLock(async () => {
         // 必须在持有分布式锁后再读，否则读到的仍是他人临界区外的旧快照。
         const cp = await this.readRaw();
         await fn(cp);
@@ -385,14 +385,26 @@ export class CheckpointManager {
    *
    * 未注入锁时（standalone / 单进程）直接执行：此时 withFileLock 已足够。
    */
-  private async withDistributedLock<T>(fn: () => Promise<T>): Promise<T> {
+  private async withCheckpointLock<T>(fn: () => Promise<T>): Promise<T> {
     const opts = this.lockOptions;
     if (!opts) return fn();
+    return CheckpointManager.withDistributedLock(opts, `checkpoint:${opts.lockKey}`, this.ownerId, this.logger, fn);
+  }
 
+  /**
+   * 持有分布式锁 `key` 期间执行 `fn`，并自动续约。L1 跨会话去重也用它。
+   * `fn` 可以在写入前调用 `renew()` 立即续约一次，返回 false 说明锁已丢失。
+   */
+  static async withDistributedLock<T>(
+    opts: CheckpointLockOptions,
+    key: string,
+    ownerId: string,
+    logger: CheckpointLogger,
+    fn: (renew: () => Promise<boolean>) => Promise<T>,
+  ): Promise<T> {
     const ttlMs = opts.ttlMs ?? DEFAULT_LOCK_TTL_MS;
     const maxWaitMs = opts.maxWaitMs ?? DEFAULT_LOCK_MAX_WAIT_MS;
     const renewIntervalMs = opts.renewIntervalMs ?? Math.max(1_000, Math.floor(ttlMs / 3));
-    const key = `checkpoint:${opts.lockKey}`;
     const startedAt = Date.now();
     const deadline = startedAt + maxWaitMs;
 
@@ -400,7 +412,7 @@ export class CheckpointManager {
     let delayMs = 20;
     while (Date.now() < deadline) {
       try {
-        acquired = await opts.lock.acquireLock(key, this.ownerId, ttlMs);
+        acquired = await opts.lock.acquireLock(key, ownerId, ttlMs);
       } catch (err) {
         // 锁后端故障：无法保证互斥。此时**不写**，交由上层重新入队。
         // （旧实现在这里无锁硬写，会覆盖其他节点的 runner_states。）
@@ -430,31 +442,32 @@ export class CheckpointManager {
 
     // ── 续约：防止临界区超过 TTL 后锁被别人抢走造成静默双写 ──
     let lockLost = false;
-    const renewTimer = setInterval(() => {
-      void (async () => {
-        try {
-          const renewed = await opts.lock.renewLock(key, this.ownerId, ttlMs);
-          if (!renewed) {
-            lockLost = true;
-            clearInterval(renewTimer);
-            opts.metrics?.onLockLost?.(key);
-            this.logger.warn?.(`[CHECKPOINT] lock ${key} renew rejected (lost ownership)`);
-          }
-        } catch (err) {
+    const renew = async (): Promise<boolean> => {
+      if (lockLost) return false;
+      try {
+        const renewed = await opts.lock.renewLock(key, ownerId, ttlMs);
+        if (!renewed) {
           lockLost = true;
           clearInterval(renewTimer);
           opts.metrics?.onLockLost?.(key);
-          this.logger.warn?.(
-            `[CHECKPOINT] lock ${key} renew threw: ${err instanceof Error ? err.message : String(err)}`,
-          );
+          logger.warn?.(`[CHECKPOINT] lock ${key} renew rejected (lost ownership)`);
         }
-      })();
-    }, renewIntervalMs);
+      } catch (err) {
+        lockLost = true;
+        clearInterval(renewTimer);
+        opts.metrics?.onLockLost?.(key);
+        logger.warn?.(
+          `[CHECKPOINT] lock ${key} renew threw: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      return !lockLost;
+    };
+    const renewTimer = setInterval(() => void renew(), renewIntervalMs);
     // 不要让续约 timer 阻止进程退出
     (renewTimer as unknown as { unref?: () => void }).unref?.();
 
     try {
-      const result = await fn();
+      const result = await fn(renew);
       // 临界区执行期间锁曾丢失 → 本次写入可能与他人交错，不能当作成功。
       if (lockLost) {
         throw new CheckpointLockUnavailableError(
@@ -468,7 +481,7 @@ export class CheckpointManager {
       try {
         // 仅在仍持有锁时释放（丢锁后释放会误删新持有者的锁 —— 虽然后端有
         // owner 校验兜底，这里显式跳过更清晰）。
-        if (!lockLost) await opts.lock.releaseLock(key, this.ownerId);
+        if (!lockLost) await opts.lock.releaseLock(key, ownerId);
       } catch {
         // 锁会随 TTL 自动过期，释放失败无需中断主流程
       }

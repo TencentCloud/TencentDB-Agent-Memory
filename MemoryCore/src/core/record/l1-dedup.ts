@@ -3,8 +3,8 @@
  * memories against existing records in a single LLM call.
  *
  * Candidate recall uses the same strategy as memory_search (native hybrid, else
- * FTS ∥ client-vector + RRF). Isolation stays session-scoped via IsolationFilter;
- * search's cross-session filter is not reused.
+ * FTS ∥ client-vector + RRF). Isolation is the caller's IsolationFilter: the
+ * current session, or every session of the same user and agent (agentDedupScope).
  *
  * If neither FTS, client embedding, nor native hybrid is available, conflict
  * detection is skipped — all memories go straight to store.
@@ -29,6 +29,29 @@ import { recallL1Candidates } from "../tools/l1-candidate-recall.js";
 const TAG = "[memory-tdai][l1-dedup]";
 
 // ============================
+// Scope
+// ============================
+
+/**
+ * Isolation filter for `dedupScope: "agent"`: all sessions of one user with one
+ * agent, within the same team and task. Team and task are always part of the
+ * filter, also when empty, so that a memory never moves to another task.
+ *
+ * Returns undefined when the team, the user or the agent is unknown. Without them
+ * the filter would reach other tenants or, since stores name a missing team
+ * differently, match nothing. The caller then has to stay on session scope.
+ */
+export function agentDedupScope(ids: {
+  teamId?: string;
+  userId?: string;
+  agentId?: string;
+  taskId?: string;
+}): IsolationFilter | undefined {
+  if (ids.teamId === undefined || !ids.userId || !ids.agentId) return undefined;
+  return { teamId: ids.teamId, userId: ids.userId, agentId: ids.agentId, taskId: ids.taskId ?? "" };
+}
+
+// ============================
 // Core function (batch mode)
 // ============================
 
@@ -41,8 +64,8 @@ const TAG = "[memory-tdai][l1-dedup]";
  * 2. Otherwise FTS ∥ client-vector in parallel, RRF-merged (same as memory_search)
  * 3. Skip conflict detection entirely — all memories go straight to "store"
  *
- * Isolation is the caller's `filter` (production extraction is session-scoped).
- * Do not reuse search's cross-session isolation here.
+ * Isolation is the caller's `filter`: the session, or `agentDedupScope()`.
+ * Search's filter must not be reused here, because update/merge deletes targets.
  *
  * @param memories - Newly extracted memories (with record_id)
  * @param config - OpenClaw config (for LLM access)
@@ -185,8 +208,12 @@ async function runLlmJudgment(
       });
     }
 
-    const decisions = parseBatchResult(result, memories, logger);
-    return decisions;
+    // The model may only replace memories it was shown.
+    const offered = new Set(matches.flatMap((m) => m.candidates.map((c) => c.id)));
+    return parseBatchResult(result, memories, logger).map((d) => ({
+      ...d,
+      target_ids: d.target_ids.filter((id) => offered.has(id)),
+    }));
   } catch (err) {
     logger?.warn?.(
       `${TAG} Batch conflict detection failed, defaulting all to store: ${err instanceof Error ? err.message : String(err)}`,

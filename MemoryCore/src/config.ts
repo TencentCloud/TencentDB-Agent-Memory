@@ -13,6 +13,9 @@
 
 /** Prompt family for L1-L3 memory pipeline. */
 export type MemoryPromptMode = "chat" | "code";
+
+/** Which existing memories L1 dedup compares new ones with. */
+export type L1DedupScope = "session" | "agent";
 export type PersonaTriggerMode = "current" | "jev";
 export type JevDiagnosticsMode = "off" | "metadata" | "full";
 
@@ -61,6 +64,13 @@ export interface ExtractionConfig {
   enabled: boolean;
   /** Enable L1 smart dedup (default: true) */
   enableDedup: boolean;
+  /**
+   * Which existing memories a new one is compared with (default: "session").
+   * - "session": only memories of the same session.
+   * - "agent": memories of every session of the same team, user, agent and task,
+   *   so a fact stated again or corrected in a later session replaces the old one.
+   */
+  dedupScope: L1DedupScope;
   /** Max memories per session (default: 20) */
   maxMemoriesPerSession: number;
   /** LLM model for extraction, format: "provider/model" (falls back to OpenClaw default model when omitted) */
@@ -691,6 +701,7 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
     extraction: {
       enabled: bool(extractionGroup, "enabled") ?? true,
       enableDedup: bool(extractionGroup, "enableDedup") ?? true,
+      dedupScope: str(extractionGroup, "dedupScope") === "agent" ? "agent" : "session",
       maxMemoriesPerSession: num(extractionGroup, "maxMemoriesPerSession") ?? 20,
       model: optStr(extractionGroup, "model"),
       promptMode: normalizePromptMode(str(extractionGroup, "promptMode"), globalPromptMode),

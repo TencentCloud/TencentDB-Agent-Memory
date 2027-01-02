@@ -627,6 +627,8 @@ export function createL1Runner(opts: {
           config,
           options: {
             enableDedup: cfg.extraction.enableDedup,
+            dedupScope: cfg.extraction.dedupScope,
+            dedupLock: checkpointLock,
             maxMemoriesPerSession: cfg.extraction.maxMemoriesPerSession,
             model: cfg.extraction.model,
             promptMode: cfg.extraction.promptMode,

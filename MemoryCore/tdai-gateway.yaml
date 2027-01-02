@@ -51,6 +51,7 @@ memory:
   extraction:
     enabled: true
     enableDedup: true
+    dedupScope: session           # session: 只和当前会话的记忆比对；agent: 和同一 team/user/agent/task 的所有会话比对
     maxMemoriesPerSession: 20
 
   persona:
