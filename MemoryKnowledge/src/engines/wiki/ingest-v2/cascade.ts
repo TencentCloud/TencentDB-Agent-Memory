@@ -10,7 +10,7 @@
  */
 
 import { readFileSync, writeFileSync, existsSync, rmSync, readdirSync, statSync } from "node:fs";
-import { join, basename, relative } from "node:path";
+import { join, basename, relative, resolve } from "node:path";
 import { parseFrontmatter, buildPage } from "./frontmatter.js";
 import { slugify } from "./slug.js";
 
@@ -55,9 +55,11 @@ function collectWikiPages(wikiDir: string): string[] {
   return out;
 }
 
-/** 结构性文件不参与级联删除/重写。 */
+/** 结构性文件不参与级联删除/重写（对齐 index-builder/overview/ingest-v2）。 */
+const STRUCTURAL = new Set(["index.md", "schema.md", "purpose.md", "log.md", "overview.md"]);
+
 function isStructural(relFromWiki: string): boolean {
-  return relFromWiki === "index.md" || relFromWiki === "schema.md" || relFromWiki === "purpose.md";
+  return STRUCTURAL.has(relFromWiki);
 }
 
 /**
@@ -169,8 +171,9 @@ export async function cascadeDeleteWikiPagesWithRefs(
 
   // 删除前先收集被删页的 wikilink 别名，用于后续悬空链接清理。
   const deletedAliases = new Set<string>();
-  const toDelete = new Set(pageFullPaths.map((p) => p));
-  for (const p of pageFullPaths) {
+  const resolvedToDelete = pageFullPaths.map((p) => resolve(p));
+  const toDelete = new Set(resolvedToDelete);
+  for (const p of resolvedToDelete) {
     let content = "";
     try {
       content = readFileSync(p, "utf-8");
@@ -197,7 +200,9 @@ export async function cascadeDeleteWikiPagesWithRefs(
   let rewrittenFiles = 0;
   const linkRe = /\[\[([^\]]+?)\]\]/g;
   for (const pagePath of collectWikiPages(wikiDir)) {
-    if (toDelete.has(pagePath)) continue;
+    if (toDelete.has(resolve(pagePath))) continue;
+    const relFromWiki = relative(wikiDir, pagePath).replace(/\\/g, "/");
+    if (isStructural(relFromWiki)) continue;
     let content: string;
     try {
       content = readFileSync(pagePath, "utf-8");
