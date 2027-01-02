@@ -202,7 +202,10 @@ export async function runImport(p: ImportParams): Promise<ImportResult> {
       // rawWriteMany 整批校验，先剔除超限页，避免连累其他页或占用文件名。
       const size = Buffer.byteLength(c.markdown, "utf-8");
       if (size > maxFileBytes) {
-        failed.push({ id: c.externalId, error: `markdown too large: ${size} bytes (max ${maxFileBytes})` });
+        failed.push({
+          id: c.externalId,
+          error: `markdown too large: ${size} bytes (max ${maxFileBytes}, configurable via WIKI_BINARY_FILE_MAX_BYTES)`,
+        });
         continue;
       }
       // c.title 可能为空（provider 只回正文），用列表阶段标题兜底

@@ -136,7 +136,10 @@ it.each([true, false])("isolates oversized Markdown by UTF-8 byte length with ba
 
   expect(await wiki.importPages()).toEqual({
     imported: 2, skippedDirs: 0, warnings: [],
-    failed: [{ id: "large", error: "markdown too large: 1025 bytes (max 1024)" }],
+    failed: [{
+      id: "large",
+      error: "markdown too large: 1025 bytes (max 1024, configurable via WIKI_BINARY_FILE_MAX_BYTES)",
+    }],
   });
   expect(wiki.read("before.md")).toBe("# First");
   expect(wiki.read("after.md")).toBe(atLimit);
@@ -144,16 +147,25 @@ it.each([true, false])("isolates oversized Markdown by UTF-8 byte length with ba
   expect(wiki.nameMap()).toEqual({ ok: true, map: { before: "before.md", after: "after.md" } });
 });
 
-it("keeps the previous file and mapping when a page grows past the write limit", async () => {
+it("reuses the original filename after a page exceeds the write limit and shrinks again", async () => {
   vi.stubEnv("WIKI_BINARY_FILE_MAX_BYTES", "1024");
-  const bodies = { page: "# Original" };
+  const atLimit = "x".repeat(1024);
+  const bodies = { page: atLimit };
   const wiki = setup(bodies, false);
   expect(await wiki.importPages()).toMatchObject({ imported: 1, failed: [] });
+  const originalMap = wiki.nameMap();
+  expect(originalMap).toEqual({ ok: true, map: { page: "page.md" } });
 
-  bodies.page = "x".repeat(1025);
+  bodies.page = atLimit + "!";
   expect(await wiki.importPages()).toMatchObject({
-    imported: 0, failed: [{ id: "page", error: "markdown too large: 1025 bytes (max 1024)" }],
+    imported: 0, failed: [{ id: "page", error: expect.stringContaining("WIKI_BINARY_FILE_MAX_BYTES") }],
   });
-  expect(wiki.read("page.md")).toBe("# Original");
-  expect(wiki.nameMap()).toEqual({ ok: true, map: { page: "page.md" } });
+  expect(wiki.read("page.md")).toBe(atLimit);
+  expect(wiki.nameMap()).toEqual(originalMap);
+
+  bodies.page = "# Smaller";
+  expect(await wiki.importPages()).toMatchObject({ imported: 1, failed: [] });
+  expect(wiki.filenames()).toEqual(["page.md"]);
+  expect(wiki.read("page.md")).toBe("# Smaller");
+  expect(wiki.nameMap()).toEqual(originalMap);
 });
