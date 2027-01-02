@@ -18,6 +18,15 @@ const OWNER_KEY = 'test-owner-key';
 const OWNER_USER_ID = 'usr-owner';
 const OTHER_KEY = 'test-other-key';
 const OTHER_USER_ID = 'usr-other';
+const CALLER_ID_BOUND_SKILL_ACTIONS = [
+  'create',
+  'update',
+  'patch',
+  'files/write',
+  'files/remove',
+  'extract',
+  'conversation/add',
+] as const;
 
 interface Envelope {
   code: number;
@@ -161,48 +170,47 @@ describe('POST /api/v1/skill/* caller identity', () => {
     }]);
   });
 
-  it('overrides a caller supplied create owner', async () => {
-    const res = await postSkill('create', {
-      name: 'demo',
-      content: '# Demo',
-      team_id: 'team-1',
-      agent_id: 'agt-1',
-      user_id: 'usr-victim',
-    });
+  it.each(CALLER_ID_BOUND_SKILL_ACTIONS)(
+    'binds %s to the verified caller rather than the body user_id',
+    async (action) => {
+      const body = {
+        skill_id: 'skl-1',
+        expected_version: 1,
+        name: 'demo',
+        content: '# Demo',
+        team_id: 'team-1',
+        agent_id: 'agt-1',
+        user_id: 'usr-victim',
+      };
+      const res = await postSkill(action, body, OTHER_KEY);
 
-    expect(res.status).toBe(200);
-    expect(state.skillCalls[0]?.body.user_id).toBe(OWNER_USER_ID);
-  });
+      expect(res.status).toBe(200);
+      expect(res.body.code).toBe(0);
+      expect(state.skillCalls).toEqual([{
+        path: `/v3/skill/${action}`,
+        body: { ...body, user_id: OTHER_USER_ID },
+      }]);
+    },
+  );
 
-  it('stamps update writes with the verified caller rather than the body identity', async () => {
-    const res = await postSkill('update', {
-      skill_id: 'skl-1',
-      expected_version: 1,
-      content: '# Updated',
-      team_id: 'team-1',
-      agent_id: 'agt-1',
-      user_id: 'usr-victim',
-    }, OTHER_KEY);
+  it.each(CALLER_ID_BOUND_SKILL_ACTIONS)(
+    'rejects %s with an invalid user key before calling the kernel',
+    async (action) => {
+      const res = await postSkill(action, {
+        skill_id: 'skl-1',
+        expected_version: 1,
+        name: 'demo',
+        content: '# Demo',
+        team_id: 'team-1',
+        agent_id: 'agt-1',
+      }, 'invalid-key');
 
-    expect(res.status).toBe(200);
-    expect(state.skillCalls[0]?.body.user_id).toBe(OTHER_USER_ID);
-  });
-
-  it.each(['create', 'update'])('rejects %s with an invalid user key before calling the kernel', async (action) => {
-    const res = await postSkill(action, {
-      skill_id: 'skl-1',
-      expected_version: 1,
-      name: 'demo',
-      content: '# Demo',
-      team_id: 'team-1',
-      agent_id: 'agt-1',
-    }, 'invalid-key');
-
-    expect(res.status).toBe(401);
-    expect(res.body.code).toBe(401);
-    expect(res.body.message).toBe('INVALID_USER_KEY');
-    expect(state.skillCalls).toHaveLength(0);
-  });
+      expect(res.status).toBe(401);
+      expect(res.body.code).toBe(401);
+      expect(res.body.message).toBe('INVALID_USER_KEY');
+      expect(state.skillCalls).toHaveLength(0);
+    },
+  );
 
   it('keeps read-only skill actions transparent', async () => {
     const body = {
