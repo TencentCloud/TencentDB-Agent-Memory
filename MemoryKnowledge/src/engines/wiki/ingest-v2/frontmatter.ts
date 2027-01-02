@@ -53,7 +53,7 @@ export function parseFrontmatter(content: string): ParsedPage {
   } catch {
     return { frontmatter: { type: "other" }, body, hasFrontmatter: false };
   }
-  if (!parsed || typeof parsed !== "object") {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     return { frontmatter: { type: "other" }, body, hasFrontmatter: false };
   }
   const fm = parsed as Record<string, unknown>;
