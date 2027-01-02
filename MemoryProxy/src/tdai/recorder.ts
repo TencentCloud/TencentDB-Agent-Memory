@@ -207,6 +207,7 @@ const RESPONSES_NON_TOOL_ITEM_TYPES = new Set([
   "reasoning",
   "item_reference",
   "compaction",
+  "compaction_trigger",
 ]);
 
 /**

@@ -628,6 +628,7 @@ describe("human turn fingerprints", () => {
     ["reasoning", { type: "reasoning", summary: [] }],
     ["item_reference", { type: "item_reference", id: "msg_previous" }],
     ["compaction", { type: "compaction", encrypted_content: "opaque" }],
+    ["compaction_trigger", { type: "compaction_trigger" }],
     ["untyped message", { role: "assistant", content: [{ type: "output_text", text: "earlier" }] }],
   ])("does not treat a trailing %s item as a tool-loop continuation", (_name, trailingItem) => {
     const developer = {
