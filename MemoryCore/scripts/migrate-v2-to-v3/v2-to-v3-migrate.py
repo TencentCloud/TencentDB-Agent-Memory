@@ -248,6 +248,7 @@ def migrate_l0_conversations(db: sqlite3.Connection):
         "CREATE INDEX IF NOT EXISTS idx_l0_user_agent_session ON l0_conversations(user_id, agent_id, session_id);",
         "CREATE INDEX IF NOT EXISTS idx_l0_user_recorded     ON l0_conversations(user_id, recorded_at);",
         "CREATE INDEX IF NOT EXISTS idx_l0_agent_recorded    ON l0_conversations(agent_id, recorded_at);",
+        "CREATE INDEX IF NOT EXISTS idx_l0_team_agent_user_ts ON l0_conversations(team_id, agent_id, user_id, timestamp, session_id, session_key, task_id);",
     ]
     for idx_sql in indexes:
         db.execute(idx_sql)
