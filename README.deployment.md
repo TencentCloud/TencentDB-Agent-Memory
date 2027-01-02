@@ -114,6 +114,8 @@ memory:
     l3IntervalMs: 600000
 ```
 
+`scoreThreshold` 仅用于客户端 hybrid 路径的 RRF 融合前向量候选过滤，关键词命中不受影响。使用支持原生 hybrid 检索的存储后端（如 TCVDB）时，原生结果不应用此阈值。
+
 #### Docker 部署
 
 ```bash
