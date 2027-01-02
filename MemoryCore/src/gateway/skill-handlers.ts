@@ -399,6 +399,8 @@ export async function handleDelete(body: unknown, _auth: V2AuthContext, requestI
   if (!pre.ok) { obsLogger.warn("skill.handleDelete.done", { req_id: requestId, code: pre.envelope.code, dur_ms: Date.now() - t0, reason: "precheck" }); return pre.envelope; }
   try {
     const r = await pre.core.delete(pre.data);
+    const effectiveTeamId = r.team_id;
+    const effectiveAgentId = pre.data.agent_id ?? r.owner_agent_id;
 
     // ── asset 物理删除兜底：DELETE meta_assets + 级联清 agent 绑定 / ACL ──
     //
@@ -412,7 +414,7 @@ export async function handleDelete(body: unknown, _auth: V2AuthContext, requestI
     // 与本次兜底，最终收敛。参考 handleCreate 里 ensureSkillAsset 的对称做法
     // （只是失败策略相反：create 严格失败，delete 宽松以保证 skill 侧一定成功）。
     let assetSynced = false;
-    if (r.archived && deps.getMetadataService && pre.data.team_id) {
+    if (r.archived && deps.getMetadataService && effectiveTeamId) {
       try {
         const metaSvc = await deps.getMetadataService(_auth.serviceId);
         await metaSvc.deleteAssets([r.skill_id]);
@@ -428,13 +430,13 @@ export async function handleDelete(body: unknown, _auth: V2AuthContext, requestI
     try {
       trace.report("skill.delete", {
         skill_id: r.skill_id,
-        team_id: pre.data.team_id,
-        agent_id: pre.data.agent_id,
+        team_id: effectiveTeamId,
+        agent_id: effectiveAgentId,
         asset_synced: assetSynced,
       });
     } catch { /* noop */ }
     obsLogger.info("skill.handleDelete.done", { req_id: requestId, code: 0, dur_ms: Date.now() - t0, skill_id: r.skill_id, archived: r.archived, asset_synced: assetSynced });
-    return successEnvelope(r, requestId);
+    return successEnvelope({ skill_id: r.skill_id, archived: r.archived }, requestId);
   } catch (e) {
     obsLogger.error("skill.handleDelete.done", { req_id: requestId, dur_ms: Date.now() - t0, skill_id: pre.data.skill_id, expected_version: pre.data.expected_version }, e instanceof Error ? e : undefined);
     return mapCoreError(e, requestId, deps, { skill_id: pre.data.skill_id, expected_version: pre.data.expected_version });
