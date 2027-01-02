@@ -19,7 +19,7 @@ export function slugifyHeading(text: string): string {
 /** 标准化页面路径引用，不改变后端存储结构。 */
 export function canonicalWikiRef(value: string): string {
   let ref = value.trim().replaceAll('\\', '/');
-  ref = ref.split(/[?#]/, 1)[0];
+  // resolveWikiLink 在解码前已拆分查询串和锚点，这里的 # 和 ? 是页面名的一部分。
   const parts = ref.split('/').filter((part) => part !== '' && part !== '.');
   if (parts[0] === 'wiki') parts.shift();
   ref = parts.join('/');
