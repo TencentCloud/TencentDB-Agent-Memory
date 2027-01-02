@@ -15,6 +15,7 @@ import { createSkillBridgeHandler } from "./skill/skill-bridge.js";
 import { createMemoryBridgeHandler } from "./memory/memory-bridge.js";
 import { createInstanceDestroyHandler } from "./routes/instance-destroy.js";
 import { createRateLimitHandlers } from "./routes/rate-limits.js";
+import { isLimiterEnabled } from "./rate-limit/guard.js";
 import { createModelAliasHandler } from "./routes/model-aliases.js";
 import { hasAnalyseMarker, hasCostGuardMarker } from "./routes/whitelist.js";
 import { tryActivateStorage, tryActivateRedis } from "./injection/index.js";
@@ -110,7 +111,7 @@ export function createApp(
       upstream: current.upstream.url,
       opik: current.opik.enabled ? current.opik.url : "disabled",
       costGuard: current.costGuard.enabled ? "enabled" : "disabled",
-      rateLimit: current.rateLimit.tpm > 0 || current.rateLimit.qpm > 0 ? "enabled" : "disabled",
+      rateLimit: isLimiterEnabled(current) ? "enabled" : "disabled",
       config: configInfo?.(),
       storage: {
         enabled: !!current.storage?.enabled,

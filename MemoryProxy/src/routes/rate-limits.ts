@@ -1,7 +1,7 @@
 import type { Context } from "hono";
 import type { ProxyConfig } from "../types.js";
 import { assertKeySegment } from "../storage/key-utils.js";
-import { getRateLimitStore } from "../rate-limit/guard.js";
+import { getRateLimitStore, isLimiterEnabled } from "../rate-limit/guard.js";
 import type { RedisRateLimitStore } from "../rate-limit/redis-store.js";
 
 interface RateLimitBody {
@@ -31,7 +31,7 @@ async function handleGet(c: Context, config: ProxyConfig): Promise<Response> {
 
   try {
     const store = getRateLimitStore(config);
-    const enabled = config.rateLimit.tpm > 0 || config.rateLimit.qpm > 0;
+    const enabled = isLimiterEnabled(config);
     const configured = await store.getLimits();
 
     if (scope.kind === "global") {
@@ -89,6 +89,10 @@ async function handlePut(c: Context, config: ProxyConfig): Promise<Response> {
   }
   if (clearModelOverrides && scope.kind !== "instance") {
     return error(c, 400, "clear_model_overrides requires instance_id without model_id");
+  }
+  // Nothing would enforce the limit, so do not report success.
+  if (!isLimiterEnabled(config)) {
+    return error(c, 409, "rate limiter is off: set rateLimit.tpm or rateLimit.qpm in the proxy config first");
   }
 
   try {
@@ -198,6 +202,6 @@ function ok(c: Context, data: Record<string, unknown>): Response {
   return c.json({ code: 0, message: "ok", data });
 }
 
-function error(c: Context, status: 400 | 503, message: string): Response {
+function error(c: Context, status: 400 | 409 | 503, message: string): Response {
   return c.json({ code: status, message }, status);
 }

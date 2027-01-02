@@ -167,7 +167,7 @@ Authorization: Bearer <admin.apiKey>
 - 只带 instance_id：`{ instance_id, input_tpm, qpm, cleared_model_overrides, model_overrides: [...] }`（`model_overrides` 为仍优先于实例配额的维度 override）
 - 带 instance_id+model_id：`{ instance_id, model_id, input_tpm, qpm }`
 
-**错误**：`400`（JSON 非法 / 非正整数 / 只传 model_id / model_id 非法 / clear_model_overrides 非布尔或用在非实例维度）、`503`。
+**错误**：`400`（JSON 非法 / 非正整数 / 只传 model_id / model_id 非法 / clear_model_overrides 非布尔或用在非实例维度）、`409`（配置里 `rateLimit.tpm` 和 `rateLimit.qpm` 都为 0，限流器已关闭，限额不会生效）、`503`。
 
 **示例**
 

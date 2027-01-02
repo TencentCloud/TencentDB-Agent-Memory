@@ -29,10 +29,10 @@ export function getRateLimitStore(config: ProxyConfig): RedisRateLimitStore {
 
 /**
  * The limiter is on when either YAML default is positive. The limits that apply
- * may still come from the admin API (Redis), so checking and recording share
- * this condition instead of looking at one YAML field each.
+ * may still come from the admin API (Redis), so checking, recording and every
+ * "enabled" view share this condition instead of looking at the YAML fields.
  */
-function isLimiterEnabled(config: ProxyConfig): boolean {
+export function isLimiterEnabled(config: ProxyConfig): boolean {
   return !!config.rateLimit && (config.rateLimit.tpm > 0 || config.rateLimit.qpm > 0);
 }
 
