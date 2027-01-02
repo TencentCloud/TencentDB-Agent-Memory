@@ -97,8 +97,6 @@ def _split_content(content: str, limit: int = _MAX_MESSAGE_CHARS) -> List[str]:
     so astral characters count as two units and a chunk boundary never lands
     inside a surrogate pair.
     """
-    if len(content) <= limit:
-        return [content]
     chunks: List[str] = []
     start = 0
     units = 0
@@ -121,9 +119,10 @@ def _split_turn_messages(
 ) -> List[Dict[str, str]]:
     """Build the /v3/conversation/add messages for one turn.
 
-    Long sides are split into consecutive same-role chunks so that the whole
-    turn stays acceptable to the Gateway; empty sides are dropped because the
-    endpoint requires at least one character.
+    Long sides are split into consecutive same-role chunks so that every
+    message stays acceptable to the Gateway; empty sides are dropped because
+    the endpoint requires at least one character. The full list is returned;
+    callers send it in batches of at most ``_MAX_MESSAGES_PER_ADD`` messages.
     """
     messages: List[Dict[str, str]] = []
     for role, content, timestamp in (
@@ -138,13 +137,6 @@ def _split_turn_messages(
                 "content": chunk,
                 "timestamp": timestamp,
             })
-    if len(messages) > _MAX_MESSAGES_PER_ADD:
-        logger.warning(
-            "memory-tencentdb sync: turn needs %d messages, Gateway accepts %d; "
-            "the rest of the turn is not captured.",
-            len(messages), _MAX_MESSAGES_PER_ADD,
-        )
-        messages = messages[:_MAX_MESSAGES_PER_ADD]
     return messages
 
 
@@ -805,13 +797,14 @@ class MemoryTencentdbProvider(MemoryProvider):
 
         def _sync():
             try:
-                client.conversation_add(
-                    messages=messages,
-                    session_id=effective_session,
-                    team_id=self._team_id,
-                    agent_id=self._agent_id,
-                    user_id=self._user_id,
-                )
+                for start in range(0, len(messages), _MAX_MESSAGES_PER_ADD):
+                    client.conversation_add(
+                        messages=messages[start:start + _MAX_MESSAGES_PER_ADD],
+                        session_id=effective_session,
+                        team_id=self._team_id,
+                        agent_id=self._agent_id,
+                        user_id=self._user_id,
+                    )
                 self._record_success()
             except Exception as e:
                 self._record_failure()
