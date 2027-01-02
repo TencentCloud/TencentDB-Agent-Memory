@@ -17,7 +17,7 @@
  */
 
 import crypto from "node:crypto";
-import { DEFAULT_ISOLATION_ID, type IMemoryStore } from "../store/types.js";
+import { DEFAULT_ISOLATION_ID, type IMemoryStore, type IsolationFilter } from "../store/types.js";
 import type { EmbeddingService } from "../store/embedding.js";
 import type { StorageAdapter } from "../storage/adapter.js";
 import { StoragePaths } from "../storage/types.js";
@@ -244,8 +244,10 @@ export async function writeMemory(params: {
   embeddingService?: EmbeddingService;
   /** StorageAdapter for file operations (COS/local). Falls back to fs when absent. */
   storage?: StorageAdapter;
+  /** Scope the update/merge targets were recalled from (default: this session). */
+  targetScope?: IsolationFilter;
 }): Promise<MemoryRecord | null> {
-  const { memory, decision, baseDir, sessionKey, sessionId, taskId, teamId, userId, agentId, logger, vectorStore, embeddingService, storage } = params;
+  const { memory, decision, baseDir, sessionKey, sessionId, taskId, teamId, userId, agentId, logger, vectorStore, embeddingService, storage, targetScope } = params;
 
   if (decision.action === "skip") {
     logger?.debug?.(`${TAG} Skipping memory: ${memory.content.slice(0, 50)}...`);
@@ -356,9 +358,9 @@ export async function writeMemory(params: {
     // by memory-cleaner (which reconciles against VectorStore as source of truth).
     if (vectorStore) {
       try {
-        const deleteFilter = teamId || userId || agentId || sessionId
+        const deleteFilter = targetScope ?? (teamId || userId || agentId || sessionId
           ? { teamId, userId, agentId, sessionId: sessionId || undefined, sessionKey }
-          : undefined;
+          : undefined);
         if (deleteFilter) {
           await vectorStore.deleteL1Batch(decision.target_ids, deleteFilter);
         } else {

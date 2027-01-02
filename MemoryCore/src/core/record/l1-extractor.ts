@@ -12,14 +12,17 @@
  * 4. Write to L1 JSONL files
  */
 
+import { randomUUID } from "node:crypto";
+import type { L1DedupScope } from "../../config.js";
 import type { ConversationMessage } from "../conversation/l0-recorder.js";
 import { applyL1Template, formatExtractionPrompt, getExtractMemoriesSystemPrompt, type MemoryPromptMode } from "../prompts/l1-extraction.js";
-import { batchDedup } from "./l1-dedup.js";
+import { agentDedupScope, batchDedup } from "./l1-dedup.js";
 import { writeMemory, generateMemoryId, resolveMemoryEventTime } from "./l1-writer.js";
 import type { ExtractedMemory, MemoryRecord, MemoryType, DedupDecision } from "./l1-writer.js";
+import { CheckpointManager, withFileLock, type CheckpointLockOptions } from "../../utils/checkpoint.js";
 import { CleanContextRunner } from "../../utils/clean-context-runner.js";
 import { sanitizeJsonForParse, shouldExtractL1 } from "../../utils/sanitize.js";
-import type { IMemoryStore } from "../store/types.js";
+import type { IMemoryStore, IsolationFilter } from "../store/types.js";
 import type { EmbeddingService } from "../store/embedding.js";
 import { report } from "../report/reporter.js";
 import { metricProducer } from "../report/kafka-metric-producer.js";
@@ -107,6 +110,10 @@ export async function extractL1Memories(params: {
     maxBackgroundMessages?: number;
     /** Enable conflict detection */
     enableDedup?: boolean;
+    /** Existing memories to compare with (default: "session") */
+    dedupScope?: L1DedupScope;
+    /** Cross-node lock for dedupScope "agent"; not needed in a single process */
+    dedupLock?: CheckpointLockOptions;
     /** Max memories extracted per call */
     maxMemoriesPerSession?: number;
     /** LLM model override */
@@ -316,7 +323,12 @@ export async function extractL1Memories(params: {
   const generation = buildGenerationProvenance(generationIdentity, generationPrompt);
 
   if (enableDedup) {
-    try {
+    /** Judge the batch against the memories in `filter` and write the outcome. */
+    const dedupAndWrite = async (
+      filter: IsolationFilter | undefined,
+      targetScope?: IsolationFilter,
+      confirmLock?: () => Promise<boolean>,
+    ): Promise<MemoryRecord[]> => {
       const dedupStartMs = Date.now();
       const decisions = await batchDedup({
         memories: memoriesWithIds,
@@ -330,7 +342,7 @@ export async function extractL1Memories(params: {
         embeddingTimeoutMs: options.embeddingTimeoutMs,
         llmRunner: options.llmRunner,
         traceContext: { teamId, userId, agentId, sessionId },
-        ...(teamId || userId || agentId || sessionId || taskId ? { filter: { teamId, userId, agentId, sessionId, taskId } } : {}),
+        ...(filter ? { filter } : {}),
       });
       dedupLatencyMs = Date.now() - dedupStartMs;
 
@@ -352,7 +364,7 @@ export async function extractL1Memories(params: {
         }
       }
 
-      storedRecords = await applyDecisions({
+      return applyDecisions({
         memoriesWithIds,
         decisions,
         baseDir,
@@ -366,8 +378,26 @@ export async function extractL1Memories(params: {
         vectorStore: options.vectorStore,
         embeddingService: options.embeddingService,
         storage,
+        targetScope,
+        confirmLock,
       });
+    };
 
+    try {
+      const agentScope = options.dedupScope === "agent"
+        ? agentDedupScope({ teamId, userId, agentId, taskId })
+        : undefined;
+      storedRecords = (agentScope && await dedupUnderLock({
+        scope: agentScope,
+        processKey: baseDir,
+        lock: options.dedupLock,
+        logger,
+        run: (confirmLock) => dedupAndWrite(agentScope, agentScope, confirmLock),
+      })) ?? await dedupAndWrite(
+        teamId || userId || agentId || sessionId || taskId
+          ? { teamId, userId, agentId, sessionId, taskId }
+          : undefined,
+      );
     } catch (err) {
       logger?.warn?.(`【P1】${TAG} Batch dedup failed, storing all as new: ${err instanceof Error ? err.message : String(err)}`);
       storedRecords = await storeAllDirectly(memoriesWithIds, baseDir, sessionKey, sessionId, taskId, teamId, userId, agentId, logger, options.vectorStore, options.embeddingService, storage);
@@ -705,6 +735,69 @@ function repairExtractionJson(json: string): string {
 // ============================
 
 /**
+ * After this long a batch stops queueing for its scope and falls back to session
+ * scope. Every batch holds the lock for one LLM call and a waiting one occupies
+ * a worker slot, so an import of many sessions must not line up without a limit.
+ */
+const DEDUP_LOCK_MAX_WAIT_MS = 120_000;
+
+/**
+ * Run dedup for `scope` while no other batch of the same scope does.
+ *
+ * L1 tasks are only serialized per session. Two sessions of one user would
+ * otherwise judge the same old memory at the same time: both replace it, or
+ * both store the same new fact. Extraction has already finished at this point
+ * and stays concurrent.
+ *
+ * Returns undefined when the lock could not be taken in time. Nothing has been
+ * written then, and the caller falls back to session scope.
+ */
+async function dedupUnderLock(params: {
+  scope: IsolationFilter;
+  processKey: string;
+  lock?: CheckpointLockOptions;
+  logger?: Logger;
+  run: (confirmLock?: () => Promise<boolean>) => Promise<MemoryRecord[]>;
+}): Promise<MemoryRecord[] | undefined> {
+  const { scope, processKey, lock, logger, run } = params;
+  const key = `l1-dedup:${lock?.lockKey ?? processKey}:${JSON.stringify([scope.teamId, scope.userId, scope.agentId, scope.taskId])}`;
+  const deadline = Date.now() + DEDUP_LOCK_MAX_WAIT_MS;
+  let written: MemoryRecord[] | undefined;
+  let gaveUp = false;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const turn = withFileLock(key, async () => {
+      if (gaveUp) return;
+      clearTimeout(timer);
+      if (!lock) {
+        written = await run();
+        return;
+      }
+      await CheckpointManager.withDistributedLock(
+        { ...lock, maxWaitMs: deadline - Date.now(), metrics: undefined },
+        key,
+        randomUUID(),
+        logger ?? { info() {} },
+        async (renew) => { written = await run(renew); },
+      );
+    });
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        gaveUp = true;
+        reject(new Error(`other sessions kept the lock for ${DEDUP_LOCK_MAX_WAIT_MS}ms`));
+      }, DEDUP_LOCK_MAX_WAIT_MS);
+    });
+    await Promise.race([turn, timeout]);
+  } catch (err) {
+    logger?.warn?.(
+      `${TAG} Agent-scope dedup ${written ? "lost its lock" : "unavailable, using session scope"}: ` +
+      `${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  return written;
+}
+
+/**
  * Apply batch dedup decisions — write memories according to their decisions.
  */
 async function applyDecisions(params: {
@@ -721,8 +814,11 @@ async function applyDecisions(params: {
   vectorStore?: IMemoryStore;
   embeddingService?: EmbeddingService;
   storage?: StorageAdapter;
+  targetScope?: IsolationFilter;
+  /** Asked before every write; decisions made under a lost lock may be outdated. */
+  confirmLock?: () => Promise<boolean>;
 }): Promise<MemoryRecord[]> {
-  const { memoriesWithIds, decisions, baseDir, sessionKey, sessionId, taskId, teamId, userId, agentId, logger, vectorStore, embeddingService, storage } = params;
+  const { memoriesWithIds, decisions, baseDir, sessionKey, sessionId, taskId, teamId, userId, agentId, logger, vectorStore, embeddingService, storage, targetScope, confirmLock = async () => true } = params;
   const storedRecords: MemoryRecord[] = [];
 
   // Build a map from record_id → decision
@@ -732,7 +828,9 @@ async function applyDecisions(params: {
   }
 
   for (const memoryWithId of memoriesWithIds) {
-    const decision = decisionMap.get(memoryWithId.record_id) ?? {
+    // Without the lock another batch may have replaced the same targets. Keep the
+    // old memories and store the new one next to them, so that nothing gets lost.
+    const decision = (await confirmLock() ? decisionMap.get(memoryWithId.record_id) : undefined) ?? {
       record_id: memoryWithId.record_id,
       action: "store" as const,
       target_ids: [],
@@ -753,6 +851,7 @@ async function applyDecisions(params: {
         vectorStore,
         embeddingService,
         storage,
+        targetScope,
       });
 
       if (record) {
