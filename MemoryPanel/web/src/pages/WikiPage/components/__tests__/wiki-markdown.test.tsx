@@ -135,21 +135,35 @@ describe('Wiki 页面名中的 URL 分隔符', () => {
     expect(resolveWikiLink('#intro', name, [plain, page])?.page).toBe(page);
   });
 
-  it('点击含查询串和锚点的 C%23.md 链接时打开 C# 而非 C', () => {
+  it.each([
+    ['./C%23.md', 'sub/index'],
+    ['sub/C%23.md', 'index'],
+  ])('解析 %s 时保留子目录和页面名中的 #', (href, currentRef) => {
+    const nested = { ...sharp, path: 'wiki/sub/C#.md' };
+    const pages = [sharp, { ...plain, path: 'wiki/sub/C.md' }, nested];
+    const resolved = resolveWikiLink(href, currentRef, pages);
+    expect(resolved?.ref).toBe('sub/C#');
+    expect(resolved?.page).toBe(nested);
+  });
+
+  it.each([
+    ['C%23', sharp],
+    ['C%3F', { path: 'wiki/C?.md', title: 'C?', type: 'guide' }],
+  ])('点击 %s.md 链接时区分页面名、查询串和锚点', (encoded, page) => {
     const onNavigate = vi.fn();
     render(
       <WikiMarkdown
-        content="[Guide](C%23.md?view=full#examples)"
+        content={`[Guide](${encoded}.md?view=full#examples)`}
         wikiId="wiki-1"
         currentPageRef="index"
-        pages={[plain, sharp]}
+        pages={[plain, page]}
         onNavigate={onNavigate}
       />,
     );
 
     const link = screen.getByRole('link', { name: 'Guide' });
-    expect(link).toHaveAttribute('href', '#/wiki?wiki=wiki-1&page=C%23#examples');
+    expect(link).toHaveAttribute('href', `#/wiki?wiki=wiki-1&page=${encoded}#examples`);
     fireEvent.click(link);
-    expect(onNavigate).toHaveBeenCalledWith(sharp, '#examples');
+    expect(onNavigate).toHaveBeenCalledWith(page, '#examples');
   });
 });
