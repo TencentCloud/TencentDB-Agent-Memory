@@ -16,10 +16,12 @@ export function slugifyHeading(text: string): string {
     .replace(/\s+/g, '-');
 }
 
-/** 标准化页面路径引用，不改变后端存储结构。 */
+/**
+ * 标准化已解码的页面路径引用，其中的 # 和 ? 都是页面名的一部分。
+ * 处理完整 href 时，调用方应先拆分查询串和锚点，再解码路径并传入本函数。
+ */
 export function canonicalWikiRef(value: string): string {
   let ref = value.trim().replaceAll('\\', '/');
-  ref = ref.split(/[?#]/, 1)[0];
   const parts = ref.split('/').filter((part) => part !== '' && part !== '.');
   if (parts[0] === 'wiki') parts.shift();
   ref = parts.join('/');

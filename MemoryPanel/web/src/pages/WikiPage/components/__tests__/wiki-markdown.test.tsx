@@ -2,7 +2,12 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { WikiPage } from '@/lib/api/knowledge-api';
 import { WikiMarkdown } from '@/pages/WikiPage/components/wiki-markdown';
-import { resolveWikiLink } from '@/pages/WikiPage/components/wiki-navigation';
+import {
+  canonicalWikiRef,
+  pageRef,
+  resolveWikiLink,
+  wikiHref,
+} from '@/pages/WikiPage/components/wiki-navigation';
 
 const pages: WikiPage[] = [
   { path: 'wiki/index.md', title: 'Index', type: 'index' },
@@ -111,5 +116,54 @@ describe('WikiMarkdown wikilink 编码与导航', () => {
       fragment: undefined,
       page: pages[5],
     });
+  });
+});
+
+describe('Wiki 页面名中的 URL 分隔符', () => {
+  const plain = { path: 'wiki/C.md', title: 'C', type: 'guide' };
+  const sharp = { path: 'wiki/C#.md', title: 'C#', type: 'guide' };
+
+  it.each([
+    ['C#', 'C%23'],
+    ['C?', 'C%3F'],
+  ])('深链接往返与同页锚点保留完整页面名 %s', (name, encoded) => {
+    const page = { path: `wiki/${name}.md`, title: name, type: 'guide' };
+    const href = wikiHref('wiki-1', pageRef(page), '#examples');
+    expect(href).toBe(`#/wiki?wiki=wiki-1&page=${encoded}#examples`);
+    const route = new URL(href.slice(1), 'https://example.invalid');
+    expect(canonicalWikiRef(route.searchParams.get('page')!)).toBe(name);
+    expect(resolveWikiLink('#intro', name, [plain, page])?.page).toBe(page);
+  });
+
+  it.each([
+    ['./C%23.md', 'sub/index'],
+    ['sub/C%23.md', 'index'],
+  ])('解析 %s 时保留子目录和页面名中的 #', (href, currentRef) => {
+    const nested = { ...sharp, path: 'wiki/sub/C#.md' };
+    const pages = [sharp, { ...plain, path: 'wiki/sub/C.md' }, nested];
+    const resolved = resolveWikiLink(href, currentRef, pages);
+    expect(resolved?.ref).toBe('sub/C#');
+    expect(resolved?.page).toBe(nested);
+  });
+
+  it.each([
+    ['C%23', sharp],
+    ['C%3F', { path: 'wiki/C?.md', title: 'C?', type: 'guide' }],
+  ])('点击 %s.md 链接时区分页面名、查询串和锚点', (encoded, page) => {
+    const onNavigate = vi.fn();
+    render(
+      <WikiMarkdown
+        content={`[Guide](${encoded}.md?view=full#examples)`}
+        wikiId="wiki-1"
+        currentPageRef="index"
+        pages={[plain, page]}
+        onNavigate={onNavigate}
+      />,
+    );
+
+    const link = screen.getByRole('link', { name: 'Guide' });
+    expect(link).toHaveAttribute('href', `#/wiki?wiki=wiki-1&page=${encoded}#examples`);
+    fireEvent.click(link);
+    expect(onNavigate).toHaveBeenCalledWith(page, '#examples');
   });
 });
