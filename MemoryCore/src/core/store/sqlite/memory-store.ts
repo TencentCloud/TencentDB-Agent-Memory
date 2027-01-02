@@ -658,9 +658,11 @@ export class VectorStore implements IMemoryStore {
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_l0_user_agent_session ON l0_conversations(user_id, agent_id, session_id)");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_l0_user_recorded  ON l0_conversations(user_id, recorded_at)");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_l0_agent_recorded ON l0_conversations(agent_id, recorded_at)");
-    // countL0 / queryL0Paginated: equality on the tenant, then newest first.
-    // The trailing columns are the other optional filters, so that SQLite can
-    // count, and skip rows of other sessions or tasks, without table lookups.
+    // countL0 / queryL0Paginated with team, agent and user all given: seek to
+    // that tenant, then read newest first. With one of the three missing SQLite
+    // cannot use this order and still sorts. The trailing columns are the other
+    // optional filters, so that it can count, and skip rows of other sessions or
+    // tasks, without table lookups.
     this.db.exec(
       "CREATE INDEX IF NOT EXISTS idx_l0_team_agent_user_ts ON l0_conversations" +
       "(team_id, agent_id, user_id, timestamp, session_id, session_key, task_id)",

@@ -6,7 +6,6 @@ import type { L0PaginatedFilter, L0Record } from "../types.js";
 import { VectorStore } from "./memory-store.js";
 
 const INDEX = "idx_l0_team_agent_user_ts";
-const SEEK = "(team_id=? AND agent_id=? AND user_id=?";
 const scope = { teamId: "team", userId: "user", agentId: "agent" };
 const start = Date.parse("2026-01-01T00:00:00.000Z");
 const minute = 60_000;
@@ -88,14 +87,17 @@ describe("SQLite L0 pagination", () => {
     expect(store.countL0(filter)).toBe(expected.length);
   });
 
+  // Only the index and the missing sort matter; the rest of the plan text is not a
+  // stable interface. Checked with SQLite 3.49.1 (Node 22.16.0) and 3.54.1 (Node 22.24.0).
   it.each(filters)("counts without reading the table and pages without sorting: %s", (_name, filter) => {
     const [pageCount, page] = plans(() => store.queryL0Paginated({ ...filter, limit: 20, offset: 0 }));
     const [count] = plans(() => store.countL0(filter));
 
-    expect(pageCount).toContain(`SEARCH l0_conversations USING COVERING INDEX ${INDEX} ${SEEK}`);
-    expect(count).toContain(`SEARCH l0_conversations USING COVERING INDEX ${INDEX} ${SEEK}`);
-    expect(page).toContain(`SEARCH l0_conversations USING INDEX ${INDEX} ${SEEK}`);
-    expect(page).not.toContain("TEMP B-TREE");
+    const covering = new RegExp(`covering index ${INDEX}\\b`, "i");
+    expect(pageCount).toMatch(covering);
+    expect(count).toMatch(covering);
+    expect(page).toMatch(new RegExp(`index ${INDEX}\\b`, "i"));
+    expect(page).not.toMatch(/temp b-tree/i);
   });
 });
 
