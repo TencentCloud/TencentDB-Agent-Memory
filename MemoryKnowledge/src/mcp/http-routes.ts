@@ -16,7 +16,7 @@
 
 import { Hono } from "hono";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import { wrapError } from "../api-helpers.js";
+import { extractServiceId, wrapError } from "../api-helpers.js";
 import { verifyBearer, type KnowledgeAuthConfig } from "../middleware/auth.js";
 import { createMcpServer } from "./server.js";
 import { createLogger } from "../logger.js";
@@ -62,10 +62,19 @@ export function createMcpHttpRoutes(opts: McpHttpRoutesOptions): Hono {
       );
     }
 
-    // 3. Require explicit tenant identity and bind it to this request's server instance.
-    const serviceId = c.req.header("x-tdai-service-id")?.trim();
+    // 3. Require valid tenant identity and bind it to this request's server instance.
+    const serviceId = extractServiceId(c.req.header("x-tdai-service-id"));
     if (!serviceId) {
-      return c.json(wrapError(400, "missing required header: x-tdai-service-id"), 400);
+      return c.json(wrapError(400, "missing or invalid required header: x-tdai-service-id"), 400);
+    }
+
+    // Read JSON via Hono's cached request body so global middleware (e.g. accessLog)
+    // that reads c.req.text() does not leave c.req.raw.body exhausted for the SDK.
+    let parsedBody: unknown;
+    try {
+      parsedBody = await c.req.json();
+    } catch {
+      return c.json(wrapError(400, "invalid JSON body"), 400);
     }
 
     const server = createMcpServer({
@@ -82,7 +91,7 @@ export function createMcpHttpRoutes(opts: McpHttpRoutesOptions): Hono {
 
     try {
       await server.connect(transport);
-      return await transport.handleRequest(c.req.raw);
+      return await transport.handleRequest(c.req.raw, { parsedBody });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       log.error(`MCP HTTP request failed: ${msg}`);

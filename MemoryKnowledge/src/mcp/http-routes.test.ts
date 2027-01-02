@@ -2,6 +2,7 @@ import { serve, type ServerType } from "@hono/node-server";
 import { Hono } from "hono";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { loadConfig } from "../config.js";
+import { accessLog } from "../middleware/response-envelope.js";
 import { createMcpHttpRoutes } from "./http-routes.js";
 import { MCP_TOOLS } from "./tools.js";
 
@@ -354,5 +355,60 @@ describe("MCP Streamable HTTP transport", () => {
     };
     expect(json.result?.isError).toBe(true);
     expect(json.result?.content[0].text).toContain("upstream boom");
+  });
+
+  it("works behind global accessLog middleware (reproduces createApp body consumption)", async () => {
+    const app = new Hono();
+    app.use("*", accessLog());
+    app.route(
+      "/",
+      createMcpHttpRoutes({
+        apiBaseUrl: mockApiBaseUrl,
+        auth: { serviceKey: SERVICE_KEY },
+      }),
+    );
+
+    const resp = await app.request("/mcp", {
+      method: "POST",
+      headers: mcpHeaders({ "x-tdai-service-id": "tenant-logged" }),
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 30,
+        method: "tools/list",
+        params: {},
+      }),
+    });
+    expect(resp.status).toBe(200);
+    const json = (await resp.json()) as { result?: { tools: Array<{ name: string }> } };
+    expect(json.result?.tools).toHaveLength(12);
+  });
+
+  it("rejects invalid x-tdai-service-id values with 400", async () => {
+    const app = createMcpHttpRoutes({
+      apiBaseUrl: mockApiBaseUrl,
+      auth: { serviceKey: SERVICE_KEY },
+    });
+
+    for (const bad of ["../evil", "tenant with space", "bad/id"]) {
+      const resp = await app.request("/mcp", {
+        method: "POST",
+        headers: mcpHeaders({ "x-tdai-service-id": bad }),
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      });
+      expect(resp.status).toBe(400);
+    }
+  });
+
+  it("falls back to /mcp for slash-only KNOWLEDGE_MCP_HTTP_PATH values", () => {
+    const prevPath = process.env.KNOWLEDGE_MCP_HTTP_PATH;
+    try {
+      for (const slashOnly of ["/", "///", "  ///  "]) {
+        process.env.KNOWLEDGE_MCP_HTTP_PATH = slashOnly;
+        expect(loadConfig().mcp.path).toBe("/mcp");
+      }
+    } finally {
+      if (prevPath === undefined) delete process.env.KNOWLEDGE_MCP_HTTP_PATH;
+      else process.env.KNOWLEDGE_MCP_HTTP_PATH = prevPath;
+    }
   });
 });

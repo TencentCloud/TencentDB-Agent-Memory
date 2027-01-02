@@ -213,7 +213,8 @@ function normalizeRoutePath(raw: string, fallback: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return fallback;
   const withLeading = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
-  const normalized = withLeading.length > 1 ? withLeading.replace(/\/+$/, "") : withLeading;
+  const normalized = withLeading.replace(/\/+$/, "");
+  if (!normalized) return fallback;
   if (normalized.includes("*") || normalized.includes(":")) {
     throw new Error(`Invalid KNOWLEDGE_MCP_HTTP_PATH "${raw}": wildcard (*) and param (:) segments are not allowed`);
   }
