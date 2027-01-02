@@ -28,4 +28,16 @@ describe("parseFrontmatter", () => {
     expect(result.hasFrontmatter).toBe(false);
     expect(result.frontmatter).toEqual({ type: "other" });
   });
+
+  it("rejects non-plain objects such as !!binary Buffer frontmatter", () => {
+    const input = "---\n!!binary aGk=\n---\n\nBinary body.\n";
+    const result = parseFrontmatter(input);
+    expect(result.hasFrontmatter).toBe(false);
+    expect(result.frontmatter).toEqual({ type: "other" });
+    expect(result.body).toBe("\nBinary body.\n");
+
+    const rebuilt = buildPage(result.frontmatter, result.body);
+    expect(rebuilt).not.toContain('"0"');
+    expect(rebuilt).toContain("type: other");
+  });
 });
