@@ -40,6 +40,9 @@ describe("MCP Streamable HTTP transport", () => {
         serviceId,
         body,
       });
+      if (body.query === "trigger-upstream-error") {
+        return c.json({ code: 500, message: "upstream boom", data: null }, 500);
+      }
       return c.json({
         code: 0,
         message: "ok",
@@ -283,5 +286,73 @@ describe("MCP Streamable HTTP transport", () => {
     expect(wikiCall?.serviceId).toBe("tenant-alpha");
     expect(codeCall?.auth).toBe(`Bearer ${SERVICE_KEY}`);
     expect(codeCall?.serviceId).toBe("tenant-beta");
+  });
+
+  it("rejects wildcard and parameter segments in KNOWLEDGE_MCP_HTTP_PATH", () => {
+    const prevPath = process.env.KNOWLEDGE_MCP_HTTP_PATH;
+    try {
+      for (const badPath of ["/*", "/mcp/:id", "/v1/*"]) {
+        process.env.KNOWLEDGE_MCP_HTTP_PATH = badPath;
+        expect(() => loadConfig()).toThrow(/KNOWLEDGE_MCP_HTTP_PATH/);
+      }
+    } finally {
+      if (prevPath === undefined) delete process.env.KNOWLEDGE_MCP_HTTP_PATH;
+      else process.env.KNOWLEDGE_MCP_HTTP_PATH = prevPath;
+    }
+  });
+
+  it("returns 406 when Accept header omits text/event-stream", async () => {
+    const app = createMcpHttpRoutes({
+      apiBaseUrl: mockApiBaseUrl,
+      auth: { serviceKey: SERVICE_KEY },
+    });
+
+    const resp = await app.request("/mcp", {
+      method: "POST",
+      headers: mcpHeaders({ Accept: "application/json" }),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+    expect(resp.status).toBe(406);
+  });
+
+  it("returns 202 for notifications/initialized", async () => {
+    const app = createMcpHttpRoutes({
+      apiBaseUrl: mockApiBaseUrl,
+      auth: { serviceKey: SERVICE_KEY },
+    });
+
+    const resp = await app.request("/mcp", {
+      method: "POST",
+      headers: mcpHeaders(),
+      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    });
+    expect(resp.status).toBe(202);
+  });
+
+  it("surfaces downstream API errors as HTTP 200 with isError: true", async () => {
+    const app = createMcpHttpRoutes({
+      apiBaseUrl: mockApiBaseUrl,
+      auth: { serviceKey: SERVICE_KEY },
+    });
+
+    const resp = await app.request("/mcp", {
+      method: "POST",
+      headers: mcpHeaders({ "x-tdai-service-id": "tenant-err" }),
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 20,
+        method: "tools/call",
+        params: {
+          name: "wiki_search",
+          arguments: { wiki_id: "wiki-1", query: "trigger-upstream-error" },
+        },
+      }),
+    });
+    expect(resp.status).toBe(200);
+    const json = (await resp.json()) as {
+      result?: { content: Array<{ text: string }>; isError: boolean };
+    };
+    expect(json.result?.isError).toBe(true);
+    expect(json.result?.content[0].text).toContain("upstream boom");
   });
 });
