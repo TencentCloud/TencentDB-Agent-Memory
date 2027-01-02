@@ -306,6 +306,7 @@ export class SkillCore {
     }
 
     try {
+      const resources = input.resources === undefined ? undefined : dedupeByPath(input.resources);
       return await this.versioning.createNewSkill(
         sid,
         input.agent_id ?? "default",
@@ -314,7 +315,7 @@ export class SkillCore {
           content: input.content,
           name: input.name,
           description: file.frontmatter.description,
-          resourcesToWrite: input.resources,
+          resourcesToWrite: resources,
           metadata_json: input.metadata ? JSON.stringify(input.metadata) : undefined,
         },
       );
@@ -368,11 +369,31 @@ export class SkillCore {
         const incoming = dedupeByPath(input.resources ?? []);
         const incomingPaths = new Set(incoming.map((r) => r.path));
         // 历史 manifest 可能存过 `./a.sh` 之类的未归一化 path；比较时统一归一，
-        // 但删除时仍用原始 path（存储 key 是按原始 path 写的）。
-        resourcesToRemove = head.manifest
-          .filter((m) => !incomingPaths.has(normalizeResourcePath(m.path)))
-          .map((m) => m.path);
-        resourcesToWrite = await this.filterChangedResources(head, incoming);
+        // 但删除时仍用原始 path（存储 key 是按原始 path 写的）。待写入集合里
+        // 的旧别名或重复项也要删除，随后由归一化后的 canonical path 重新写入。
+        const rawPathsByNormalized = new Map<string, string[]>();
+        for (const m of head.manifest) {
+          const normalized = normalizeResourcePath(m.path);
+          const rawPaths = rawPathsByNormalized.get(normalized) ?? [];
+          rawPaths.push(m.path);
+          rawPathsByNormalized.set(normalized, rawPaths);
+        }
+        const needsRewrite = new Set<string>();
+        for (const [normalized, rawPaths] of rawPathsByNormalized) {
+          if (!incomingPaths.has(normalized)) continue;
+          if (rawPaths.length > 1 || rawPaths[0] !== normalized) needsRewrite.add(normalized);
+        }
+        resourcesToRemove = [
+          ...new Set(
+            head.manifest
+              .filter((m) => {
+                const normalized = normalizeResourcePath(m.path);
+                return !incomingPaths.has(normalized) || needsRewrite.has(normalized);
+              })
+              .map((m) => m.path),
+          ),
+        ];
+        resourcesToWrite = await this.filterChangedResources(head, incoming, needsRewrite);
       }
 
       const result = await this.versioning.appendNextVersion(head, this.ctxOf(input), {
@@ -461,11 +482,24 @@ export class SkillCore {
     assertVersionFreshWrap(head, input.expected_version);
 
     try {
+      const files = dedupeByPath(input.files);
+      const incomingPaths = new Set(files.map((f) => f.path));
+      const legacyAliasPaths = [
+        ...new Set(
+          head.manifest
+            .filter((m) => {
+              const normalized = normalizeResourcePath(m.path);
+              return normalized !== m.path && incomingPaths.has(normalized);
+            })
+            .map((m) => m.path),
+        ),
+      ];
       const result = await this.versioning.appendNextVersion(head, this.ctxOf(input), {
         content: head.content,
         name: head.name,
         description: head.description,
-        resourcesToWrite: input.files,
+        resourcesToWrite: files,
+        resourcesToRemove: legacyAliasPaths,
       });
       void this.versioning.cleanupExpiredVersionsForSkill(
         head.skill_id, this.versionTtlSeconds, this.maxNonHeadVersions,
@@ -482,14 +516,14 @@ export class SkillCore {
     assertVersionFreshWrap(head, input.expected_version);
 
     // 过滤出真实存在于 head manifest 中的 path（避免无效的资源变更触发空 v+1）
-    const manifestPaths = new Set(head.manifest.map((m) => m.path));
-    const toRemove = input.paths.filter((p) => manifestPaths.has(p));
-
-    if (toRemove.length === 0) {
-      return head; // 幂等
-    }
-
     try {
+      const requestedPaths = new Set(input.paths.map(normalizeResourcePath));
+      const toRemove = head.manifest
+        .filter((m) => requestedPaths.has(normalizeResourcePath(m.path)))
+        .map((m) => m.path);
+      if (toRemove.length === 0) {
+        return head; // 幂等
+      }
       const result = await this.versioning.appendNextVersion(head, this.ctxOf(input), {
         content: head.content,
         name: head.name,
@@ -613,10 +647,20 @@ export class SkillCore {
     if (typeof input.version === "number" && input.version !== head.version) {
       this.assertVersionNotExpired(target, head.version);
     }
-    const exists = target.manifest.some((m) => m.path === input.path);
-    if (!exists) throw new SkillCoreError("SKILL_NOT_FOUND", `path ${input.path} not in manifest of v${ver}`);
+    let requestedPath: string;
+    try {
+      requestedPath = normalizeResourcePath(input.path);
+    } catch (e) {
+      toCoreError(e);
+    }
+    // 先精确匹配，兼容历史版本里未归一化的 manifest path；否则按归一化 key 查找，
+    // 但读取 storage 始终使用 manifest 中真实的 path（对象 key 可能保留旧别名）。
+    const entry =
+      target.manifest.find((m) => m.path === input.path) ??
+      target.manifest.find((m) => normalizeResourcePath(m.path) === requestedPath);
+    if (!entry) throw new SkillCoreError("SKILL_NOT_FOUND", `path ${input.path} not in manifest of v${ver}`);
 
-    const r = await this.resources.readResource(input.skill_id, ver, input.path, input.encoding ?? "utf-8");
+    const r = await this.resources.readResource(input.skill_id, ver, entry.path, input.encoding ?? "utf-8");
     if (!r) throw new SkillCoreError("STORAGE_NOT_FOUND", "version directory missing (may be GC'd)");
     this.notifyAccessed(head);
     return {
@@ -732,6 +776,7 @@ export class SkillCore {
    * `replace_resources` 语义下的变更过滤：只保留"新版本需要真正写入"的文件。
    *
    * 判定顺序（从便宜到贵）：
+   *   0. `forceRewrite` 命中（旧 manifest 有未归一化别名或重复项）→ 必写；
    *   1. head manifest 里没有该 path → 新增，必写；
    *   2. size_bytes 不同（或可执行位不同）→ 内容必然不同，必写，不读旧字节；
    *   3. size 相同 → 读旧版本字节按 base64 比对，相同则跳过。
@@ -743,6 +788,7 @@ export class SkillCore {
   private async filterChangedResources(
     head: Skill,
     incoming: SkillResourcePayload[],
+    forceRewrite: ReadonlySet<string> = new Set(),
   ): Promise<SkillResourcePayload[]> {
     // manifest 侧也归一化：早期版本可能写入过 `./a.sh`。这里只用于比对，
     // 实际读写仍使用 payload 里已归一化后的 path。
@@ -758,6 +804,8 @@ export class SkillCore {
       const size = payloadByteLength(payload);
       if (
         !existing ||
+        forceRewrite.has(payload.path) ||
+        existing.path !== payload.path ||
         existing.size_bytes !== size ||
         existing.is_executable !== (payload.is_executable ?? false)
       ) {
