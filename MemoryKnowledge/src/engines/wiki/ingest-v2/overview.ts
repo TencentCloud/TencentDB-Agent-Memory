@@ -91,8 +91,10 @@ export async function generateOverview(projectPath: string, llm: LlmClient): Pro
     return false;
   }
 
+  briefs.sort((a, b) => a.title.localeCompare(b.title) || a.type.localeCompare(b.type));
+
   const list = briefs
-    .map((b) => `- ${b.title} [${b.type}]`)
+    .map((b) => `- ${b.title} [${b.type}]${b.description ? ` - ${b.description}` : ""}`)
     .join("\n");
   const prompt = `## Wiki Pages\n${list}\n\nWrite a global overview.`;
 
