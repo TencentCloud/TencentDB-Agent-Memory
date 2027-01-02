@@ -4,8 +4,7 @@
  * 特化实现：
  *   - classifyRequest: 严格白名单判 aux（endpoint path + memgen header +
  *     已知 thread_source 值），未知一律 main（偏严不偏宽）
- *   - extractUserText: 从 codex body.input[] 提取最后一条 type=message &&
- *     role=user 的 content[].input_text 拼接
+ *   - extractUserText: 提取最后一条用户消息的字符串内容或拼接 input_text 块
  *
  * 详见 docs/2026-08-07-codex-integration-plan.md §1 / §9。
  */
@@ -68,15 +67,15 @@ function isCodexAuxiliary(
 // ── User text extraction ─────────────────────────────────────────────────────
 
 /**
- * 从 codex input[] 提取最后一条 type=message && role=user 的 content[].input_text。
+ * 从 codex input[] 提取最后一条 type=message && role=user 的文本。
  *
  * codex input[] item 类型清单（抓包底稿 §7.2）：
- *   - {type:"message", role, content:[{type:"input_text",text}]}
+ *   - {type:"message", role, content:string | [{type:"input_text",text}]}
  *   - {type:"function_call", name, arguments}
  *   - {type:"function_call_output", output}
  *   - {type:"reasoning", encrypted_content}
  *
- * 只关心 type=message && role=user 的 content 里 type=input_text 段。
+ * 数组形式的 content 只取 input_text 块。
  */
 function extractCodexUserText(input: unknown): string | null {
   if (!Array.isArray(input)) return null;
@@ -88,7 +87,9 @@ function extractCodexUserText(input: unknown): string | null {
     if (item.type !== "message" || item.role !== "user") continue;
 
     const content = item.content;
-    if (!Array.isArray(content)) continue;
+    // 命中最新用户消息后就停止回溯，避免把上一轮的 mem: 命令当作本轮输入。
+    if (typeof content === "string") return content || null;
+    if (!Array.isArray(content)) return null;
 
     const texts: string[] = [];
     for (const block of content) {
