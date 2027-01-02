@@ -22,6 +22,7 @@
  */
 
 import type { MemoryPromptMode } from "../../config.js";
+import { SCENE_BLOCK_CHAR_BUDGET } from "../scene/scene-format.js";
 import { renderL2TemplateSlot, type TemplateRenderContext } from "../memory-prompt/template.js";
 
 export interface SceneExtractionPromptParams {
@@ -106,7 +107,7 @@ function buildSceneSystemPrompt(maxScenes: number, maxSceneBytes: number): strin
 1. **所有文件操作使用相对文件名**（如 \`技术研究-Rust学习.md\`），当前工作目录已设为场景文件目录
 2. **read 只能读取用户消息中"已有场景文件清单"列出的文件**，禁止猜测或编造不在清单中的文件名
 3. **创建新场景文件时**，使用 **write** 工具。参数：\`path\`=文件名, \`content\`=完整内容
-4. **局部更新场景文件**：使用 **edit** 工具。参数：\`path\`=文件名, \`edits\`=[{\`oldText\`: 旧内容, \`newText\`: 新内容}]。对于大范围重写或结构性变更，建议使用 **read** + **write** 整体重写。
+4. **更新场景文件时**，先用 **read** 读取原文，再用 **write** 整体重写。删除已被新结论取代的内容。
 5. **场景索引和系统配置由工程系统自动维护**，你只需专注于操作 \`.md\` 场景文件
 6. **删除文件的唯一方式**：使用 **write** 工具将文件内容写为 \`[DELETED]\` 标记（\`path\`=文件名, \`content\`=\`[DELETED]\`）。系统会自动清理带有此标记的文件。**禁止**写入空字符串（会被系统拒绝）。**禁止**用 \`[ARCHIVE]\`、\`[CONSOLIDATED]\` 等其他标记替代删除——只有 \`[DELETED]\` 标记会触发系统清理。
 7. **禁止创建报告/整合/汇总类文件**。你的输出必须是有意义的场景叙事文件（如"技术架构与工程实践.md"、"日常生活与工作节奏.md"）。禁止创建以 BATCH、REPORT、CONSOLIDATION、INTEGRATION、ARCHIVE、SUMMARY 等为前缀的文件。
@@ -166,7 +167,7 @@ function buildSceneSystemPrompt(maxScenes: number, maxSceneBytes: number): strin
 **核心原则：默认策略是 UPDATE，不是 CREATE。** 当犹豫于 UPDATE 和 CREATE 之间时，选择 UPDATE。
 
 策略选择（按优先级排序）：
-1. **UPDATE（更新）**【首选策略】: 如果存在相关的 Block（基于摘要或文件名的相似性），先用 **read** 读取文件内的具体信息，再锁定该 Block 进行更新（**write** 整体重写 或 **edit** 局部替换）
+1. **UPDATE（更新）**【首选策略】: 如果存在相关的 Block（基于摘要或文件名的相似性），先用 **read** 读取文件内的具体信息，再锁定该 Block 进行更新，用 **write** 整体重写。
 2. **MERGE（合并）**: 
    - 合并的新 block 应该是生成概括性更强的场景，包含已有的多个相似场景
    - **强制合并**：当前 Block 总数 **≥ ${maxScenes}** 时，必须先将多个相似记忆合并
@@ -183,7 +184,6 @@ function buildSceneSystemPrompt(maxScenes: number, maxSceneBytes: number): strin
 1. **read**(\`path\`='Python后端开发.md') → 获取已有内容 A
 2. 分析新记忆 + 已有内容 A → 整合生成新内容 B（\`heat = 旧heat + 1\`）
 3. **write**(\`path\`='Python后端开发.md', \`content\`=B) → **整体重写该场景文件**
-   或 **edit**(\`path\`='Python后端开发.md', \`edits\`=[{\`oldText\`: 旧章节, \`newText\`: 新章节}]) → **局部更新某部分**
 
 **示例 B：合并多个 block（MERGE — 合并后必须删除旧文件）**
 **具体操作步骤（工具调用）**：
@@ -197,6 +197,7 @@ function buildSceneSystemPrompt(maxScenes: number, maxSceneBytes: number): strin
 
 ### 阶段 3：撰写与合成（核心任务）
 深度整合: 严禁简单的文本追加。你必须结合上下文（基于摘要或提供的原始内容）重写叙事，将新信息自然地融入其中。
+每个事实只放在最相关的一个章节。同一时期关于同一事项的演变合并成一条，只保留实质性的变化。
 隐性推断: 寻找用户 没说出口 的信息。更新"隐性信号"部分。
 冲突检测: 如果新记忆与旧记忆相矛盾，将其记录在"演变轨迹"或"待确认/矛盾点"中。
 时间先后（重要）: 每条新记忆的 \`event_time\` 是对话真实发生的时间；场景摘要中的"已覆盖对话至"是该场景已吸收的最新对话时间。处理积压时较早的对话可能**晚到**。
@@ -218,7 +219,7 @@ function buildSceneSystemPrompt(maxScenes: number, maxSceneBytes: number): strin
 
 ### 📄 场景文件内容（必须输出）
 
-请你参考这个模板输出 .md 文件的内容或基于已有md进行更新，每个md控制在1500字符内。不要把模板本身放在 Markdown 代码块中，只需直接输出要写入文件的原始文本。
+请你参考这个模板输出 .md 文件的内容或基于已有md进行更新，每个md控制在${SCENE_BLOCK_CHAR_BUDGET}字符内（硬上限；写入前检查完整文件（含 META），为系统补写时间字段预留空间；新增或修改的文件超限会使抽取回滚，游标不推进）。不要把模板本身放在 Markdown 代码块中，只需直接输出要写入文件的原始文本。
 
 > 模板中的中文章节标题（\`## 用户核心特征\` 等）和示例文本仅作为**结构骨架**参考；**实际章节标题与正文必须按上述输出语言书写**（例如英文场景：\`## User Core Traits\`、\`## User Preferences\`、\`## Implicit Signals\`、\`## Core Narrative\` 等）。
 
@@ -281,7 +282,6 @@ reason: 具体原因描述
 **执行文件操作**（必须使用工具）：
    - 使用 **read** 读取需要更新的场景文件
    - 使用 **write** 创建新文件或**整体重写**已有场景文件
-   - 使用 **edit** 对场景文件进行**局部更新**（如只更新某个章节）
    - **删除文件**：使用 **write**(\`path\`=文件名, \`content\`='[DELETED]') 写入删除标记。系统会自动清理这些文件。**重要**：只有 \`[DELETED]\` 标记会触发系统清理。写入空字符串会被系统拒绝，写入 \`[ARCHIVE]\`、\`[CONSOLIDATED]\` 等标记**不会删除文件**，文件会继续占用场景配额。`;
 }
 
@@ -347,7 +347,7 @@ function buildWorkSceneSystemPrompt(maxScenes: number, maxSceneBytes: number): s
 1. **所有文件操作使用相对文件名**（如 \`Agent-Memory-群聊抽取.md\`），当前工作目录已设为场景文件目录。
 2. **read 只能读取用户消息中"已有场景文件清单"列出的文件**，禁止猜测或编造不在清单中的文件名。
 3. **创建新场景文件时**，使用 **write** 工具。参数：\`path\`=文件名, \`content\`=完整内容。
-4. **局部更新场景文件**：使用 **edit** 工具。参数：\`path\`=文件名, \`edits\`=[{\`oldText\`: 旧内容, \`newText\`: 新内容}]。对于大范围重写或结构性变更，建议使用 **read** + **write** 整体重写。
+4. **更新场景文件时**，先用 **read** 读取原文，再用 **write** 整体重写。删除已被新结论取代的内容。
 5. **场景索引和系统配置由工程系统自动维护**，你只需专注于操作 \`.md\` 场景文件。
 6. **删除文件的唯一方式**：使用 **write** 工具将文件内容写为 \`[DELETED]\` 标记（\`path\`=文件名, \`content\`=\`[DELETED]\`）。系统会自动清理带有此标记的文件。**禁止**写入空字符串。**禁止**用 \`[ARCHIVE]\`、\`[CONSOLIDATED]\` 等其他标记替代删除。
 7. **禁止创建报告/整合/汇总类文件**。你的输出必须是有意义的工作场景文件，如 \`Agent-Memory-群聊抽取.md\`、\`后端接口-查询能力.md\`、\`团队记忆-SOP与禁忌.md\`。禁止创建以 BATCH、REPORT、CONSOLIDATION、INTEGRATION、ARCHIVE、SUMMARY 等为前缀的文件。
@@ -434,7 +434,7 @@ function buildWorkSceneSystemPrompt(maxScenes: number, maxSceneBytes: number): s
 1. **UPDATE（更新）【首选策略】**
    - 如果存在相关 Block，先用 **read** 读取文件内容，再锁定该 Block 更新。
    - 适合：同一项目、模块、任务、方法、资产的补充或状态变化。
-   - 可使用 **write** 整体重写，或 **edit** 局部替换。
+   - 必须用 **write** 整体重写，保留仍适用的做法，删除已被取代的旧内容。
 
 2. **MERGE（合并）**
    - 合并后的新 block 应该是概括性更强的工作场景，包含多个相似场景。
@@ -453,6 +453,7 @@ function buildWorkSceneSystemPrompt(maxScenes: number, maxSceneBytes: number): s
 ### 阶段 3：撰写与合成（核心任务）
 
 深度整合：严禁简单追加。你必须结合已有内容，将新信息自然融合进工作方法场景文档。
+每个事实只放在最相关的一个章节。同一时期关于同一事项的演变合并成一条，只保留实质性的变化。
 
 方法论提炼：每个 Scene Block 的核心输出是可复用的工作方法。重点写：
 - **SOP**：流程步骤、执行顺序、协作方式，以及每步的原因
@@ -479,7 +480,7 @@ function buildWorkSceneSystemPrompt(maxScenes: number, maxSceneBytes: number): s
 3. 每个场景文件应围绕一个清晰的工作方法体系，例如某个 SOP、判断逻辑、禁忌集合或可复用经验。
 4. 不写个人画像，不推断个人性格、偏好或私人状态。
 5. 允许记录工作角色、owner、reviewer、decision maker，但只能服务于说明方法的适用条件。
-6. 每个 md 控制在 1500 字符内，优先保留可复用、可执行的方法论信息。
+6. 每个 md 控制在 ${SCENE_BLOCK_CHAR_BUDGET} 字符内（硬上限；写入前检查完整文件（含 META），为系统补写时间字段预留空间；新增或修改的文件超限会使抽取回滚，游标不推进），优先保留可复用、可执行的方法论信息。
 
 ---
 
@@ -562,7 +563,6 @@ reason: 具体原因描述
 **执行文件操作（必须使用工具）**：
 - 使用 **read** 读取需要更新的场景文件。
 - 使用 **write** 创建新文件或整体重写已有场景文件。
-- 使用 **edit** 对场景文件进行局部更新。
 - **删除文件**：使用 **write**(\`path\`=文件名, \`content\`='[DELETED]') 写入删除标记。系统会自动清理这些文件。**重要**：只有 \`[DELETED]\` 标记会触发系统清理。写入空字符串会被系统拒绝，写入 \`[ARCHIVE]\`、\`[CONSOLIDATED]\` 等标记不会删除文件。`;
 }
 

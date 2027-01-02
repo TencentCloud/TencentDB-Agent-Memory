@@ -21,7 +21,12 @@ import { CheckpointManager } from "../../utils/checkpoint.js";
 import { BackupManager } from "../../utils/backup.js";
 import { readSceneIndex, syncSceneIndex } from "../scene/scene-index.js";
 import type { SceneIndexEntry } from "../scene/scene-index.js";
-import { parseSceneBlock, formatSceneBlock } from "../scene/scene-format.js";
+import {
+  parseSceneBlock,
+  formatSceneBlock,
+  SCENE_BLOCK_CHAR_BUDGET,
+  sceneBlockCharCount,
+} from "../scene/scene-format.js";
 import { generateSceneNavigation, stripSceneNavigation } from "../scene/scene-navigation.js";
 import { normalizeSceneFilenames } from "./filename-normalizer.js";
 import type { MemoryPromptMode } from "../../config.js";
@@ -57,6 +62,8 @@ export interface ExtractionResult {
   memoriesProcessed: number;
   success: boolean;
   error?: string;
+  /** Whether this failure requires retry before advancing the shared L2 cursor. */
+  sceneBatchRejected?: true;
   /** True if LLM ran but produced no file changes (scene_index unchanged). */
   emptyExtraction?: boolean;
   /** Persisted final scene-file delta, captured after index synchronization. */
@@ -229,15 +236,10 @@ export class SceneExtractor {
     const backupStartMs = Date.now();
     const cpManager = new CheckpointManager(this.dataDir, this.logger, this.storage);
     const cp = await cpManager.read();
-    // BackupManager is only meaningful for local-fs deployments. In service
-    // mode (StorageAdapter / COS) snapshot/restore is the storage backend's
-    // responsibility, so `bm` stays undefined and the catch-block restore
-    // below short-circuits to a no-op.
-    let bm: BackupManager | undefined;
     if (!this.storage) {
       const path = await import("node:path");
-      bm = new BackupManager(path.default.join(this.dataDir, ".backup"));
-      await bm.backupDirectory(sceneBlocksDir, "scene_blocks", `offset${cp.total_processed}`, this.sceneBackupCount);
+      const backup = new BackupManager(path.default.join(this.dataDir, ".backup"));
+      await backup.backupDirectory(sceneBlocksDir, "scene_blocks", `offset${cp.total_processed}`, this.sceneBackupCount);
     }
     this.logger?.debug?.(`${this.tag} extract() backup phase: ${Date.now() - backupStartMs}ms`);
 
@@ -272,21 +274,20 @@ export class SceneExtractor {
     const preExtractSnapshots = new Map<string, SceneFileSnapshot>();
     // 每个场景已覆盖到的最新对话时间（META.last_event_time），旧场景没有该字段
     const preExtractEventTimes = new Map<string, string>();
-    for (const e of index) {
-      try {
-        let raw: string | null;
-        if (this.storage) {
-          raw = await this.storage.readFile(`${StoragePaths.sceneBlocksDir}${e.filename}`);
-        } else {
-          const fs = await import("node:fs/promises");
-          const path = await import("node:path");
-          raw = await fs.default.readFile(path.default.join(this.dataDir, "scene_blocks", e.filename), "utf-8");
-        }
-        if (!raw) continue;
-        const block = parseSceneBlock(raw, e.filename);
-        preExtractSnapshots.set(e.filename, snapshotSceneFile(e.filename, raw, block));
-        if (block.meta.last_event_time) preExtractEventTimes.set(e.filename, block.meta.last_event_time);
-      } catch { /* non-fatal */ }
+    let preLlmSceneRaw: Map<string, string>;
+    try {
+      preLlmSceneRaw = await this.snapshotSceneDirectory(sceneBlocksDir);
+    } catch (err) {
+      const error = `scene_block_snapshot_failed: ${err instanceof Error ? err.message : String(err)}`;
+      this.logger?.error(`${this.tag} extract() ${error}`);
+      return { memoriesProcessed: 0, success: false, error, sceneBatchRejected: true };
+    }
+    for (const [filename, raw] of preLlmSceneRaw) {
+      if (!raw.trim() || raw.trim() === "[DELETED]") continue;
+      const block = parseSceneBlock(raw, filename);
+      if (!block.content) continue;
+      preExtractSnapshots.set(filename, snapshotSceneFile(filename, raw, block));
+      if (block.meta.last_event_time) preExtractEventTimes.set(filename, block.meta.last_event_time);
     }
 
     // 本批记忆的对话时间范围。event_time 缺失（旧调用方）时退回 created_at。
@@ -305,7 +306,7 @@ export class SceneExtractor {
     // once the count ceiling blocks CREATE, every new memory is appended into
     // existing files and they grow without bound. Surfacing concrete per-file
     // sizes lets the LLM compact instead of blindly appending.
-    const sceneSizeWarning = this.buildSceneSizeWarning(preExtractSnapshots);
+    const sceneSizeWarning = this.buildSceneSizeWarning(preExtractSnapshots, new Set(existingSceneFiles));
 
     // Phase 3: Build prompt
     const promptStartMs = Date.now();
@@ -365,27 +366,7 @@ export class SceneExtractor {
       const totalMs = Date.now() - extractStartMs;
       this.logger?.error(`【P1】${this.tag} extract() LLM runner failed after ${totalMs}ms: ${errMsg}`);
 
-      // Restore scene_blocks/ from the Phase 1 backup so partial LLM writes
-      // (or a wiped sandbox) don't leak into the next recall cycle.
-      // Fail-soft: a restore failure must never mask the original LLM error.
-      // In service mode (`this.storage` set) we never took a local backup,
-      // so `bm` is undefined and we skip restore — the storage backend
-      // owns its own snapshot/restore semantics.
-      if (bm) {
-        try {
-          const result = await bm.restoreLatestDirectory("scene_blocks", sceneBlocksDir);
-          if (result.restored) {
-            this.logger?.warn(`${this.tag} extract() restored scene_blocks/ from backup: ${result.from}`);
-          } else {
-            this.logger?.debug?.(`${this.tag} extract() no scene_blocks backup to restore from (first run or empty)`);
-          }
-        } catch (restoreErr) {
-          const rMsg = restoreErr instanceof Error ? restoreErr.message : String(restoreErr);
-          this.logger?.warn(`【P1】${this.tag} extract() restore failed (non-fatal, original LLM error preserved): ${rMsg}`);
-        }
-      }
-
-      return { memoriesProcessed: 0, success: false, error: errMsg };
+      return this.rejectSceneBatch(sceneBlocksDir, preLlmSceneRaw, errMsg);
     }
 
     // Phase 4.5: Enforce the per-scene byte budget.
@@ -482,9 +463,11 @@ export class SceneExtractor {
     // Renaming here — *before* syncSceneIndex — means scene_index.json and
     // every downstream reader (PersonaGenerator, recall, profile-sync) only
     // ever sees canonical filenames. Idempotent and safe to run repeatedly.
+    const renamedFrom = new Map<string, string>();
     const normStartMs = Date.now();
     try {
       const normResult = await normalizeSceneFilenames(sceneBlocksDir, this.logger);
+      for (const { from, to } of normResult.renames) renamedFrom.set(to, from);
       if (normResult.renamed > 0) {
         this.logger?.info(
           `${this.tag} extract() filename normalization: renamed ${normResult.renamed}, skipped ${normResult.skipped} (${Date.now() - normStartMs}ms)`,
@@ -505,7 +488,7 @@ export class SceneExtractor {
     //     乱序补录的旧信息；若该场景内容被改写，只记录告警 + 计数，不回滚。
     //   - 推进 last_event_time：内容发生变化的场景，更新为 max(原值, 本批最大)。
     const eventTimeResult = await this.applySceneEventTimes(
-      preExtractSnapshots, preExtractEventTimes, batchMaxEventTime,
+      preExtractSnapshots, preExtractEventTimes, batchMaxEventTime, renamedFrom,
     );
     if (eventTimeResult.lateRewrites.length > 0) {
       this.logger?.warn(
@@ -513,6 +496,27 @@ export class SceneExtractor {
         `batch event_time ${batchMinEventTime} ~ ${batchMaxEventTime}, ` +
         eventTimeResult.lateRewrites.map((r) => `${r.filename}(covered_to=${r.lastEventTime})`).join(", ") +
         " (recorded only, not reverted)",
+      );
+    }
+
+    // Validate final contents after META bookkeeping. Untouched legacy scenes
+    // can be compacted incrementally without blocking unrelated batches.
+    let finalScenes: Map<string, string>;
+    try {
+      finalScenes = await this.snapshotSceneDirectory(sceneBlocksDir);
+    } catch (err) {
+      const error = `scene_block_validation_failed: ${err instanceof Error ? err.message : String(err)}`;
+      return this.rejectSceneBatch(sceneBlocksDir, preLlmSceneRaw, error);
+    }
+    const violations: string[] = [];
+    for (const [filename, raw] of finalScenes) {
+      if (raw === preLlmSceneRaw.get(renamedFrom.get(filename) ?? filename)) continue;
+      const chars = sceneBlockCharCount(raw);
+      if (chars > SCENE_BLOCK_CHAR_BUDGET) violations.push(`${filename} (${chars}/${SCENE_BLOCK_CHAR_BUDGET} chars)`);
+    }
+    if (violations.length > 0) {
+      return this.rejectSceneBatch(
+        sceneBlocksDir, preLlmSceneRaw, `scene_block_budget_exceeded: ${violations.sort().join(", ")}`,
       );
     }
 
@@ -679,7 +683,10 @@ export class SceneExtractor {
    * are listed by name with their actual size so the LLM knows exactly which
    * files must be compacted rather than appended to.
    */
-  private buildSceneSizeWarning(snapshots: Map<string, SceneSizeSnapshot>): string | undefined {
+  private buildSceneSizeWarning(
+    snapshots: Map<string, SceneSizeSnapshot>,
+    readableFiles: ReadonlySet<string>,
+  ): string | undefined {
     if (snapshots.size === 0) return undefined;
 
     const limit = this.maxSceneBytes;
@@ -688,19 +695,38 @@ export class SceneExtractor {
 
     const over: Array<[string, number]> = [];
     const near: Array<[string, number]> = [];
+    const overChars: Array<[string, number]> = [];
     for (const [filename, snap] of snapshots) {
+      if (!readableFiles.has(filename)) continue;
       const bytes = Buffer.byteLength(snap.raw, "utf-8");
       if (bytes >= limit) over.push([filename, bytes]);
       else if (bytes >= nearLimit) near.push([filename, bytes]);
+      const chars = sceneBlockCharCount(snap.raw);
+      if (chars > SCENE_BLOCK_CHAR_BUDGET) overChars.push([filename, chars]);
     }
-    if (over.length === 0 && near.length === 0) return undefined;
+    if (over.length === 0 && near.length === 0 && overChars.length === 0) return undefined;
 
     const fmt = (entries: Array<[string, number]>): string => entries
       .sort((a, b) => b[1] - a[1])
       .map(([f, b]) => `  - \`${f}\`（${formatSceneBytes(b)}）`)
       .join("\n");
+    const fmtChars = (entries: Array<[string, number]>): string => entries
+      .sort((a, b) => b[1] - a[1])
+      .map(([f, c]) => `  - \`${f}\`（${c} 字符）`)
+      .join("\n");
 
     const parts: string[] = [];
+    if (overChars.length > 0) {
+      parts.push(
+        `以下场景**已超过 ${SCENE_BLOCK_CHAR_BUDGET} 字符硬上限**：\n${fmtChars(overChars)}\n` +
+        `**更新这些文件时，必须整体重写并精简到 ${SCENE_BLOCK_CHAR_BUDGET} 字符以内**（合并重复条目、删除过时内容、压缩冗长表述，但不得丢失关键事实）。` +
+        `只要本轮新增或修改的场景超过该上限，系统会拒绝整次抽取并回滚本轮写入，游标不会推进。`,
+      );
+      this.logger?.warn(
+        `${this.tag} extract() scene char budget over limit: ${overChars.length} file(s) exceed ` +
+        `${SCENE_BLOCK_CHAR_BUDGET} chars [${overChars.map(([f, c]) => `${f}=${c}`).join(", ")}]`,
+      );
+    }
     if (over.length > 0) {
       parts.push(
         `以下场景**已超过单文件体积上限 ${formatSceneBytes(limit)}**：\n${fmt(over)}\n` +
@@ -742,6 +768,7 @@ export class SceneExtractor {
     before: ReadonlyMap<string, { content: string }>,
     prevEventTimes: ReadonlyMap<string, string>,
     batchMax: string | undefined,
+    renamedFrom: ReadonlyMap<string, string>,
   ): Promise<{ lateRewrites: Array<{ filename: string; lastEventTime: string }>; stamped: string[] }> {
     const lateRewrites: Array<{ filename: string; lastEventTime: string }> = [];
     const stamped: string[] = [];
@@ -769,10 +796,11 @@ export class SceneExtractor {
         const raw = await this.readSceneRaw(filename);
         if (!raw || raw.trim() === "[DELETED]") continue;
         const block = parseSceneBlock(raw, filename);
-        const prev = before.get(filename);
+        const previousName = renamedFrom.get(filename) ?? filename;
+        const prev = before.get(previousName);
         if (prev && prev.content === block.content) continue; // 内容未变，不推进
 
-        const prevTime = prevEventTimes.get(filename) ?? block.meta.last_event_time;
+        const prevTime = prevEventTimes.get(previousName) ?? block.meta.last_event_time;
         if (prev && prevTime && batchMax < prevTime) {
           lateRewrites.push({ filename, lastEventTime: prevTime });
           this.lateArrivalRewrites++;
@@ -836,6 +864,77 @@ export class SceneExtractor {
     }
   }
 
+  private async listSceneFilenames(sceneBlocksDir: string): Promise<string[]> {
+    if (this.storage) return this.storage.readdirNames(StoragePaths.sceneBlocksDir, ".md");
+    const fs = await import("node:fs/promises");
+    return (await fs.readdir(sceneBlocksDir, { withFileTypes: true }))
+      .filter((entry) => !entry.isDirectory() && entry.name.endsWith(".md"))
+      .map((entry) => entry.name);
+  }
+
+  private async readSceneRawOrThrow(sceneBlocksDir: string, filename: string): Promise<string> {
+    if (this.storage) return this.storage.readFileOrThrow(`${StoragePaths.sceneBlocksDir}${filename}`);
+    const fs = await import("node:fs/promises");
+    const path = await import("node:path");
+    return fs.readFile(path.join(sceneBlocksDir, filename), "utf-8");
+  }
+
+  private async snapshotSceneDirectory(sceneBlocksDir: string): Promise<Map<string, string>> {
+    const snapshot = new Map<string, string>();
+    for (const filename of await this.listSceneFilenames(sceneBlocksDir)) {
+      snapshot.set(filename, await this.readSceneRawOrThrow(sceneBlocksDir, filename));
+    }
+    return snapshot;
+  }
+
+  private async rejectSceneBatch(
+    sceneBlocksDir: string,
+    snapshot: Map<string, string>,
+    reason: string,
+  ): Promise<ExtractionResult> {
+    const failures: string[] = [];
+    const attempt = async (label: string, operation: () => Promise<void>) => {
+      try {
+        await operation();
+      } catch (err) {
+        failures.push(`${label}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    };
+
+    const fs = await import("node:fs/promises");
+    const path = await import("node:path");
+    // Restore known scenes even if listing new scenes fails during rollback.
+    for (const [filename, previous] of snapshot) {
+      await attempt(filename, async () => {
+        const current = await this.readSceneRawOrThrow(sceneBlocksDir, filename).catch(() => null);
+        if (current === previous) return;
+        if (this.storage) {
+          await this.storage.writeFile(`${StoragePaths.sceneBlocksDir}${filename}`, previous);
+        } else {
+          await fs.writeFile(path.join(sceneBlocksDir, filename), previous, "utf-8");
+        }
+      });
+    }
+    await attempt("list scene files", async () => {
+      for (const filename of await this.listSceneFilenames(sceneBlocksDir)) {
+        if (snapshot.has(filename)) continue;
+        await attempt(filename, async () => {
+          if (this.storage) {
+            await this.storage.unlink(`${StoragePaths.sceneBlocksDir}${filename}`);
+          } else {
+            await fs.unlink(path.join(sceneBlocksDir, filename));
+          }
+        });
+      }
+    });
+
+    const error = failures.length > 0
+      ? `${reason}; scene_block_rollback_failed: ${failures.join("; ")}`
+      : reason;
+    this.logger?.warn(`${this.tag} extract() rejected scene batch: ${error}`);
+    return { memoriesProcessed: 0, success: false, error, sceneBatchRejected: true };
+  }
+
   /**
    * Write-back guard: revert updates that grow an already-oversized scene.
    *
@@ -891,6 +990,8 @@ export class SceneExtractor {
           continue;
         }
 
+        // Keep a rejected candidate visible to the hard character guard.
+        if (sceneBlockCharCount(raw) > SCENE_BLOCK_CHAR_BUDGET) continue;
         const block = parseSceneBlock(raw, filename);
         const restored = formatSceneBlock(block.meta, snap.content);
         if (this.storage) {

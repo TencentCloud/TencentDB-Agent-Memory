@@ -2,6 +2,21 @@
  * Scene Block file format: parse and format the META-delimited Markdown files.
  */
 
+/**
+ * Hard character budget for new and updated scene blocks (#1543).
+ *
+ * Kept in source (not a prompt-only instruction) so the extractor can reject
+ * over-budget output before it reaches the index or advances the L2 cursor.
+ */
+export const SCENE_BLOCK_CHAR_BUDGET = 1500;
+
+/** Count Unicode code points in the persisted scene, including its META and whitespace. */
+export function sceneBlockCharCount(raw: string): number {
+  let count = 0;
+  for (const _ of raw) count++;
+  return count;
+}
+
 export interface SceneBlockMeta {
   created: string;
   updated: string;

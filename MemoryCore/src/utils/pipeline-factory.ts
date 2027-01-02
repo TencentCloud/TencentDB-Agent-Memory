@@ -884,6 +884,10 @@ export function createL2Runner(opts: {
         layer: "l2",
       }));
       const extractResult = await extractor.extract(memories);
+      if (extractResult.sceneBatchRejected) {
+        // Advancing the shared cursor would skip this group's rejected records.
+        throw new Error(`${TAG} [L2] Rejected scene batch (session=${sessionKey}): ${extractResult.error}`);
+      }
       if (!(extractResult.success && extractResult.memoriesProcessed > 0)) {
         // A failed batch used to be swallowed here with a bare `continue`, so
         // the orchestration layer logged nothing at all. Surface the stage and
