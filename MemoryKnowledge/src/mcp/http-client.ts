@@ -8,7 +8,8 @@
 
 import { createLogger } from "../logger.js";
 
-const log = createLogger("mcp-http");
+// stdout carries JSON-RPC frames, so MCP diagnostics must go to stderr only.
+const log = createLogger("mcp-http", { stderrOnly: true });
 
 export interface HttpClientOptions {
   baseUrl: string;

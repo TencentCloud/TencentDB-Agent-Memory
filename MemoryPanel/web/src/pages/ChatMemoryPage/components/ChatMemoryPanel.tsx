@@ -44,6 +44,7 @@ export default function ChatMemoryPanel(
     // state
     blocks,
     blocksLoading,
+    blocksRefreshing,
     selectedId,
     setSelectedId,
     layer,
@@ -139,6 +140,13 @@ export default function ChatMemoryPanel(
                 </Button>
               );
             })()}
+            <Button
+              onClick={() => fetchBlocks()}
+              loading={blocksRefreshing}
+              disabled={blocksRefreshing || !activeTeamId || (scopeTab === 'fixed' && !agentFilter)}
+            >
+              {t('memory.refresh')}
+            </Button>
             <Button
               type="primary"
               onClick={() => setShowImport(true)}

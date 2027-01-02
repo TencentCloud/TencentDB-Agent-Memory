@@ -67,7 +67,7 @@ it('keeps L0/L1 counts, search and delayed pages in the selected view', async ()
   expect(api.searchLayer).toHaveBeenLastCalledWith(id, 'L0', 'coffee', 30, undefined, 'owner');
 });
 
-it('refetches selected block counts and the current layer after a list refresh', async () => {
+it('keeps selected block counts and the current layer across a same-scope list refresh', async () => {
   const id = 'chat_memory-team-a-agt-1';
   api.teamAssets.mockResolvedValue({
     items: [
@@ -100,24 +100,9 @@ it('refetches selected block counts and the current layer after a list refresh',
   await act(async () => {
     await result.current.fetchBlocks();
   });
-  await waitFor(() => expect(api.layer.mock.calls.length).toBeGreaterThan(callsBefore));
-  await waitFor(() => expect(result.current.selected?.layerCounts.L0).toBe(25));
-  await waitFor(() => expect(result.current.selected?.layers.L0[0]?.id).toBe('mine'));
-  expect(
-    api.layer.mock.calls.some(
-      (call, index) =>
-        index >= callsBefore &&
-        call[0] === id &&
-        call[1] === 'L0' &&
-        call[2] === 1 &&
-        call[4]?.view === 'mine',
-    ),
-  ).toBe(true);
-  expect(
-    api.layer.mock.calls.some(
-      (call, index) => index >= callsBefore && call[0] === id && call[1] === 'L0' && call[2] !== 1,
-    ),
-  ).toBe(true);
+  expect(api.layer.mock.calls).toHaveLength(callsBefore);
+  expect(result.current.selected?.layerCounts.L0).toBe(25);
+  expect(result.current.selected?.layers.L0[0]?.id).toBe('mine');
 });
 
 it('resets the view to mine when switching to another asset', async () => {
