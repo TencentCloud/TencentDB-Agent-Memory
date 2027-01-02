@@ -22,13 +22,14 @@
 
 import type { MemoryPromptMode } from "../../config.js";
 import type { MemoryPromptLayer } from "./types.js";
+import { SCENE_BLOCK_CHAR_BUDGET } from "../scene/scene-format.js";
 
 export const TEMPLATE_PROMPT_MAX_CHARS = 4000;
 export const TEMPLATE_MAX_H2 = 12;
 export const TEMPLATE_MAX_H3 = 30;
 export const TEMPLATE_MAX_LINE_CHARS = 500;
 
-export const L2_TEMPLATE_MAX_CHARS = 1500;
+export const L2_TEMPLATE_MAX_CHARS = SCENE_BLOCK_CHAR_BUDGET;
 export function l3TemplateMaxChars(promptMode: MemoryPromptMode = "chat"): number {
   return promptMode === "code" ? 1200 : 2000;
 }

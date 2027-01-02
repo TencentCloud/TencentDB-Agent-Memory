@@ -21,7 +21,12 @@ import { CheckpointManager } from "../../utils/checkpoint.js";
 import { BackupManager } from "../../utils/backup.js";
 import { readSceneIndex, syncSceneIndex } from "../scene/scene-index.js";
 import type { SceneIndexEntry } from "../scene/scene-index.js";
-import { parseSceneBlock, formatSceneBlock } from "../scene/scene-format.js";
+import {
+  parseSceneBlock,
+  formatSceneBlock,
+  SCENE_BLOCK_CHAR_BUDGET,
+  sceneBlockCharCount,
+} from "../scene/scene-format.js";
 import { generateSceneNavigation, stripSceneNavigation } from "../scene/scene-navigation.js";
 import { normalizeSceneFilenames } from "./filename-normalizer.js";
 import type { MemoryPromptMode } from "../../config.js";
@@ -338,6 +343,9 @@ export class SceneExtractor {
     this.logger?.debug?.(`${this.tag} extract() prompt built: ${userPrompt.length} chars (${Date.now() - promptStartMs}ms)`);
 
     // Phase 4: Run LLM agent (sandboxed to scene_blocks/)
+    // Full directory snapshot enables transactional rollback when the run
+    // would commit an over-budget scene (hard storage invariant, #1543).
+    const preLlmSceneRaw = await this.snapshotSceneDirectory();
     let llmOutput = "";
     let llmDurationMs = 0;
     try {
@@ -516,6 +524,33 @@ export class SceneExtractor {
       );
     }
 
+    // Phase 5d: Enforce the per-file character budget on the final persisted
+    // content, after cleanup, filename normalization and META bookkeeping.
+    //
+    // The prompt asks for <= SCENE_BLOCK_CHAR_BUDGET characters, but prompt
+    // compliance is not a storage invariant. If any scene is over budget after
+    // the run, roll the directory back to its pre-run snapshot and fail the
+    // batch so the pipeline does not advance the L2 checkpoint. This trades a
+    // visible retry for silent monotonic growth (and keeps all committed
+    // scenes within the documented bound).
+    const budgetViolations = await this.findSceneBudgetViolations();
+    if (budgetViolations.length > 0) {
+      const detail = budgetViolations
+        .map(({ filename, chars }) => `${filename} (${chars}/${SCENE_BLOCK_CHAR_BUDGET} chars)`)
+        .join(", ");
+      const rollback = await this.rollbackSceneDirectory(preLlmSceneRaw);
+      this.logger?.warn(
+        `${this.tag} extract() scene block character budget exceeded: ${detail}; ` +
+        `rolled back ${rollback.restored} restored/${rollback.removed} removed file(s); ` +
+        `the batch fails and the L2 checkpoint must not advance`,
+      );
+      return {
+        memoriesProcessed: 0,
+        success: false,
+        error: `scene_block_budget_exceeded: ${detail}`,
+      };
+    }
+
     // Phase 6: Sync scene index (rebuilds from remaining non-empty files)
     const syncStartMs = Date.now();
     await syncSceneIndex(this.dataDir, this.storage);
@@ -688,19 +723,37 @@ export class SceneExtractor {
 
     const over: Array<[string, number]> = [];
     const near: Array<[string, number]> = [];
+    const overChars: Array<[string, number]> = [];
     for (const [filename, snap] of snapshots) {
       const bytes = Buffer.byteLength(snap.raw, "utf-8");
       if (bytes >= limit) over.push([filename, bytes]);
       else if (bytes >= nearLimit) near.push([filename, bytes]);
+      const chars = sceneBlockCharCount(snap.raw);
+      if (chars > SCENE_BLOCK_CHAR_BUDGET) overChars.push([filename, chars]);
     }
-    if (over.length === 0 && near.length === 0) return undefined;
+    if (over.length === 0 && near.length === 0 && overChars.length === 0) return undefined;
 
     const fmt = (entries: Array<[string, number]>): string => entries
       .sort((a, b) => b[1] - a[1])
       .map(([f, b]) => `  - \`${f}\`（${formatSceneBytes(b)}）`)
       .join("\n");
+    const fmtChars = (entries: Array<[string, number]>): string => entries
+      .sort((a, b) => b[1] - a[1])
+      .map(([f, c]) => `  - \`${f}\`（${c} 字符）`)
+      .join("\n");
 
     const parts: string[] = [];
+    if (overChars.length > 0) {
+      parts.push(
+        `以下场景**已超过 ${SCENE_BLOCK_CHAR_BUDGET} 字符硬上限**：\n${fmtChars(overChars)}\n` +
+        `**必须先把它们精简到 ${SCENE_BLOCK_CHAR_BUDGET} 字符以内**（合并重复条目、删除过时内容、压缩冗长表述，但不得丢失关键事实）。` +
+        `只要本轮结束后仍有场景超过该上限，系统会拒绝整次抽取并回滚本轮写入，游标不会推进。`,
+      );
+      this.logger?.warn(
+        `${this.tag} extract() scene char budget over limit: ${overChars.length} file(s) exceed ` +
+        `${SCENE_BLOCK_CHAR_BUDGET} chars [${overChars.map(([f, c]) => `${f}=${c}`).join(", ")}]`,
+      );
+    }
     if (over.length > 0) {
       parts.push(
         `以下场景**已超过单文件体积上限 ${formatSceneBytes(limit)}**：\n${fmt(over)}\n` +
@@ -834,6 +887,101 @@ export class SceneExtractor {
     } catch {
       return null;
     }
+  }
+
+  /** List every .md file currently present in scene_blocks/ (names only). */
+  private async listSceneFilenames(): Promise<string[]> {
+    try {
+      if (this.storage) {
+        return await this.storage.readdirNames(StoragePaths.sceneBlocksDir, ".md");
+      }
+      const fs = await import("node:fs/promises");
+      const path = await import("node:path");
+      return (await fs.default.readdir(path.default.join(this.dataDir, "scene_blocks")))
+        .filter((file) => file.endsWith(".md"));
+    } catch {
+      return [];
+    }
+  }
+
+  private async snapshotSceneDirectory(): Promise<Map<string, string>> {
+    const snapshot = new Map<string, string>();
+    for (const filename of await this.listSceneFilenames()) {
+      const raw = await this.readSceneRaw(filename);
+      if (raw !== null) snapshot.set(filename, raw);
+    }
+    return snapshot;
+  }
+
+  private async findSceneBudgetViolations(): Promise<Array<{ filename: string; chars: number }>> {
+    const violations: Array<{ filename: string; chars: number }> = [];
+    for (const filename of await this.listSceneFilenames()) {
+      const raw = await this.readSceneRaw(filename);
+      if (raw === null) continue;
+      const trimmed = raw.trim();
+      if (!trimmed || trimmed === "[DELETED]") continue;
+      const chars = sceneBlockCharCount(raw);
+      if (chars > SCENE_BLOCK_CHAR_BUDGET) violations.push({ filename, chars });
+    }
+    return violations.sort((a, b) => a.filename.localeCompare(b.filename));
+  }
+
+  /** Restore scene_blocks/ to the pre-run snapshot after a rejected run. */
+  private async rollbackSceneDirectory(
+    snapshot: Map<string, string>,
+  ): Promise<{ restored: number; removed: number }> {
+    let restored = 0;
+    let removed = 0;
+    const writeRaw = async (filename: string, raw: string): Promise<void> => {
+      if (this.storage) {
+        await this.storage.writeFile(`${StoragePaths.sceneBlocksDir}${filename}`, raw);
+      } else {
+        const fs = await import("node:fs/promises");
+        const path = await import("node:path");
+        await fs.default.writeFile(path.default.join(this.dataDir, "scene_blocks", filename), raw, "utf-8");
+      }
+    };
+    const removeRaw = async (filename: string): Promise<void> => {
+      if (this.storage) {
+        await this.storage.unlink(`${StoragePaths.sceneBlocksDir}${filename}`);
+      } else {
+        const fs = await import("node:fs/promises");
+        const path = await import("node:path");
+        await fs.default.unlink(path.default.join(this.dataDir, "scene_blocks", filename));
+      }
+    };
+
+    const currentFiles = new Set(await this.listSceneFilenames());
+    for (const filename of currentFiles) {
+      try {
+        const previous = snapshot.get(filename);
+        if (previous === undefined) {
+          await removeRaw(filename);
+          removed++;
+          continue;
+        }
+        if ((await this.readSceneRaw(filename)) !== previous) {
+          await writeRaw(filename, previous);
+          restored++;
+        }
+      } catch (err) {
+        this.logger?.warn(
+          `${this.tag} extract() rollback failed for "${filename}": ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    for (const [filename, previous] of snapshot) {
+      if (currentFiles.has(filename)) continue;
+      try {
+        await writeRaw(filename, previous);
+        restored++;
+      } catch (err) {
+        this.logger?.warn(
+          `${this.tag} extract() rollback failed to restore "${filename}": ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    return { restored, removed };
   }
 
   /**
