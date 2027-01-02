@@ -31,6 +31,7 @@ import { initClickHouse, shutdownClickHouse } from "./clickhouse.js";
 import { initLangfuse, shutdownLangfuse } from "./langfuse.js";
 import { initTraceArchive, shutdownTraceArchive } from "./trace-archive.js";
 import { initAuth } from "./auth.js";
+import { isLimiterEnabled } from "./rate-limit/guard.js";
 import { initSystemUsers } from "./systemUser.js";
 import { checkConnectivity } from "./connectivity.js";
 import { initProxyStorage, getEffectiveBackend } from "./storage/factory.js";
@@ -138,7 +139,7 @@ log.info("server.starting", {
   langfuse: config.langfuse.enabled ? config.langfuse.host : "disabled",
   clickhouse: config.clickhouse.enabled ? config.clickhouse.url : "disabled",
   costGuard: config.costGuard.enabled ? "enabled" : "disabled",
-  rateLimit: config.rateLimit.tpm > 0 || config.rateLimit.qpm > 0
+  rateLimit: isLimiterEnabled(config)
     ? `${config.rateLimit.tpm} TPM / ${config.rateLimit.qpm} QPM`
     : "disabled",
   sessionInit: config.sessionInit.enabled ? "enabled" : "disabled",
